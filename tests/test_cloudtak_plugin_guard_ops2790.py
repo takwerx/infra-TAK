@@ -43,10 +43,13 @@ APP = (REPO / 'app.py').read_text(encoding='utf-8')
 _FUNCS = ['_cloudtak_version_tuple', '_cloudtak_plugin_file_lacks_security',
           '_cloudtak_plugin_routes_without_security', '_cloudtak_plugin_guard_culprits',
           '_cloudtak_plugin_quarantine', '_cloudtak_plugin_quarantine_restore',
-          '_cloudtak_plugin_guard_note', '_cloudtak_plugin_guard_run']
+          '_cloudtak_plugin_guard_note', '_cloudtak_plugin_guard_wait_quiet',
+          '_cloudtak_plugin_guard_created', '_cloudtak_plugin_guard_start_dependencies',
+          '_cloudtak_plugin_guard_run']
 _CONSTS = ['_CT_STRICT_SECURITY_VERSION', '_CT_PLUGIN_ROUTE_RE', '_CT_PLUGIN_HELPER_DEF_RE',
            '_CT_PLUGIN_SPREAD_RE', '_CT_PLUGIN_ROUTE_LOG_RE', '_CT_PLUGIN_GUARD_NAME_RE',
-           'CLOUDTAK_PLUGIN_QUARANTINE_DIR', 'CLOUDTAK_PLUGIN_GUARD_WATCH_S']
+           'CLOUDTAK_PLUGIN_QUARANTINE_DIR', 'CLOUDTAK_PLUGIN_GUARD_WATCH_S',
+           'CLOUDTAK_PLUGIN_GUARD_QUIET_S', 'CLOUDTAK_PLUGIN_GUARD_QUIET_MAX_S', '_CT_PLUGIN_GUARD_CONTAINER_RE']
 
 # The route section of terrain-data-downloader (TAK Portal Marketplace), as installed on test6, Dec 7
 # 2026: 8 routes, each `schema.<verb>(path, { name, group, description, res }, handler)`, the login
@@ -103,14 +106,15 @@ def _ns(tmp_path, **over):
     assert not missing, f'ops #2790: the guard is missing from app.py: {sorted(missing)}'
     calls = []
     ns = {'re': re, 'os': os, 'subprocess': subprocess, 'datetime': datetime, 'calls': calls,
-          'logged': [],
+          'time': __import__('time'), 'logged': [],
+          '_cloudtak_stack_busy_procs': lambda: [],
           '_module_hands_off': lambda k: False, '_guarddog_maintenance_active': lambda: False,
           '_sudo_wrap': lambda a: a, '_update_error_line': lambda t: str(t).strip().splitlines()[-1] if t else '',
           '_cloudtak_shield_foreign_plugins': lambda d, p: calls.append('shield'),
           '_cloudtak_ensure_custom_compose': lambda d, p=None: calls.append('custom'),
           '_cloudtak_running_version': lambda d, container_only=False, remote_cfg=None: '14.21.10',
           '_cloudtak_compose_at': lambda d, a, remote_cfg=None, timeout=600: (0, 'abcdef123456\n'),
-          '_cloudtak_docker': lambda argv, remote_cfg=None, timeout=60: (0, LOG_BAD, ''),
+          '_cloudtak_docker': lambda argv, remote_cfg=None, timeout=60: (0, '' if argv[:2] == ['docker', 'ps'] else LOG_BAD, ''),
           }
     ns['_write_priv'] = lambda path, content, mode='w', perm=None, atomic=None: ns['logged'].append(content)
     exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
@@ -314,3 +318,100 @@ def test_guard_waits_while_a_console_job_runs_and_runs_once_after(tmp_path):
     ns['_cloudtak_jobend_tick'](st, now=1070)       # the retry, job over: the guard runs
     ns['_cloudtak_jobend_tick'](st, now=1090)
     assert ns['events'].count('guard') == 1
+
+
+BUSY = ['docker compose -f /home/x/CloudTAK/docker-compose.yml up -d --force-recreate']
+
+
+def _busy_seq(*answers):
+    seq = list(answers)
+    return lambda: seq.pop(0) if len(seq) > 1 else seq[0]
+
+
+def test_guard_waits_while_another_compose_job_runs_before_it_changes_anything(tmp_path):
+    # Field (ops #2790, run fi-20261228-001115): a Marketplace install ran `compose up` while the guard
+    # rebuilt the api. Postgis and media stayed Created. The guard must not touch the stack while another job does.
+    ct = _tree(tmp_path)
+    ns = _ns(tmp_path)
+    seen = []
+
+    def compose_run(d, args, timeout=600):
+        ns['calls'].append(' '.join(args))
+        seen.append((args[0], ns['_cloudtak_stack_busy_procs']()))
+        return 0, 'ok'
+    ns['_cloudtak_compose_run'] = compose_run
+    # busy for the first 4 looks (watch_s=3: the step is 5 s, so this is 20 s of waiting), then quiet
+    ns['_cloudtak_stack_busy_procs'] = _busy_seq(BUSY, BUSY, BUSY, BUSY, [])
+    ns['_cloudtak_api_stability_watch'] = _watch((False, 'the CloudTAK API is restarting.'), (True, ''))
+    slept = []
+    said = []
+    r = ns['_cloudtak_plugin_guard_run'](str(ct), said.append, watch_s=3, sleep=slept.append)
+    assert r['state'] == 'recovered'
+    assert len(slept) >= 4 + 4                      # 4 busy looks, then 20 s of quiet (4 steps of 5 s)
+    assert all(not busy for _verb, busy in seen)    # no compose command of ours ran while another one did
+    assert any('Another job is changing CloudTAK' in m for m in said)
+
+
+def test_guard_gives_up_and_puts_the_plugin_back_when_the_stack_never_goes_quiet(tmp_path):
+    ct = _tree(tmp_path)
+    ns = _ns(tmp_path)
+    ns['CLOUDTAK_PLUGIN_GUARD_QUIET_MAX_S'] = 30
+    ns['_cloudtak_stack_busy_procs'] = lambda: BUSY
+    ns['_cloudtak_compose_run'] = lambda d, a, timeout=600: pytest.fail('no compose command while another job runs')
+    ns['_cloudtak_api_stability_watch'] = _watch((False, 'the CloudTAK API is restarting.'))
+    r = ns['_cloudtak_plugin_guard_run'](str(ct), lambda m: None, watch_s=3, sleep=lambda s: None)
+    assert r['state'] == 'failed' and 'kept changing CloudTAK' in r['detail']
+    assert (ct / 'api/stateless/routes/plugin-terrain-data-downloader.ts').exists()
+
+
+def test_containers_left_in_state_created_are_started_before_the_guard_says_the_api_is_back(tmp_path):
+    ct = _tree(tmp_path)
+    ns = _ns(tmp_path)
+    created = ['cloudtak-postgis-1', 'cloudtak-media-1', '4f865215ea31_cloudtak-api-1']
+    state = {'created': list(created)}
+
+    def docker(argv, remote_cfg=None, timeout=60):
+        if argv[:2] == ['docker', 'ps']:
+            return 0, '\n'.join(state['created']) + '\n', ''
+        return 0, LOG_BAD, ''
+    ns['_cloudtak_docker'] = docker
+
+    def compose_run(d, args, timeout=600):
+        ns['calls'].append(' '.join(args))
+        if args == ['up', '-d']:
+            state['created'] = [created[2]]          # Docker's own leftover name stays, ours start
+        return 0, 'ok'
+    ns['_cloudtak_compose_run'] = compose_run
+    ns['_cloudtak_api_stability_watch'] = _watch((False, 'the CloudTAK API is restarting.'), (True, ''))
+    said = []
+    r = ns['_cloudtak_plugin_guard_run'](str(ct), said.append, watch_s=3, sleep=lambda s: None)
+    assert r['state'] == 'recovered'
+    order = [c for c in ns['calls'] if c.startswith(('build', 'up'))]
+    assert order == ['build --no-cache api', 'up -d api', 'up -d']
+    assert any('cloudtak-postgis-1' in m and 'did not start' in m for m in said)
+
+
+def test_containers_that_still_do_not_start_fail_the_guard_and_put_the_plugin_back(tmp_path):
+    ct = _tree(tmp_path)
+    ns = _ns(tmp_path)
+    ns['_cloudtak_docker'] = lambda argv, remote_cfg=None, timeout=60: (
+        (0, 'cloudtak-postgis-1\n', '') if argv[:2] == ['docker', 'ps'] else (0, LOG_BAD, ''))
+    ns['_cloudtak_compose_run'] = lambda d, a, timeout=600: (0, 'ok')
+    ns['_cloudtak_api_stability_watch'] = _watch((False, 'the CloudTAK API is restarting.'), (True, ''))
+    r = ns['_cloudtak_plugin_guard_run'](str(ct), lambda m: None, watch_s=3, sleep=lambda s: None)
+    assert r['state'] == 'failed' and 'cloudtak-postgis-1' in r['detail']
+    assert (ct / 'api/stateless/routes/plugin-terrain-data-downloader.ts').exists()
+
+
+def test_a_stack_that_runs_is_not_touched_a_second_time(tmp_path):
+    ct = _tree(tmp_path)
+    ns = _ns(tmp_path)
+
+    def compose_run(d, args, timeout=600):
+        ns['calls'].append(' '.join(args))
+        return 0, 'ok'
+    ns['_cloudtak_compose_run'] = compose_run
+    ns['_cloudtak_api_stability_watch'] = _watch((False, 'the CloudTAK API is restarting.'), (True, ''))
+    r = ns['_cloudtak_plugin_guard_run'](str(ct), lambda m: None, watch_s=3, sleep=lambda s: None)
+    assert r['state'] == 'recovered'
+    assert 'up -d' not in ns['calls']

@@ -78151,7 +78151,77 @@ def _cloudtak_plugin_blocker_lines(names, target):
 # words which plugin and why. A healthy api is never touched. Local CloudTAK only.
 CLOUDTAK_PLUGIN_QUARANTINE_DIR = '~/CloudTAK-quarantined-plugins'
 CLOUDTAK_PLUGIN_GUARD_WATCH_S = 45
+# Field (ops #2790, run fi-20261228-001115): a second Marketplace install ran `docker compose up` while the
+# guard rebuilt the api. The two runs left postgis and media in state Created, and the api looked "up"
+# while it retried the database name. So the guard waits until no other compose run or Marketplace helper
+# is active (quiet for QUIET_S, at most QUIET_MAX_S), and then checks that the other containers run.
+CLOUDTAK_PLUGIN_GUARD_QUIET_S = 20
+CLOUDTAK_PLUGIN_GUARD_QUIET_MAX_S = 1200
 _CT_PLUGIN_GUARD_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')
+_CT_PLUGIN_GUARD_CONTAINER_RE = re.compile(r'cloudtak-[A-Za-z0-9_.-]+')
+
+
+def _cloudtak_plugin_guard_wait_quiet(plog, sleep=None, quiet_s=None, max_s=None, step=5):
+    """Wait until no other compose run, image build or Marketplace helper changes the CloudTAK stack, and
+    it stayed that way for quiet_s seconds. Raises RuntimeError when it does not go quiet within max_s.
+    A process list that cannot be read does not block the guard (its job is to bring a down api back)."""
+    quiet_s = CLOUDTAK_PLUGIN_GUARD_QUIET_S if quiet_s is None else quiet_s
+    max_s = CLOUDTAK_PLUGIN_GUARD_QUIET_MAX_S if max_s is None else max_s
+    sleep = sleep or time.sleep
+    waited = quiet = 0
+    said = False
+    while True:
+        busy = _cloudtak_stack_busy_procs()
+        if busy:
+            quiet = 0
+            if not said:
+                said = True
+                plog("  Another job is changing CloudTAK (a compose run or a TAK Portal Marketplace job). "
+                     "Waiting for it to end before the next step.")
+        elif quiet >= quiet_s:
+            return True
+        if waited >= max_s:
+            raise RuntimeError(f"another job kept changing CloudTAK for {max_s // 60} minutes")
+        sleep(step)
+        waited += step
+        if not busy:
+            quiet += step
+
+
+def _cloudtak_plugin_guard_created():
+    """Names of CloudTAK containers that were created but never started (state Created). Docker's own
+    temporary names (12 hex digits and an underscore in front) are left out. [] when docker cannot say."""
+    try:
+        rc, out, _err = _cloudtak_docker(['docker', 'ps', '-a', '--filter', 'status=created',
+                                          '--filter', 'name=cloudtak-', '--format', '{{.Names}}'], timeout=60)
+    except Exception:
+        return []
+    if rc != 0:
+        return []
+    return [n for n in (out or '').split() if _CT_PLUGIN_GUARD_CONTAINER_RE.fullmatch(n)]
+
+
+def _cloudtak_plugin_guard_start_dependencies(ct_dir, plog, sleep=None):
+    """After `up -d api`: postgis, media and the other containers must run, not stay in state Created. If
+    any stays Created, run `compose up -d` for the whole stack once and look again. Raises RuntimeError when
+    one still did not start."""
+    sleep = sleep or time.sleep
+    created = _cloudtak_plugin_guard_created()
+    if not created:
+        return []
+    plog(f"  These CloudTAK containers were created but did not start: {', '.join(sorted(created))}. "
+         "Starting the stack again.")
+    _cloudtak_plugin_guard_wait_quiet(plog, sleep=sleep)
+    rc, out = _cloudtak_compose_run(ct_dir, ['up', '-d'], timeout=600)
+    if rc != 0:
+        raise RuntimeError(f"the CloudTAK containers did not start: {_update_error_line(out)[:160]}")
+    left = created
+    for _ in range(3):
+        left = _cloudtak_plugin_guard_created()
+        if not left:
+            return created
+        sleep(5)
+    raise RuntimeError(f"the CloudTAK containers did not start: {', '.join(sorted(left))}")
 
 
 def _cloudtak_plugin_guard_culprits(ct_dir, log_text, version):
@@ -78246,6 +78316,8 @@ def _cloudtak_plugin_guard_run(ct_dir, plog, watch_s=None, sleep=None):
         if ok:
             return out
         out['detail'] = why
+        # Another job may still be changing the stack (and the plugin tree): let it end, then look again.
+        _cloudtak_plugin_guard_wait_quiet(plog, sleep=sleep)
         rc, cid_out = _cloudtak_compose_at(ct_dir, ['ps', '-q', 'api'], timeout=60)
         cid = (cid_out.strip().splitlines() or [''])[0].strip() if rc == 0 else ''
         log_text = ''
@@ -78281,9 +78353,12 @@ def _cloudtak_plugin_guard_run(ct_dir, plog, watch_s=None, sleep=None):
         brc, bout = _cloudtak_compose_run(ct_dir, ['build', '--no-cache', 'api'], timeout=5400)
         if brc != 0:
             raise RuntimeError(f"the API image did not build: {_update_error_line(bout)[:160]}")
+        _cloudtak_plugin_guard_wait_quiet(plog, sleep=sleep)
         urc, uout = _cloudtak_compose_run(ct_dir, ['up', '-d', 'api'], timeout=600)
         if urc != 0:
             raise RuntimeError(f"the API did not start: {_update_error_line(uout)[:160]}")
+        _cloudtak_plugin_guard_wait_quiet(plog, sleep=sleep)
+        _cloudtak_plugin_guard_start_dependencies(ct_dir, plog, sleep=sleep)
         ok2, why2 = _cloudtak_api_stability_watch(ct_dir, lambda m: None, seconds=max(watch_s, 30),
                                                   interval=max(min(watch_s // 3, 15), 1), sleep=sleep)
         if not ok2:
