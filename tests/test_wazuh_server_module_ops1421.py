@@ -202,13 +202,28 @@ def test_connect_installs_the_agent_signs_it_up_and_closes_the_window(tmp_path, 
     c = Console(tmp_path, {'enroll_open': {'ok': True, 'password': 'pw-1', 'certificate': 'CERT', 'seconds': 900}})
     _saved_server(c)
     assert S.connect_agent(c.ctx, lambda m: None) is True
-    assert c.calls[0] == {'action': 'enroll_open', 'addresses': ['203.0.113.9']}
+    assert c.calls[0] == {'action': 'enroll_open', 'addresses': ['203.0.113.9'],
+                          'replace_agent': A.default_agent_name()}
     assert c.actions()[-1] == 'enroll_close'
     assert [r['action'] for r in agent['installs']] == ['install']
     p = agent['enrolled'][0]
     assert p['server'] == 'wazuh.example.org' and p['ca_pem'] == 'PEM-TEXT' and p['password'] == 'pw-1'
     assert p['sources'] == list(S.AGENT_DEFAULT_SOURCES)
     assert 'pw-1' not in json.dumps(c.audits) and 'pw-1' not in json.dumps(c.settings)
+
+
+def test_connect_asks_the_manager_to_drop_the_old_sign_up_of_this_server_by_name_ops2822(tmp_path, agent):
+    # Remove the server without purge, install it again: the manager still lists the old agent of
+    # this same server and refuses the same name ("already has an agent with this name").
+    c = Console(tmp_path, {'enroll_open': {'ok': True, 'password': 'pw-1', 'certificate': 'CERT',
+                                           'seconds': 900, 'old_agent': 'removed 1'}})
+    _saved_server(c)
+    c.settings['wazuh'] = {'server': 'wazuh.example.org', 'agent_name': 'my-agent-7', 'sources': ['x']}
+    logs = []
+    assert S.connect_agent(c.ctx, logs.append) is True
+    assert c.calls[0]['replace_agent'] == 'my-agent-7'          # the name the agent will enroll with
+    assert agent['enrolled'][0]['agent_name'] == 'my-agent-7'
+    assert any('old sign-up' in m for m in logs)
 
 
 def test_the_window_is_closed_even_when_the_sign_up_fails(tmp_path, agent):
