@@ -78600,6 +78600,255 @@ def _cloudtak_plugin_blocker_lines(names, target):
             "or wait for its new version, then press Update again."]
 
 
+# ── ops #2790: put the CloudTAK API back after a Marketplace plugin keeps it from starting ──
+# CloudTAK 14.21.1 and newer refuse to start the api when a plugin route declares no `security`
+# (terrain-data-downloader has 8 such routes). PR 1236 undoes an Update that loops, and PR 1235
+# stops an Update before the build. Neither covers a Marketplace install by TAK Portal, or an
+# Update that cannot be undone because the database or the files already moved. This guard does:
+# when the api does not hold after such a job, it moves the plugin's api route file out of the
+# tree (the file is kept, never deleted), rebuilds the api image, starts it, and says in plain
+# words which plugin and why. A healthy api is never touched. Local CloudTAK only.
+CLOUDTAK_PLUGIN_QUARANTINE_DIR = '~/CloudTAK-quarantined-plugins'
+CLOUDTAK_PLUGIN_GUARD_WATCH_S = 45
+# Field (ops #2790, run fi-20261228-001115): a second Marketplace install ran `docker compose up` while the
+# guard rebuilt the api. The two runs left postgis and media in state Created, and the api looked "up"
+# while it retried the database name. So the guard waits until no other compose run or Marketplace helper
+# is active (quiet for QUIET_S, at most QUIET_MAX_S), and then checks that the other containers run.
+CLOUDTAK_PLUGIN_GUARD_QUIET_S = 20
+CLOUDTAK_PLUGIN_GUARD_QUIET_MAX_S = 1200
+_CT_PLUGIN_GUARD_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')
+_CT_PLUGIN_GUARD_CONTAINER_RE = re.compile(r'cloudtak-[A-Za-z0-9_.-]+')
+
+
+def _cloudtak_plugin_guard_wait_quiet(plog, sleep=None, quiet_s=None, max_s=None, step=5):
+    """Wait until no other compose run, image build or Marketplace helper changes the CloudTAK stack, and
+    it stayed that way for quiet_s seconds. Raises RuntimeError when it does not go quiet within max_s.
+    A process list that cannot be read does not block the guard (its job is to bring a down api back)."""
+    quiet_s = CLOUDTAK_PLUGIN_GUARD_QUIET_S if quiet_s is None else quiet_s
+    max_s = CLOUDTAK_PLUGIN_GUARD_QUIET_MAX_S if max_s is None else max_s
+    sleep = sleep or time.sleep
+    waited = quiet = 0
+    said = False
+    while True:
+        busy = _cloudtak_stack_busy_procs()
+        if busy:
+            quiet = 0
+            if not said:
+                said = True
+                plog("  Another job is changing CloudTAK (a compose run or a TAK Portal Marketplace job). "
+                     "Waiting for it to end before the next step.")
+        elif quiet >= quiet_s:
+            return True
+        if waited >= max_s:
+            raise RuntimeError(f"another job kept changing CloudTAK for {max_s // 60} minutes")
+        sleep(step)
+        waited += step
+        if not busy:
+            quiet += step
+
+
+def _cloudtak_plugin_guard_created():
+    """Names of CloudTAK containers that were created but never started (state Created). Docker's own
+    temporary names (12 hex digits and an underscore in front) are left out. [] when docker cannot say."""
+    try:
+        rc, out, _err = _cloudtak_docker(['docker', 'ps', '-a', '--filter', 'status=created',
+                                          '--filter', 'name=cloudtak-', '--format', '{{.Names}}'], timeout=60)
+    except Exception:
+        return []
+    if rc != 0:
+        return []
+    return [n for n in (out or '').split() if _CT_PLUGIN_GUARD_CONTAINER_RE.fullmatch(n)]
+
+
+def _cloudtak_plugin_guard_start_dependencies(ct_dir, plog, sleep=None):
+    """After `up -d api`: postgis, media and the other containers must run, not stay in state Created. If
+    any stays Created, run `compose up -d` for the whole stack once and look again. Raises RuntimeError when
+    one still did not start."""
+    sleep = sleep or time.sleep
+    created = _cloudtak_plugin_guard_created()
+    if not created:
+        return []
+    plog(f"  These CloudTAK containers were created but did not start: {', '.join(sorted(created))}. "
+         "Starting the stack again.")
+    _cloudtak_plugin_guard_wait_quiet(plog, sleep=sleep)
+    rc, out = _cloudtak_compose_run(ct_dir, ['up', '-d'], timeout=600)
+    if rc != 0:
+        raise RuntimeError(f"the CloudTAK containers did not start: {_update_error_line(out)[:160]}")
+    left = created
+    for _ in range(3):
+        left = _cloudtak_plugin_guard_created()
+        if not left:
+            return created
+        sleep(5)
+    raise RuntimeError(f"the CloudTAK containers did not start: {', '.join(sorted(left))}")
+
+
+def _cloudtak_plugin_guard_culprits(ct_dir, log_text, version):
+    """([plugin names], 'log' | 'scan' | ''): the Marketplace plugins whose api route file (plugin-NAME.ts in
+    the tree) is in the way. The api log names the first file it fails on. On CloudTAK 14.21.1 and newer the
+    api stops at the first route without `security`, so every plugin file with such a route is added: one
+    rebuild then clears all of them."""
+    base = os.path.join(ct_dir, 'api', 'stateless', 'routes')
+    try:
+        present = {n[len('plugin-'):-len('.ts')] for n in os.listdir(base)
+                   if n.startswith('plugin-') and n.endswith('.ts')}
+    except OSError:
+        return [], ''
+    names = []
+    for n in _CT_PLUGIN_ROUTE_LOG_RE.findall(log_text or ''):
+        if n in present and n not in names:
+            names.append(n)
+    src = 'log' if names else ''
+    want = _cloudtak_version_tuple(version)
+    if want and want >= _CT_STRICT_SECURITY_VERSION:
+        for n in _cloudtak_plugin_routes_without_security(ct_dir):
+            if n in present and n not in names:
+                names.append(n)
+                src = src or 'scan'
+    return [n for n in names if _CT_PLUGIN_GUARD_NAME_RE.fullmatch(n)], src
+
+
+def _cloudtak_plugin_quarantine(ct_dir, name, stamp=None):
+    """Move api/stateless/routes/plugin-NAME.ts to ~/CloudTAK-quarantined-plugins/ (outside the tree, so
+    no build sees it). Returns the new path, or '' when it could not be moved. The file is kept."""
+    try:
+        if not _CT_PLUGIN_GUARD_NAME_RE.fullmatch(name or ''):
+            return ''
+        src = os.path.join(ct_dir, 'api', 'stateless', 'routes', f'plugin-{name}.ts')
+        if not os.path.isfile(src) or os.path.islink(src):
+            return ''
+        qdir = os.path.expanduser(CLOUDTAK_PLUGIN_QUARANTINE_DIR)
+        os.makedirs(qdir, exist_ok=True)
+        dst = os.path.join(qdir, f"plugin-{name}.ts.{stamp or datetime.utcnow().strftime('%Y%m%d-%H%M%S')}")
+        try:
+            import shutil as _shutil
+            _shutil.move(src, dst)
+        except PermissionError:
+            r = subprocess.run(_sudo_wrap(['mv', '--', src, dst]), capture_output=True, text=True, timeout=60)
+            if r.returncode != 0:
+                return ''
+        return dst if os.path.isfile(dst) and not os.path.exists(src) else ''
+    except Exception:
+        return ''
+
+
+def _cloudtak_plugin_quarantine_restore(ct_dir, moved):
+    """Put quarantined plugin files back ({name: path}). Returns the names that were put back."""
+    back = []
+    for name, path in (moved or {}).items():
+        try:
+            dst = os.path.join(ct_dir, 'api', 'stateless', 'routes', f'plugin-{name}.ts')
+            if os.path.isfile(path) and not os.path.lexists(dst):
+                import shutil as _shutil
+                _shutil.move(path, dst)
+                back.append(name)
+        except Exception:
+            pass
+    return back
+
+
+def _cloudtak_plugin_guard_note(line):
+    """One plain line on the Guard Dog page's Activity log (restarts.log) and in the console log."""
+    try:
+        line = ' '.join(f"{datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')} | cloudtak-watch | {line}".split())
+        print(f"[cloudtak-plugin-guard] {line}", flush=True)
+        _write_priv('/var/log/takguard/restarts.log', line + '\n', mode='a')
+    except Exception as e:
+        print(f"[cloudtak-plugin-guard] note not logged: {e}", flush=True)
+
+
+def _cloudtak_plugin_guard_run(ct_dir, plog, watch_s=None, sleep=None):
+    """After a Marketplace job or an Update that could not be undone: does the CloudTAK api hold? If it
+    restarts again and again because of plugin route files, quarantine them, rebuild the api image and
+    start it. Returns {'state': ..., 'plugins': [...], 'detail': ...}. State: 'skipped' (hands off or
+    maintenance), 'healthy' (nothing changed), 'no_cause' (api not healthy but no plugin to blame; nothing
+    changed), 'recovered', 'failed' (the plugin files were put back). Never raises."""
+    out = {'state': 'healthy', 'plugins': [], 'detail': ''}
+    moved = {}
+    try:
+        if _module_hands_off('cloudtak') or _guarddog_maintenance_active():
+            out['state'] = 'skipped'
+            return out
+        watch_s = CLOUDTAK_PLUGIN_GUARD_WATCH_S if watch_s is None else watch_s
+        ok, why = _cloudtak_api_stability_watch(ct_dir, lambda m: None, seconds=watch_s,
+                                                interval=max(min(watch_s // 3, 15), 1), sleep=sleep)
+        if ok:
+            return out
+        out['detail'] = why
+        # Another job may still be changing the stack (and the plugin tree): let it end, then look again.
+        _cloudtak_plugin_guard_wait_quiet(plog, sleep=sleep)
+        rc, cid_out = _cloudtak_compose_at(ct_dir, ['ps', '-q', 'api'], timeout=60)
+        cid = (cid_out.strip().splitlines() or [''])[0].strip() if rc == 0 else ''
+        log_text = ''
+        if re.fullmatch(r'[0-9a-f]{12,64}', cid):
+            lrc, lout, lerr = _cloudtak_docker(['docker', 'logs', '--tail', '200', cid], timeout=60)
+            log_text = (lout or '') + '\n' + (lerr or '')
+        version = _cloudtak_running_version(ct_dir, container_only=True) or _cloudtak_running_version(ct_dir)
+        names, how = _cloudtak_plugin_guard_culprits(ct_dir, log_text, version)
+        if not names:
+            out['state'] = 'no_cause'
+            plog(f"  The CloudTAK API is not healthy ({why}) but no Marketplace plugin is the cause. Nothing was changed.")
+            return out
+        stamp = datetime.utcnow().strftime('%Y%m%d-%H%M%S')
+        for n in names:
+            dst = _cloudtak_plugin_quarantine(ct_dir, n, stamp)
+            if dst:
+                moved[n] = dst
+        if not moved:
+            out['state'] = 'failed'
+            out['detail'] = 'the plugin files could not be moved'
+            plog(f"  ✗ The plugin {', '.join(names)} keeps the CloudTAK API from starting, and its file could not be moved. Nothing was changed.")
+            return out
+        out['plugins'] = sorted(moved)
+        who = ', '.join(sorted(moved))
+        plog(f"  The CloudTAK API does not hold ({why}). Plugin {who}: its API routes have no login rule, "
+             "and CloudTAK 14.21.1 and newer refuse to start with such a route.")
+        plog(f"  Moving it out of CloudTAK (kept in {CLOUDTAK_PLUGIN_QUARANTINE_DIR}), rebuilding the API (5–15 minutes)…")
+        try:
+            _cloudtak_shield_foreign_plugins(ct_dir, plog)
+            _cloudtak_ensure_custom_compose(ct_dir, plog)
+        except Exception:
+            pass
+        brc, bout = _cloudtak_compose_run(ct_dir, ['build', '--no-cache', 'api'], timeout=5400)
+        if brc != 0:
+            raise RuntimeError(f"the API image did not build: {_update_error_line(bout)[:160]}")
+        _cloudtak_plugin_guard_wait_quiet(plog, sleep=sleep)
+        urc, uout = _cloudtak_compose_run(ct_dir, ['up', '-d', 'api'], timeout=600)
+        if urc != 0:
+            raise RuntimeError(f"the API did not start: {_update_error_line(uout)[:160]}")
+        _cloudtak_plugin_guard_wait_quiet(plog, sleep=sleep)
+        _cloudtak_plugin_guard_start_dependencies(ct_dir, plog, sleep=sleep)
+        ok2, why2 = _cloudtak_api_stability_watch(ct_dir, lambda m: None, seconds=max(watch_s, 30),
+                                                  interval=max(min(watch_s // 3, 15), 1), sleep=sleep)
+        if not ok2:
+            raise RuntimeError(why2 or 'the CloudTAK API still does not hold')
+        out['state'] = 'recovered'
+        out['detail'] = f"removed {who}"
+        plog(f"  ✓ CloudTAK API is back. Plugin {who} was removed from CloudTAK because its API routes have no login rule.")
+        plog("    Other plugins were not touched. Ask the plugin author to add `security` to each route, then install it again.")
+        plog("    Uninstall it in TAK Portal → CloudTAK Marketplace too, so TAK Portal does not list it as installed.")
+        _cloudtak_plugin_guard_note(
+            f"CloudTAK plugin removed automatically | Plugin: {who} | Why: its API routes have no login rule and "
+            f"CloudTAK 14.21.1 and newer refuse to start with such a route (the API was restarting) | Done: moved the "
+            f"plugin file to {CLOUDTAK_PLUGIN_QUARANTINE_DIR}, rebuilt and started the API | Now: the API is up | "
+            f"To do: uninstall {who} in TAK Portal → CloudTAK Marketplace; install it again when its author adds security")
+        return out
+    except Exception as e:
+        out['state'] = 'failed'
+        out['detail'] = str(e)[:200]
+        back = _cloudtak_plugin_quarantine_restore(ct_dir, moved)
+        try:
+            plog(f"  ✗ Could not bring the CloudTAK API back by removing the plugin: {str(e)[:200]}")
+            if back:
+                plog(f"    The plugin file {', '.join(back)} was put back. Open the CloudTAK log to find the cause.")
+            _cloudtak_plugin_guard_note(
+                f"CloudTAK plugin guard could not bring the API back | Plugin tried: {', '.join(sorted(moved)) or '-'} | "
+                f"Why: {str(e)[:200]} | Done: plugin file put back | To do: open the CloudTAK log")
+        except Exception:
+            pass
+        return out
+
+
 def _cloudtak_log_username_merge(plog, from_ver, release_tag, remote_cfg=None):
     """One plain-words line in the update log: how many accounts the new CloudTAK merges. The database copy
     was taken just before. Never raises."""
@@ -79776,6 +80025,16 @@ def run_cloudtak_update():
         _stable, _why_unstable = _cloudtak_api_stability_watch(
             cloudtak_dir if not is_remote else None, plog,
             remote_cfg=(remote_cfg if is_remote else None))
+        if not _stable and not is_remote and (
+                _migrated_now or _cloudtak_update_db_moved(_db_guard, plog)):
+            # ops #2790: the update cannot be undone (files in Garage, or the database upgraded), so the
+            # old version cannot come back. A plugin that blocks the new api is removed instead, and the
+            # api is rebuilt, so the update can finish on the new version.
+            plog("  The update cannot be undone. Looking for a plugin that keeps the new CloudTAK API from starting…")
+            _guard = _cloudtak_plugin_guard_run(cloudtak_dir, plog)
+            if _guard.get('state') == 'recovered':
+                _stable = True
+                plog(f"  The update went on without the plugin {', '.join(_guard['plugins'])}.")
         if not _stable:
             plog(f"✗ The update did not hold: {_why_unstable}")
             if _migrated_now:
@@ -148488,12 +148747,28 @@ def _cloudtak_jobend_tick(st, now=None):
     # ops #1358: was TAK Portal's own helper part of this busy spell? Then it was a Marketplace job.
     if busy and any(_CLOUDTAK_PORTAL_JOB_RE.search(l) for l in busy):
         st['portal_job'] = True
+    if busy:
+        st['guard_done'] = False
     ask = _cloudtak_jobend_step(st, None if busy is None else bool(busy), now)
     if not ask and busy is not None and not busy and st.get('retry_at') and now >= st['retry_at']:
         # the job budget was used up earlier; its hour window has freed, so repair without waiting for a new job
         st['retry_at'], st['portal_job'], ask = None, True, True
     if not ask:
         return None
+    if not st.get('guard_done') and not _console_busy_reason():
+        # ops #2790: a Marketplace plugin whose routes have no `security` keeps CloudTAK 14.21.1+ from
+        # starting. Does the api hold? If not, remove that plugin and bring the api back, before the repair.
+        # Not tied to portal_job: on a fresh box TAK Portal's helper runs inside its container, so the host
+        # process list shows only the compose build (the box test of Dec 27 never started the guard).
+        # A healthy api costs one short watch. A console job in flight (Update, deploy) has its own guard.
+        st['guard_done'] = True
+        try:
+            _g = _cloudtak_plugin_guard_run(os.path.expanduser('~/CloudTAK'),
+                                            lambda m: print(f"[cloudtak-plugin-guard] {str(m).strip()}", flush=True))
+            if _g.get('state') not in ('healthy', 'skipped'):
+                print(f"[cloudtak-plugin-guard] after the TAK Portal job: {_g.get('state')} — {_g.get('detail') or ''}", flush=True)
+        except Exception as _ge:
+            print(f"[cloudtak-plugin-guard] failed (non-fatal): {_ge}", flush=True)
     r = _cloudtak_autorepair_request(settle_s=CLOUDTAK_JOBEND_QUIET_S, job=bool(st.get('portal_job')))
     if r.get('state') != 'waiting':
         st['pending_since'], st['portal_job'] = None, False
