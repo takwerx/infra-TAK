@@ -26,10 +26,9 @@ tests hold the code to:
   - Over SSH (split deploy) the jar runs with `sudo -u tak`, never a bare `sudo java`.
   - The Node-RED bootstrap script (run as root) runs the jar with `sudo -u tak`.
 
-app.py cannot be imported in a test, so its helpers are cut out of it and run as they ship.
+app.py cannot be imported in a test, so its helpers are loaded from it by name (tests/app_ns.py, ops #2816) and run as they ship.
 """
 
-import ast
 import os
 import pathlib
 import re
@@ -40,28 +39,20 @@ import types
 
 import pytest
 
+import app_ns
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
-TREE = ast.parse(APP)
 BASH = shutil.which('bash') or '/bin/bash'
 CONTAINER = 'takserver'
 
 
-def _segment(name):
-    for node in TREE.body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return ast.get_source_segment(APP, node)
-    raise AssertionError(f'{name} not found at module level in app.py')
-
-
 def _ns(uid, container, run=None):
     fake_os = types.SimpleNamespace(getuid=lambda: uid, path=os.path)
-    ns = {'os': fake_os, 'shlex': shlex, 're': re, 'TAK_CONTAINER': CONTAINER,
-          '_tak_is_container': lambda: container,
-          'subprocess': types.SimpleNamespace(run=run, PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT)}
-    for name in ('_tak_jar_argv', '_tak_schema_upgrade_run', '_schema_manager_upgrade_sh'):
-        exec(compile(_segment(name), 'app.py', 'exec'), ns)
-    return ns
+    return app_ns.load('_tak_jar_argv', '_tak_schema_upgrade_run', '_schema_manager_upgrade_sh',
+                       os=fake_os, shlex=shlex, re=re, TAK_CONTAINER=CONTAINER,
+                       _tak_is_container=lambda: container,
+                       subprocess=types.SimpleNamespace(run=run, PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT))
 
 
 UM = ['java', '-jar', '/opt/tak/utils/UserManager.jar', 'certmod', '-A', '/opt/tak/certs/files/admin.pem']

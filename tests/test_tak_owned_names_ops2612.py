@@ -46,6 +46,8 @@ import sys
 
 import pytest
 
+import app_ns
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from test_remotedb_auth_resync_write_ops2208 import (  # noqa: E402,F401
     CC, OLD, TAG, _helper, _password_in, box)
@@ -67,9 +69,9 @@ def _segment(name):
     raise AssertionError(f'{name} not found at module level in app.py')
 
 
-def _load(names, ns):
-    exec(compile('\n\n'.join(_segment(n) for n in names), 'app.py', 'exec'), ns)
-    return ns
+def _load(names, stubs):
+    """The named app.py functions and constants, loaded by the shared loader. `stubs` win over app.py."""
+    return app_ns.load(*names, **stubs)
 
 
 # ── Guard Dog: steps in the TAK Server folder run as its owner ──────────────────────────

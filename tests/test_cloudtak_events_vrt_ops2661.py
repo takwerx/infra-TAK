@@ -34,12 +34,14 @@ Three halves, all offline:
 The hole itself is shown with the events image on a real box (a renamed VRT on 14.10.0 returns the
 file, on 14.21.12 it does not). That check needs Docker and the network, so it is not in this suite.
 
-app.py cannot be imported in a test, so the functions are cut out of it.
+app.py cannot be imported in a test, so the functions are loaded from it by name (tests/app_ns.py, ops #2816).
 """
 
 import ast
 import pathlib
 import re
+
+import app_ns
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
@@ -50,15 +52,6 @@ BASEMAP_FIXED = '14.21.1'      # GHSA-8fg2-h3h3-r2hr
 CEILING_FLOOR = '14.21.9'      # first tag past GHSA-h89j-98gw-5vh3 (ops #1523)
 
 
-def _cut(name):
-    return re.search(rf'^def {name}\(.*?(?=^\S)', APP, re.S | re.M).group(0)
-
-
-def _const(name):
-    # a multi-line tuple's closing paren sits in column 0: it ends the constant, not the cut
-    return re.search(rf'^{name} = .*?(?=^(?!\))\S)', APP, re.S | re.M).group(0)
-
-
 def _top_level(name):
     for node in ast.parse(APP).body:
         if isinstance(node, ast.Assign) and any(getattr(t, 'id', None) == name for t in node.targets):
@@ -67,11 +60,8 @@ def _top_level(name):
 
 
 def _ns():
-    ns = {'re': re}
-    src = '\n'.join([_const('KNOWN_SECURITY_RELEASES')] +
-                    [_cut(x) for x in ('_semver_tuple', '_known_security_fixed_by', '_card_security_update')])
-    exec(compile(src, 'app.py', 'exec'), ns)
-    return ns
+    return app_ns.load('KNOWN_SECURITY_RELEASES', '_semver_tuple', '_known_security_fixed_by',
+                       '_card_security_update', re=re)
 
 
 def _ver(text):

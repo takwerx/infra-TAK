@@ -21,40 +21,26 @@ branch: `>= 2.0.0, < 2.0.15, >= 2.3.0, < 2.3.9, >= 2.4.0, < 2.4.4`, and patched 
 `2.4.4, 2.3.9, 2.0.15`. The range parser read that as one AND of every bound, which no
 version satisfies, so a box on containerd.io 2.4.3 was never told that 2.4.4 fixes
 CVE-2026-156993 (high). The advisory rows below are copies of the live ones (Dec 28, 2026).
-The functions are cut out of app.py and run with GitHub faked.
+The functions are loaded from app.py by name (tests/app_ns.py, ops #2816) and run with GitHub faked.
 """
 
 import json
-import pathlib
 import re
 import time
 import urllib.request
 
 import pytest
 
-REPO = pathlib.Path(__file__).resolve().parent.parent
-APP = (REPO / 'app.py').read_text(encoding='utf-8')
+import app_ns
+
 PKG = 'github.com/containerd/containerd/v2'
 
 
-def _cut(name):
-    return re.search(rf'^def {name}\(.*?(?=^\S)', APP, re.S | re.M).group(0)
-
-
-def _const(name):
-    return re.search(rf'^{name} = .*?(?=^[^\s)\]}}])', APP, re.S | re.M).group(0)
-
-
 def _ns():
-    n = {'re': re, 'json': json, 'time': time, 'print': lambda *a, **k: None,
-         '_MANAGED_PKG_IMPACT': []}
-    src = '\n'.join([_const('THIRD_PARTY_ADVISORY_REPOS'), _const('_third_party_adv_cache'),
-                     _const('_OS_INSTALL_HOW'), _const('_THIRD_PARTY_HOW')]
-                    + [_cut(x) for x in ('_semver_tuple', '_version_in_range', '_gh_advisories',
-                                         '_upstream_version', '_pkg_restart_impact',
-                                         '_third_party_security_items')])
-    exec(compile(src, 'app.py', 'exec'), n)
-    return n
+    return app_ns.load('THIRD_PARTY_ADVISORY_REPOS', '_third_party_adv_cache', '_OS_INSTALL_HOW',
+                       '_THIRD_PARTY_HOW', '_semver_tuple', '_version_in_range', '_gh_advisories',
+                       '_upstream_version', '_pkg_restart_impact', '_third_party_security_items',
+                       re=re, json=json, time=time, print=lambda *a, **k: None, _MANAGED_PKG_IMPACT=[])
 
 
 def _adv(ghsa, cve, sev, rng, patched, summary):
