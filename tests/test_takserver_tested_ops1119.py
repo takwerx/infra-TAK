@@ -181,7 +181,7 @@ def test_release_104_is_newer_than_release_84_not_older():
 
 
 def test_no_signed_file_means_no_claim():
-    assert _tst().page_state('5.8-RELEASE84', None) == {'tested': '', 'tested_date': '', 'state': 'unknown'}
+    assert _tst().page_state('5.8-RELEASE84', None) == {'tested': '', 'tested_date': '', 'state': 'unknown', 'security': False}
     assert _tst().pending_item('5.8-RELEASE84', None, 'x') is None
 
 
