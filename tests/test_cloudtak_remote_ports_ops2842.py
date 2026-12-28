@@ -35,8 +35,12 @@ import pathlib
 import re
 import socket
 import subprocess
+import sys
 
 import pytest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import app_ns  # noqa: E402
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
@@ -59,20 +63,21 @@ REMOTE = {'cloudtak_deployment': {'target_mode': 'remote', 'remote': {'host': '1
 
 
 def _ns(module_run=None, server_ip='198.51.100.7'):
-    ns = {'re': re, 'ipaddress': ipaddress, 'socket': socket, '_b64': base64, 'os': os,
-          '_module_run': module_run or (lambda *a, **k: (True, '')),
-          '_fedhub_caddy_source_ip': lambda s: server_ip,
-          '_get_module_deployment_config': lambda s, k: {
-              'target_mode': (s.get(k) or {}).get('target_mode', 'local'),
-              'remote': {'host': ((s.get(k) or {}).get('remote') or {}).get('host', '')}},
-          '_get_cloudtak_deployment_config': lambda s: {
-              'target_mode': (s.get('cloudtak_deployment') or {}).get('target_mode', 'local'),
-              'remote': {'host': ((s.get('cloudtak_deployment') or {}).get('remote') or {}).get('host', '')}}}
-    for node in TREE.body:
-        if isinstance(node, ast.FunctionDef) and node.name in _FUNCS:
-            exec(ast.get_source_segment(APP, node), ns)
-        elif isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') in _CONSTS:
-            exec(ast.get_source_segment(APP, node), ns)
+    # The shared loader (tests/app_ns.py, ops #2816) takes the helpers and constants from app.py.
+    # The names below are stubs (no SSH, no settings file); a stub always wins.
+    stubs = {'re': re, 'ipaddress': ipaddress, 'socket': socket, '_b64': base64, 'os': os,
+             '_module_run': module_run or (lambda *a, **k: (True, '')),
+             '_fedhub_caddy_source_ip': lambda s: server_ip,
+             '_get_module_deployment_config': lambda s, k: {
+                 'target_mode': (s.get(k) or {}).get('target_mode', 'local'),
+                 'remote': {'host': ((s.get(k) or {}).get('remote') or {}).get('host', '')}},
+             '_get_cloudtak_deployment_config': lambda s: {
+                 'target_mode': (s.get('cloudtak_deployment') or {}).get('target_mode', 'local'),
+                 'remote': {'host': ((s.get('cloudtak_deployment') or {}).get('remote') or {}).get('host', '')}}}
+    try:
+        ns = app_ns.load(*(_FUNCS + _CONSTS), **stubs)
+    except (KeyError, NameError) as exc:
+        raise AssertionError(f'ops #2842 helper missing from app.py: {exc}')
     missing = [n for n in _FUNCS + _CONSTS if n not in ns]
     assert not missing, f'ops #2842 helpers missing from app.py: {missing}'
     return ns
