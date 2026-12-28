@@ -1043,8 +1043,12 @@ def uninstall(ctx, job, params):
     if delete:
         # an instance removed earlier with its data kept is not in the settings any more
         r = _docker(ctx, 'volume', 'ls', '--filter', 'name=uaslog-', '--format', '{{.Name}}')
-        steps += ['Flight data of an instance removed earlier is still kept in the Docker volume ' + v
-                  for v in (r.stdout or '').split() if re.fullmatch(r'uaslog-[a-z]+-data', v)]
+        for v in (r.stdout or '').split():
+            m = re.fullmatch(r'uaslog-([a-z]+)-data', v)
+            if m:
+                folder = os.path.join(base_dir(), m.group(1))
+                steps.append('Flight data of an instance removed earlier is still kept in the Docker volume '
+                             + v + (', its settings and backups in ' + folder if os.path.isdir(folder) else ''))
     return {'success': True, 'steps': steps}
 
 

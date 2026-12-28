@@ -607,11 +607,16 @@ def test_uninstall_with_delete_data_after_a_take_over(box):
     _taken_over(box)
     assert box.deploy(agency_specific=True, slug='corona')['complete']
     os.makedirs(os.path.join(U.base_dir(), 'source.git'))
-    box.volumes.add('uaslog-tustin-data')                  # removed earlier, data kept
+    box.volumes |= {'uaslog-tustin-data', 'uaslog-irvine-data'}       # removed earlier, data kept
+    folder = os.path.join(U.base_dir(), 'tustin')
+    os.makedirs(folder)
     done = U.uninstall(box.ctx, {}, {'delete_data': True})
     assert done['success'] and box.legacy is None and not box.settings['uaslog_instances']
-    assert box.volumes == {'uaslog-tustin-data'} and any('uaslog-tustin-data' in s for s in done['steps'])
-    assert os.listdir(U.base_dir()) == []
+    assert box.volumes == {'uaslog-tustin-data', 'uaslog-irvine-data'}
+    tustin, = [s for s in done['steps'] if 'uaslog-tustin-data' in s]
+    irvine, = [s for s in done['steps'] if 'uaslog-irvine-data' in s]
+    assert tustin.endswith(' in ' + folder) and irvine.endswith('uaslog-irvine-data')
+    assert os.listdir(U.base_dir()) == ['tustin']
 
 
 def test_the_old_container_stays_when_the_data_is_kept(box):
