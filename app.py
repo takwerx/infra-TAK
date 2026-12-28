@@ -39113,20 +39113,41 @@ def _semver_tuple(v):
 
 def _version_in_range(version, spec):
     """True/False for a GitHub advisory range (`<= 13.49.0`, `>= 1.0, < 1.2.3`),
-    None when either side cannot be parsed — the caller must then claim nothing."""
+    None when either side cannot be parsed — the caller must then claim nothing.
+
+    ops #2814: one advisory can list a range per release branch, all joined by commas
+    (containerd: `>= 2.0.0, < 2.0.15, >= 2.3.0, < 2.3.9, >= 2.4.0, < 2.4.4`), and GitHub
+    sometimes leaves the comma out (`>= 2.1.0 < 2.2.7`). The bounds are read as branches:
+    a lower bound at or above the upper bound before it starts the next branch. The
+    version is in range when it is inside ANY branch. Read as one AND of every bound, such
+    a range matched nothing, so no containerd update was ever marked as a security fix."""
     ver = _semver_tuple(version)
     if ver is None or not (spec or '').strip():
         return None
     ops = {'<': lambda a, b: a < b, '<=': lambda a, b: a <= b, '>': lambda a, b: a > b,
            '>=': lambda a, b: a >= b, '=': lambda a, b: a == b}
+    tok = re.compile(r'(<=|>=|<|>|=)?\s*([^\s,<>=]+)')
+    branches, cur, hi = [], [], None
     for part in spec.split(','):
-        m = re.match(r'^\s*(<=|>=|<|>|=)?\s*(\S+)\s*$', part)
-        bound = _semver_tuple(m.group(2)) if m else None
-        if bound is None:
+        if re.sub(tok, '', part).strip():
             return None
-        if not ops[m.group(1) or '='](ver, bound):
-            return False
-    return True
+        for op, raw in tok.findall(part):
+            bound = _semver_tuple(raw)
+            if bound is None:
+                return None
+            op = op or '='
+            if cur and ((op in ('>', '>=') and hi is not None and bound >= hi) or op == '='):
+                branches.append(cur)
+                cur, hi = [], None
+            cur.append((op, bound))
+            if op in ('<', '<='):
+                hi = bound
+            if op == '=':
+                branches.append(cur)
+                cur, hi = [], None
+    if cur:
+        branches.append(cur)
+    return any(all(ops[o](ver, b) for o, b in br) for br in branches)
 
 
 def _gh_advisories_fixed_by(repo, installed, target):
@@ -39164,8 +39185,22 @@ def _gh_advisories(repo, installed, target, packages=None):
             # as an exact match it hid every advisory whose target was any later version.
             if patched and ',' not in patched and not re.match(r'^[<>=]', patched):
                 patched = '>= ' + patched
-            if patched and _version_in_range(target, patched) is not True:
-                continue
+            if patched:
+                # ops #2814: several release branches list one first-fixed version each
+                # ("2.4.4, 2.3.9, 2.0.15" or ">= 2.2.7, >= 2.3.4"). The target is fixed when
+                # it reaches the first-fixed version of ITS branch (same major.minor); on a
+                # branch not listed it must reach the newest one. Any other shape (an upper
+                # bound) is read as a range, as before.
+                firsts = [_semver_tuple(x) for x in re.split(r'[\s,]+', re.sub(r'>=', ' ', patched)) if x]
+                tgt_t = _semver_tuple(target)
+                if firsts and not re.search(r'[<>=]', re.sub(r'>=', ' ', patched)):
+                    if None in firsts or tgt_t is None:
+                        continue
+                    same = [f for f in firsts if f[:2] == tgt_t[:2]]
+                    if not (tgt_t >= min(same) if same else tgt_t >= max(firsts)):
+                        continue
+                elif _version_in_range(target, patched) is not True:
+                    continue
             out.append({'id': a.get('cve_id') or a.get('ghsa_id') or 'advisory',
                         'severity': (a.get('severity') or '').lower(),
                         'summary': (a.get('summary') or '').strip()[:160]})
