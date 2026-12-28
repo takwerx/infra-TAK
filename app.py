@@ -45064,6 +45064,13 @@ def _fedhub_db_configure_report(ok, out, db_script):
     body = _fedhub_mask_vendor_lines(re.sub(r'^CFG_(RC=\d+|SKIP)\s*$', '', out, flags=re.M)).strip()
     tail = body[-1500:] if len(body) > 1500 else body
     lines = []
+    # ops #2776: the checked runner's refusal line names the file and the reason, never a value,
+    # but it says "password", so the mask above would hide it. Show it as it is.
+    refused = _tak_checked_run_refusal(out, int(m.group(1))) if m else ''
+    if refused:
+        lines.append(f'⚠ MongoDB was NOT configured: {refused} '
+                     'The Federation Hub still runs; MongoDB (used by MFDT only) has no login set up yet.')
+        return lines
     if m and m.group(1) == '0':
         if tail:
             lines.append(tail)
@@ -122027,6 +122034,20 @@ def _tak_checked_run_argv(job, timeout):
     return _sudo_wrap([_sys.executable, '-I', _TAK_CHECKED_RUN, job, '--timeout', str(int(timeout))])
 
 
+_TAK_CHECKED_REFUSAL_RE = re.compile(r'^tak-checked-run: (.+)$', re.M)
+
+
+def _tak_checked_run_refusal(out, rc):
+    """ops #2776: the one line `broker/tak_checked_run.py` prints when it refuses to run a job
+    (exit code 2), for example "/opt/tak/CoreConfig.xml has a database password that ... not run.".
+    Returns '' for any other exit code or when the line is not in `out`. The line names a file and
+    a reason, never a value from the file, so it is safe to show."""
+    if rc != 2:
+        return ''
+    found = _TAK_CHECKED_REFUSAL_RE.findall(out or '')
+    return found[-1].strip()[:400] if found else ''
+
+
 def _tak_checked_run_remote_cmd(job, script, timeout, missing, tail=25):
     """ops #2612 part 3: shell text for an SSH host (Server One) that runs one job of
     broker/tak_checked_run.py, read from standard input, with the host's python3: root as it is,
@@ -122049,6 +122070,63 @@ def _tak_checked_run_remote(host_cfg, job, script, timeout, missing, tail=25):
         return False, f'the checked runner is not readable on the console: {e}'
     return _ssh_probe(host_cfg, _tak_checked_run_remote_cmd(job, script, timeout, missing, tail),
                       timeout=int(timeout) + 120, stdin_data=src)
+
+
+def _tak_coreconfig_check_once(host_cfg=None):
+    """Run the runner's check-only job `tak-check-coreconfig` once. Returns (rc, output); rc is
+    None when the check could not run at all. host_cfg=None checks this server (broker op on a
+    broker box, else the runner as root or with `sudo -n`); a dict checks Server One over SSH."""
+    try:
+        if host_cfg:
+            ok, out = _tak_checked_run_remote(host_cfg, 'tak-check-coreconfig', '/opt/tak/CoreConfig.xml',
+                                              120, 'NO_CORECONFIG', tail=10)
+            if 'NO_CORECONFIG' in (out or ''):
+                return 0, 'NO_CORECONFIG'
+            m = re.search(r'RC=(\d+)', out or '')
+            return (int(m.group(1)) if m else None), (out or '')
+        if _broker_should_route() and _broker_available():
+            resp = _broker_request({'op': 'tak_check_coreconfig'}, timeout=180)
+            out = str(resp.get('output') or resp.get('error') or '')
+            if resp.get('returncode') is not None:
+                return int(resp['returncode']), out
+            return (0 if resp.get('ok') else None), out
+        r = subprocess.run(_tak_checked_run_argv('tak-check-coreconfig', 120), cwd='/',
+                           capture_output=True, text=True, timeout=180)
+        return r.returncode, (r.stdout or '') + (r.stderr or '')
+    except Exception as e:
+        return None, str(e)[:200]
+
+
+def _tak_precheck_coreconfig(say, s1_cfg=None, what='Update'):
+    """ops #2776: check /opt/tak/CoreConfig.xml BEFORE a TAK Server package is installed.
+
+    The package's postinst runs `setupDefaultPassword.sh` and `takserver-setup-db.sh` as root,
+    outside broker/tak_checked_run.py, and they read the file that the `tak` account can write.
+    So the console checks it first, with the runner's own check (broker/tak_checked_run.py,
+    `check_coreconfig`: no entities, a plain JDBC url, a plain password that the shell and the XML
+    read the same way). Returns True when the update may go on (file fine, or no file yet). On a
+    refusal it says what to change and returns False; the caller stops before it changes
+    anything, so TAK Server stays up. A check that could not run counts as a refusal. With
+    `s1_cfg` (two-server) Server One is checked as well; no file there passes.
+    The log line "✓ CoreConfig.xml checked before the package install" is the proof it ran."""
+    for where, host in (('this server', None),) + ((('Server One', s1_cfg),) if s1_cfg else ()):
+        rc, out = _tak_coreconfig_check_once(host)
+        if rc == 0:
+            if out.strip() == 'NO_CORECONFIG':
+                say(f"✓ CoreConfig.xml on {where}: not there yet, nothing to check before the package install")
+            else:
+                say(f"✓ CoreConfig.xml checked before the package install ({where})")
+            continue
+        refused = _tak_checked_run_refusal(out, rc)
+        if refused:
+            say('✗ ' + refused)
+        else:
+            say(f"✗ CoreConfig.xml on {where} could not be checked before the package install"
+                + (f" ({str(out).strip().splitlines()[-1][:160]})" if str(out or '').strip() else '') + '.')
+        say(f"✗ {what} stopped before anything was changed. TAK Server is still running. "
+            f"Fix the problem above, then press {what} again.")
+        return False
+    return True
 
 
 def _tak58_run_setup_db(timeout_sec=3600, say=None):
@@ -122076,6 +122154,11 @@ def _tak58_run_setup_db(timeout_sec=3600, say=None):
                            capture_output=True, text=True, timeout=timeout_sec + 120)
         rc = r.returncode
         out = (r.stdout or '') + (r.stderr or '')
+    refused = _tak_checked_run_refusal(out, rc)       # ops #2776: say why the script did not run
+    if refused:
+        if say:
+            say('✗ ' + refused)
+        return rc
     why = _tak_schema_output_failure(out)
     if why:
         if say:
@@ -125310,6 +125393,9 @@ def run_takserver_59_rollback(label, pkg_name):
             plog("✗ The older package is not in the uploads list. Nothing was changed.")
             _rollback_status = {'running': False, 'complete': False, 'error': True}
             return
+        if not _tak_precheck_coreconfig(plog, what='Roll back'):      # ops #2776: the older package runs the DB scripts too
+            _rollback_status = {'running': False, 'complete': False, 'error': True}
+            return
         if not _tak_ensure_java_major(17, plog):
             plog("✗ Java 17 is not ready. Nothing was changed.")
             _rollback_status = {'running': False, 'complete': False, 'error': True}
@@ -128125,6 +128211,11 @@ def run_takserver_upgrade(pkg_path):
         ulog("=" * 50)
         ulog("TAK Server update (upgrade)")
         ulog("=" * 50)
+        # ops #2776: the package's postinst runs the database scripts as root on CoreConfig.xml,
+        # which `tak` can write. Check it first; a refusal stops here, TAK Server untouched.
+        if not _tak_precheck_coreconfig(ulog):
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
         # v10.2.8 W11a (native) — the package ships a stock cert-metadata.sh with placeholders
         # and overwrites ours; keep its values to carry into the new file after the install.
         try:
@@ -128399,6 +128490,11 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
         ulog("=" * 50); ulog("TAK Server update (upgrade) — RHEL/Rocky .rpm"); ulog("=" * 50)
         if subprocess.run(f'rpm -qp {shlex.quote(rpm_path)} > /dev/null 2>&1', shell=True, capture_output=True, timeout=30).returncode != 0:
             ulog("✗ FATAL: the uploaded .rpm is corrupted or incomplete (rpm -qp failed). Re-upload a fresh takserver-*.noarch.rpm.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+
+        # ops #2776: the rpm's scripts run the database scripts as root on CoreConfig.xml, which
+        # `tak` can write. Check it first; a refusal stops here, TAK Server untouched.
+        if not _tak_precheck_coreconfig(ulog):
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
 
         # Pre-upgrade snapshot — abort if it fails (protect current data), same as the .deb path.
@@ -130089,6 +130185,12 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
         ulog(f"  Server One (DB): {s1_host}")
         ulog("=" * 50)
 
+        # ops #2776: both packages' scripts run the database scripts as root on CoreConfig.xml,
+        # which `tak` can write. Check it on both hosts first; a refusal stops here, nothing changed.
+        if not _tak_precheck_coreconfig(ulog, s1_cfg):
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
+
         # ops #1336: back the database up and PROVE the dump reads back BEFORE TAK is stopped or
         # either package is touched. This update used to start with `systemctl stop takserver`;
         # if the copy or the database install then failed, TAK stayed stopped with no dump.
@@ -130353,6 +130455,11 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         ulog("=" * 50)
         if subprocess.run(f'rpm -qp {shlex.quote(core_rpm_path)} > /dev/null 2>&1', shell=True, capture_output=True, timeout=30).returncode != 0:
             ulog("✗ FATAL: the uploaded takserver-core .rpm is corrupted or incomplete (rpm -qp failed). Re-upload a fresh takserver-core-*.noarch.rpm.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+
+        # ops #2776: both rpms' scripts run the database scripts as root on CoreConfig.xml, which
+        # `tak` can write. Check it on both hosts first; a refusal stops here, nothing changed.
+        if not _tak_precheck_coreconfig(ulog, s1_cfg):
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
 
         # ops #1336: a verified dump of the database on Server One BEFORE TAK is stopped or any

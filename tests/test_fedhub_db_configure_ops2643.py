@@ -65,6 +65,8 @@ def _ns():
     ns = {'re': re, 'shlex': shlex}
     exec(_assign('_FEDHUB_SUDO_REFUSED_RE'), ns)
     exec(_assign('_FEDHUB_VENDOR_MASK_RE'), ns)
+    exec(_assign('_TAK_CHECKED_REFUSAL_RE'), ns)                  # ops #2776
+    exec(_func('_tak_checked_run_refusal'), ns)
     for f in ('_fedhub_sudo_refused', '_fedhub_db_configure_cmd', '_fedhub_mask_vendor_lines',
               '_fedhub_db_configure_report'):
         exec(_func(f), ns)

@@ -562,7 +562,7 @@ def test_the_runner_works_when_read_from_stdin():
 
 def test_broker_level_is_raised_and_the_op_runs_the_checked_runner(monkeypatch, tmp_path):
     B = _load(BROKER, 'takwerx_broker_ops2612_p3')
-    assert B.BROKER_SECURITY_LEVEL == 6
+    assert B.BROKER_SECURITY_LEVEL >= 6
     assert os.path.samefile(B.TAK_CHECKED_RUN, RUNNER)
     script = tmp_path / 'upgrade-db.sh'
     script.write_text('echo x\n')

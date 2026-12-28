@@ -27,6 +27,16 @@ around them, owned by the `tak` account. Root does not run them in place:
    method. It never ends this program, its parents, or a login session of the same
    account (the console user, an SSH login). Units that were active before are
    started again. (ops #2775)
+5. (ops #2776) The scripts also READ a file that the `tak` account can write:
+   /opt/tak/CoreConfig.xml (the database password, and for SchemaManager the whole
+   file) or, for the Federation Hub, federation-hub-broker.yml. The runner reads each
+   such file once, without following a link, and checks it: well-formed XML with no
+   DOCTYPE, ENTITY or XInclude; a JDBC url with only the plain options; a database user
+   and a password with only plain characters, and a password that the script's own
+   `grep | sed` reads the same as the XML parser does. It writes the exact bytes it
+   checked to a root-only stage file and bind-mounts that file over the real path in the
+   private view. A file that fails a check is refused and named; the password is never
+   printed. The fallback reads the file again after the tak processes stop.
 
 Standard library only: the console also sends this file over SSH to a remote
 database or hub host, and runs it there with `python3 -I -`.
@@ -37,6 +47,8 @@ import ctypes
 import errno
 import hashlib
 import os
+import re
+import secrets
 import shutil
 import signal
 import stat
@@ -44,6 +56,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 
 TRUSTED_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 STAGE_ROOT = '/var/lib/infratak-db-stage'
@@ -59,6 +72,41 @@ JOBS = {
     'fedhub-configure-db': ('/opt/tak/federation-hub/scripts/db', 'configure.sh', None,
                             ('federation-hub',)),
 }
+
+# Check-only jobs (ops #2776): read and check the input files, run nothing. The console runs
+# `tak-check-coreconfig` BEFORE it installs a TAK Server package, because the package's postinst
+# runs the database scripts as root (outside this runner) and reads CoreConfig.xml.
+CHECK_JOBS = {
+    'tak-check-coreconfig': 'tak-setup-db',
+}
+
+CORECONFIG = '/opt/tak/CoreConfig.xml'
+HUB_YML = '/opt/tak/federation-hub/configs/federation-hub-broker.yml'
+# job: the files its scripts read that a non-root account can write: (path, kind)
+INPUTS = {
+    'tak-upgrade-db': ((CORECONFIG, 'coreconfig'),),
+    'tak-setup-db': ((CORECONFIG, 'coreconfig'),),
+    'fedhub-configure-db': ((HUB_YML, 'hub-yml'),),
+}
+INPUT_MAX_BYTES = 1 << 20
+HUB_DEFAULT_USER = 'martiuser'
+
+# What the scripts can take safely. takserver-setup-db.sh puts the password into
+# `su - postgres -c "psql ... PASSWORD '$password'"`, and the Federation Hub script puts it
+# into a mongosh script, so a quote, `$`, a backtick, a backslash, a space or `&` is out.
+DB_PASSWORD_OK = re.compile(r'[A-Za-z0-9!@#%^*._~+=,:/-]{0,128}')
+DB_USER_OK = re.compile(r'[A-Za-z0-9_.-]{1,63}')
+HUB_USER_OK = re.compile(r'[A-Za-z0-9_]{1,63}')
+HUB_PASSWORD_OK = re.compile(r'[A-Za-z0-9_@%+=:,./-]{1,128}')
+# The pgjdbc options that are only about the TLS link or a time limit. Others, for example
+# socketFactory or sslfactory, make SchemaManager (which runs as root) load a class.
+JDBC_OPTIONS = ('ssl', 'sslmode', 'sslcert', 'sslkey', 'sslrootcert', 'connectTimeout',
+                'loginTimeout', 'socketTimeout')
+JDBC_URL_OK = re.compile(
+    r'jdbc:postgresql://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?/[A-Za-z0-9_.-]{1,63}'
+    r'(?:\?(?P<q>[A-Za-z]+=[A-Za-z0-9._/~+:-]*(?:&[A-Za-z]+=[A-Za-z0-9._/~+:-]*)*))?')
+PASSWORD_ADVICE = ('Use only letters and digits for the database password, change it in the '
+                   'file, and run the step again.')
 
 DIGEST_BY_LEN = {32: 'md5', 40: 'sha1', 64: 'sha256', 96: 'sha384', 128: 'sha512'}
 
@@ -319,6 +367,229 @@ def make_stage():
     return tempfile.mkdtemp(prefix='run-', dir=STAGE_ROOT)    # 0700 until it is filled
 
 
+# ── files the scripts read (ops #2776) ───────────────────────────────────────
+
+def _refuse_input(path, why, advice=''):
+    raise Refused(f'{path} {why}; not run.' + (' ' + advice if advice else ''))
+
+
+def read_input(path):
+    """The bytes of `path`, read once without following a link; None when it does not exist.
+    A link, a file that is not a regular file and a file over INPUT_MAX_BYTES are refused."""
+    parent, name = os.path.split(path)
+    names, _top = resolve_dir(parent)
+    dirfd = _open_names(names)
+    try:
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         dir_fd=dirfd)
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                _refuse_input(path, 'is a link, not a file; replace it with the real file')
+            _refuse_input(path, f'cannot be read ({e.strerror})')
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                _refuse_input(path, 'is not a regular file')
+            data = b''
+            while True:
+                b = os.read(fd, 1 << 16)
+                if not b:
+                    return data
+                data += b
+                if len(data) > INPUT_MAX_BYTES:
+                    _refuse_input(path, 'is larger than a TAK configuration file can be')
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dirfd)
+
+
+def _local(tag):
+    return tag.rsplit('}', 1)[-1]
+
+
+def check_coreconfig(data, path=CORECONFIG):
+    """Refuse a CoreConfig.xml that the database scripts must not read. Nothing is returned.
+    takserver-setup-db.sh reads the password from the first line that has `<connection`
+    (grep and sed); SchemaManager.jar, which runs as root, reads the whole file as XML."""
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        _refuse_input(path, 'is not UTF-8 text')
+    if '\x00' in text:
+        _refuse_input(path, 'has a NUL byte')
+    low = text.lower()
+    for bad, what in (('<!doctype', 'a DOCTYPE'), ('<!entity', 'an ENTITY'), ('xinclude', 'XInclude')):
+        if bad in low:
+            _refuse_input(path, f'has {what}, which a TAK configuration file does not need')
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as e:
+        _refuse_input(path, f'is not well-formed XML ({e})')
+    conns = [el for el in root.iter() if _local(el.tag) == 'connection']
+    if not conns:
+        _refuse_input(path, 'has no <connection> element')
+    for el in conns:
+        url = el.attrib.get('url', '')
+        m = JDBC_URL_OK.fullmatch(url)
+        if not m:
+            _refuse_input(path, 'has a <connection> url that is not plain '
+                                'jdbc:postgresql://HOST:PORT/DATABASE (with at most the TLS options)')
+        for part in (m.group('q') or '').split('&'):
+            if part and part.split('=', 1)[0] not in JDBC_OPTIONS:
+                _refuse_input(path, f'has the url option "{part.split("=", 1)[0]}", which is not '
+                                    'allowed for a database script that runs as root')
+        if not DB_USER_OK.fullmatch(el.attrib.get('username', '')):
+            _refuse_input(path, 'has a <connection> username with a character other than letters, '
+                                'digits and _ . -')
+        if not DB_PASSWORD_OK.fullmatch(el.attrib.get('password', '')):
+            _refuse_input(path, 'has a database password that the TAK database script cannot take '
+                                'safely (a quote, $, backtick, backslash, space, & or similar)', PASSWORD_ADVICE)
+    line = next((ln for ln in text.split('\n') if '<connection' in ln), None)
+    if line is None or 'password="' not in line:
+        _refuse_input(path, 'has a first <connection line without password="..." on the same line '
+                            '(the database script reads the password from that line)')
+    seen = line.rsplit('password="', 1)[1].split('"', 1)[0]      # what grep and sed give the script
+    if seen != conns[0].attrib.get('password', ''):
+        _refuse_input(path, 'has a first <connection line whose password differs from the first '
+                            '<connection> element (a comment, or an escaped character)', PASSWORD_ADVICE)
+
+
+def _script_value(text, key):
+    """What setup-db.sh reads: the first line with `key:`, the text after the last `key: *`,
+    quotes removed, outer blanks trimmed. None when there is no such line."""
+    line = next((ln for ln in text.split('\n') if key + ':' in ln), None)
+    if line is None:
+        return None
+    return re.sub(r'.*' + key + r': *', '', line).replace('"', '').strip(' \t')
+
+
+def _without_lines(text, key):
+    return ''.join(ln for ln in text.splitlines(True) if key + ':' not in ln)
+
+
+def _with_line(text, line):
+    if text and not text.endswith('\n'):
+        text += '\n'
+    return text + '\n' + line + '\n' if text else line + '\n'
+
+
+def prepare_hub_yml(data, path=HUB_YML):
+    """The Hub script keeps a db user and password that are set and writes a missing one into
+    the yml. Do that here, before the check, so the script has nothing to write into a copy.
+    Returns (bytes to use, changed). A value with an unsafe character is refused."""
+    try:
+        text = (data or b'').decode('utf-8')
+    except UnicodeDecodeError:
+        _refuse_input(path, 'is not UTF-8 text')
+    if '\x00' in text:
+        _refuse_input(path, 'has a NUL byte')
+    changed = False
+    user = _script_value(text, 'dbUsername')
+    if not user:
+        user = HUB_DEFAULT_USER
+        text = _with_line(_without_lines(text, 'dbUsername'), f'dbUsername: {user}')
+        changed = True
+    pw = _script_value(text, 'dbPassword')
+    if not pw:
+        pw = ''.join(secrets.choice('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789')
+                     for _ in range(16))
+        text = _with_line(_without_lines(text, 'dbPassword'), f'dbPassword: {pw}')
+        changed = True
+    if not HUB_USER_OK.fullmatch(user):
+        _refuse_input(path, 'has a dbUsername with a character other than letters, digits and _')
+    if not HUB_PASSWORD_OK.fullmatch(pw):
+        _refuse_input(path, 'has a dbPassword that the Federation Hub database script cannot take '
+                            'safely (a quote, $, backtick, backslash, space, # or similar)', PASSWORD_ADVICE)
+    return text.encode('utf-8'), changed
+
+
+def write_input(path, data):
+    """Replace `path` with `data` (new file, then rename; same owner, group and mode as the old
+    file, or the folder's owner and 0640 for a new one). No link is followed."""
+    parent, name = os.path.split(path)
+    names, _top = resolve_dir(parent)
+    dirfd = _open_names(names)
+    tmp = f'.{name}.{secrets.token_hex(6)}'
+    try:
+        try:
+            old = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+            if not stat.S_ISREG(old.st_mode):
+                _refuse_input(path, 'is not a regular file')
+            uid, gid, mode = old.st_uid, old.st_gid, stat.S_IMODE(old.st_mode)
+        except FileNotFoundError:
+            dst = os.fstat(dirfd)
+            uid, gid, mode = dst.st_uid, dst.st_gid, 0o640
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=dirfd)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fchown(fd, uid, gid)
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(tmp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=dirfd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(dirfd)
+
+
+def load_inputs(job):
+    """Read and check each file the job's scripts read. Returns [(path, bytes or None)].
+    The Hub yml gets its missing db user and password first (see prepare_hub_yml)."""
+    out = []
+    for path, kind in INPUTS.get(job, ()):
+        data = read_input(path)
+        if kind == 'coreconfig':
+            if data is not None:
+                check_coreconfig(data, path)
+        elif kind == 'hub-yml':
+            data2, changed = prepare_hub_yml(data, path)
+            if changed:
+                write_input(path, data2)
+                say(f'{path}: wrote the missing database user or password')
+            data = data2
+        out.append((path, data))
+    return out
+
+
+def stage_inputs(inputs, istage):
+    """Write each checked input to a root-only file in `istage`. Returns the list of
+    (path, staged file or None, bytes or None) that the private view mounts."""
+    out = []
+    for i, (path, data) in enumerate(inputs):
+        if data is None:
+            out.append((path, None, None))
+            continue
+        staged = os.path.join(istage, f'input{i}')
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+        finally:
+            os.close(fd)
+        out.append((path, staged, data))
+    return out
+
+
+def recheck_inputs(inputs):
+    """The fallback runs in place: read each input again; a change since the check is refused."""
+    for path, data in inputs:
+        if read_input(path) != data:
+            _refuse_input(path, 'changed after it was checked')
+
+
 # ── private mount namespace ──────────────────────────────────────────────────
 
 _libc = None
@@ -390,10 +661,38 @@ def _fill(srcfd, dst, chain, stage):
                 os.close(cfd)
 
 
-def build_view(names, top, stage):
-    """In a private mount namespace: make the script's folder show the stage."""
+def mount_inputs(inputs):
+    """Show each checked input at its real path (a bind mount of the root-only stage file; a
+    file with a mount on it cannot be renamed or removed). An input that was absent at the
+    check must still be absent."""
+    for path, staged, data in inputs:
+        if staged is None:
+            if os.path.lexists(path):
+                raise NamespaceError(f'{path} appeared after the check')
+            continue
+        sys_mount(staged, path, None, MS_BIND)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                same = os.read(fd, len(data) + 1) == data
+            finally:
+                os.close(fd)
+        except OSError as e:
+            raise NamespaceError(f'{path}: {e.strerror}') from None
+        if not same:
+            raise NamespaceError(f'{path} is not the checked file in the private view')
+
+
+def build_view(names, top, stage, inputs=None):
+    """In a private mount namespace: make the script's folder show the stage, and each
+    checked input show its staged copy."""
     sys_unshare(CLONE_NEWNS)
     sys_mount(None, '/', None, MS_REC | MS_PRIVATE)
+    _mount_folder(names, top, stage)
+    mount_inputs(inputs or ())
+
+
+def _mount_folder(names, top, stage):
     target = '/' + '/'.join(names)
     if top is None or top == len(names) - 1:
         sys_mount(stage, target, None, MS_BIND)     # its parent is root's only
@@ -449,7 +748,7 @@ def _wait(pid, timeout):
         time.sleep(0.2)
 
 
-def spawn(argv, cwd, timeout, names=None, top=None, stage=None):
+def spawn(argv, cwd, timeout, names=None, top=None, stage=None, inputs=None):
     """Fork, (when `stage` is set) build the private view, exec `argv`. Returns the exit
     status. Raises NamespaceError when the child could not build the view."""
     rfd, wfd = os.pipe2(os.O_CLOEXEC) if hasattr(os, 'pipe2') else os.pipe()
@@ -460,7 +759,7 @@ def spawn(argv, cwd, timeout, names=None, top=None, stage=None):
             os.setsid()
             if stage is not None:
                 try:
-                    build_view(names, top, stage)
+                    build_view(names, top, stage, inputs)
                 except NamespaceError as e:
                     os.write(wfd, b'NS:' + str(e).encode('utf-8', 'replace'))
                     os._exit(97)
@@ -689,7 +988,7 @@ def stop_processes(uids, units=(), folder=None):
     return False
 
 
-def run_in_place(job, names, top, digests, why, timeout):
+def run_in_place(job, names, top, digests, why, timeout, inputs=()):
     folder, script, shell, units = JOBS[job]
     uids = writer_uids(names, top, folder, digests)
     was_active = active_units(units) if uids else []
@@ -704,6 +1003,7 @@ def run_in_place(job, names, top, digests, why, timeout):
             say(f'{left} other process(es) of the account that owns {folder} stay running '
                 '(a login session or work that is not part of TAK)')
         check_and_copy(names, folder, digests)          # digests again, now in place
+        recheck_inputs(inputs)                          # and the files the script reads
         say(f'ran {script} in place after stopping the tak processes '
             f'(private mount namespace not available: {why}) - weaker method')
         return spawn(script_argv(folder, script, shell), '/' + '/'.join(names), timeout)
@@ -720,17 +1020,40 @@ def run_job(job, timeout):
     real = '/' + '/'.join(names)
     digests = package_digests(folder, script)
     stage = make_stage()
+    istage = None
     try:
         n = check_and_copy(names, real, digests, dest=stage)
         os.chmod(stage, 0o755)                      # postgres reads setup.sql through the view
         say(f'{script}: {n} files match the package; running the checked copy')
+        inputs = load_inputs(job)
+        kw = {}
+        if inputs:
+            for path, data in inputs:
+                say(f'{path}: ' + ('checked; the script reads the checked copy' if data is not None
+                                   else 'not there; the script uses its example file'))
+            istage = tempfile.mkdtemp(prefix='in-', dir=STAGE_ROOT)
+            kw['inputs'] = stage_inputs(inputs, istage)
         try:
             return spawn(script_argv(folder, script, shell), real, timeout,
-                         names=names, top=top, stage=stage)
+                         names=names, top=top, stage=stage, **kw)
         except NamespaceError as e:
-            return run_in_place(job, names, top, digests, str(e), timeout)
+            return run_in_place(job, names, top, digests, str(e), timeout, inputs)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
+        if istage:
+            shutil.rmtree(istage, ignore_errors=True)
+
+
+def run_check_job(job):
+    """Check the input files of a job and run nothing. 0 = fine (or no file yet), 2 = refused.
+    The password is never printed."""
+    for path, data in load_inputs(CHECK_JOBS[job]):
+        if data is None:
+            say(f'{path}: not there yet; nothing to check')
+        else:
+            say(f'{path}: checked before the package install; the database password is safe '
+                f'for the package scripts')
+    return 0
 
 
 def main(argv):
@@ -744,14 +1067,17 @@ def main(argv):
             say('usage: tak_checked_run.py <job> [--timeout SECONDS]')
             return 2
         del args[i:i + 2]
-    if len(args) != 1 or args[0] not in JOBS:
-        say('usage: tak_checked_run.py <job> [--timeout SECONDS]; jobs: ' + ', '.join(sorted(JOBS)))
+    if len(args) != 1 or (args[0] not in JOBS and args[0] not in CHECK_JOBS):
+        say('usage: tak_checked_run.py <job> [--timeout SECONDS]; jobs: '
+            + ', '.join(sorted(list(JOBS) + list(CHECK_JOBS))))
         return 2
     if os.geteuid() != 0:
         say('must run as root')
         return 126
     signal.signal(signal.SIGTERM, _on_term)
     try:
+        if args[0] in CHECK_JOBS:
+            return run_check_job(args[0])
         return run_job(args[0], timeout)
     except Refused as e:
         say(str(e))
