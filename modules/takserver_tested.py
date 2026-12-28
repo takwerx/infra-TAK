@@ -251,17 +251,16 @@ def pending_item(installed, record, how):
         return None
     record = record_for(installed, record)
     v = record['version']
+    line = '.'.join(str(n) for n in version_tuple(v)[:2])
+    summary = f'A new TAK Server release for {line} is out: {v}.'
     if st['security']:
-        summary = f'TAK Server {v} fixes security problems. We tested it. It installs and updates fine.'
-    else:
-        summary = f'We tested TAK Server {v}. It installs and updates fine.'
+        summary += ' It fixes security problems.'
     return {
         'key': 'takserver-tested', 'label': 'TAK Server', 'installed': str(installed).strip(), 'target': v,
-        'identity': v, 'tested_new': True,
+        'identity': v, 'tested_new': True, 'line': line,
         'summary': summary,
-        'detail': [f'Tested {record.get("tested")}: a fresh install and an update both worked.',
-                   f'Your server runs {str(installed).strip()}.',
-                   f'Get the new package from tak.gov ({TAK_GOV_URL}), upload it on the TAK Server page, '
-                   'then click Update TAK Server. Read the checks the page shows first.'],
+        'detail': [f'Your server runs {str(installed).strip()}. We tested the install and the update of {v}.',
+                   f'Get it from tak.gov ({TAK_GOV_URL}), upload it on the TAK Server page, '
+                   'then click Update TAK Server.'],
         'how': how,
     }

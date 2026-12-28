@@ -9,7 +9,7 @@ version that passed our fresh install and our update test in a small signed file
   * only a file signed by our key, of kind takserver-tested, with a serial that never goes down and an
     `expires` date in the future (for a fetch), with BOTH the install and the update marked passed, is used;
   * a box that runs an older TAK Server than the tested one is mailed ONCE per tested version, in plain
-    words ("We tested TAK Server X. It installs and updates fine."), and never again for that version;
+    words ("A new TAK Server release for 5.8 is out: X."), and never again for that version;
   * a box that runs the tested version, or a newer one, or has no TAK Server, or has no signed file, is
     not mailed, and the page says so honestly (a newer one is "not tested yet", never "behind");
   * nothing in app.py asks tak.gov for anything.
@@ -187,7 +187,7 @@ def test_no_signed_file_means_no_claim():
 
 def test_the_mail_item_says_in_plain_words_what_we_tested_and_where_to_click():
     it = _tst().pending_item('5.8-RELEASE84', REC, 'TAK Server page → Update TAK Server.')
-    assert it['summary'] == f'We tested TAK Server {V}. It installs and updates fine.'
+    assert it['summary'] == f'A new TAK Server release for 5.8 is out: {V}.'
     assert it['identity'] == V and it['target'] == V and it['installed'] == '5.8-RELEASE84'
     assert it['how'] == 'TAK Server page → Update TAK Server.'
     assert any(_tst().TAK_GOV_URL in line and 'upload' in line for line in it['detail'])
@@ -255,8 +255,8 @@ def test_one_plain_mail_the_first_time_and_none_the_second():
     r, sent, saved, _ = _sweep([_item()], {})
     assert r['emailed'] is True and len(sent) == 1
     subj, body = sent[0]
-    assert subj == f'✅ TAK Server {V} tested: ready to update on tak-prod-1'
-    assert f'We tested TAK Server {V}. It installs and updates fine.' in body
+    assert subj == f'🆕 New TAK Server release for 5.8: {V} (tak-prod-1)'
+    assert f'A new TAK Server release for 5.8 is out: {V}.' in body
     assert 'To install: TAK Server page → Update TAK Server.' in body
     assert _tst().TAK_GOV_URL in body
     state = saved[-1]
@@ -268,7 +268,7 @@ def test_one_plain_mail_the_first_time_and_none_the_second():
 def test_a_new_tested_version_is_mailed_once_more():
     _, _, saved, _ = _sweep([_item()], {})
     _, sent, _, _ = _sweep([_item(version='5.8-RELEASE110')], saved[-1])
-    assert len(sent) == 1 and 'TAK Server 5.8-RELEASE110' in sent[0][1]
+    assert len(sent) == 1 and '5.8-RELEASE110' in sent[0][1]
 
 
 def test_a_failed_send_is_retried_not_recorded():

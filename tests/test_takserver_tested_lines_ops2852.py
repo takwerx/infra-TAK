@@ -93,9 +93,10 @@ def test_the_mail_names_the_build_of_the_box_line_and_says_security():
     assert item['installed'] == '5.8-RELEASE105'
 
 
-def test_a_record_without_security_keeps_the_old_wording():
+def test_a_record_without_security_says_nothing_about_security():
     item = tst.pending_item('5.7-RELEASE43', _doc(LINES), 'how')
-    assert item['summary'] == 'We tested TAK Server 5.7-RELEASE60. It installs and updates fine.'
+    assert item['summary'] == 'A new TAK Server release for 5.7 is out: 5.7-RELEASE60.'
+    assert 'security' not in item['summary']
 
 
 def test_the_mail_identity_differs_per_line_so_each_line_is_mailed_once():
