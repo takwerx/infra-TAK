@@ -27065,13 +27065,21 @@ _takportal_verified_attempt = {'ts': 0.0}
 # (a slow link would make a page wait 3 x 8 s), and a 404 or a bad file is never retried.
 _TAKPORTAL_VERIFIED_RETRY_CODES = (429, 500, 502, 503, 504)
 _TAKPORTAL_VERIFIED_RETRY_PAUSE = (1.0, 3.0)
+# ops #2794: a GitHub 503 episode can last a minute or more (an ARM64 fresh install got 503 at 5:34 PM
+# and again at 6:41 PM PT). Four seconds of patience sent that deploy to the pinned floor, and the floor
+# cannot build Marketplace plugins on a current CloudTAK. DEPLOY and UPDATE (a person waits for those
+# anyway, and the deploy log shows progress) wait about 65 s in total. Page renders keep the short
+# pauses above, so a page never hangs on a GitHub outage.
+_TAKPORTAL_VERIFIED_RETRY_PAUSE_PATIENT = (2.0, 5.0, 10.0, 20.0, 30.0)
 
 
-def _takportal_verified_http(url, limit, timeout=8):
+def _takportal_verified_http(url, limit, timeout=8, pauses=None):
     import urllib.request as _ur
     import urllib.error as _ue
     req = _ur.Request(url, headers={'User-Agent': 'infra-TAK-takportal-verified'})
-    for _pause in _TAKPORTAL_VERIFIED_RETRY_PAUSE + (None,):
+    if pauses is None:
+        pauses = _TAKPORTAL_VERIFIED_RETRY_PAUSE
+    for _pause in tuple(pauses) + (None,):
         try:
             with _ur.urlopen(req, timeout=timeout) as r:
                 data = r.read(limit + 1)
@@ -27085,9 +27093,13 @@ def _takportal_verified_http(url, limit, timeout=8):
     return data
 
 
-def _takportal_verified_refresh(fresh=False):
+def _takportal_verified_refresh(fresh=False, patient=False):
     """Fetch the signed verified-version file at the current commit of the catalog repo's main
     branch and cache it when it verifies. Never raises. Returns True when a newer file was kept.
+
+    patient (ops #2794): deploy and Update pass True. A GitHub 429/5xx is then retried for about
+    65 s instead of 4 s, and a page refresh that holds the lock is waited for (up to 15 s) instead
+    of skipped. Page renders leave it False.
 
     `ts` is the last ATTEMPT, so a box that cannot reach GitHub waits a full interval instead of
     eating the timeout on every page render. Both files come from the same commit sha, so a CDN
@@ -27096,7 +27108,7 @@ def _takportal_verified_refresh(fresh=False):
     if not fresh and _takportal_verified_attempt['ts'] and \
             now - _takportal_verified_attempt['ts'] < _tpv.VERIFIED_CHECK_SEC:
         return False
-    if not _TAKPORTAL_VERIFIED_LOCK.acquire(blocking=False):
+    if not _TAKPORTAL_VERIFIED_LOCK.acquire(timeout=15 if patient else 0):
         return False
     try:
         _takportal_verified_attempt['ts'] = now
@@ -27106,8 +27118,9 @@ def _takportal_verified_refresh(fresh=False):
             if not _tpv.COMMIT_RE.fullmatch(sha):
                 raise ValueError('GitHub returned no commit for the verified-version file')
             base = f'https://raw.githubusercontent.com/{_tpv.VERIFIED_REPO}/{sha}/{_tpv.VERIFIED_FILE}'
-            raw = _takportal_verified_http(base, _tpv.VERIFIED_MAX_BYTES)
-            sig = _takportal_verified_http(base + '.sig', 4096)
+            _pauses = _TAKPORTAL_VERIFIED_RETRY_PAUSE_PATIENT if patient else None
+            raw = _takportal_verified_http(base, _tpv.VERIFIED_MAX_BYTES, pauses=_pauses)
+            sig = _takportal_verified_http(base + '.sig', 4096, pauses=_pauses)
             have = _tpv.cached(_TAKPORTAL_VERIFIED_CACHE)
             try:
                 seen = int((load_settings() or {}).get('takportal_verified_serial') or 0)
@@ -27134,15 +27147,16 @@ def _takportal_verified_refresh(fresh=False):
         _TAKPORTAL_VERIFIED_LOCK.release()
 
 
-def _takportal_verified_release(fresh=False, plog=None):
+def _takportal_verified_release(fresh=False, plog=None, patient=False):
     """(tag, commit, source) of the TAK Portal release users get. Never raises, never asks GitHub
     which release is newest.
 
     source 'signed': the tag and the commit it must point to come from the signed file.
     source 'floor': no valid signed file (offline, never fetched): TAKPORTAL_REF_FALLBACK, no commit.
+    patient: wait longer for GitHub (deploy and Update only, ops #2794).
     """
     try:
-        _takportal_verified_refresh(fresh=fresh)
+        _takportal_verified_refresh(fresh=fresh, patient=patient)
         rec = _tpv.cached(_TAKPORTAL_VERIFIED_CACHE)
     except Exception:
         rec = None
@@ -27152,6 +27166,11 @@ def _takportal_verified_release(fresh=False, plog=None):
             plog(f"  TAK Portal release that passed our tests: {tag}")
         else:
             plog(f"  No signed verified-version file available — using pinned {TAKPORTAL_REF_FALLBACK}")
+            # ops #2794: the floor can be older than the CloudTAK on the box needs. Say so, and say
+            # what to do, instead of leaving an operator with a Portal where every plugin build fails.
+            plog(f"  ⚠ The signed file could not be read (GitHub busy or unreachable), so TAK Portal "
+                 f"{TAKPORTAL_REF_FALLBACK} is installed. This release may not build CloudTAK Marketplace "
+                 "plugins. When GitHub works again, press Update on the TAK Portal page.")
     return tag, commit, src
 
 
@@ -27277,7 +27296,7 @@ def _takportal_latest_tag(plog=None):
     The tag reaches a git checkout argument, and _tpv.parse() only accepts the strict version
     shape, so an unexpected value cannot flow through (same discipline as _ak_tag_is_sane()).
     """
-    return _takportal_verified_release(fresh=True, plog=plog)[0]
+    return _takportal_verified_release(fresh=True, plog=plog, patient=True)[0]
 
 
 def _takportal_checkout_existing(portal_dir, tag, plog=None):
@@ -60327,7 +60346,7 @@ def _takportal_release_tag_strict(portal_dir, plog=None):
     an observation. Returning None means the caller must abort, not pull main.
     """
     _log = plog or (lambda m: print(m, flush=True))
-    tag, _commit, src = _takportal_verified_release(fresh=True)
+    tag, _commit, src = _takportal_verified_release(fresh=True, patient=True)
     if src == 'signed' and tag:
         # Keep the tag EXACTLY as upstream published it (with a 'v' if they used one) — it goes
         # straight to `git checkout`, and a stripped prefix would not resolve.
