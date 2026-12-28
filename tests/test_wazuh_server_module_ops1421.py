@@ -178,11 +178,11 @@ def test_an_unreachable_broker_gives_a_plain_message_and_never_raises(tmp_path):
 @pytest.fixture
 def agent(monkeypatch):
     state = {'installed': False, 'enrolled': [], 'installs': [], 'fail': None}
-    monkeypatch.setattr(A, 'installed_info', lambda ctx: (state['installed'], '4.14.11-1' if state['installed'] else ''))
+    monkeypatch.setattr(A, 'installed_info', lambda ctx: (state['installed'], '4.14.12-1' if state['installed'] else ''))
     monkeypatch.setattr(A, 'clean_pem', lambda pem: ('PEM-TEXT', '') if pem else (None, 'no certificate'))
     monkeypatch.setattr(A, 'fingerprint', lambda pem: 'AA:BB')
     monkeypatch.setattr(A, 'pin_problem', lambda ctx: '')
-    monkeypatch.setattr(A, 'pkg_name', lambda fam, arch: 'wazuh-agent_4.14.11-1_amd64.deb')
+    monkeypatch.setattr(A, 'pkg_name', lambda fam, arch: 'wazuh-agent_4.14.12-1_amd64.deb')
     monkeypatch.setattr(A, 'download', lambda ctx, name, plog, opener=None: '/x/' + name)
     monkeypatch.setattr(A, 'op', lambda ctx, req, timeout=900: state['installs'].append(req) or {'ok': True})
 
@@ -268,6 +268,16 @@ def test_update_is_offered_only_for_an_older_pin_and_keeps_the_saved_choices(tmp
     assert S.get_version_info(c.ctx)['update_available'] is False
     c.calls.clear()
     assert S.update(c.ctx)['success'] is False and c.calls == []            # already current: nothing is sent
+
+
+def test_a_box_on_the_previous_wazuh_pin_is_offered_the_update(tmp_path):
+    """ops #2812: a server installed at 4.14.11 (current revision) must be offered 4.14.12."""
+    c = Console(tmp_path)
+    c.settings['wazuh_server'] = {'server': 'w.example.org', 'allow': ['10.0.0.5'], 'version': '4.14.11', 'revision': S.REVISION}
+    assert S.get_version_info(c.ctx)['update_available'] is True
+    assert S.update(c.ctx)['success'] is True
+    assert c.settings['wazuh_server']['version'] == '4.14.12'
+    assert S.get_version_info(c.ctx)['update_available'] is False
 
 
 def test_a_box_installed_before_the_update_check_was_turned_off_is_offered_the_update(tmp_path):
