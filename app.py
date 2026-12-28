@@ -42278,6 +42278,91 @@ def fedhub_status_api():
     })
 
 
+def _fedhub_peers_cfg(settings):
+    """(cfg, registered): the hub's deployment config and whether the console has a hub to change."""
+    cfg = _get_fedhub_deployment_config(settings)
+    registered = bool(cfg.get('deployed'))
+    if registered and cfg.get('target_mode') == 'remote' and not (cfg.get('remote', {}).get('host') or '').strip():
+        registered = False
+    return cfg, registered
+
+
+@app.route('/api/fedhub/peers', methods=['GET'])
+@login_required
+def fedhub_peers_get_api():
+    """ops #2844: the federation peer list, which mode the firewall is in, and what the hub host's firewall
+    really does for 9101-9103 right now."""
+    settings = load_settings()
+    cfg, registered = _fedhub_peers_cfg(settings)
+    peers, _e = _fedhub_normalize_peers(settings.get('fedhub_peers'))
+    out = {
+        'registered': registered,
+        'peers': peers,
+        'mode': _fedhub_peers_mode(settings, registered),
+        'legacy': registered and settings.get('fedhub_peers_mode') not in ('locked', 'open'),
+    }
+    if registered:
+        probe, err = _fedhub_federation_probe(cfg)
+        if probe is None:
+            out['probe_error'] = err
+        else:
+            out['probe'] = probe
+            out['exposed'] = (not probe['filtering']) or bool(probe['broad'])
+    return jsonify(out)
+
+
+@app.route('/api/fedhub/peers', methods=['POST'])
+@login_required
+def fedhub_peers_set_api():
+    """ops #2844. Body: {action: 'save'|'lock'|'open_all', peers: [...], allow_empty: bool}.
+    save: store the list and open the ports for those addresses. lock: the same, and remove the
+    "all addresses" rule (last, and only if every peer rule worked). open_all: the old rule."""
+    data = request.get_json(silent=True) or {}
+    action = str(data.get('action') or 'save').strip().lower()
+    if action not in ('save', 'lock', 'open_all'):
+        return jsonify({'success': False, 'error': 'Unknown action'}), 400
+    settings = load_settings()
+    cfg, registered = _fedhub_peers_cfg(settings)
+    old_peers, _e = _fedhub_normalize_peers(settings.get('fedhub_peers'))
+    if 'peers' in data:
+        peers, errs = _fedhub_normalize_peers(data.get('peers'))
+        if errs:
+            return jsonify({'success': False, 'error': ' '.join(errs)}), 400
+    else:
+        peers = old_peers
+    if action == 'lock' and not peers and not data.get('allow_empty'):
+        return jsonify({'success': False, 'needs_confirm': True,
+                        'error': 'No peers are listed. Locking now closes 9101-9103 for everyone and every '
+                                 'federation connection drops. Confirm to continue.'}), 400
+    if not _fedhub_peers_lock.acquire(blocking=False):
+        return jsonify({'success': False, 'error': 'A firewall change is already running.'}), 409
+    try:
+        problems = []
+        if registered:
+            if action == 'open_all':
+                ok, problems = _fedhub_open_all_ports(cfg)
+            else:
+                ok, problems = _fedhub_apply_peer_rules(cfg, peers, old_peers=old_peers,
+                                                        close_broad=(action == 'lock'))
+            if not ok:
+                if action != 'open_all':
+                    s2 = load_settings()
+                    s2['fedhub_peers'] = peers
+                    save_settings(s2)
+                return jsonify({'success': False, 'error': 'Firewall change failed: ' + '; '.join(problems)}), 502
+        s2 = load_settings()
+        s2['fedhub_peers'] = peers
+        if action == 'lock':
+            s2['fedhub_peers_mode'] = 'locked'
+        elif action == 'open_all':
+            s2['fedhub_peers_mode'] = 'open'
+        save_settings(s2)
+        return jsonify({'success': True, 'peers': peers,
+                        'mode': _fedhub_peers_mode(s2, registered), 'applied': registered})
+    finally:
+        _fedhub_peers_lock.release()
+
+
 @app.route('/api/fedhub/control', methods=['POST'])
 @login_required
 def fedhub_control_api():
@@ -43799,7 +43884,9 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
         # --- Firewall ---
         # Web UI (8080 HTTP / 9100 HTTPS): for remote hosts, scope to console IP.
         # For local installs, Caddy proxies via 127.0.0.1 — no external access needed.
-        # Federation protocol (9101-9103): remain open for peer TAK servers on the internet.
+        # Federation protocol (9101-9103): ops #2844: closed until the operator lists a peer address, then open
+        # only for those addresses. A hub the console already knew keeps the old "all addresses" rule until
+        # the operator locks it (see _fedhub_federation_ports_step).
         plog('━━━ Firewall (UFW) ━━━')
         if is_remote:
             _module_run(cfg, 'sudo ufw allow 22/tcp > /dev/null 2>&1; true', timeout=15)
@@ -43808,26 +43895,24 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             # Shared with _startup_harden_fedhub_ports() so the same hardening converges on
             # every config-cycle restart without needing a .deb update (see that fn).
             _fedhub_harden_ui_ports(cfg, settings)
-            for p in ('9101/tcp', '9102/tcp', '9103/tcp'):
-                _module_run(cfg, f'sudo ufw allow {p} > /dev/null 2>&1; true', timeout=15)
+            _fedhub_federation_ports_step(cfg, settings, hub_was_registered, plog)
             _module_run(cfg, 'sudo ufw --force enable > /dev/null 2>&1; true', timeout=15)
-            plog('✓ Firewall: SSH; 8080/9100 scoped to console (broad allow removed); 9101-9103 public (federation peers)')
+            plog('✓ Firewall: SSH; 8080/9100 scoped to console (broad allow removed)')
         else:
             # Local: open federation protocol ports; Caddy handles 8080/9100 via localhost
             # ops #2648: allow SSH BEFORE `ufw --force enable` (the old step did not: a box whose ufw
             # was off dropped every new SSH connection once the deploy turned ufw on). If the SSH
             # allow fails, ufw is NOT enabled.
             _ssh_done, _ssh_ok = _fedhub_local_ssh_before_enable(cfg, _module_run, _fw_allow)
-            for p in ('9101/tcp', '9102/tcp', '9103/tcp'):
-                _module_run(cfg, f'sudo ufw allow {p} > /dev/null 2>&1; true', timeout=15)
+            _fedhub_federation_ports_step(cfg, settings, hub_was_registered, plog)
             if _ssh_ok:
                 _module_run(cfg, 'sudo ufw --force enable > /dev/null 2>&1; true', timeout=15)
-                plog('✓ Firewall: 9101-9103 open for federation peers (8080/9100 not exposed — Caddy proxies locally)')
+                plog('✓ Firewall: enabled (8080/9100 not exposed — Caddy proxies locally)')
                 if _ssh_done:
                     plog(f'✓ Firewall: SSH ({", ".join(str(s) for s in _ssh_done)}/tcp) allowed before ufw was enabled')
             else:
                 plog('⚠ Firewall: could not allow SSH, so ufw was NOT enabled (it would lock SSH out). '
-                     '9101-9103 are allowed. Allow SSH in the firewall, then turn the firewall on.')
+                     'The 9101-9103 rules are set. Allow SSH in the firewall, then turn the firewall on.')
 
         plog('━━━ Verify ━━━')
         ok_9100, out_9100 = _module_run(cfg, 'ss -tlnp | grep :9100 || true', timeout=15)
@@ -48098,6 +48183,252 @@ def _fedhub_caddy_source_ip(settings):
     except ValueError:
         pass
     return None
+
+
+# ops #2844: Federation Hub federation ports 9101-9103 are opened per peer address, not to everyone.
+# The hub itself knows a peer by its CA chain, not by IP (PLATFORM_REFERENCE.md, Federation Hub), so the
+# console keeps the list of peer addresses in settings (`fedhub_peers`) and writes the firewall rules.
+# `fedhub_peers_mode`: 'locked' = only the listed peers; 'open' = the old "all addresses" rule. A hub that
+# was set up before this change has no mode: it stays 'open' until the operator locks it (an update must
+# never cut a live federation, the console cannot know who the peers are).
+_FEDHUB_FED_PORTS = (9101, 9102, 9103)
+_FEDHUB_PEERS_MAX = 64
+_fedhub_peers_lock = threading.Lock()
+
+
+def _fedhub_normalize_peers(raw):
+    """(peers, errors) from a list, or a comma/space/newline separated string, of IP addresses or
+    networks. A host becomes a plain address, a network keeps its prefix. A network wider than /8
+    (IPv4) or /16 (IPv6) is refused: that is "all addresses" in disguise, and the page has a button for
+    that. Order is kept, duplicates are dropped. Everything returned is safe to put in a shell command."""
+    if raw is None:
+        raw = []
+    if isinstance(raw, str):
+        items = [x for x in re.split(r'[\s,;]+', raw) if x]
+    elif isinstance(raw, (list, tuple)):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        return [], ['Peers must be a list of IP addresses.']
+    peers, errors = [], []
+    for item in items:
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            errors.append('Not an IP address or network: %s' % item[:64])
+            continue
+        if net.prefixlen < (8 if net.version == 4 else 16):
+            errors.append('Too wide (%s): list single addresses, or use "Open to all addresses".' % item[:64])
+            continue
+        txt = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+        if txt not in peers:
+            peers.append(txt)
+    if len(peers) > _FEDHUB_PEERS_MAX:
+        errors.append('At most %d peers.' % _FEDHUB_PEERS_MAX)
+    return peers, errors
+
+
+def _fedhub_peers_mode(settings, was_registered):
+    """'locked' or 'open'. Unset: 'open' for a hub the console already knows (legacy), else 'locked'."""
+    mode = settings.get('fedhub_peers_mode')
+    if mode in ('locked', 'open'):
+        return mode
+    return 'open' if was_registered else 'locked'
+
+
+def _module_fw_from(deploy_cfg, verb, source, port, proto='tcp', log_fn=None):
+    """Open (verb 'allow') or close (verb 'remove') one port for ONE source address or network on the
+    box a module is deployed to. (ok, msg). Local target: the console shims (`_fw_allow_from`,
+    `_fw_remove_from`). Remote target: the same rule written for the target's own firewall (ufw or
+    firewalld), after making sure that firewall is on (ops #630). ops #2844."""
+    proto = 'udp' if str(proto).lower() == 'udp' else 'tcp'
+    try:
+        port = int(port)
+        net = ipaddress.ip_network(str(source), strict=False)
+    except (TypeError, ValueError):
+        return False, 'not an IP address: %s' % str(source)[:64]
+    src = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+    if deploy_cfg.get('target_mode') != 'remote':
+        if verb == 'allow':
+            return _fw_allow_from(src, port, proto)
+        return _fw_remove_from(src, port, proto)
+    if verb == 'allow':
+        act_ok, be, act_msg = _module_fw_ensure_active(deploy_cfg, log_fn=log_fn)
+        if not act_ok:
+            return False, 'firewall not active on target, rule would do nothing (%s)' % act_msg
+    else:
+        be = _module_fw_backend(deploy_cfg, log_fn=log_fn)
+    if be is None:
+        return True, 'no firewall present on target'
+    if be == 'firewalld':
+        fam = 'ipv6' if net.version == 6 else 'ipv4'
+        rule = shlex.quote('rule family="%s" source address="%s" port port="%d" protocol="%s" accept'
+                           % (fam, src, port, proto))
+        if verb == 'allow':
+            cmd = ("$S firewall-cmd --zone=public --permanent --add-rich-rule=%s "
+                   "&& $S firewall-cmd --reload" % rule)
+        else:
+            cmd = ("$S firewall-cmd --zone=public --permanent --remove-rich-rule=%s; "
+                   "$S firewall-cmd --reload" % rule)
+    elif verb == 'allow':
+        cmd = "$S ufw allow from %s to any port %d proto %s" % (src, port, proto)
+    else:
+        cmd = "$S ufw --force delete allow from %s to any port %d proto %s" % (src, port, proto)
+    ok, out = _module_run(deploy_cfg, _REMOTE_SUDO_SH + cmd, timeout=30)
+    return ok, (out or '').strip()[:300]
+
+
+def _fedhub_apply_peer_rules(cfg, peers, old_peers=(), close_broad=False, log_fn=None):
+    """Make 9101-9103 open for exactly `peers` (on top of whatever else is there). Rules for an address in
+    `old_peers` that is not in `peers` are removed. With close_broad, the "all addresses" rule goes LAST
+    and only when every peer rule worked, so a peer that is connected now never sees a gap. (ok, problems)."""
+    problems = []
+    for src in old_peers:
+        if src in peers:
+            continue
+        for port in _FEDHUB_FED_PORTS:
+            _module_fw_from(cfg, 'remove', src, port, log_fn=log_fn)
+    for src in peers:
+        for port in _FEDHUB_FED_PORTS:
+            ok, msg = _module_fw_from(cfg, 'allow', src, port, log_fn=log_fn)
+            if not ok:
+                problems.append('%s port %d: %s' % (src, port, (msg or 'failed')[:120]))
+    if close_broad and not problems:
+        for port in _FEDHUB_FED_PORTS:
+            ok, msg = _module_fw(cfg, 'remove', port, log_fn=log_fn)
+            if not ok:
+                problems.append('close port %d for all addresses: %s' % (port, (msg or 'failed')[:120]))
+    return not problems, problems
+
+
+def _fedhub_open_all_ports(cfg, log_fn=None):
+    """The old rule: 9101-9103 open to every address. (ok, problems)."""
+    problems = []
+    for port in _FEDHUB_FED_PORTS:
+        ok, msg = _module_fw(cfg, 'allow', port, log_fn=log_fn)
+        if not ok:
+            problems.append('port %d: %s' % (port, (msg or 'failed')[:120]))
+    return not problems, problems
+
+
+def _fedhub_federation_ports_step(cfg, settings, was_registered, plog):
+    """The federation-ports part of the hub deploy's Firewall step (ops #2844). Returns the mode used.
+    A new hub starts 'locked': the ports stay closed until a peer is listed. A hub the console already
+    knew keeps the old "all addresses" rule until the operator locks it."""
+    peers, _errs = _fedhub_normalize_peers(settings.get('fedhub_peers'))
+    mode = _fedhub_peers_mode(settings, was_registered)
+    if mode == 'open':
+        ok, problems = _fedhub_open_all_ports(cfg)
+        plog('⚠ Firewall: 9101-9103 are open to ALL addresses (this hub was set up before peer rules). '
+             'On the Federation Hub page list your peers and press "Lock to these peers".')
+        for p in problems:
+            plog('⚠ Firewall: %s' % p)
+        return mode
+    ok, problems = _fedhub_apply_peer_rules(cfg, peers, close_broad=True)
+    if peers:
+        plog('✓ Firewall: 9101-9103 open only to %d peer address(es), closed to everyone else' % len(peers))
+    else:
+        plog('✓ Firewall: 9101-9103 are closed. Add a federation peer on the Federation Hub page to open them for that address.')
+    for p in problems:
+        plog('⚠ Firewall: %s' % p)
+    if settings.get('fedhub_peers_mode') != 'locked':
+        try:
+            s2 = load_settings()
+            s2['fedhub_peers_mode'] = 'locked'
+            save_settings(s2)
+        except Exception as e:
+            plog('⚠ Could not save the Fed Hub peer mode: %s' % str(e)[:120])
+    return mode
+
+
+def _fedhub_federation_probe_cmd(remote):
+    """Shell that prints the firewall rules and the live connections on 9101-9103 of the hub host."""
+    s = '$S ' if remote else 'sudo '
+    body = (
+        "echo '##UFW'; %sufw status 2>/dev/null; "
+        "echo '##FWDSTATE'; %sfirewall-cmd --state 2>/dev/null; "
+        "echo '##FWDPORTS'; %sfirewall-cmd --zone=public --list-ports 2>/dev/null; "
+        "echo '##FWDRICH'; %sfirewall-cmd --zone=public --list-rich-rules 2>/dev/null; "
+        "echo '##EST'; ss -Htn state established '( sport = :9101 or sport = :9102 or sport = :9103 )' 2>/dev/null; "
+        "echo '##END'; true"
+    ) % (s, s, s, s)
+    return (_REMOTE_SUDO_SH + body) if remote else body
+
+
+def _fedhub_parse_federation_probe(text):
+    """Parse the `_fedhub_federation_probe_cmd` output. Returns
+    {'filtering': bool, 'backend': 'ufw'|'firewalld'|None, 'broad': [ports open to every address],
+     'scoped': {port: [sources]}, 'connected': [peer addresses with a live connection]}."""
+    secs, cur = {}, None
+    for line in (text or '').splitlines():
+        if line.startswith('##'):
+            cur = line[2:].strip()
+            secs[cur] = []
+        elif cur is not None:
+            secs[cur].append(line)
+    fed = set(_FEDHUB_FED_PORTS)
+    broad, scoped = set(), {}
+    ufw_active = any(l.strip().lower() == 'status: active' for l in secs.get('UFW', []))
+    fwd_active = any(l.strip() == 'running' for l in secs.get('FWDSTATE', []))
+    rule_re = re.compile(r'^(\d+)(?::(\d+))?(?:/(tcp|udp))?(?:\s+\(v6\))?\s+ALLOW(?:\s+IN)?\s+(.+?)\s*$')
+    if ufw_active:
+        for line in secs.get('UFW', []):
+            m = rule_re.match(line.strip())
+            if not m or (m.group(3) or 'tcp') != 'tcp':
+                continue
+            lo = int(m.group(1))
+            hi = int(m.group(2) or lo)
+            src = m.group(4)
+            for p in fed:
+                if lo <= p <= hi:
+                    if src.startswith('Anywhere'):
+                        broad.add(p)
+                    else:
+                        src = re.sub(r'\s*\(v6\)\s*$', '', src)
+                        if src not in scoped.setdefault(p, []):
+                            scoped[p].append(src)
+    if fwd_active:
+        for tok in ' '.join(secs.get('FWDPORTS', [])).split():
+            m = re.match(r'^(\d+)(?:-(\d+))?/tcp$', tok)
+            if m:
+                lo = int(m.group(1))
+                hi = int(m.group(2) or lo)
+                broad.update(p for p in fed if lo <= p <= hi)
+        for line in secs.get('FWDRICH', []):
+            m = re.search(r'source address="([^"]+)"\s+port port="(\d+)" protocol="tcp" accept', line)
+            if m and int(m.group(2)) in fed:
+                if m.group(1) not in scoped.setdefault(int(m.group(2)), []):
+                    scoped[int(m.group(2))].append(m.group(1))
+    connected = []
+    for line in secs.get('EST', []):
+        cols = line.split()
+        if len(cols) < 4:
+            continue
+        peer = cols[-1].rsplit(':', 1)[0].strip('[]')
+        if peer.startswith('::ffff:'):
+            peer = peer[7:]
+        try:
+            addr = ipaddress.ip_address(peer.split('%')[0])
+        except ValueError:
+            continue
+        if addr.is_loopback or str(addr) in connected:
+            continue
+        connected.append(str(addr))
+    return {
+        'filtering': bool(ufw_active or fwd_active),
+        'backend': 'ufw' if ufw_active else ('firewalld' if fwd_active else None),
+        'broad': sorted(broad),
+        'scoped': {str(k): v for k, v in sorted(scoped.items())},
+        'connected': connected,
+    }
+
+
+def _fedhub_federation_probe(cfg):
+    """Ask the hub host what its firewall does for 9101-9103. (probe dict or None, error text)."""
+    remote = cfg.get('target_mode') == 'remote'
+    ok, out = _module_run(cfg, _fedhub_federation_probe_cmd(remote), timeout=30)
+    if '##END' not in (out or ''):
+        return None, ('could not read the firewall on the hub host: %s' % (out or '')[-160:]).strip()
+    return _fedhub_parse_federation_probe(out), ''
 
 
 def _module_deployment_settings_key(module_name):
@@ -147493,6 +147824,40 @@ def _startup_harden_fedhub_ports():
         print(f"Startup migration: Fed Hub port harden error (non-fatal): {_e}")
 
 threading.Thread(target=_startup_harden_fedhub_ports, daemon=True).start()
+
+
+def _startup_converge_fedhub_peer_rules():
+    """ops #2844: a hub in 'locked' mode keeps 9101-9103 open for the listed peers only. If the hub host's
+    firewall was reset or rebuilt, or an old broad rule came back, write the rules again. Does nothing for a
+    hub that is not 'locked' (an old hub keeps its rules until the operator locks it). Daemon thread: an
+    unreachable hub host never blocks console boot. Idempotent."""
+    try:
+        settings = load_settings()
+        cfg, registered = _fedhub_peers_cfg(settings)
+        if not registered or settings.get('fedhub_peers_mode') != 'locked':
+            return
+        peers, _e = _fedhub_normalize_peers(settings.get('fedhub_peers'))
+        probe, err = _fedhub_federation_probe(cfg)
+        if probe is None:
+            print(f"Startup migration: Fed Hub peer rules not checked ({err})")
+            return
+        have = set()
+        for srcs in probe['scoped'].values():
+            have.update(srcs)
+        if probe['filtering'] and not probe['broad'] and set(peers) <= have:
+            return
+        if not _fedhub_peers_lock.acquire(blocking=False):
+            return
+        try:
+            ok, problems = _fedhub_apply_peer_rules(cfg, peers, close_broad=True)
+        finally:
+            _fedhub_peers_lock.release()
+        print("Startup migration: Fed Hub 9101-9103 rules set for %d peer(s)%s"
+              % (len(peers), '' if ok else ' with problems: ' + '; '.join(problems)))
+    except Exception as _e:
+        print(f"Startup migration: Fed Hub peer rules error (non-fatal): {_e}")
+
+threading.Thread(target=_startup_converge_fedhub_peer_rules, daemon=True).start()
 
 
 def _startup_guard_remote_nodered_port():
