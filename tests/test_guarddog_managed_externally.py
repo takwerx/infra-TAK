@@ -36,7 +36,6 @@ Proofs:
      tool's name and answers healthy.
 """
 
-import ast
 import importlib.util
 import os
 import pathlib
@@ -45,10 +44,10 @@ import subprocess
 
 import pytest
 
+import app_ns
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 GD = REPO / 'scripts' / 'guarddog'
-APP = REPO / 'app.py'
-TREE = ast.parse(APP.read_text())
 WATCHES = ('tak-process-watch.sh', 'tak-8089-watch.sh', 'tak-oom-watch.sh', 'tak-jvm-watch.sh',
            'tak-session-watch.sh', 'tak-remotedb-watch.sh', 'tak-remotedb-auth-watch.sh',
            'tak-db-watch.sh', 'tak-auto-vacuum.sh', 'tak-db-repack.sh', 'tak-retention-guard.sh')
@@ -119,10 +118,7 @@ def box(tmp_path):
 
 def _console_verdict(path, uid):
     names = ('_tak_managed_ignored', '_tak_managed_trusted', '_tak_managed_externally')
-    nodes = [n for n in TREE.body if getattr(n, 'name', None) in names
-             or isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', None) in names]
-    ns = {'os': os, '_stat': stat, 'TAK_MANAGED_EXTERNALLY_FILE': str(path), '_TAK_MANAGED_OWNER_UID': uid}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(APP), 'exec'), ns)
+    ns = app_ns.load(*names, os=os, _stat=stat, TAK_MANAGED_EXTERNALLY_FILE=str(path), _TAK_MANAGED_OWNER_UID=uid)
     return ns['_tak_managed_externally']() is not None
 
 
@@ -189,9 +185,8 @@ def test_helper_without_its_state_folder_logs_nothing(box, tmp_path):
 
 
 def test_same_default_path_and_owner_as_the_console():
-    console, uid = (ast.literal_eval(next(n for n in TREE.body if isinstance(n, ast.Assign) and any(
-        getattr(t, 'id', None) == name for t in n.targets)).value)
-        for name in ('TAK_MANAGED_EXTERNALLY_FILE', '_TAK_MANAGED_OWNER_UID'))
+    ns = app_ns.load('TAK_MANAGED_EXTERNALLY_FILE', '_TAK_MANAGED_OWNER_UID')
+    console, uid = ns['TAK_MANAGED_EXTERNALLY_FILE'], ns['_TAK_MANAGED_OWNER_UID']
     assert (console, uid) == ('/etc/infratak/tak-managed-externally', 0)
     r = subprocess.run(['bash', '-c', 'source "$1"; printf "%s %s" "$GD_TAK_MANAGED_FILE" "$GD_ROOT_UID"', 'x', str(GD / '_gd-tak-lib.sh')],
                        capture_output=True, text=True, env={'PATH': '/usr/bin:/bin'}, timeout=30)
