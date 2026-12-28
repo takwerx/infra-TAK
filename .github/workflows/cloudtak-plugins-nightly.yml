@@ -81,7 +81,9 @@ jobs:
           - { name: 'canary: old Dispatcher install.sh must be caught', ct: release, scenario: dispatcher, dref: 15c16943fcd1b2fd3ce8c2725522f7784d622c4b, expect_red: true }
           # CloudTAK main ignores app/plugins/* in .dockerignore (ops #299). infra-TAK's pre-build step
           # undoes that; without it the build has to come out without the plugins, and the check has to see it.
-          - { name: 'canary: CloudTAK main without infra-TAK build step must be caught', ct: main, scenario: catalog, no_shield: true, expect_red: true }
+          # ops #2674: it uses the Dispatcher from dev. With the Dispatcher from main (1.8.6) the build stopped at
+          # plugin-takcad.ts(273,70) TS2345 before the canary check ran, so the canary showed red for the wrong reason.
+          - { name: 'canary: CloudTAK main without infra-TAK build step must be caught', ct: main, scenario: catalog, no_shield: true, expect_red: true, pref: 'tak-dispatcher=dev' }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

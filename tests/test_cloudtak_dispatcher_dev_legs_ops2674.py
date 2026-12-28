@@ -104,7 +104,8 @@ def test_install_catalog_clones_the_given_ref_and_only_for_that_plugin(tmp_path,
 
 def _legs():
     text = WORKFLOW.read_text(encoding='utf-8')
-    return [ln for ln in text.splitlines() if "pref: 'tak-dispatcher=dev'" in ln]
+    # The build-step canary (expect_red) also uses it; it has its own test below.
+    return [ln for ln in text.splitlines() if "pref: 'tak-dispatcher=dev'" in ln and 'expect_red' not in ln]
 
 
 def test_workflow_builds_all_plugins_with_dispatcher_dev_on_both_cloudtak_versions():
@@ -138,3 +139,11 @@ def test_route_load_check_script_has_valid_syntax():
 def test_manifest_is_still_valid_json_with_the_dispatcher():
     keys = [p['key'] for p in json.loads((CI / 'manifest.json').read_text(encoding='utf-8'))['plugins']]
     assert 'tak-dispatcher' in keys
+
+
+def test_build_step_canary_uses_the_dispatcher_from_dev():
+    """With the Dispatcher from main (1.8.6) the canary stopped at the docker build (TS2345) and never ran its own check."""
+    text = WORKFLOW.read_text(encoding='utf-8')
+    row = next(l for l in text.splitlines() if "canary: CloudTAK main without infra-TAK build step" in l)
+    assert "pref: 'tak-dispatcher=dev'" in row
+    assert 'expect_red: true' in row and 'no_shield: true' in row
