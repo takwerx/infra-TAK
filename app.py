@@ -70047,7 +70047,17 @@ MEDIA_PORT_SRT=18890
 # infra-TAK writes that list (private-address video). On a CloudTAK without the route every internal source is refused.
 # Upstream diff from v9.16.0: mediamtx.yml unchanged; persist.ts keeps `'ephemeral', 'all'`; payload.ts keeps
 # `source: path.proxy,` (both our patches still match). amd64 + arm64 index checked 2026-12-25.
-MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.19.0'
+# ops #2811, Dec 28, 2026 (SECURITY): v9.21.0 (2026-12-26) adds the rest of the HLS proxy and Video Lease fixes: playlist size
+# and time limits (1 MB, 5,000 entries, 10 s) and a cap on cached entries per lease (v9.20.0); the signed playlist URL is
+# rechecked against the lease; an uppercase `HTTP://` source counts as HLS; a stream name with a path is refused (v9.20.0);
+# segment headers are filtered; path names are checked in the management routes and the path sync; `POST /auth` answers on
+# loopback only (MediaMTX calls 127.0.0.1:9995 inside the container); the internal lease token to CloudTAK lives 2 minutes;
+# `coturn::url` and MTX_WEBRTCADDITIONALHOSTS are written only when they are host names or addresses (v9.21.0). The allow
+# list work of ops #1523 is unchanged. Upstream diff from v9.19.0: mediamtx.yml unchanged; persist.ts still has
+# `'ephemeral', 'all'` (upstream's own now); payload.ts still has `source: path.proxy,` (both our patches still match).
+# amd64 + arm64 index checked 2026-12-28. The image still carries glib CVE-2026-58016 (2.88.4-r0, fixed in r1): the
+# base image is unchanged, so this upgrade does not close that scan finding.
+MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.21.0'
 MEDIA_INFRA_MULTIARCH = True
 
 # ops #110: the postgis image the CloudTAK override pins (wins over CloudTAK's own pin).
