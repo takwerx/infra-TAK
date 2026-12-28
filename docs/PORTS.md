@@ -143,6 +143,13 @@ A relayed box opens nothing at home. Two places carry the ports:
 | ATLAS MDM: device channel (enrolled tablets) | 8449 | TCP | ATLAS MDM deployed | Connectivity check probes it |
 | CoTURN, EUD Remote Assist: control | 3479 | TCP + UDP | EUD Remote Assist deployed | not proven yet |
 | CoTURN, EUD Remote Assist: relayed media | 50000–50050 | UDP | EUD Remote Assist deployed | not proven yet |
+| Traccar: Teltonika trackers | 5027 | TCP | Traccar deployed and the Teltonika brand ticked | not proven yet |
+| Traccar: GT06 trackers | 5023 | TCP | Traccar deployed and the GT06 brand ticked | not proven yet |
+| Traccar: H02 trackers | 5013 | TCP | Traccar deployed and the H02 brand ticked | not proven yet |
+| Traccar: Queclink GL200 trackers | 5004 | TCP | Traccar deployed and the Queclink GL200 brand ticked | not proven yet |
+| Traccar: Meitrack trackers | 5020 | TCP | Traccar deployed and the Meitrack brand ticked | not proven yet |
+| Traccar: Suntech trackers | 5011 | TCP | Traccar deployed and the Suntech brand ticked | not proven yet |
+| Traccar: Watch trackers | 5093 | TCP | Traccar deployed and the Watch brand ticked | not proven yet |
 | infra-TAK console: direct-IP backdoor. Optional. Hardening W1 closes it; an SSH tunnel also reaches it | 5001 | TCP | Always (open it only if you want the backdoor) | not proven yet |
 
 ### Home router (port forwards)
@@ -172,6 +179,13 @@ Give the box a fixed LAN address, or a DHCP reservation. Then add one port forwa
 | ATLAS MDM: device channel (enrolled tablets) | 8449 | TCP | ATLAS MDM deployed | Connectivity check probes it |
 | CoTURN, EUD Remote Assist: control | 3479 | TCP + UDP | EUD Remote Assist deployed | not proven yet |
 | CoTURN, EUD Remote Assist: relayed media | 50000–50050 | UDP | EUD Remote Assist deployed | not proven yet |
+| Traccar: Teltonika trackers | 5027 | TCP | Traccar deployed and the Teltonika brand ticked | not proven yet |
+| Traccar: GT06 trackers | 5023 | TCP | Traccar deployed and the GT06 brand ticked | not proven yet |
+| Traccar: H02 trackers | 5013 | TCP | Traccar deployed and the H02 brand ticked | not proven yet |
+| Traccar: Queclink GL200 trackers | 5004 | TCP | Traccar deployed and the Queclink GL200 brand ticked | not proven yet |
+| Traccar: Meitrack trackers | 5020 | TCP | Traccar deployed and the Meitrack brand ticked | not proven yet |
+| Traccar: Suntech trackers | 5011 | TCP | Traccar deployed and the Suntech brand ticked | not proven yet |
+| Traccar: Watch trackers | 5093 | TCP | Traccar deployed and the Watch brand ticked | not proven yet |
 | infra-TAK console: direct-IP backdoor. Optional. Hardening W1 closes it; an SSH tunnel also reaches it | 5001 | TCP | Always (open it only if you want the backdoor) | not proven yet |
 
 ### Enterprise or cloud firewall (security group, NSG, firewall team)
@@ -201,6 +215,13 @@ Add one inbound rule per row on the box's firewall layer: an AWS security group,
 | ATLAS MDM: device channel (enrolled tablets) | 8449 | TCP | ATLAS MDM deployed | Connectivity check probes it |
 | CoTURN, EUD Remote Assist: control | 3479 | TCP + UDP | EUD Remote Assist deployed | not proven yet |
 | CoTURN, EUD Remote Assist: relayed media | 50000–50050 | UDP | EUD Remote Assist deployed | not proven yet |
+| Traccar: Teltonika trackers | 5027 | TCP | Traccar deployed and the Teltonika brand ticked | not proven yet |
+| Traccar: GT06 trackers | 5023 | TCP | Traccar deployed and the GT06 brand ticked | not proven yet |
+| Traccar: H02 trackers | 5013 | TCP | Traccar deployed and the H02 brand ticked | not proven yet |
+| Traccar: Queclink GL200 trackers | 5004 | TCP | Traccar deployed and the Queclink GL200 brand ticked | not proven yet |
+| Traccar: Meitrack trackers | 5020 | TCP | Traccar deployed and the Meitrack brand ticked | not proven yet |
+| Traccar: Suntech trackers | 5011 | TCP | Traccar deployed and the Suntech brand ticked | not proven yet |
+| Traccar: Watch trackers | 5093 | TCP | Traccar deployed and the Watch brand ticked | not proven yet |
 | infra-TAK console: direct-IP backdoor. Optional. Hardening W1 closes it; an SSH tunnel also reaches it | 5001 | TCP | Always (open it only if you want the backdoor) | not proven yet |
 
 ### Outbound ports the box needs

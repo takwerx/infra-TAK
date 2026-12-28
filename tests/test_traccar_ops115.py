@@ -14,6 +14,7 @@ import stat
 
 import pytest
 
+import app_ns
 import modules.traccar as T
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -576,10 +577,7 @@ def test_console_card_has_icon_and_shows_the_name():
 
 
 def test_wordmark_helper_output():
-    ns = {}
-    src = re.search(r'^TRACCAR_ICON_URL = .*?\n(?=# TAK \(Team Awareness Kit\))', APP, re.S | re.M)
-    assert src and 'def traccar_wordmark_html' in src.group(0)
-    exec(compile(src.group(0), 'wordmark', 'exec'), ns)
+    ns = app_ns.load('traccar_wordmark_html')   # the shared app.py loader (ops #2816)
     out = ns['traccar_wordmark_html'](26)
     assert 'aria-label="Traccar"' in out and 'background:currentColor' in out
     assert 'mask:url(/static/logos/traccar-wordmark.svg)' in out
