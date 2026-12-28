@@ -35,6 +35,8 @@ import sys
 
 import pytest
 
+import app_ns
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 SCRIPT = str(REPO / 'broker' / 'takwerx_broker.py')
@@ -269,13 +271,10 @@ class _RootOs:
 
 
 def _wrap_ns():
-    ns = {'os': _RootOs, 'shutil': shutil, '_sys': sys, 'shlex': shlex, '_BROKER_SCRIPT': SCRIPT,
-          '_BROKER_CLIENT': '/x/brokerctl.py', '_BROKER_CLIENT_PYFLAGS': ['-I', '-S'],
-          '_UFW_LOCK_PATH': '/run/infratak-ufw.lock', '_TAK_TREE_ROOT': '/opt/tak',
-          '_broker_should_route': lambda: False, '_broker_available': lambda: False}
-    src = APP[APP.index('def _sudo_wrap('):APP.index('# The one lock every ufw call')]
-    exec(compile(src, 'app_sudo_wrap_slice', 'exec'), ns)
-    return ns
+    return app_ns.load('_sudo_wrap', os=_RootOs, shutil=shutil, _sys=sys, shlex=shlex, _BROKER_SCRIPT=SCRIPT,
+                       _BROKER_CLIENT='/x/brokerctl.py', _BROKER_CLIENT_PYFLAGS=['-I', '-S'],
+                       _UFW_LOCK_PATH='/run/infratak-ufw.lock', _TAK_TREE_ROOT='/opt/tak',
+                       _broker_should_route=lambda: False, _broker_available=lambda: False)
 
 
 def test_root_console_routes_the_selinux_step_through_tak_tree():

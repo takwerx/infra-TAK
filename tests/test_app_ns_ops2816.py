@@ -195,13 +195,29 @@ def _tests_text():
     return {p.name: p.read_text(encoding='utf-8', errors='replace') for p in sorted(TESTS.glob('test_*.py'))}
 
 
-def test_no_new_test_cuts_app_py_with_its_own_name_list():
-    bad = unlisted_hand_made_tests(_tests_text(), legacy_names())
-    assert not bad, (
+def hand_made_cut_message(bad):
+    """The text a failed check shows. The rebase note is for a PR that branched before this check existed:
+    it passes its own checks, then fails once it is merged into dev-next (ops #2816)."""
+    return (
         'These test files cut code out of app.py and run it with a hand-made name list. '
         'Each new helper call in app.py then breaks them with NameError (ops #2816). '
         "Use the shared loader instead: `import app_ns; ns = app_ns.load('_func', os=os)`. "
-        'Do not add the file to tests/app_ns_legacy.txt. Files: ' + ', '.join(bad))
+        'Do not add the file to tests/app_ns_legacy.txt. '
+        'Is this file new in your PR, and did your branch start before tests/app_ns.py was on claude/dev-next? '
+        'Then your own checks passed without this test. Rebase onto claude/dev-next, convert the file as above, '
+        'and push again. Files: ' + ', '.join(bad))
+
+
+def test_the_failure_message_tells_an_old_branch_to_rebase_and_convert():
+    msg = hand_made_cut_message(['test_x_ops1.py'])
+    assert 'Rebase onto claude/dev-next' in msg and 'convert the file' in msg
+    assert 'app_ns.load(' in msg and 'Do not add the file to tests/app_ns_legacy.txt' in msg
+    assert msg.endswith('test_x_ops1.py')
+
+
+def test_no_new_test_cuts_app_py_with_its_own_name_list():
+    bad = unlisted_hand_made_tests(_tests_text(), legacy_names())
+    assert not bad, hand_made_cut_message(bad)
 
 
 def test_legacy_list_only_holds_files_that_still_need_it():

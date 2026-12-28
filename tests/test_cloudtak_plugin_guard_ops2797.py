@@ -47,6 +47,8 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 sys.path.insert(0, str(REPO))
 
+import app_ns  # noqa: E402
+
 _FUNCS = ['_cloudtak_plugin_quarantine', '_cloudtak_plugin_quarantine_restore', '_cloudtak_plugin_routes_dir',
           '_cloudtak_plugin_quarantine_open', '_cloudtak_plugin_move_file', '_cloudtak_plugin_guard_run',
           '_cloudtak_plugin_guard_work', '_cloudtak_plugin_guard_busy', '_cloudtak_plugin_guard_note',
@@ -61,16 +63,11 @@ BAD = 'terrain-data-downloader'
 
 
 def _ns(tmp_path, **over):
-    """The functions of this fix, cut out of app.py. A name that is missing (the code before the fix)
-    is simply absent, so a test fails on what it checks, not on the cut."""
-    parts = []
-    for n in ast.parse(APP).body:
-        if isinstance(n, ast.FunctionDef) and n.name in _FUNCS:
-            parts.append(ast.get_source_segment(APP, n))
-        elif isinstance(n, ast.Assign) and any(getattr(t, 'id', '') in _CONSTS for t in n.targets):
-            parts.append(ast.get_source_segment(APP, n))
+    """The functions of this fix, loaded from app.py by the shared loader. A name that is missing (the
+    code before the fix) is simply absent, so a test fails on what it checks, not on the load."""
+    have = app_ns.default_index().names
     calls = []
-    ns = {'re': re, 'os': os, 'subprocess': subprocess, 'datetime': datetime, 'calls': calls, 'errno': errno,
+    stubs = {'re': re, 'os': os, 'subprocess': subprocess, 'datetime': datetime, 'calls': calls, 'errno': errno,
           'shutil': shutil, '_stat': stat, 'threading': threading, 'time': time, 'logged': [],
           '_cloudtak_stack_busy_procs': lambda: [],
           '_module_hands_off': lambda k: False, '_guarddog_maintenance_active': lambda: False,
@@ -88,8 +85,9 @@ def _ns(tmp_path, **over):
           '_CT_PLUGIN_ROUTE_LOG_RE': re.compile(r'routes/plugin-([A-Za-z0-9_.-]+)\.ts'),
           '_cloudtak_plugin_routes_without_security': lambda d: [],
           }
-    ns['_write_priv'] = lambda path, content, mode='w', perm=None, atomic=None: ns['logged'].append(content)
-    exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
+    logged = stubs['logged']
+    stubs['_write_priv'] = lambda path, content, mode='w', perm=None, atomic=None: logged.append(content)
+    ns = app_ns.load(*(n for n in _FUNCS + _CONSTS if n in have), **stubs)
     ns['CLOUDTAK_PLUGIN_QUARANTINE_DIR'] = str(tmp_path / 'quarantine')
     ns.update(over)
     return ns
@@ -408,20 +406,15 @@ class _Resp(tuple):
 
 
 def _routes(guard_running):
-    """cloudtak_update_api, cloudtak_redeploy_api, cloudtak_deploy_api and cloudtak_plugin_action cut out of
+    """cloudtak_update_api, cloudtak_redeploy_api, cloudtak_deploy_api and cloudtak_plugin_action loaded from
     app.py (their decorators removed) with the web objects faked. Returns (functions, started threads)."""
-    wanted = {'cloudtak_update_api', 'cloudtak_redeploy_api', 'cloudtak_deploy_api', 'cloudtak_plugin_action'}
-    parts = []
-    for n in ast.parse(APP).body:
-        if isinstance(n, ast.FunctionDef) and n.name in wanted:
-            n.decorator_list = []
-            parts.append(ast.unparse(n))
+    names = ['cloudtak_update_api', 'cloudtak_redeploy_api', 'cloudtak_deploy_api', 'cloudtak_plugin_action']
     started = []
     guard = {'running': guard_running, 'started': time.time() - 60}
     fake_threading = types.SimpleNamespace(Thread=lambda **k: types.SimpleNamespace(start=lambda: started.append(k)),
                                            Lock=threading.Lock)
     req = types.SimpleNamespace(get_json=lambda: {'plugin': 'dispatcher', 'action': 'install', 'config': {}})
-    ns = {'jsonify': lambda d: d, 'request': req, 'threading': fake_threading, 'datetime': datetime,
+    stubs = {'jsonify': lambda d: d, 'request': req, 'threading': fake_threading, 'datetime': datetime,
           'cloudtak_deploy_status': {'running': False, 'complete': False, 'error': False}, 'cloudtak_deploy_log': [],
           '_cloudtak_deploy_lock': threading.Lock(), '_cloudtak_plugin_lock': threading.Lock(),
           'cloudtak_plugin_status': {'running': False},
@@ -433,12 +426,11 @@ def _routes(guard_running):
           'run_cloudtak_deploy': None, 'run_cloudtak_redeploy': None, 'run_cloudtak_update': None,
           '_run_tracked': None, '_run_cloudtak_plugin_action': None,
           'CLOUDTAK_PLUGINS': [{'key': 'dispatcher'}], 'mod_registry': types.SimpleNamespace(MODULES={})}
-    for n in ast.parse(APP).body:
-        if isinstance(n, ast.FunctionDef) and n.name == '_cloudtak_plugin_guard_busy':
-            exec(compile(ast.get_source_segment(APP, n), 'app.py', 'exec'), ns | {'time': time}, ns)
+    stubs['time'] = time
+    if '_cloudtak_plugin_guard_busy' in app_ns.default_index().names:
+        names.append('_cloudtak_plugin_guard_busy')
+    ns = app_ns.load(*names, **stubs)
     ns.setdefault('_cloudtak_plugin_guard_busy', lambda: '')       # before the fix there is no such check
-    ns['time'] = time
-    exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
     return ns, started
 
 
