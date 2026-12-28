@@ -68270,6 +68270,8 @@ def cloudtak_deploy_api():
     with _cloudtak_deploy_lock:
         if cloudtak_deploy_status.get('running'):
             return jsonify({'error': 'Deployment already in progress'}), 409
+        if _cloudtak_plugin_guard_busy():
+            return jsonify({'error': _cloudtak_plugin_guard_busy()}), 409
         cloudtak_deploy_log.clear()
         cloudtak_deploy_status.update({'running': True, 'complete': False, 'error': False})
         threading.Thread(target=run_cloudtak_deploy, args=(cfg,), daemon=True).start()
@@ -68297,6 +68299,8 @@ def cloudtak_redeploy_api():
     with _cloudtak_deploy_lock:
         if cloudtak_deploy_status.get('running'):
             return jsonify({'error': 'Another operation is in progress'}), 409
+        if _cloudtak_plugin_guard_busy():
+            return jsonify({'error': _cloudtak_plugin_guard_busy()}), 409
         cloudtak_deploy_log.clear()
         cloudtak_deploy_status.update({'running': True, 'complete': False, 'error': False})
         cloudtak_deploy_log.append(f"[{datetime.now().strftime('%H:%M:%S')}] Update config & restart started")
@@ -68310,6 +68314,8 @@ def cloudtak_update_api():
     with _cloudtak_deploy_lock:
         if cloudtak_deploy_status.get('running'):
             return jsonify({'error': 'Another operation is in progress'}), 409
+        if _cloudtak_plugin_guard_busy():
+            return jsonify({'error': _cloudtak_plugin_guard_busy()}), 409
         cloudtak_deploy_log.clear()
         cloudtak_deploy_status.update({'running': True, 'complete': False, 'error': False})
         cloudtak_deploy_log.append(f"[{datetime.now().strftime('%H:%M:%S')}] CloudTAK update started")
@@ -69453,6 +69459,8 @@ def cloudtak_plugin_action():
     with _cloudtak_plugin_lock:
         if cloudtak_plugin_status.get('running'):
             return jsonify({'error': 'Another plugin action is already running'}), 409
+    if _cloudtak_plugin_guard_busy():   # ops #2797
+        return jsonify({'error': _cloudtak_plugin_guard_busy()}), 409
     data = request.get_json() or {}
     plugin_key = (data.get('plugin') or '').strip()
     action = (data.get('action') or '').strip()
@@ -78158,6 +78166,14 @@ CLOUDTAK_PLUGIN_GUARD_WATCH_S = 45
 CLOUDTAK_PLUGIN_GUARD_QUIET_S = 20
 CLOUDTAK_PLUGIN_GUARD_QUIET_MAX_S = 1200
 _CT_PLUGIN_GUARD_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')
+# ops #2797 (Security note on PR 1275): the guard can run up to 90 minutes (the api build alone may take 5400 s),
+# inside the job-end thread. That thread does not serve requests, so the console answers; but two things went
+# wrong around it. (1) The daily 04:00 restart did not know the guard ran and could kill it between "plugin
+# moved" and "api rebuilt". (2) An Update, Deploy, Redeploy or plugin action could start a second build while
+# the guard rebuilt. So the guard now reports itself as a running `*_status` (the restart gate reads those),
+# one guard runs at a time, and the four buttons answer 409 while it runs.
+cloudtak_plugin_guard_status = {'running': False}
+_cloudtak_plugin_guard_lock = threading.Lock()
 _CT_PLUGIN_GUARD_CONTAINER_RE = re.compile(r'cloudtak-[A-Za-z0-9_.-]+')
 
 
@@ -78249,42 +78265,187 @@ def _cloudtak_plugin_guard_culprits(ct_dir, log_text, version):
     return [n for n in names if _CT_PLUGIN_GUARD_NAME_RE.fullmatch(n)], src
 
 
+# ops #2797 (Security notes on PR 1275): the move out of the tree must stay inside ~/CloudTAK, and the
+# folder it moves into must be private. A plugin is third-party code that writes into the tree; a link
+# at `api`, `stateless` or `routes` would make the guard move some other file, and `shutil.move` across
+# disks copies the file with the umask's mode.
+_CT_PLUGIN_QUARANTINE_FLAGS = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+
+
+def _cloudtak_plugin_routes_dir(ct_dir):
+    """The real path of ct_dir/api/stateless/routes, or '' when it is not a folder that stays inside the
+    real path of ct_dir (a link at `api`, `stateless` or `routes` that points somewhere else). A ct_dir that is
+    itself a link to another disk is fine: its real path is the base."""
+    try:
+        base = os.path.realpath(ct_dir)
+        routes = os.path.realpath(os.path.join(ct_dir, 'api', 'stateless', 'routes'))
+        if routes == base or os.path.commonpath([base, routes]) != base or not os.path.isdir(routes):
+            return ''
+        return routes
+    except (OSError, ValueError):
+        return ''
+
+
+def _cloudtak_plugin_quarantine_open():
+    """Open ~/CloudTAK-quarantined-plugins as a folder, made with mode 0700 and set to 0700 when it exists with
+    another mode. Returns the open descriptor (the caller closes it), or -1 when it is refused: a link, not a
+    folder, or owned by another user. Never follows a link."""
+    qdir = os.path.expanduser(CLOUDTAK_PLUGIN_QUARANTINE_DIR)
+    try:
+        try:
+            os.mkdir(qdir, 0o700)
+        except FileExistsError:
+            pass
+        fd = os.open(qdir, _CT_PLUGIN_QUARANTINE_FLAGS)   # O_NOFOLLOW: a link at the end is an error
+    except OSError:
+        return -1
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+            os.close(fd)
+            return -1
+        if _stat.S_IMODE(st.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+        return fd
+    except OSError:
+        os.close(fd)
+        return -1
+
+
+def _cloudtak_plugin_move_file(src_fd, src_name, dst_fd, dst_name):
+    """Move one file between two open folders. rename() when both are on one disk. Across disks (EXDEV)
+    the file is copied into a NEW file (mode 0600, never through a link, never over a file), then the
+    original is removed; a copy that did not finish is removed again. Raises OSError (PermissionError
+    included) when it cannot. A file that is already at dst_name is never replaced."""
+    try:
+        os.stat(dst_name, dir_fd=dst_fd, follow_symlinks=False)
+        raise FileExistsError(errno.EEXIST, 'the target exists', dst_name)
+    except FileNotFoundError:
+        pass
+    try:
+        os.rename(src_name, dst_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+        return
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+    nofollow = getattr(os, 'O_NOFOLLOW', 0)
+    sfd = os.open(src_name, os.O_RDONLY | nofollow, dir_fd=src_fd)
+    try:
+        if not _stat.S_ISREG(os.fstat(sfd).st_mode):
+            raise OSError(errno.EINVAL, 'not a regular file', src_name)
+        dfd = os.open(dst_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600, dir_fd=dst_fd)
+        try:
+            while True:
+                chunk = os.read(sfd, 1 << 20)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(dfd, view):]
+            os.fsync(dfd)
+        except BaseException:
+            os.close(dfd)
+            dfd = -1
+            try:
+                os.unlink(dst_name, dir_fd=dst_fd)
+            except OSError:
+                pass
+            raise
+        finally:
+            if dfd >= 0:
+                os.close(dfd)
+    finally:
+        os.close(sfd)
+    try:
+        os.unlink(src_name, dir_fd=src_fd)
+    except OSError:
+        try:
+            os.unlink(dst_name, dir_fd=dst_fd)   # the original stays; do not leave two copies
+        except OSError:
+            pass
+        raise
+
+
 def _cloudtak_plugin_quarantine(ct_dir, name, stamp=None):
     """Move api/stateless/routes/plugin-NAME.ts to ~/CloudTAK-quarantined-plugins/ (outside the tree, so
-    no build sees it). Returns the new path, or '' when it could not be moved. The file is kept."""
+    no build sees it). Returns the new path, or '' when it could not be moved. The file is kept.
+    Refused (''): a `routes` folder whose real path leaves ~/CloudTAK, a file that is a link, a quarantine
+    folder that is a link, not a folder or owned by another user (ops #2797)."""
+    qfd = rfd = -1
     try:
         if not _CT_PLUGIN_GUARD_NAME_RE.fullmatch(name or ''):
             return ''
-        src = os.path.join(ct_dir, 'api', 'stateless', 'routes', f'plugin-{name}.ts')
-        if not os.path.isfile(src) or os.path.islink(src):
+        routes = _cloudtak_plugin_routes_dir(ct_dir)
+        if not routes:
+            return ''
+        fname = f'plugin-{name}.ts'
+        src = os.path.join(routes, fname)
+        if os.path.islink(src) or not os.path.isfile(src):
+            return ''
+        qfd = _cloudtak_plugin_quarantine_open()
+        if qfd < 0:
             return ''
         qdir = os.path.expanduser(CLOUDTAK_PLUGIN_QUARANTINE_DIR)
-        os.makedirs(qdir, exist_ok=True)
-        dst = os.path.join(qdir, f"plugin-{name}.ts.{stamp or datetime.utcnow().strftime('%Y%m%d-%H%M%S')}")
+        dname = f"{fname}.{stamp or datetime.utcnow().strftime('%Y%m%d-%H%M%S')}"
+        dst = os.path.join(qdir, dname)
+        rfd = os.open(routes, _CT_PLUGIN_QUARANTINE_FLAGS)
         try:
-            import shutil as _shutil
-            _shutil.move(src, dst)
+            _cloudtak_plugin_move_file(rfd, fname, qfd, dname)
         except PermissionError:
             r = subprocess.run(_sudo_wrap(['mv', '--', src, dst]), capture_output=True, text=True, timeout=60)
             if r.returncode != 0:
                 return ''
-        return dst if os.path.isfile(dst) and not os.path.exists(src) else ''
+        try:
+            gone = not os.path.lexists(src)
+            kept = _stat.S_ISREG(os.stat(dname, dir_fd=qfd, follow_symlinks=False).st_mode)
+        except OSError:
+            return ''
+        return dst if gone and kept else ''
     except Exception:
         return ''
+    finally:
+        for _fd in (qfd, rfd):
+            if _fd >= 0:
+                try:
+                    os.close(_fd)
+                except OSError:
+                    pass
 
 
 def _cloudtak_plugin_quarantine_restore(ct_dir, moved):
-    """Put quarantined plugin files back ({name: path}). Returns the names that were put back."""
+    """Put quarantined plugin files back ({name: path}). Returns the names that were put back. The same
+    checks as the move: `routes` must stay inside ~/CloudTAK, the quarantine folder must be a private
+    folder, and a file is only taken from that folder."""
     back = []
-    for name, path in (moved or {}).items():
-        try:
-            dst = os.path.join(ct_dir, 'api', 'stateless', 'routes', f'plugin-{name}.ts')
-            if os.path.isfile(path) and not os.path.lexists(dst):
-                import shutil as _shutil
-                _shutil.move(path, dst)
+    routes = _cloudtak_plugin_routes_dir(ct_dir)
+    if not routes or not moved:
+        return back
+    qfd = _cloudtak_plugin_quarantine_open()
+    if qfd < 0:
+        return back
+    rfd = -1
+    try:
+        qdir = os.path.realpath(os.path.expanduser(CLOUDTAK_PLUGIN_QUARANTINE_DIR))
+        rfd = os.open(routes, _CT_PLUGIN_QUARANTINE_FLAGS)
+        for name, path in moved.items():
+            try:
+                if not _CT_PLUGIN_GUARD_NAME_RE.fullmatch(name or ''):
+                    continue
+                if os.path.dirname(os.path.realpath(path)) != qdir:
+                    continue
+                _cloudtak_plugin_move_file(qfd, os.path.basename(path), rfd, f'plugin-{name}.ts')
                 back.append(name)
-        except Exception:
-            pass
+            except Exception:
+                pass
+    except OSError:
+        pass
+    finally:
+        for _fd in (qfd, rfd):
+            if _fd >= 0:
+                try:
+                    os.close(_fd)
+                except OSError:
+                    pass
     return back
 
 
@@ -78298,7 +78459,32 @@ def _cloudtak_plugin_guard_note(line):
         print(f"[cloudtak-plugin-guard] note not logged: {e}", flush=True)
 
 
+def _cloudtak_plugin_guard_busy():
+    """'' when no plugin guard runs, else one plain sentence for the person who pressed a button (ops #2797)."""
+    if not cloudtak_plugin_guard_status.get('running'):
+        return ''
+    since = cloudtak_plugin_guard_status.get('started')
+    mins = f" (started {max(int(time.time() - since) // 60, 0)} min ago)" if since else ''
+    return ("The CloudTAK plugin guard is rebuilding the API" + mins + ". It can take up to 90 minutes. "
+            "Wait until it ends, then try again.")
+
+
 def _cloudtak_plugin_guard_run(ct_dir, plog, watch_s=None, sleep=None):
+    """Run the guard once at a time. While it runs, cloudtak_plugin_guard_status is `running` (the daily
+    restart and the Update, Deploy, Redeploy and plugin buttons read it). It is cleared when the guard ends,
+    also when it raises, so a stuck flag cannot hold the console. A second call while one runs changes nothing
+    and answers 'skipped'. Never call it from a request thread: it can take 90 minutes."""
+    if not _cloudtak_plugin_guard_lock.acquire(blocking=False):
+        return {'state': 'skipped', 'plugins': [], 'detail': 'another plugin guard run is in progress'}
+    try:
+        cloudtak_plugin_guard_status.update({'running': True, 'started': time.time()})
+        return _cloudtak_plugin_guard_work(ct_dir, plog, watch_s=watch_s, sleep=sleep)
+    finally:
+        cloudtak_plugin_guard_status.update({'running': False, 'started': None})
+        _cloudtak_plugin_guard_lock.release()
+
+
+def _cloudtak_plugin_guard_work(ct_dir, plog, watch_s=None, sleep=None):
     """After a Marketplace job or an Update that could not be undone: does the CloudTAK api hold? If it
     restarts again and again because of plugin route files, quarantine them, rebuild the api image and
     start it. Returns {'state': ..., 'plugins': [...], 'detail': ...}. State: 'skipped' (hands off or
