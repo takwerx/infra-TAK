@@ -190,7 +190,6 @@ test_cotdb_retention_stalled_mission_rows_ops227.py
 test_coturn_converge_ops201.py
 test_coturn_relay_to_relay_ops212.py
 test_cpu_preflight.py
-test_custom_modules_marketplace.py
 test_cve_2026_98432_ops1084.py
 test_db_button_isready_port_ops1382.py
 test_db_move_closes_plaintext_db_rule_ops1769.py
