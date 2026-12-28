@@ -84,6 +84,20 @@ def test_the_click_answers_at_once_while_the_update_is_still_working(box):
     assert box.head_tag() == h.NEW and box.restarts
 
 
+def test_the_job_times_each_phase_for_the_sidebar_status_bar(box):
+    """The upgrade status bar's estimate comes from these: every phase the job passed is timed,
+    kept on the record and in the box's history, and the record names the release it installs."""
+    n = box.ns()
+    _post(n, box._flask)
+    n['_UPDATE_JOB']['thread'].join(timeout=60)
+    rec = json.loads(pathlib.Path(n['_UPDATE_STATUS_PATH']).read_text())
+    assert rec['state'] == 'restarting' and rec['phase'] == 'restart', rec
+    assert rec['to_version'] == h.NEW and rec['from_version'] == '1.0.0-alpha'
+    assert set(rec['phase_done']) == {'fetch', 'preflight', 'install'}, rec['phase_done']
+    hist = json.loads(pathlib.Path(n['_UPDATE_DURATIONS_PATH']).read_text())
+    assert set(hist) == {'fetch', 'preflight', 'install'} and all(len(v) == 1 for v in hist.values())
+
+
 def test_a_pre_check_refusal_is_shown_in_plain_words_and_changes_nothing(box):
     box.write_release('v1.0.2-alpha', app='VERSION = "1.0.2-alpha"\ndef broken(:\n',
                       req=f'pytest=={h._installed("pytest")}\n')

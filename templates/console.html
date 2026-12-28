@@ -2254,6 +2254,7 @@ async function applyUpdate(){
         var r=await fetch('/api/update/apply',{method:'POST'});
         if((r.headers.get('content-type')||'').indexOf('application/json')>=0){d=await r.json();}
     }catch(e){d=null;}
+    if(window.infraTakUpdateBarPoll){window.infraTakUpdateBarPoll();}   /* the sidebar's upgrade status bar */
     if(d===null){
         /* not JSON (a proxy's own error page) or the connection dropped: the update may well be running */
         status.textContent='Waiting for the update to report back...';

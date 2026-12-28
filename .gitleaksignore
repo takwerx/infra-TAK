@@ -1,0 +1,8 @@
+# gitleaks fingerprints (commit:file:rule:line) for made-up test markers (ops #2548).
+# Commit e68c46ab added these two lines before they carried `gitleaks:allow`; the next commit fixed
+# the file, but the secret check reads every commit, so the early commit still flags. The values are
+# test markers, not credentials. Never add a real secret here: rotate it.
+e68c46ab65d8b34ccf3b70fb9225386c18bd8091:tests/test_nodered_ctx_modes_ops2548.py:generic-api-key:37
+e68c46ab65d8b34ccf3b70fb9225386c18bd8091:tests/test_nodered_ctx_modes_ops2548.py:generic-api-key:38
+# ops #2776: a made-up test password in the Hub yml test. The first commit lacked `gitleaks:allow`; the file now has it.
+9ebd21c758e4fd6cc4a2564ddac7c01d5639ad8e:tests/test_tak_db_inputs_checked_ops2776.py:generic-api-key:442

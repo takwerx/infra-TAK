@@ -1,4 +1,8 @@
 #!/bin/bash
+# ops #2276: maintenance mode. The operator set an end time in the console (epoch seconds in
+# /var/lib/takguard/maintenance). Change nothing until it passes. Same rules as gd_maintenance in the lib.
+_gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
+[ -n "$_gd_mt" ] && [ "${#_gd_mt}" -le 10 ] && [ "$(date +%s)" -lt "$_gd_mt" ] 2>/dev/null && [ "$_gd_mt" -le $(( $(date +%s) + 262800 )) ] && exit 0
 # Guard Dog: Remote Database monitor.
 # Works for two-server mode (SSH-managed DB on Server One) and
 # external/managed DB mode (AWS RDS, Azure, etc. — TCP-only, no SSH).
@@ -113,7 +117,7 @@ fi
 
 # ── Check 1: TCP connectivity — the authoritative "is the DB reachable" signal ──
 TCP_OK=true
-if ! timeout 6 bash -c "</dev/tcp/$DB_HOST/$DB_PORT" >/dev/null 2>&1; then
+if ! timeout 6 bash -c '</dev/tcp/"$1"/"$2"' _ "$DB_HOST" "$DB_PORT" >/dev/null 2>&1; then   # ops #2255: host and port as arguments, not command text
   TCP_OK=false
 fi
 
@@ -330,7 +334,7 @@ PGCTL_EOF
 pgctl restart $PGCTL_PORT" 2>&1 \
       | tr '\n' ' ' | cut -c1-200)
     sleep 5
-    if timeout 6 bash -c "</dev/tcp/$DB_HOST/$DB_PORT" >/dev/null 2>&1; then
+    if timeout 6 bash -c '</dev/tcp/"$1"/"$2"' _ "$DB_HOST" "$DB_PORT" >/dev/null 2>&1; then
       OUTCOME="restarted"
     else
       OUTCOME="restart_failed"

@@ -2118,7 +2118,7 @@ setInterval(function(){ loadStatus(); loadLog(); }, 30000);
 
 // Manual bans
 (function(){
-  var bans=[], editingId=null;
+  var bans=[], editingId=null, saving=false;
   function el(id){return document.getElementById(id);}
   function mk(tag, text, css){var e=document.createElement(tag); if(text!=null)e.textContent=text; if(css)e.style.cssText=css; return e;}
   function msg(text, ok){var m=el('f2b-manual-msg'); if(!m)return; m.textContent=text||''; m.style.color=ok?'var(--green)':'var(--red)';}
@@ -2176,13 +2176,27 @@ setInterval(function(){ loadStatus(); loadLog(); }, 30000);
   window.f2bManualDaysChanged=function(){
     el('f2b-manual-days-custom').style.display=el('f2b-manual-days').value==='custom'?'':'none';
   };
+  // ops #2563: on a ufw box an add takes 6 to 10 seconds. The button spins and everything that
+  // could change what is being saved is held until the answer is back.
+  function busy(on){
+    saving=on;
+    var btn=el('f2b-manual-save'); btn.disabled=on; btn.textContent='';
+    if(on){
+      var sp=mk('span',null,'display:inline-block;width:11px;height:11px;margin-right:7px;vertical-align:-1px;border:2px solid currentColor;border-top-color:transparent;border-radius:50%;animation:f2b-spin 0.6s linear infinite');
+      sp.setAttribute('aria-hidden','true'); btn.appendChild(sp);
+      btn.appendChild(document.createTextNode(editingId?'Saving…':'Adding ban…'));
+    } else btn.textContent=editingId?'Save changes':'Add ban';
+    ['f2b-manual-target','f2b-manual-note','f2b-manual-days','f2b-manual-days-custom','f2b-manual-cancel'].forEach(function(id){el(id).disabled=on;});
+  }
   window.f2bManualReset=function(){
+    if(saving)return;
     editingId=null;
     el('f2b-manual-target').value=''; el('f2b-manual-note').value='';
     el('f2b-manual-days').value='0'; el('f2b-manual-days-custom').value=''; f2bManualDaysChanged();
     el('f2b-manual-save').textContent='Add ban'; el('f2b-manual-cancel').style.display='none';
   };
   function edit(id){
+    if(saving)return;
     var b=bans.filter(function(x){return x.id===id;})[0]; if(!b)return;
     editingId=id; msg('');
     el('f2b-manual-target').value=b.target; el('f2b-manual-note').value=b.note||'';
@@ -2194,18 +2208,20 @@ setInterval(function(){ loadStatus(); loadLog(); }, 30000);
     el('f2b-manual-target').focus();
   }
   window.f2bManualSave=function(){
+    if(saving)return;
     var body={target:el('f2b-manual-target').value.trim(), note:el('f2b-manual-note').value.trim(), days:daysValue()};
     if(!body.target){msg('Enter an IP address or range.');return;}
-    var btn=el('f2b-manual-save'); btn.disabled=true; msg('');
+    busy(true); msg('');
     var url='/api/fail2ban/manual-bans'+(editingId?'/'+encodeURIComponent(editingId):'');
     fetch(url,{method:editingId?'PUT':'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
       .then(function(r){return r.json();}).then(function(d){
-        btn.disabled=false;
+        busy(false);
         if(d.ok){showToast(editingId?'Ban updated.':body.target+' banned.','success'); f2bManualReset(); load();}
         else msg(d.error||'Could not save the ban.');
-      }).catch(function(){btn.disabled=false; msg('Network error.');});
+      }).catch(function(){busy(false); msg('Network error.');});
   };
   function remove(id){
+    if(saving)return;
     var b=bans.filter(function(x){return x.id===id;})[0]; if(!b)return;
     if(!confirm('Remove the ban on '+b.target+'?\n\nIt will be able to reach this box again right away.'))return;
     fetch('/api/fail2ban/manual-bans/'+encodeURIComponent(id),{method:'DELETE'})

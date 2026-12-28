@@ -143,6 +143,21 @@ textarea.form-input{resize:vertical}
         <div id="relay-boxes-list" style="font-family:'JetBrains Mono',monospace"></div>
         <div id="relay-boxes-msg" style="margin-top:6px"></div>
       </div>
+      <div id="relay-clientaddr" style="display:none;margin-top:12px;background:rgba(234,179,8,.07);border:1px solid rgba(234,179,8,.25);border-radius:10px;padding:14px 16px;font-size:13px;color:var(--text-secondary)">
+        <div><b style="color:var(--yellow)">This box still sees every client as the relay.</b> fail2ban cannot ban an outside client until the relay passes the real address.
+          <span id="relay-clientaddr-note"></span></div>
+        <div id="relay-clientaddr-form" style="margin-top:10px">
+          <span id="relay-clientaddr-help">Paste the relay SSH key once. This box gives the relay a small key that can only switch this box, then deletes the relay key again.</span>
+          <div style="display:flex;gap:8px;margin-top:8px;align-items:flex-start">
+            <span id="relay-clientaddr-fields" style="display:flex;gap:8px;flex:1;align-items:flex-start">
+              <input id="relay-clientaddr-user" type="text" value="ubuntu" style="width:110px" aria-label="Relay SSH user">
+              <textarea id="relay-clientaddr-key" rows="3" style="flex:1;font-family:'JetBrains Mono',monospace;font-size:11px" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" aria-label="Relay SSH key"></textarea>
+            </span>
+            <button class="btn btn-secondary" id="relay-clientaddr-btn" onclick="switchClientAddress()" style="flex-shrink:0">Turn on</button>
+          </div>
+        </div>
+        <div id="relay-clientaddr-msg" style="display:none;margin-top:8px;font-size:12px"></div>
+      </div>
       <div style="margin-top:14px;display:flex;gap:16px;align-items:center">
         <a href="#" onclick="reconfigureRelay(event)" style="font-size:12px;color:var(--accent);text-decoration:none">Reconfigure / use a different relay</a>
         <a href="#" onclick="disconnectRelay(event)" style="font-size:12px;color:var(--red);text-decoration:none">Disconnect</a>
@@ -208,6 +223,29 @@ textarea.form-input{resize:vertical}
     <div id="verify-banner" style="display:none;margin-bottom:14px"></div>
     <div id="verify-matrix" style="display:flex;flex-direction:column;gap:8px"></div>
     <div id="verify-vantage" style="margin-top:12px;font-size:11px;color:var(--text-dim)"></div>
+  </div>
+
+  <!-- ops #2555: Dynamic DNS. HIDDEN UNTIL EVERY PHASE IS DONE: this card stays display:none
+       unless GET /api/connectivity/ddns/status answers 200, and the server answers 404 until the
+       module is released. Nothing here is visible to a user before then. -->
+  <div class="card" id="ddns-card" style="display:none">
+    <div class="card-title">Dynamic DNS</div>
+    <p style="font-size:13px;color:var(--text-secondary);margin-bottom:14px">
+      Give this box a name that follows its public IP. Make a free name at DuckDNS, paste the name
+      and your token here, press <b>Test</b>, then <b>Save</b>. This box updates the name when its IP changes.
+    </p>
+    <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:10px">
+      <input id="ddns-host" type="text" placeholder="myname or myname.duckdns.org" autocomplete="off" style="min-width:240px">
+      <input id="ddns-token" type="password" placeholder="DuckDNS token" autocomplete="new-password" style="min-width:240px">
+    </div>
+    <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px">
+      <button class="btn" id="ddns-test-btn" onclick="ddnsAct('test')">Test</button>
+      <button class="btn btn-primary" id="ddns-save-btn" onclick="ddnsAct('configure')">Save</button>
+      <button class="btn" id="ddns-off-btn" onclick="ddnsAct('disable')" style="display:none">Disable and remove token</button>
+      <span id="ddns-msg" style="font-size:12px;color:var(--text-dim)"></span>
+    </div>
+    <div id="ddns-state" style="font-size:12px;color:var(--text-secondary)"></div>
+    <div id="ddns-router" style="display:none;margin-top:16px;font-size:13px;line-height:1.6;color:var(--text-secondary)"></div>
   </div>
 
   <div class="card" id="reach-card">
@@ -474,6 +512,17 @@ async function refreshAnchorStatus(){
       }
       const stale = document.getElementById('relay-stale-banner');
       if(stale) stale.style.display = (d.can_reassert && !d.bootstrap_current) ? 'block' : 'none';
+      // ops #2280: a box 2 or later that joined before its own switch key existed asks for the relay key once.
+      const ca = document.getElementById('relay-clientaddr');
+      if(ca){
+        const need = (d.slot || 1) > 1 && d.keep_source !== 'on';
+        ca.style.display = need ? 'block' : 'none';
+        document.getElementById('relay-clientaddr-fields').style.display = d.box_key ? 'none' : 'flex';
+        document.getElementById('relay-clientaddr-help').textContent = d.box_key
+          ? 'This box has its own switch key. Press the button to try again.'
+          : 'Paste the relay SSH key once. This box gives the relay a small key that can only switch this box, then deletes the relay key again.';
+        document.getElementById('relay-clientaddr-note').textContent = d.keep_source_note ? ' ' + d.keep_source_note : '';
+      }
     } else if(!d.configured && !anchorReconfiguring){
       showRelayForm(true);
     }
@@ -486,6 +535,26 @@ async function refreshAnchorStatus(){
       el.innerHTML = '<span style="color:var(--text-dim)">Not connected to a relay yet.</span>';
     }
   }catch(e){}
+}
+async function switchClientAddress(){
+  const btn = document.getElementById('relay-clientaddr-btn');
+  const msg = document.getElementById('relay-clientaddr-msg');
+  const key = document.getElementById('relay-clientaddr-key').value;
+  const user = document.getElementById('relay-clientaddr-user').value.trim() || 'ubuntu';
+  msg.style.display = 'block'; msg.style.color = 'var(--text-secondary)';
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Working…';
+  msg.textContent = 'Working. This takes up to a minute.';
+  try{
+    const r = await fetch('/api/connectivity/anchor/keep-source', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ssh_user: user, ssh_private_key: key})});
+    const d = await r.json();
+    if(d.success){ msg.style.color = 'var(--green)'; msg.textContent = 'Done. The relay now passes the real client address to this box.';
+      document.getElementById('relay-clientaddr-key').value = ''; }
+    else { msg.style.color = 'var(--red)'; msg.textContent = d.error || 'Could not turn it on.'; }
+  }catch(e){ msg.style.color = 'var(--red)'; msg.textContent = 'Failed: ' + e; }
+  btn.disabled = false; btn.textContent = 'Turn on';
+  document.getElementById('relay-clientaddr-key').value = '';
+  refreshAnchorStatus();
 }
 async function loadRelayBoxes(ev){
   if(ev) ev.preventDefault();
@@ -1036,6 +1105,87 @@ async function addWifi(){
   btn.disabled = false; btn.textContent = 'Add Network';
 }
 setInterval(function(){ if(document.getElementById('anchor-card').style.display !== 'none'){ refreshAnchorStatus(); } }, 5000);
+// ops #2555: Dynamic DNS card. Shown only when the server answers 200 (it answers 404 while hidden).
+var ddnsRouterAsked = false;
+async function refreshDdns(){
+  var card = document.getElementById('ddns-card');
+  try{
+    var r = await fetch('/api/connectivity/ddns/status');
+    if(!r.ok){ card.style.display = 'none'; return; }
+    var d = await r.json();
+    card.style.display = '';
+    if(!ddnsRouterAsked){ ddnsRouterAsked = true; refreshDdnsRouter(); }
+    document.getElementById('ddns-off-btn').style.display = d.configured ? '' : 'none';
+    var st = document.getElementById('ddns-state');
+    if(!d.configured){ st.textContent = 'Not set up.'; return; }
+    var bits = [d.hostname + ' \u2192 ' + (d.resolves_to || 'no answer yet')];
+    if(d.last_ip){ bits.push('last sent ' + d.last_ip); }
+    if(d.last_error){ bits.push('last error: ' + d.last_error); }
+    st.textContent = bits.join(' \u00b7 ');
+  }catch(e){ card.style.display = 'none'; }
+}
+async function ddnsAct(what){
+  var msg = document.getElementById('ddns-msg');
+  msg.textContent = 'Working\u2026';
+  var body = {provider: 'duckdns', hostname: document.getElementById('ddns-host').value,
+              token: document.getElementById('ddns-token').value};
+  try{
+    var r = await fetch('/api/connectivity/ddns/' + what, {method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    var d = await r.json();
+    msg.textContent = d.message || d.error || (d.success ? 'Done.' : 'Failed.');
+    if(d.success && what !== 'test'){ document.getElementById('ddns-token').value = ''; }
+  }catch(e){ msg.textContent = 'Failed: ' + e; }
+  refreshDdns();
+}
+// W4a: the router steps. Everything goes in as text (textContent), never as HTML.
+async function refreshDdnsRouter(){
+  var box = document.getElementById('ddns-router');
+  try{
+    var r = await fetch('/api/connectivity/ddns/router-steps');
+    if(!r.ok){ box.style.display = 'none'; return; }
+    ddnsRenderRouter(box, await r.json());
+  }catch(e){ box.style.display = 'none'; }
+}
+function ddnsRenderRouter(box, d){
+  function add(parent, tag, text, css){
+    var n = document.createElement(tag);
+    if(text) n.textContent = text;
+    if(css) n.style.cssText = css;
+    parent.appendChild(n); return n;
+  }
+  box.textContent = '';
+  if(d.cloud){ box.style.display = 'none'; return; }   // a cloud box has a cloud firewall, not a router
+  var rt = d.router;
+  add(box, 'div', 'Set up your router', 'font-weight:600;color:var(--text-primary);margin-bottom:6px');
+  add(box, 'div', rt ? 'This looks like a router from ' + rt.name + '. Menus can differ by model.'
+                     : 'We could not tell which router this is, so the steps are general.');
+  var ol = add(box, 'ol', '', 'margin:8px 0 12px 18px;padding:0');
+  var li = add(ol, 'li', '');
+  if(d.gateway){
+    add(li, 'span', 'Open your router: ');
+    var a = add(li, 'a', 'http://' + d.gateway, 'color:var(--accent)');
+    a.href = 'http://' + d.gateway; a.target = '_blank'; a.rel = 'noopener noreferrer';
+  } else { li.textContent = 'Open your router\u2019s admin page.'; }
+  add(ol, 'li', 'First, reserve this box\u2019s address' + (d.lan_ip ? ' (' + d.lan_ip + ')' : '') + '. '
+    + (rt ? 'Usually under ' + rt.reserve + '.' : 'Look for DHCP reservation or static lease.')
+    + ' Without this the address can change weeks later and every forward stops working, with no warning.');
+  add(ol, 'li', 'Then add one port forward for each row below. '
+    + (rt ? 'Usually under ' + rt.forward + '.' : 'Look for Port Forwarding or Virtual Server.')
+    + ' Never use \u201cDMZ host\u201d instead: it opens every port.');
+  add(ol, 'li', 'Last, press Verify Reachability on this page. It cannot check UDP rows.');
+  if(!d.lan_ip) add(box, 'div', 'We could not tell which LAN address the router uses for this box. Pick it under Reaching This Box.', 'color:var(--yellow);margin-bottom:8px');
+  var wrap = add(box, 'div', '', 'overflow-x:auto');
+  var tb = add(wrap, 'table', '', 'border-collapse:collapse;font-size:12px;min-width:420px');
+  function row(cells, tag){
+    var tr = add(tb, 'tr', '');
+    cells.forEach(function(c){ add(tr, tag, c, 'text-align:left;padding:5px 14px 5px 0;border-bottom:1px solid var(--border);user-select:text'); });
+  }
+  row(['Protocol', 'External port', 'Forward to', 'What it is for'], 'th');
+  (d.rows || []).forEach(function(x){ row([x.proto, x.port, x.target || 'this box, port ' + x.port, x.label], 'td'); });
+  box.style.display = '';
+}
+refreshDdns();
 // On landing, surface an already-configured relay without needing to Run Detection.
 refreshAnchorStatus();
 refreshWifiSaved();

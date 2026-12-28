@@ -81,6 +81,30 @@ def test_arm64_swaps_tiles_base_to_glibc_once(tmp_path):
     assert ns['_patch_cloudtak_tiles_arm64'](str(box)) is False
 
 
+UPSTREAM_14_21_DF = ('FROM node:26-alpine3.24\n\nEXPOSE 5002\n\nENV APP_ROOT=/workspace\n\n'
+                     'WORKDIR $APP_ROOT/tasks/pmtiles\n\nRUN apk add --no-cache gcompat\n\n'
+                     'COPY tasks/pmtiles/package*.json ./\n\nRUN npm install\n')
+
+
+def test_arm64_drops_the_apk_line_upstream_added_in_14_20_1(tmp_path):
+    # ops #1523: Debian has no apk, so `RUN apk add --no-cache gcompat` failed with exit 127.
+    box = _box(tmp_path, df=UPSTREAM_14_21_DF)
+    ns = _load('arm64', '_patch_cloudtak_tiles_arm64')
+    assert ns['_patch_cloudtak_tiles_arm64'](str(box)) is True
+    df = _df(box)
+    assert df.startswith('FROM node:26-bookworm-slim\n')
+    assert 'apk' not in df and 'gcompat' not in df
+    assert 'WORKDIR $APP_ROOT/tasks/pmtiles\n\nCOPY tasks/pmtiles/package*.json ./' in df
+    assert ns['_patch_cloudtak_tiles_arm64'](str(box)) is False
+
+
+def test_amd64_keeps_the_apk_line_on_alpine(tmp_path):
+    box = _box(tmp_path, df=UPSTREAM_14_21_DF)
+    ns = _load('amd64', '_patch_cloudtak_tiles_arm64')
+    assert ns['_patch_cloudtak_tiles_arm64'](str(box)) is False
+    assert _df(box) == UPSTREAM_14_21_DF
+
+
 def test_amd64_keeps_upstream_alpine(tmp_path):
     box = _box(tmp_path)
     ns = _load('amd64', '_patch_cloudtak_tiles_arm64')

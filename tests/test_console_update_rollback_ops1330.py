@@ -155,7 +155,10 @@ def _guarded(run_post_update, store, sha=SHA_A):
     g.update({'_stack_job_running': lambda: False, '_POST_UPDATE_ACTIVE': {'on': True},
               '_run_post_update': run_post_update, 'VERSION': '10.4.9-alpha', 'cur_sha': sha,
               'lock_path': '/nonexistent/lock', 'load_settings': lambda: copy.deepcopy(store),
-              'save_settings': _save})
+              'save_settings': _save,
+              # the upgrade status bar's phase clock (never raises; covered by its own tests)
+              '_update_progress_finishing_begin': lambda: None,
+              '_update_progress_finishing_end': lambda ok: None})
     exec(src, g)
     g['_run_post_update_guarded']()
     return g

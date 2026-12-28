@@ -58,8 +58,12 @@ def make_box(tmp_path, script_text=WATCH):
         f.chmod(0o755)
     script = (script_text.replace('/opt/tak-guarddog/', str(gd) + '/')
                          .replace('/var/lib/takguard', str(state))
-                         .replace('/var/log/takguard', str(tmp_path / 'log')))
+                         .replace('/var/log/takguard', str(tmp_path / 'log'))
+                         # ops #2562: the script also reads /etc/ufw/ufw.conf. A CI runner has a
+                         # real ufw with ENABLED=no; point it at a folder that does not exist.
+                         .replace('/etc/ufw', str(tmp_path / 'no-etc-ufw')))
     assert '/var/lib/takguard' not in script and '/opt/tak-guarddog' not in script
+    assert '/etc/ufw' not in script
     sp = tmp_path / 'watch.sh'
     sp.write_text(script)
 

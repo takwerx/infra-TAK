@@ -365,6 +365,7 @@ def test_rollback_order_is_java_17_then_stop_then_older_package_then_pin_then_th
     rl = []
     ns = _ns(VER + ['run_takserver_59_rollback'], _TAK59=(5, 9), UPLOAD_DIR=str(tmp_path), _rollback_log=rl,
              _rollback_status={}, datetime=__import__('datetime').datetime, print=lambda *a, **k: None,
+             _tak_precheck_coreconfig=lambda *a, **k: True,   # ops #2776: has its own tests
              _tak_ensure_java_major=lambda m, say: (calls.append('java%d' % m) or True),
              _tak59_systemctl=lambda a: calls.append(a) or types.SimpleNamespace(returncode=0),
              _tak59_install_older_package=lambda p, plog: (calls.append('install') or True),

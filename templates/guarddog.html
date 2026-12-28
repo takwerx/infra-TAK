@@ -76,6 +76,26 @@
 {% endif %}
 {% from '_module_result.html' import last_update_result %}{{ last_update_result('guarddog') }}
 
+  {% if gd.installed %}
+  <!-- ops #2276 (public #1108): maintenance mode with an end time. Backend: /api/guarddog/maintenance. -->
+  <div class="card" id="gd-maint-section">
+    <div class="card-title">Maintenance mode</div>
+    <p style="font-size:12px;color:var(--text-secondary);margin-bottom:12px">Use this when you plan work on the server, for example when you stop CloudTAK or Authentik on purpose. Guard Dog then changes nothing and sends no repair alerts until the end time you pick. A check that is already running stops before its next restart. Guard Dog works as normal again when the time ends, or when you press End now.</p>
+    <div id="gd-maint-banner" class="status-banner stopped" style="display:none;margin-bottom:12px"><div class="dot"></div>Guard Dog is in maintenance mode. It will not restart anything until the end time.</div>
+    <div id="gd-maint-state" style="margin-bottom:10px;font-size:13px;color:var(--text-dim)">Loading&hellip;</div>
+    <div id="gd-maint-warn" style="display:none;margin-bottom:10px;font-size:12px;color:var(--yellow)"></div>
+    <div id="gd-maint-start-row" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+      <button type="button" class="btn btn-ghost" onclick="gdMaintStart(1)">Start for 1 hour</button>
+      <button type="button" class="btn btn-ghost" onclick="gdMaintStart(4)">4 hours</button>
+      <button type="button" class="btn btn-ghost" onclick="gdMaintStart(8)">8 hours</button>
+      <button type="button" class="btn btn-ghost" onclick="gdMaintStart(24)">24 hours</button>
+      <button type="button" class="btn btn-ghost" onclick="gdMaintStart(72)">72 hours</button>
+    </div>
+    <button type="button" class="btn btn-primary" id="gd-maint-end-btn" onclick="gdMaintEnd()" style="display:none">End maintenance now</button>
+    <div id="gd-maint-msg" style="margin-top:8px;font-size:12px"></div>
+  </div>
+  {% endif %}
+
   <div class="card">
     <div class="card-title">Docker container log limits</div>
     <p style="font-size:12px;color:var(--text-secondary);margin-bottom:12px">Prevents container logs (e.g. Node-RED, Authentik LDAP) from filling the disk. Apply once per server or after updating infra-TAK — no need to redeploy a module.</p>

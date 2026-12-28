@@ -50,13 +50,15 @@ def _broker():
 
 B = _broker()
 
+_NEW_2742 = ('_hh_unload_running', '_HH_TLS_WAIT', '_HH_TLS_RESTART')
 _FUNCS = ('_hh_read', '_hh_ipv6_on_ra', '_hh_docker_ipv6', '_hh_sysctl_items', '_hh_sysctl_text',
           '_hh_modprobe_text', '_hh_tls_loaded', '_hh_unload_tls', '_hh_unload_tls_until_free',
-          '_hh_unload_tls_later', '_hh_tls_file_wants_unload', '_hh_rm', '_hh_apply', '_hh_revert',
+          '_hh_unload_tls_later', '_hh_unload_running', '_hh_tls_file_wants_unload', '_hh_rm', '_hh_apply', '_hh_revert',
           '_hh_check', '_hh_verify', '_hardening_control_w8', '_ensure_host_hardening')
 _CONSTS = ('HOST_HARDEN_SYSCTL_PATH', 'HOST_HARDEN_MODPROBE_PATH', 'HOST_HARDEN_MODULES',
            'HOST_HARDEN_MODULES_LEGACY', 'HOST_HARDEN_MODULE_CMD',
-           'HOST_HARDEN_SYSCTL', 'HOST_HARDEN_SYSCTL_RA', 'HOST_HARDEN_SYSCTL_FWD', '_HH_UNLOAD_FINAL')
+           'HOST_HARDEN_SYSCTL', 'HOST_HARDEN_SYSCTL_RA', 'HOST_HARDEN_SYSCTL_FWD', '_HH_UNLOAD_FINAL',
+           '_HH_TLS_WAIT', '_HH_TLS_RESTART')
 
 SYSCTL_FILE = '/etc/sysctl.d/99-infra-tak-hardened.conf'
 MODPROBE_FILE = '/etc/modprobe.d/99-infra-tak-hardened.conf'
@@ -227,7 +229,9 @@ class Box:
                 exec(ast.get_source_segment(APP, node), ns)
             elif isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') in _CONSTS:
                 exec(ast.get_source_segment(APP, node), ns)
-        missing = [n for n in _FUNCS + _CONSTS if n not in ns]
+        # ops #2742: the three new names are optional here, so the proof test can run on the old
+        # app.py and go red on the page text, not on a missing name.
+        missing = [n for n in _FUNCS + _CONSTS if n not in ns and n not in _NEW_2742]
         assert not missing, f'ops #1103 W8 helpers missing from app.py: {missing}'
         return ns
 
@@ -834,13 +838,19 @@ def test_a_loaded_tls_is_unloaded_by_a_root_console_through_the_broker_module():
     assert ns['_hh_verify'](h)[0] is True
 
 
-def test_a_tls_module_in_use_keeps_hardened_applied_and_asks_for_a_restart():
-    """The unload fails (module in use): Hardened still applies, the files stay, W8 says restart."""
+def test_a_tls_module_in_use_keeps_hardened_applied_and_says_it_goes_by_itself():
+    """The unload fails (module in use): Hardened still applies, the files stay, the retry starts.
+    While it runs W8 says tls goes by itself, with no restart (ops #2742). When the retry has
+    ended and tls is still loaded, only a restart helps and W8 says so."""
     box = Box(loaded=('ext4', 'tls', 'bonding'), unload='busy')
     ns, h, ok, logs = apply(box)
     assert ok is True and _install_cmds(box.files[MODPROBE_FILE])['tls'] == '/bin/false'
     assert SYSCTL_FILE in box.files and h['applied']['W8_host']['modules']
-    assert any('tls is loaded now: restart the server to finish' in m for m in logs)
+    assert any(ns['_HH_TLS_WAIT'] in m for m in logs)
+    ok, detail = ns['_hh_verify'](h)
+    assert ok is False and ns['_HH_TLS_WAIT'] in detail
+    # the retry gave up and tls is still loaded: now a restart is the way
+    box.started.clear()
     ok, detail = ns['_hh_verify'](h)
     assert ok is False and 'tls is loaded now: restart the server to finish' in detail
     # a restart: the module is gone, verify passes
@@ -848,11 +858,52 @@ def test_a_tls_module_in_use_keeps_hardened_applied_and_asks_for_a_restart():
     assert ns['_hh_verify'](h)[0] is True
 
 
+def test_proof_w8_never_asks_for_a_restart_while_the_retry_runs():
+    """ops #2742. A real run (fi-20261226-095958) showed W8 green about 15 s after Apply with no
+    restart, while the page said "restart the server to finish". Fails while the text asks for it."""
+    box = Box(loaded=('tls',), unload='busy')
+    ns, h, ok, logs = apply(box)
+    assert [t.name for t in box.started] == ['hh-unload-tls']
+    detail = ns['_hh_verify'](h)[1]
+    for text in logs + [detail]:
+        assert 'restart' not in text.replace('no restart needed', '').lower(), text
+    assert 'by itself within about a minute' in detail and 'no restart needed' in detail
+    # then the holder lets go: the retry unloads tls and the same status turns green
+    assert ns['_hh_unload_tls_until_free'](sleep=lambda s: setattr(box, 'unload', 'ok')) is True
+    box.started.clear()
+    assert ns['_hh_verify'](h)[0] is True
+
+
+def test_w8_says_by_itself_when_a_retry_already_runs_at_the_second_apply():
+    """A second Apply (or Update Now) while the first retry still runs starts no new thread, but
+    the module still goes by itself: the text must not fall back to 'restart'."""
+    box = Box(loaded=('tls',), unload='busy')
+    box.started.append(types.SimpleNamespace(name='hh-unload-tls'))
+    ns, h, ok, logs = apply(box)
+    assert ok is True and len(box.started) == 1
+    assert any(ns['_HH_TLS_WAIT'] in m for m in logs) and not any('restart the server' in m for m in logs)
+
+
+def test_w8_says_restart_when_no_retry_can_start():
+    """A failure a retry cannot fix (old unload op, no broker route): nothing unloads tls before
+    the next restart, so the text keeps asking for one."""
+    box = Box(loaded=('tls',), unload='busy')
+    ns = box.ns()
+    ns['_hh_unload_tls'] = lambda: (False, 'broker too old, restart pending')
+    h, logs = {}, []
+    assert ns['_hh_apply'](h, logs.append) is True and box.started == []
+    assert any('tls is loaded now: restart the server to finish (broker too old' in m for m in logs)
+    ok, detail = ns['_hh_verify'](h)
+    assert ok is False and 'restart the server to finish' in detail and 'by itself' not in detail
+
+
 def test_a_broker_that_cannot_be_reached_never_fails_apply():
     box = Box(loaded=('tls',), unload='dead')
     ns, h, ok, logs = apply(box)
     assert ok is True and _install_cmds(box.files[MODPROBE_FILE])['tls'] == '/bin/false'
-    assert any('restart the server to finish' in m for m in logs)
+    assert any(ns['_HH_TLS_WAIT'] in m for m in logs)       # the retry runs: it may recover in a minute
+    box.started.clear()                                     # it did not: a restart is the way
+    assert 'restart the server to finish' in ns['_hh_verify'](h)[1]
 
 
 def test_an_old_broker_with_tls_loaded_keeps_the_nine_and_never_calls_unload():
@@ -1011,8 +1062,8 @@ def test_a_busy_tls_at_apply_starts_one_background_retry_and_never_blocks_apply(
     box = Box(loaded=('ext4', 'tls'), unload='busy')
     ns, h, ok, logs = apply(box)
     assert ok is True and [t.name for t in box.started] == ['hh-unload-tls']
-    assert any('tls is loaded now: restart the server to finish' in m for m in logs)
-    assert any('trying again' in m for m in logs)
+    assert any('unloads by itself within about a minute' in m for m in logs)
+    assert not any('restart the server' in m for m in logs)
     assert len(box.unload_calls) == 1                       # apply itself tried once, no loop in the request
     assert ns['_hh_unload_tls_later']('') is False          # a second thread is not started
     assert len(box.started) == 1
@@ -1054,6 +1105,7 @@ def test_the_retry_gives_up_after_its_tries_and_leaves_the_files_alone():
     n = len(box.unload_calls)
     assert ns['_hh_unload_tls_until_free'](tries=5, sleep=lambda s: None) is False
     assert len(box.unload_calls) == n + 5 and box.files == files and 'tls' in box.loaded
+    box.started.clear()                       # the retry thread has ended
     ok, detail = ns['_hh_verify'](h)
     assert ok is False and 'restart the server to finish' in detail
 

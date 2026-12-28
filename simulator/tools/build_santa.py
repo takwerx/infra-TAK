@@ -10,7 +10,11 @@ Input: simulator/tools/santa_route.json, made by make_santa_route.py from Natura
 Output: one scenario — SANTA on a `track` path from the North Pole, round the world in
 time order, back to the Pole; two elves flying ahead of him; two escort fighters from the
 join-up off Cape Cod to Hawaii; HQ at the Pole; chat to All Chat Rooms. check_santa.py
-checks every call-out against the track and the build fails on a problem. Stdlib only:
+checks every call-out against the track and the build fails on a problem. Stdlib only.
+
+2027 (ops #2558): five FARP stops (FARP_NAMES) where he lands (hae 0) and waits FARP_HOLD_S, each a fixed
+one-point unit on the map; a climb and descent on every leg over ROOF_LEG_M (leg_profile) instead of
+two heights. The stops after a FARP are re-timed so the arrival times at the join-up and later stay.
 
     python3 -I simulator/tools/build_santa.py simulator/tools/santa_route.json simulator/scenarios/santa-tracker.json
 """
@@ -174,6 +178,19 @@ ELF_TALK = (                    # (sender, text), used in turn between the stop 
 OCEAN_LEG_M = 600_000           # legs longer than this get a mid point at cruise altitude
 CRUISE_HAE_M = 7620.0           # 25,000 ft
 LAND_HAE_M = 1524.0             # 5,000 ft over a stop
+MID_HAE_M = 3048.0              # 10,000 ft on a leg of 50 to 600 km
+ROOF_LEG_M = 50_000             # a leg shorter than this stays at LAND_HAE_M (no climb)
+CLIMB_FRAC, CLIMB_FRAC_MID = 0.15, 0.20      # where a long / mid leg reaches cruise (and leaves it at 1 - frac)
+# FARPs (PLAN-santa-2027 S2-W1): Santa lands five times, holds FARP_HOLD_S on the ground, and the
+# stops after it are re-timed so the trip catches up within FARP_CATCHUP_S (every other stop time holds)
+FARP_NAMES = ('FARP COCOA', 'FARP COOKIE', 'FARP NOG', 'FARP TINSEL', 'FARP MISTLETOE')
+FARP_HOLD_S = 600
+FARP_CATCHUP_S = 7200
+FARP_APPROACH_M = 10_000        # the descent starts, and the climb ends, 10 km from the pad
+FARP_LEG_M = 20_000             # a FARP needs 20 km of leg on both sides
+FARP_APPROACH_HAE_M = 300.0     # 1,000 ft on final and on the climb out
+FARP_TYPE = 'a-f-G-I'           # friendly ground installation; a fixed one-point `track` unit (`marker` events take
+                                # plane offsets from the run center, not lat/lon, so they cannot sit on a world stop)
 R = 6371008.8
 # The real NORAD Tracks Santa phone line (public; staffed on Dec 24, 4 AM to midnight MST per
 # NORAD's announcements). Re-check noradsanta.org each year before Christmas Eve.
@@ -313,6 +330,96 @@ def smooth(stops, block_s):
     return out
 
 
+def gc_frac(a, b, f):
+    """The point a fraction f of the way from a to b along the great circle."""
+    d = gc_m(a, b) / R
+    if d < 1e-9:
+        return a
+    p1, l1, p2, l2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    ka, kb = math.sin((1 - f) * d) / math.sin(d), math.sin(f * d) / math.sin(d)
+    x = ka * math.cos(p1) * math.cos(l1) + kb * math.cos(p2) * math.cos(l2)
+    y = ka * math.cos(p1) * math.sin(l1) + kb * math.cos(p2) * math.sin(l2)
+    z = ka * math.sin(p1) + kb * math.sin(p2)
+    return math.degrees(math.atan2(z, math.hypot(x, y))), math.degrees(math.atan2(y, x))
+
+
+def leg_profile(leg_m):
+    """The climb, cruise and descent of one leg as [(fraction of the leg, hae_m)]: nothing under
+    ROOF_LEG_M (he stays at LAND_HAE_M), cruise at MID_HAE_M up to OCEAN_LEG_M, CRUISE_HAE_M above."""
+    if leg_m < ROOF_LEG_M:
+        return []
+    long_leg = leg_m > OCEAN_LEG_M
+    f, hae = (CLIMB_FRAC, CRUISE_HAE_M) if long_leg else (CLIMB_FRAC_MID, MID_HAE_M)
+    return [(f, hae), (1 - f, hae)]
+
+
+def pick_farps(stops, avoid=None):
+    """{index in stops: FARP name}: one stop near each 1/6, 2/6 ... 5/6 of the trip (a place kids
+    live, never the first, the last or the join-up, with FARP_LEG_M of leg on both sides and a minute
+    of time on both sides, and never while the jets fly on his wing: `avoid` is that (from, to) in
+    epoch seconds). The same route always gives the same five."""
+    n = len(stops)
+
+    def ok(i):
+        s = stops[i]
+        if not 0 < i < n - 1 or s['kind'] not in STOP_KINDS:
+            return False
+        if avoid and avoid[0] <= s['t'] <= avoid[1]:
+            return False
+        here, a, b = (s['lat'], s['lon']), stops[i - 1], stops[i + 1]
+        return (gc_m((a['lat'], a['lon']), here) >= FARP_LEG_M and gc_m(here, (b['lat'], b['lon'])) >= FARP_LEG_M
+                and s['t'] - a['t'] >= 60 and b['t'] - s['t'] >= 60)
+
+    t_a, t_b = stops[0]['t'], stops[-1]['t']
+    chosen = []
+    for k in range(1, len(FARP_NAMES) + 1):
+        target = t_a + (t_b - t_a) * k / (len(FARP_NAMES) + 1)
+        cand = [i for i in range(n) if ok(i) and i not in chosen]
+        chosen.append(min(cand, key=lambda i: abs(stops[i]['t'] - target)))
+    return dict(zip(chosen, FARP_NAMES))
+
+
+def add_farp_holds(stops, farps):
+    """Mark each FARP stop (`farp` name, `hold_s`) and re-time the stops after it. Santa arrives at the
+    FARP at its own time and leaves `hold_s` later; the stops from there to the next anchor (the join-up,
+    or FARP_CATCHUP_S later, or the last stop) are squeezed in the time that is left, so the anchor keeps
+    its time and the speed in between goes up by hold / span (7 % at most)."""
+    out = [dict(s) for s in stops]
+    for k, name in sorted(farps.items()):       # in time order: an earlier FARP has already shifted the later stops
+        t_k = out[k]['t']
+        j = next((x for x in range(k + 1, len(out)) if out[x]['kind'] == 'rp' or out[x]['t'] >= t_k + FARP_CATCHUP_S),
+                 len(out) - 1)
+        span = out[j]['t'] - t_k
+        hold = min(float(FARP_HOLD_S), span * 0.2)
+        out[k]['farp'], out[k]['hold_s'] = name, hold
+        for x in range(k + 1, j):
+            out[x]['t'] = t_k + hold + (out[x]['t'] - t_k) * (span - hold) / span
+    return out
+
+
+def leg_points(a, here, t, into_farp=False, out_of_farp=False):
+    """The points between track point `a` and the stop at `here` (arrival time t): the climb and the
+    descent of leg_profile(). Into a FARP the descent ends at an approach point (FARP_APPROACH_HAE_M);
+    out of a FARP the climb starts at one. The two end points are not in the list."""
+    leg_m = gc_m((a[1], a[2]), here)
+    span = t - a[0]
+    lo, hi, fr = 0.0, 1.0, []
+    if out_of_farp:
+        lo = min(0.4, FARP_APPROACH_M / leg_m)
+        fr.append((lo, FARP_APPROACH_HAE_M))
+    if into_farp:
+        hi = max(0.6, 1 - FARP_APPROACH_M / leg_m)
+        fr.append((hi, FARP_APPROACH_HAE_M))
+    fr += [x for x in leg_profile(leg_m) if lo + 0.01 < x[0] < hi - 0.01]
+    out = []
+    for f, hae in sorted(fr):
+        tt = round(a[0] + f * span, 1)
+        if tt > (out[-1][0] if out else a[0]) and tt < t:
+            lat, lon = gc_frac((a[1], a[2]), here, f)
+            out.append([tt, round(lat, 5), round(lon, 5), hae])
+    return out
+
+
 def hhmmz(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).strftime('%H%MZ')
 
@@ -334,25 +441,36 @@ def main(src, dst):
     if not m.get('source'):
         sys.exit(f'{src}: not a route from make_santa_route.py (no meta.source)')
     stops = smooth(stops, SMOOTH_BLOCK_S)   # 37 speed jumps -> 7; arrivals stay 8-11 PM local
+    farps = pick_farps(stops, (m['t_rp'] - 2 * FARP_CATCHUP_S, m['t_hi'] + 1800))   # none near the join-up (its call-outs
+    # need Santa on time) or while the jets fly with him
+    stops = add_farp_holds(stops, farps)    # five stops where he lands and waits; the stops after shift
 
     dropped = sum(1 for x in plan['stops'] if x['kind'] not in KEEP_KINDS)
     t_launch, t_end = rel(m['t_launch']), rel(m['t_end'])
 
     # ── Santa's track: Pole → stops → Pole ──
     pts = [[0.0, POLE[0], POLE[1], 0.0], [t_launch, POLE[0], POLE[1], 0.0]]
+    farp_at = []                    # (name, lat, lon, touchdown_s, liftoff_s)
+    lifted = False                  # the last point is a FARP liftoff: the next leg starts with a climb
     for s in stops:
         prev = pts[-1]
         here = (s['lat'], s['lon'])
         t = rel(s['t'])
         if t <= prev[0]:
             continue
-        if gc_m((prev[1], prev[2]), here) > OCEAN_LEG_M:
-            mid = gc_mid((prev[1], prev[2]), here)
-            pts.append([r((prev[0] + t) / 2, 1), r(mid[0]), r(mid[1]), CRUISE_HAE_M])
-        pts.append([t, r(here[0]), r(here[1]), LAND_HAE_M])
+        pts += leg_points(prev, here, t, into_farp=bool(s.get('farp')), out_of_farp=lifted)
+        lifted = False
+        if s.get('farp'):
+            up = r(t + s['hold_s'], 1)
+            pts += [[t, r(here[0]), r(here[1]), 0.0], [up, r(here[0]), r(here[1]), 0.0]]
+            farp_at.append((s['farp'], here[0], here[1], t, up))
+            lifted = True
+        else:
+            pts.append([t, r(here[0]), r(here[1]), LAND_HAE_M])
+    if len(farp_at) != len(farps):
+        sys.exit(f'only {len(farp_at)} of {len(farps)} FARP stops made it onto the track')
     last_stop_t = pts[-1][0]
-    mid = gc_mid((pts[-1][1], pts[-1][2]), POLE)
-    pts.append([r((last_stop_t + t_end) / 2, 1), r(mid[0]), r(mid[1]), CRUISE_HAE_M])
+    pts += leg_points(pts[-1], POLE, t_end)
     pts.append([t_end, POLE[0], POLE[1], 0.0])
     duration = int(t_end + 600)
 
@@ -365,9 +483,10 @@ def main(src, dst):
         just after its start and one just before its end, both square to that leg's heading,
         so the jet holds its place along the leg and swings round with him at a stop."""
         legs = [(a, b) for a, b in zip(pts, pts[1:]) if t_from <= a[0] and b[0] <= t_to and b[0] > a[0]]
-        out = []
+        out, hdg = [], 0.0
         for a, b in legs:
-            hdg = gc_bearing((a[1], a[2]), (b[1], b[2]))
+            if (a[1], a[2]) != (b[1], b[2]):      # a hold (FARP) has no heading: keep the last one
+                hdg = gc_bearing((a[1], a[2]), (b[1], b[2]))
             span = b[0] - a[0]
             times = (a[0] + ESCORT_TURN_S, b[0] - ESCORT_TURN_S) if span > 3 * ESCORT_TURN_S else (a[0],)
             for t in times:
@@ -419,6 +538,16 @@ def main(src, dst):
          'interval_s': 10, 'stale_s': 60, 'path': fixed(BIGFOOT_POS),
          'remarks': 'West air defense sector, JBLM WA. Simulated.'},
     ]
+    # FARPs: a fixed one-point unit on the ground where he lands (a `marker` event sits on a plane
+    # offset from the run centre, it cannot sit on a world lat/lon). It is on the map from 10 minutes
+    # before the landing to 5 minutes after the liftoff.
+    for k, (name, lat, lon, t_down, t_up) in enumerate(farp_at, 1):
+        entities.append({'id': f'farp{k}', 'callsign': name, 'type': FARP_TYPE, 'team': 'Green',
+                         'interval_s': 10, 'stale_s': 60,
+                         'path': {'kind': 'track', 'points': [[0, r(lat), r(lon), 0.0]]},
+                         'spawn_at_s': r(t_down - FARP_HOLD_S, 1), 'despawn_at_s': r(t_up + 300, 1),
+                         'remarks': 'Forward arming and refuelling point. Santa lands here for cocoa, '
+                                    'a hay bale for the reindeer and a rest. Simulated.'})
     times = [p[0] for p in pts]
 
     def santa_at(t):
@@ -659,7 +788,7 @@ def main(src, dst):
     # the Atlantic: the first long leg from Africa west to the Americas
     for i, (a, b) in enumerate(zip(pts, pts[1:])):
         if a[2] > -26 and b[2] < -32 and abs(a[1]) < 60:
-            land = next((p for p in pts[i + 1:] if p[3] == LAND_HAE_M), b)
+            land = next((p for p in pts[i + 1:] if p[3] <= LAND_HAE_M), b)
             chat(a[0] + 60, 'santa', 'Feet wet over the Atlantic. Long water crossing, no rooftops for a while.')
             chat(a[0] + 120, 'hq', 'Roger, Santa. HQ has you over the ocean on the TAK Server. Reindeer, pace yourselves.')
             chat(a[0] + 240, 'elf2', 'Landing team is already on the other side. The Americas are ready for you.')
@@ -681,6 +810,17 @@ def main(src, dst):
     chat(t_end - 30, 'hq', 'Welcome home, Santa. Mission complete. Merry Christmas, everyone.')
     chat(t_end - 60, 'santa', 'Sleigh is down at the North Pole. Merry Christmas to all, and to all a good night.')
     v2_talk(chat)
+    # FARPs: Santa calls the pad 5 minutes out, the pad answers, he reports down and again before the lift.
+    # (No place or time words here: check_santa matches those against the track.)
+    for k, (name, _lat, _lon, t_down, t_up) in enumerate(farp_at, 1):
+        pad = f'farp{k}'
+        chat(t_down - 300, 'santa', f'HQ, SANTA. {name} IN 5 MINUTES. REQUEST A WARM PAD AND A MUG OF COCOA.')
+        chat(t_down - 270, 'hq', f'SANTA, HQ. {name} IS READY. PAD IS CLEAR, HAY IS OUT FOR THE REINDEER.')
+        chat(t_down - 240, pad, f'SANTA, {name}. PAD IS LIT, WIND CALM. CLEAR TO LAND.')
+        chat(t_down + 15, 'santa', f'{name}, SANTA. SKIDS DOWN. REINDEER ARE EATING, ELVES ARE REFUELING.')
+        chat(t_down + 60, pad, f'SANTA, {name}. COOKIES ARE ON THE SLEIGH. TAKE YOUR TIME.')
+        chat(t_up - 20, 'santa', f'{name}, SANTA. LOADED AND READY. LIFTING NOW.')
+        chat(t_up + 10, pad, f'SANTA, {name}. YOU ARE OFF THE PAD. MERRY CHRISTMAS.')
     events.sort(key=lambda e: e['at_s'])
 
     doc = {

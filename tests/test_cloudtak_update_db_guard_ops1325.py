@@ -231,6 +231,8 @@ def _run_update(tmp_path, monkeypatch, **kw):
         '_stack_backup_free_bytes': lambda: box.free,
         '_stack_pg_dump_priv': box.pg_dump_priv,
         '_cloudtak_api_stability_watch': box.watch,
+        # ops #2790: the update that cannot be undone first looks for a plugin that blocks the api; here none does
+        '_cloudtak_plugin_guard_run': lambda *a, **k: {'state': 'no_cause', 'plugins': [], 'detail': ''},
         '_cloudtak_rollback_after_failed_up': box.rollback,
         '_cloudtak_restore_images': lambda *a, **k: box.calls.append(('restore_images', None)) or True,
         '_cloudtak_revert_checkout': lambda *a, **k: box.calls.append(('revert_checkout', None)),
@@ -240,7 +242,9 @@ def _run_update(tmp_path, monkeypatch, **kw):
         '_remote_cloudtak_port_guard': lambda *a, **k: (True, ''),
         '_CLOUDTAK_REMOTE_MEDIA_PERL': 'true',
         '_CLOUDTAK_REMOTE_TILES_LIVE_PERL': 'true',
+        '_CLOUDTAK_REMOTE_TILES_ACCESS_PERL': 'true',   # ops #1523
         '_CLOUDTAK_REMOTE_FILES_CONFIG_PERL': 'true',   # ops #1924: the 5.9 file-config fallback
+        '_CLOUDTAK_REMOTE_PMTILES_ARCH_PERL': 'true',   # ops #2721: the events image's pmtiles download
     }
     for t in top:
         if t not in _REAL:

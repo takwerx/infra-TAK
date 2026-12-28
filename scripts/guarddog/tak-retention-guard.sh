@@ -1,4 +1,8 @@
 #!/bin/bash
+# ops #2276: maintenance mode. The operator set an end time in the console (epoch seconds in
+# /var/lib/takguard/maintenance). Change nothing until it passes. Same rules as gd_maintenance in the lib.
+_gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
+[ -n "$_gd_mt" ] && [ "${#_gd_mt}" -le 10 ] && [ "$(date +%s)" -lt "$_gd_mt" ] 2>/dev/null && [ "$_gd_mt" -le $(( $(date +%s) + 262800 )) ] && exit 0
 # Guard Dog: CoT retention safety net.
 # Kills long-running DELETE queries on cot_router that indicate TAK Server
 # retention is stuck (overlapping runs, massive single-transaction deletes).
@@ -235,6 +239,7 @@ if [ "$HAS_FEED_COT" = "t" ]; then
   ORPHAN_BATCHES=0
   ORPHAN_FAILED=0
   while [ "$ORPHAN_BATCHES" -lt "$ORPHAN_MAX_BATCHES" ]; do
+    type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-retention-guard && exit 0   # ops #2276: stop between batches
     DEL_OUT=$(psql_raw "$ORPHAN_SQL")
     ROW_COUNT=$(echo "$DEL_OUT" | sed -n 's/^DELETE \([0-9][0-9]*\).*/\1/p' | head -1)
     if [ -z "$ROW_COUNT" ]; then
@@ -350,6 +355,7 @@ log_line "RETENTION-GUARD: ~${EXPIRED_EST} expired rows (retention=${RETENTION_H
 TOTAL_DELETED=0
 BATCH_NUM=0
 while [ "$BATCH_NUM" -lt "$MAX_BATCHES" ]; do
+  type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-retention-guard && exit 0   # ops #2276: stop between batches
   # DELETE with subquery LIMIT; parse "DELETE NNNNN" from output
   DEL_OUT=$(psql_raw "DELETE FROM cot_router WHERE ctid IN (SELECT cr.ctid FROM cot_router cr WHERE ${EXPIRED_WHERE} LIMIT ${BATCH_SIZE});")
   ROW_COUNT=$(echo "$DEL_OUT" | sed -n 's/^DELETE \([0-9][0-9]*\).*/\1/p' | head -1)

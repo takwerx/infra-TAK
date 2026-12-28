@@ -124,9 +124,13 @@ NOSUID_UNIT = '/etc/systemd/system/' + NOSUID_UNIT_NAME
 BROKER_ROOT_LAYOUT = 1
 # 1: W1 root layout. 2: W2 part 1 (unit checks, coreutils flags). 3: W2 part 2a
 # (root renders the Guard Dog scripts). 4: root keeps its own copy of the scripts
-# an operator runs as root (ops #1875). Keep this line as
+# an operator runs as root (ops #1875). 5: TAK's SELinux step runs as a checked copy
+# (ops #2612). 6: TAK's database scripts run as a checked copy (ops #2612 part 3).
+# 7: the console checks CoreConfig.xml before a TAK package install (ops #2776,
+# op tak_check_coreconfig).
+# Keep this line as
 # exactly `BROKER_SECURITY_LEVEL = <n>`: root parses it from candidate commits.
-BROKER_SECURITY_LEVEL = 4
+BROKER_SECURITY_LEVEL = 7
 ROOT_CODE_DIR = '/usr/local/lib/infratak-broker'
 ROOT_CODE_CURRENT = ROOT_CODE_DIR + '/current'
 ROOT_SRC_GIT = '/var/lib/takwerx-broker/src.git'
@@ -630,11 +634,13 @@ PATH_DENY_EXACT |= {ROOT_CODE_DIR, ROOT_CONF_DIR, '/var/lib/takwerx-broker'}
 # ops #1103 wave 2: the sshd drop-in the access_harden op writes (the console must not rewrite
 # it after the check, or add a key to it) and the sudo log (sudo opens it as root: a link or a
 # file the console planted there must not be followed).
-PATH_DENY_EXACT |= {'/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', '/var/log/sudo.log'}
+PATH_DENY_EXACT |= {'/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', '/var/log/sudo.log',
+                    '/etc/cron.allow', '/etc/at.allow'}   # wave 3: who may use crontab and at
 
 # ops #645 W0: single files root executes or sources (same reason as above).
 PATH_DENY_EXACT |= {
     '/opt/tak/apply-selinux.sh',         # run as root by the gated `bash` shape
+    '/opt/tak/takserver-policy.te',      # its input (ops #2612: both are digest-checked)
     '/etc/apt/apt.conf',
     '/etc/security/namespace.init',      # pam_namespace runs it as root at login
     '/etc/ufw/before.init',              # ufw runs these as root on start/stop
@@ -959,8 +965,9 @@ _STAGGER_STEP_RES = (
     # GH #756: `timeout N` bounds a stop dockerd never answers (coreutils timeout, PATH as
     # every other step here). The bare form stays for units written before.
     re.compile(rf'(timeout [0-9]{{1,4}} )?docker stop( {_CONTAINER_RE})+ 2>/dev/null; true'),
-    re.compile(r'echo "(Starting [A-Za-z ]{1,40}\.\.\.|All containers started)"'),
-    re.compile(rf'docker start( {_CONTAINER_RE})+'),
+    re.compile(r'echo "(Starting [A-Za-z ]{1,40}\.\.\.|All containers started|Boot order done)"'),
+    # the `|| echo` keeps the chain going when a container is gone; the bare form stays
+    re.compile(rf'docker start( {_CONTAINER_RE})+( \|\| echo "Not every [A-Za-z ]{{1,40}} container started")?'),
     re.compile(r'sleep [0-9]{1,3}'),
 )
 # TAK Portal: compose up from its module dir (compose itself is W3's job)
@@ -1605,6 +1612,148 @@ def _do_gd_remove(req):
         return {'ok': True, 'changed': True}
     finally:
         os.close(dfd)
+
+
+# ---------------------------------------------------------------------------
+# ops #2749: the relay return-route script. wg-quick runs it as root (wg0.conf
+# PostUp/PostDown), so the console may not write it with a generic install (and
+# /usr/local/sbin stays closed as a prefix). This op writes, reads or removes that
+# ONE file, and writes only a text whose sha256 is one infra-TAK shipped (app.py
+# _CONN_RETURN_ROUTES_SCRIPT; a test keeps the current one in this set). The old
+# texts stay so the console can put back the script a box had before.
+# ---------------------------------------------------------------------------
+RELAY_RR_DIR = '/usr/local/sbin'
+RELAY_RR_NAME = 'takwerx-relay-return-routes'
+RELAY_RR_PATH = f'{RELAY_RR_DIR}/{RELAY_RR_NAME}'
+_RELAY_RR_MAX = 16384
+RELAY_RR_SHA256 = frozenset({
+    'c60810636f6e69210f44926bb1193de206605ca2e1e2290c4bd2088caa412527',  # ops #2095 first
+    '513a22f924701774d511e7c2f5ee42a66ed18ebe52a9ea058506c36a112b1749',
+    'e6330c2dc200a9c160e2f72875d1706e88b42ff50725df9c7d4d984d9b736d3f',  # ops #2258
+    'f3bcdc2221ff5b169bf72027c468c789a1de2c22cb969680e285fcdf1e841574',  # v10.5.0/v10.5.1
+    'e47c95b7d628cae423c05e74b9663cba27e46b1d3ad8722a08042401d8ad5609',  # ops #2242
+})
+
+
+def _relay_rr_bytes(req):
+    """The decoded script bytes of an install request, or Denied."""
+    b64 = req.get('content_b64')
+    if not isinstance(b64, str) or len(b64) > _RELAY_RR_MAX * 2:
+        raise Denied('relay_return_routes: content_b64 missing or too long')
+    try:
+        data = base64.b64decode(b64.encode('ascii'), validate=True)
+    except (ValueError, UnicodeEncodeError):
+        raise Denied('relay_return_routes: content_b64 is not base64')
+    if len(data) > _RELAY_RR_MAX:
+        raise Denied('relay_return_routes: script too long')
+    if hashlib.sha256(data).hexdigest() not in RELAY_RR_SHA256:
+        raise Denied('relay_return_routes: not a return-route script infra-TAK shipped')
+    return data
+
+
+def _check_relay_return_routes(req):
+    action = req.get('action')
+    if action == 'install':
+        if set(req) - {'op', 'action', 'content_b64'}:
+            raise Denied('relay_return_routes install takes only content_b64')
+        _relay_rr_bytes(req)
+    elif action in ('read', 'remove'):
+        if set(req) - {'op', 'action'}:
+            raise Denied(f'relay_return_routes {action} takes no other keys')
+    else:
+        raise Denied(f'relay_return_routes: unknown action: {str(action)[:20]}')
+
+
+def _relay_rr_dir_ok(st):
+    return st.st_uid == 0 and not st.st_mode & 0o022
+
+
+def _relay_rr_dirfd():
+    """One fd of /usr/local/sbin (no link, root-owned, not group/other writable), or
+    an error dict. Everything after goes through this fd."""
+    try:
+        dfd = os.open(RELAY_RR_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, {'ok': False, 'code': 'DENIED', 'error': f'{RELAY_RR_DIR} is not a plain directory'}
+    if not _relay_rr_dir_ok(os.fstat(dfd)):
+        os.close(dfd)
+        return None, {'ok': False, 'code': 'DENIED',
+                      'error': f'{RELAY_RR_DIR} is not root-owned or is writable by others'}
+    return dfd, None
+
+
+def _do_relay_return_routes(req):
+    action = req['action']
+    if action == 'install':
+        data = _relay_rr_bytes(req)
+        if not os.path.lexists(RELAY_RR_DIR):
+            os.makedirs(RELAY_RR_DIR, mode=0o755, exist_ok=True)
+    dfd, err = _relay_rr_dirfd()
+    if err:
+        return err
+    if dfd is None:
+        if action == 'read':
+            return {'ok': True, 'exists': False}
+        if action == 'remove':
+            return {'ok': True, 'changed': False}
+        return {'ok': False, 'code': 'ENOENT', 'error': f'{RELAY_RR_DIR} is missing'}
+    try:
+        try:
+            st = os.stat(RELAY_RR_NAME, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            if action == 'remove' and stat.S_ISLNK(st.st_mode):
+                os.unlink(RELAY_RR_NAME, dir_fd=dfd)    # the link itself, never its target
+                return {'ok': True, 'changed': True}
+            return {'ok': False, 'code': 'DENIED', 'error': f'{RELAY_RR_PATH} is not a regular file'}
+        if action == 'remove':
+            if st is None:
+                return {'ok': True, 'changed': False}
+            os.unlink(RELAY_RR_NAME, dir_fd=dfd)
+            return {'ok': True, 'changed': True}
+        have = None
+        if st is not None:
+            fd = os.open(RELAY_RR_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return {'ok': False, 'code': 'DENIED', 'error': f'{RELAY_RR_PATH} is not a regular file'}
+                have = os.read(fd, _RELAY_RR_MAX + 1)
+                if action == 'install' and have == data:
+                    os.fchown(fd, 0, 0)
+                    os.fchmod(fd, 0o755)
+            finally:
+                os.close(fd)
+        if action == 'read':
+            if have is None:
+                return {'ok': True, 'exists': False}
+            if len(have) > _RELAY_RR_MAX:
+                return {'ok': False, 'code': 'DENIED', 'error': f'{RELAY_RR_PATH} is too large to read'}
+            return {'ok': True, 'exists': True,
+                    'content_b64': base64.b64encode(have).decode('ascii')}
+        if have == data:
+            return {'ok': True, 'changed': False}
+        tmp = f'.{RELAY_RR_NAME}.rr-{os.getpid()}-{threading.get_ident()}'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        try:
+            os.write(fd, data)
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o755)
+            os.fsync(fd)
+        except BaseException:
+            os.close(fd)
+            os.unlink(tmp, dir_fd=dfd)
+            raise
+        os.close(fd)
+        os.replace(tmp, RELAY_RR_NAME, src_dir_fd=dfd, dst_dir_fd=dfd)
+    finally:
+        os.close(dfd)
+    # Rocky/RHEL: the file must carry the label of /usr/local/sbin (bin_t) so wg-quick
+    # (wireguard_t) may run it (ops #2258). Best effort; no SELinux means no restorecon.
+    _access_restorecon(RELAY_RR_PATH)
+    return {'ok': True, 'changed': True}
 
 
 def _check_exec_into_root_run(base, paths, link_args=None):
@@ -3721,13 +3870,65 @@ def _check_psql_flags(args):
         i += 1
 
 
+# ops #2541: `runuser -u tak -- keytool ...` takes the `keytool` of the box's PATH (or that
+# name in a folder of BROKER_TRUSTED_PATH), and only the sub-commands and options the
+# console sends: list a truststore, import into one, delete an alias. Every other word is
+# refused. keytool has options that load code (-providerpath, -providerclass, -J-...) or
+# read a file of options or a password (-conf, -storepass:file); none is needed here.
+# The console gives the password on stdin; consoles before 10.4.13 gave it after
+# -storepass / -srcstorepass, so those stay.
+_TAK_KEYTOOL_CMDS = frozenset(('-list', '-import', '-importcert', '-importkeystore', '-delete'))
+_TAK_KEYTOOL_BOOL = frozenset(('-rfc', '-noprompt', '-trustcacerts'))
+_TAK_KEYTOOL_VALUE = frozenset(('-alias', '-srcalias', '-destalias', '-file',
+                                '-keystore', '-srckeystore', '-destkeystore',
+                                '-storepass', '-srcstorepass', '-deststorepass'))
+_TAK_KEYTOOL_TYPE = frozenset(('-storetype', '-srcstoretype', '-deststoretype'))
+_TAK_KEYTOOL_TYPES = frozenset(('JKS', 'PKCS12'))
+
+
+def _is_tak_keytool(cmd):
+    if cmd == 'keytool':
+        return True
+    folder, name = os.path.split(cmd)
+    return name == 'keytool' and folder in BROKER_TRUSTED_PATH.split(':')
+
+
+def _check_tak_keytool(args):
+    """Allow only the keytool sub-commands and options the console sends as `tak`."""
+    if not args or args[0] not in _TAK_KEYTOOL_CMDS:
+        raise Denied(f'runuser: keytool sub-command not allowed as tak: {(args[0] if args else "")[:40]!r}')
+    # The Java launcher takes a word that starts with -J as a JVM option wherever it stands,
+    # also in the place of an option's value.
+    if any(a.startswith('-J') for a in args):
+        raise Denied('runuser: keytool JVM option (-J...) not allowed as tak')
+    i = 1
+    while i < len(args):
+        a = args[i]
+        if a in _TAK_KEYTOOL_BOOL:
+            i += 1
+            continue
+        if a in _TAK_KEYTOOL_VALUE or a in _TAK_KEYTOOL_TYPE:
+            if i + 1 >= len(args):
+                raise Denied(f'runuser: keytool {a} needs a value')
+            if a in _TAK_KEYTOOL_TYPE and args[i + 1].upper() not in _TAK_KEYTOOL_TYPES:
+                raise Denied(f'runuser: keytool store type not allowed as tak: {args[i + 1][:20]!r}')
+            i += 2
+            continue
+        raise Denied(f'runuser: keytool option not allowed as tak: {a[:40]!r}')
+
+
 def _check_runuser(argv):
     # form: runuser -u <tak|postgres> -- CMD [args...]
     if len(argv) < 5 or argv[1] != '-u' or argv[3] != '--':
         raise Denied('runuser: only `runuser -u <tak|postgres> -- <cmd>` allowed')
     target, cmd = argv[2], argv[4]
     if target == 'tak':
-        if cmd in _TAK_CERT_SCRIPTS or os.path.basename(cmd) == 'keytool':
+        if cmd in _TAK_CERT_SCRIPTS:
+            return
+        if os.path.basename(cmd) == 'keytool':
+            if not _is_tak_keytool(cmd):
+                raise Denied(f'runuser: keytool path not allowed as tak: {cmd[:80]!r}')
+            _check_tak_keytool(argv[5:])
             return
         if argv[4:] == ['sh', '-c', LE_JKS_WRITE_SH, 'sh', LE_JKS]:
             return
@@ -3880,6 +4081,8 @@ def _check_git_dir_root_owned(repo):
 # TAK's rpm/deb ships apply-selinux.sh which compiles + installs TAK's own SELinux
 # policy module (and uses sudo internally), so it must run as root. Allow ONLY this
 # one exact, TAK-provided script — never `bash -c`, never any other path.
+# ops #2612: _do_exec does not run the file in place. _tak_selinux_checked compares it
+# and takserver-policy.te with the package database and runs a root-only copy.
 _TAK_BASH_SCRIPTS = ('/opt/tak/apply-selinux.sh',)
 
 
@@ -3894,7 +4097,10 @@ def _check_tak_script_trusted(path):
     the write allowlist (and may be a link into the console's own TAK bundle). Run it
     only when the file and every directory up to / are real (no symlink), owned by
     root or the TAK service user, and not writable by group/other — i.e. as the TAK
-    package installed it. Broker writes to the exact path are deny-listed too."""
+    package installed it. Broker writes to the exact path are deny-listed too.
+    This is a first filter only. The `tak` account owns these names and can change
+    them after this check, so it is not what keeps `tak` from root: ops #2612 runs a
+    copy whose bytes match the package database (_tak_selinux_checked)."""
     owners = {0}
     try:
         owners.add(pwd.getpwnam('tak').pw_uid)
@@ -6060,6 +6266,154 @@ def _tak_tree_ln(argv, cwd, input_bytes, timeout, env):
     return _tt_resp(0, out, b'')
 
 
+# ops #2612: TAK's SELinux step. Root never runs /opt/tak/apply-selinux.sh in place. It
+# reads the script and the policy source it compiles (no link, no second hard link),
+# compares each with the digest the package database holds for it, and runs a copy of
+# the two in a new root-only folder. A file that differs from the package is not run.
+TAK_SELINUX_SCRIPT = '/opt/tak/apply-selinux.sh'
+TAK_SELINUX_FILES = ('apply-selinux.sh', 'takserver-policy.te')   # the script, its input
+_TAK_SELINUX_STAGE_ROOT = '/var/lib/takwerx-broker/selinux-stage'
+_TAK_SELINUX_MAX_BYTES = 1 << 20
+_DPKG_INFO_DIR = '/var/lib/dpkg/info'
+_PKG_NAME_RE = re.compile(r'[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?')
+_PKG_DIGEST_BY_LEN = {32: 'md5', 40: 'sha1', 64: 'sha256', 96: 'sha384', 128: 'sha512'}
+
+
+def _parse_dpkg_owners(out, path):
+    """Package names from `dpkg-query -S <path>` output ("pkg[, pkg2]: path")."""
+    names = []
+    for line in (out or '').splitlines():
+        left, sep, right = line.rpartition(': ')
+        if not sep or right.strip() != path:
+            continue
+        for n in left.split(','):
+            n = n.strip()
+            if _PKG_NAME_RE.fullmatch(n):
+                names.append(n)
+    return names
+
+
+def _parse_md5sums(text, path):
+    """The digest one dpkg md5sums list gives for `path` ("<md5>  opt/tak/x"), or None."""
+    want = path.lstrip('/')
+    for line in (text or '').splitlines():
+        digest, _, name = line.partition('  ')
+        if name == want and len(digest) == 32:
+            return digest.lower()
+    return None
+
+
+def _parse_rpm_digests(text, path):
+    """The digest from `rpm -qf --qf '[%{FILENAMES}\\t%{FILEDIGESTS}\\n]' <path>`, or None."""
+    for line in (text or '').splitlines():
+        name, _, digest = line.partition('\t')
+        if name == path and digest.strip():
+            return digest.strip().lower()
+    return None
+
+
+def _pkg_db_run(argv):
+    tool = shutil.which(argv[0], path=BROKER_TRUSTED_PATH)
+    if not tool:
+        return None
+    try:
+        return subprocess.run([tool] + argv[1:], capture_output=True, text=True, timeout=60,
+                              env={'PATH': BROKER_TRUSTED_PATH, 'LC_ALL': 'C'}).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _tak_pkg_digest(path):
+    """(algorithm, hex digest) the package database holds for `path`, or (None, why).
+    Debian/Ubuntu: the md5sums list of the package dpkg names as the owner. Rocky/RHEL:
+    the rpm database (sha256 on current releases; the length of the digest names it)."""
+    if os.path.isdir(_DPKG_INFO_DIR) and shutil.which('dpkg-query', path=BROKER_TRUSTED_PATH):
+        for pkg in _parse_dpkg_owners(_pkg_db_run(['dpkg-query', '-S', path]), path):
+            try:
+                with open(os.path.join(_DPKG_INFO_DIR, pkg + '.md5sums')) as f:
+                    digest = _parse_md5sums(f.read(), path)
+            except OSError:
+                continue
+            if digest:
+                return 'md5', digest
+        return None, 'no installed package lists it'
+    if shutil.which('rpm', path=BROKER_TRUSTED_PATH):
+        digest = _parse_rpm_digests(
+            _pkg_db_run(['rpm', '-qf', '--qf', '[%{FILENAMES}\t%{FILEDIGESTS}\n]', path]), path)
+        algo = _PKG_DIGEST_BY_LEN.get(len(digest or ''))
+        if algo and re.fullmatch(r'[0-9a-f]+', digest):
+            return algo, digest
+        return None, 'no installed package lists it'
+    return None, 'there is no package database (dpkg or rpm) to check it against'
+
+
+def _tak_selinux_read(name):
+    """The bytes of TAK_TREE_ROOT/<name>, read without following a link."""
+    path = TAK_TREE_ROOT.rstrip('/') + '/' + name
+    fd = _tak_tree_open_read(path, 'run')
+    try:
+        chunks, total = [], 0
+        while True:
+            b = os.read(fd, 65536)
+            if not b:
+                break
+            total += len(b)
+            if total > _TAK_SELINUX_MAX_BYTES:
+                raise Denied(f'{TAK_SELINUX_SCRIPT}: {name} is larger than the package file; not run')
+            chunks.append(b)
+        return b''.join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _tak_selinux_checked(timeout, env):
+    """Run TAK's apply-selinux.sh as a checked root-only copy (see TAK_SELINUX_SCRIPT)."""
+    data = {}
+    for name in TAK_SELINUX_FILES:
+        shown = '/opt/tak/' + name
+        try:
+            content = _tak_selinux_read(name)
+        except FileNotFoundError:
+            if name == TAK_SELINUX_FILES[0]:
+                return _tt_resp(127, b'', f'bash: {shown}: No such file or directory\n'.encode())
+            raise Denied(f'{shown} is missing; apply-selinux.sh not run. '
+                         'Reinstall the TAK Server package.') from None
+        algo, want = _tak_pkg_digest(shown)
+        if algo is None:
+            raise Denied(f'{shown}: {want}; apply-selinux.sh not run. '
+                         'Reinstall the TAK Server package.')
+        if hashlib.new(algo, content).hexdigest() != want:
+            raise Denied(f'{shown} is not the file the TAK Server package installed '
+                         f'({algo} differs); apply-selinux.sh not run. '
+                         'Reinstall the TAK Server package.')
+        data[name] = content
+    os.makedirs(_TAK_SELINUX_STAGE_ROOT, mode=0o700, exist_ok=True)
+    if os.path.islink(_TAK_SELINUX_STAGE_ROOT) or not os.path.isdir(_TAK_SELINUX_STAGE_ROOT):
+        raise Denied('SELinux staging dir is not a plain directory')
+    if os.geteuid() == 0:                        # the tests run as an ordinary account
+        os.chown(_TAK_SELINUX_STAGE_ROOT, 0, 0)
+    os.chmod(_TAK_SELINUX_STAGE_ROOT, 0o700)
+    stage = tempfile.mkdtemp(prefix='run-', dir=_TAK_SELINUX_STAGE_ROOT)   # 0700
+    try:
+        for name, content in data.items():
+            fd = os.open(os.path.join(stage, name),
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600)
+            try:
+                _write_all(fd, content)
+            finally:
+                os.close(fd)
+        bash = shutil.which('bash', path=BROKER_TRUSTED_PATH) or '/bin/bash'
+        try:
+            proc = subprocess.run([bash, TAK_SELINUX_FILES[0]], cwd=stage, capture_output=True,
+                                  timeout=timeout, env=env)
+        except subprocess.TimeoutExpired as e:
+            return _tt_resp(124, e.stdout or b'', (e.stderr or b'') + b'apply-selinux.sh: timed out\n')
+        return _tt_resp(proc.returncode, proc.stdout or b'', proc.stderr or b'')
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
 def _tak_tree_exec(argv, cwd, input_bytes, timeout, env):
     """Run a chown, chmod or tee that names a path below TAK_TREE_ROOT so that no
     name there is resolved through a link. Returns the exec response, or None when
@@ -6074,8 +6428,12 @@ def _tak_tree_exec(argv, cwd, input_bytes, timeout, env):
            on opened folders; a link at a name it would use is refused.
     cat, sed, touch, ln -s (ops #2610): done by _tak_tree_cat, _tak_tree_sed,
            _tak_tree_touch and _tak_tree_ln; a link at the name is refused.
+    bash /opt/tak/apply-selinux.sh (ops #2612): _tak_selinux_checked runs a checked
+           root-only copy of the script and its policy source.
     An operand that is missing gets the tool's own message and exit status 1."""
     base = os.path.basename(str(argv[0]))
+    if base == 'bash' and [str(a) for a in argv[1:]] == [TAK_SELINUX_SCRIPT]:
+        return _tak_selinux_checked(timeout, env)
     if base in _TAK_TREE_FILE_TOOLS:
         return _tak_tree_file_step(base, argv, cwd)
     more = {'cat': _tak_tree_cat, 'sed': _tak_tree_sed, 'touch': _tak_tree_touch,
@@ -6434,19 +6792,19 @@ def _check_pg_dump(req):
 # steps TAK is DOWN, so infra-TAK drives both as one operation — which means the
 # unprivileged console must be able to run that script.
 #
-# This is a real privilege grant: the script runs as root, calls pg_upgrade,
-# su - postgres, and systemctl. It is bounded as tightly as that allows:
-#   * ONE hard-coded path. Not caller-supplied, not a prefix, not a glob.
+# The script runs as root, calls pg_upgrade, su - postgres, and systemctl. It is bounded:
+#   * ONE hard-coded job per op. Not caller-supplied, not a prefix, not a glob.
 #   * NO caller argv, env, or cwd reaches it.
-#   * The file must be root-owned and not group/world-writable — checked at call
-#     time, not trusted from install time. If a non-root user can rewrite the
-#     script, running it would launder their code to root through us; refusing on
-#     a bad mode is the difference between a bounded grant and a backdoor.
-#   * It must be a regular file, not a symlink (checked with lstat), so a swapped
-#     symlink cannot redirect the grant at another executable.
-# Vendor-owned content is the residual risk we accept: we are choosing to run
-# TAK's migration script as root, deliberately, because the alternative is an
-# operator doing exactly that by hand with the server already down.
+#   * ops #2612 (part 3): root never runs the file in place. The package installs
+#     db-utils owned by `tak`, so `tak` could change a script (or a file it reads,
+#     such as setup.sql) between a check and the run. broker/tak_checked_run.py
+#     compares every file the package put in db-utils with the package database
+#     digest, copies the files it read into a root-only stage, and runs the script
+#     there through a private mount namespace (the same path, the checked bytes). A
+#     file that differs from the package is refused and named. Without a mount
+#     namespace it stops the TAK service and every `tak` process, checks in place,
+#     runs in place, and logs that it used this weaker method.
+# What stays open: the script reads /opt/tak/CoreConfig.xml, which `tak` owns.
 _TAK58_UPGRADE_DB = '/opt/tak/db-utils/upgrade-db.sh'
 # TAK's schema setup, which runs SchemaManager. Needed as its own op because the
 # 5.8 migration can leave the schema un-applied (EL md5->scram, see app.py) and the
@@ -6454,41 +6812,21 @@ _TAK58_UPGRADE_DB = '/opt/tak/db-utils/upgrade-db.sh'
 _TAK58_SETUP_DB = '/opt/tak/db-utils/takserver-setup-db.sh'
 
 
+_TAK58_JOBS = {'tak58_upgrade_db': 'tak-upgrade-db', 'tak58_setup_db': 'tak-setup-db'}
+TAK_CHECKED_RUN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tak_checked_run.py')
+
+
 def _check_tak58_script(req, path, opname):
     if req.get('argv') or req.get('cwd') or req.get('env'):
         raise Denied('%s: takes no argv/cwd/env' % opname)
     try:
-        st = os.lstat(path)
+        os.lstat(path)
     except OSError:
         raise Denied(f'{opname}: {path} not present (is TAK Server 5.8 installed?)')
-    if stat.S_ISLNK(st.st_mode):
-        raise Denied(f'{opname}: refusing a symlink')
-    if not stat.S_ISREG(st.st_mode):
-        raise Denied(f'{opname}: not a regular file')
-    # OWNERSHIP — measured, not assumed. TAK 5.8-RELEASE75 ships this script
-    # `tak:tak` mode 544 (verified on dev-4, 2026-09-01), NOT root-owned, so a
-    # root-only rule refuses every real box. Accept root or the `tak` service
-    # account that the package installs it under, and nothing else.
-    #
-    # Residual risk, stated plainly rather than engineered around: the `tak` user
-    # can chmod and rewrite a file it owns, so tak -> root is reachable through
-    # this op. That is NOT a risk we introduce — TAK's own documented instruction
-    # is `sudo /opt/tak/db-utils/upgrade-db.sh`, which grants exactly the same
-    # thing to exactly the same user, and TAK Server already runs as `tak`. We
-    # automate the vendor's step; we do not widen it. What we DO add over the
-    # manual path is the write-permission check below: a script any *other* local
-    # user could edit is refused outright.
-    _allowed_uids = {0}
-    try:
-        _allowed_uids.add(pwd.getpwnam('tak').pw_uid)
-    except KeyError:
-        pass
-    if st.st_uid not in _allowed_uids:
-        raise Denied(f'{opname}: {path} is owned by uid {st.st_uid}, expected root or the '
-                     'tak service account — refusing to run it as root')
-    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise Denied(f'{opname}: {path} is group/world-writable '
-                     f'(mode {oct(st.st_mode & 0o7777)}) — refusing to run it as root')
+    # ops #2612 (part 3): the owner, mode, link and content checks are in
+    # tak_checked_run.py, at run time, on the bytes that run (see the note above).
+    if not os.path.isfile(TAK_CHECKED_RUN):
+        raise Denied(f'{opname}: {TAK_CHECKED_RUN} is missing from the broker install')
     return True
 
 
@@ -6501,22 +6839,20 @@ def _check_tak58_setup_db(req):
 
 
 def _do_tak58_script(req, path, opname):
-    """Run the vendor migration, streaming combined output back to the caller.
+    """Run the vendor script as a checked copy (tak_checked_run.py), with the combined
+    output for the caller.
 
-    The script has no shebang and uses bashisms, so /bin/sh (dash on Ubuntu) emits
-    noise while still doing its job — the exit code is the only verdict, and the
-    caller is told as much. Deliberately run under `sh` exactly as the vendor's own
-    instructions do, so we reproduce the supported path rather than a variant.
+    upgrade-db.sh has no shebang and runs under `sh`, as the vendor's instructions say.
+    takserver-setup-db.sh runs under bash, its own #! line (ops #2612; it was `sh`).
+    The exit code is the verdict; 2 is a refusal from the checked-copy step.
     """
     _check_tak58_script(req, path, opname)
-    sh = shutil.which('sh', path=BROKER_TRUSTED_PATH)
-    if not sh:
-        return {'ok': False, 'error': 'sh not found on trusted PATH'}
     timeout = min(int(req.get('timeout') or 6 * 3600), 6 * 3600)
+    argv = [sys.executable, '-I', TAK_CHECKED_RUN, _TAK58_JOBS[opname], '--timeout', str(timeout)]
     try:
-        proc = subprocess.run([sh, path], cwd='/',
+        proc = subprocess.run(argv, cwd='/', stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              timeout=timeout)
+                              timeout=timeout + 120, env={'PATH': BROKER_TRUSTED_PATH})
     except subprocess.TimeoutExpired:
         return {'ok': False, 'error': f'{opname} exceeded {timeout}s'}
     out = (proc.stdout or b'').decode(errors='replace')
@@ -6526,6 +6862,32 @@ def _do_tak58_script(req, path, opname):
 
 def _do_tak58_upgrade_db(req):
     return _do_tak58_script(req, _TAK58_UPGRADE_DB, 'tak58_upgrade_db')
+
+
+# ops #2776: check /opt/tak/CoreConfig.xml BEFORE a TAK Server package is installed. The package's
+# postinst runs the database scripts as root, outside tak_checked_run.py, and reads that file,
+# which `tak` can write. This op runs the runner's check-only job: it reads the file once,
+# checks it, runs nothing else. A missing file is fine. Exit 2 is a refusal (the text says what
+# to change); the console then stops before it touches anything.
+def _check_tak_check_coreconfig(req):
+    if req.get('argv') or req.get('cwd') or req.get('env'):
+        raise Denied('tak_check_coreconfig: takes no argv/cwd/env')
+    if not os.path.isfile(TAK_CHECKED_RUN):
+        raise Denied(f'tak_check_coreconfig: {TAK_CHECKED_RUN} is missing from the broker install')
+    return True
+
+
+def _do_tak_check_coreconfig(req):
+    _check_tak_check_coreconfig(req)
+    argv = [sys.executable, '-I', TAK_CHECKED_RUN, 'tak-check-coreconfig']
+    try:
+        proc = subprocess.run(argv, cwd='/', stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              timeout=120, env={'PATH': BROKER_TRUSTED_PATH})
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'error': 'tak_check_coreconfig exceeded 120s'}
+    out = (proc.stdout or b'').decode(errors='replace')
+    return {'ok': proc.returncode == 0, 'returncode': proc.returncode, 'output': out[-8000:]}
 
 
 # ── TAK Server Java default (infra-TAK 10.5.0 T1) ───────────────────────────
@@ -8641,7 +9003,7 @@ def _do_unload_tls(req):
 #   drop_password  delete the enrollment password file
 #   lock           set /var/ossec/etc root:wazuh 750 once the agent holds a key (770 only while it has none)
 #   uninstall      purge (Debian) or remove + rm /var/ossec (RPM), drop-in, SELinux module
-WAZUH_VERSION = '4.14.11'
+WAZUH_VERSION = '4.14.12'
 WAZUH_HOME = '/var/ossec'
 WAZUH_ETC = WAZUH_HOME + '/etc'
 WAZUH_OSSEC_CONF = WAZUH_ETC + '/ossec.conf'
@@ -8655,16 +9017,17 @@ WAZUH_DROPIN_DIR = '/etc/systemd/system/wazuh-agent.service.d'
 WAZUH_DROPIN = WAZUH_DROPIN_DIR + '/infratak.conf'
 WAZUH_UNIT = 'wazuh-agent'
 WAZUH_GROUP = 'wazuh'
-# C1: the four files Security hashed (Nov 27, 2026). Anything else named wazuh* is refused.
+# C1: the four files Security hashed (Nov 27, 2026; moved to 4.14.12 Dec 28, 2026, ops #2812: each
+# SHA-256 equals the signed apt InRelease / yum repomd entry). Anything else named wazuh* is refused.
 WAZUH_PKG_PINS = {
-    'wazuh-agent_4.14.11-1_amd64.deb':
-        'af1dd6e83350ecdb3e9c26a6467e3cc701766bf5519f63b3f213148dd5e8e89d',
-    'wazuh-agent_4.14.11-1_arm64.deb':
-        '28a57d4bb7cb0c441f7b8046b8f15afd37819f0d768663326b4367dd8a8e0318',
-    'wazuh-agent-4.14.11-1.x86_64.rpm':
-        '17362b1e88be0e53704c9c98664c5a92c560ab0abee8e08fcf6c95d6b7f4f316',
-    'wazuh-agent-4.14.11-1.aarch64.rpm':
-        '6e53002ecb212d35d13714c4efe87bf37d2ec1f8725852aad2f59346ded82684',
+    'wazuh-agent_4.14.12-1_amd64.deb':
+        '10400dd31d93939bf2720bf4d93db5818d067b23dc6cbe90d936b414ab020f6b',
+    'wazuh-agent_4.14.12-1_arm64.deb':
+        '6e535f6885faa6aea5f28e3d4d92c288b449ffdde49c379e94dfaecd829534b5',
+    'wazuh-agent-4.14.12-1.x86_64.rpm':
+        'e88574965576621ea5040526090f4d54a8f62d67dcbc6ec19097363787777f30',
+    'wazuh-agent-4.14.12-1.aarch64.rpm':
+        'f28c45071c251a034c0bd6e673b6942799d312b550986a402f11cfeabc9b6597',
 }
 # C7: the only log sources that can be ticked. Key -> (log_format, {family: exact file}).
 WAZUH_SOURCES = {
@@ -9558,6 +9921,20 @@ ACCESS_SUDO_LINES = (
 ACCESS_SUDO_LINES_RS = tuple(ln for ln in ACCESS_SUDO_LINES if not ln.startswith('Defaults logfile'))
 ACCESS_CRON = (('/etc/cron.d', 0o700), ('/etc/cron.daily', 0o700), ('/etc/cron.hourly', 0o700),
                ('/etc/cron.monthly', 0o700), ('/etc/cron.weekly', 0o700), ('/etc/crontab', 0o600))
+# ops #1103 wave 3: who may use `crontab` and `at` (CIS 5.1.x cron.allow and at.allow, STIG). Written
+# once, when Hardened turns on, with root, the console user and every user that already has a
+# crontab (or an `at` job) at that moment, so no existing job and no existing user is cut off. A
+# user without one is refused afterwards: that is the control. A file the operator made first is
+# never changed and never removed. System cron (/etc/cron.d, /etc/crontab) ignores these files.
+ACCESS_CRON_ALLOW = '/etc/cron.allow'
+ACCESS_AT_ALLOW = '/etc/at.allow'
+ACCESS_ALLOW_MARK = '# Written by infra-TAK (ops #1103, Hardened posture).'
+# Debian and Ubuntu keep crontabs in /var/spool/cron/crontabs and `at` jobs in /var/spool/cron/atjobs;
+# RHEL family in /var/spool/cron and /var/spool/at. Directories inside a spool are skipped.
+ACCESS_CRON_SPOOLS = ('/var/spool/cron/crontabs', '/var/spool/cron')
+ACCESS_AT_SPOOLS = ('/var/spool/cron/atjobs', '/var/spool/at')
+ACCESS_ALLOW_USERS = ('root', BROKER_USER)
+_ACCESS_USER_RE = re.compile(r'[a-z_][a-z0-9_.-]{0,31}\$?')
 _ACCESS_LOCK = threading.Lock()
 ACCESS_OWNER_UID = 0          # only files root owns are touched (a test sets its own uid)
 ACCESS_PROBE_WAIT = 15.0
@@ -9630,6 +10007,8 @@ def _access_state_load():
         clean[group] = out
     sk = d.get('skipped')
     clean['skipped'] = [x for x in sk if x in ('ssh', 'sudo')] if isinstance(sk, list) else []
+    am = d.get('allow_made')
+    clean['allow_made'] = [x for x in am if x in (ACCESS_CRON_ALLOW, ACCESS_AT_ALLOW)] if isinstance(am, list) else []
     return clean
 
 
@@ -9937,10 +10316,113 @@ def _access_apply_sudo(notes, skips):
     return ''
 
 
-def _access_apply_cron(st):
+def _access_spool_users(dirs, by_owner):
+    """Names of the users that have a file in a crontab or `at` spool. A crontab file is named for its
+    user; an `at` job is named by a job id, so for those the owner counts. Only plain files, not a
+    link, not a hidden file, and only names that are a real account with a plain login name."""
+    names = set()
+    for d in dirs:
+        try:
+            entries = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in entries:
+            if n.startswith('.'):
+                continue
+            try:
+                s = os.lstat(os.path.join(d, n))
+            except OSError:
+                continue
+            if not stat.S_ISREG(s.st_mode):
+                continue
+            try:
+                user = pwd.getpwuid(s.st_uid).pw_name if by_owner else pwd.getpwnam(n).pw_name
+            except KeyError:
+                continue                      # no such account: cron would skip it too
+            if user == n or by_owner:
+                if _ACCESS_USER_RE.fullmatch(user):
+                    names.add(user)
+    return names
+
+
+def _access_allow_text():
+    """One list for both files: root, takwerx, every user with a crontab file and every user with
+    a waiting `at` job. A user who runs cron jobs today keeps `at` too."""
+    names = set(ACCESS_ALLOW_USERS) | _access_spool_users(ACCESS_CRON_SPOOLS, False) \
+        | _access_spool_users(ACCESS_AT_SPOOLS, True)
+    ordered = [n for n in ACCESS_ALLOW_USERS if n in names] + sorted(names - set(ACCESS_ALLOW_USERS))
+    return (ACCESS_ALLOW_MARK + '\n# Only these users may use this tool. Turn Hardened off in the console to remove\n'
+            '# this file. Add a name here to let another user in.\n' + ''.join(n + '\n' for n in ordered))
+
+
+def _access_allow_group(path):
+    """The group that must be able to read the file. `crontab` and `at` run set-group-id on Debian and
+    Ubuntu and read the list as that group, so a root-only file would refuse every user. On the
+    RHEL family they run set-user-id root and root:root is enough. Returns (gid, mode)."""
+    try:
+        if grp.getgrnam('crontab'):
+            name = 'crontab' if path == ACCESS_CRON_ALLOW else 'daemon'
+            return grp.getgrnam(name).gr_gid, 0o640
+    except KeyError:
+        pass
+    return 0, 0o600
+
+
+def _access_allow_ours(path):
+    """True when the file is a plain root-owned file that starts with our mark."""
+    fd, st = _access_open(path)
+    if fd is None:
+        return False
+    try:
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        with os.fdopen(os.dup(fd), 'rb') as f:
+            return f.read(len(ACCESS_ALLOW_MARK) + 1).decode('utf-8', 'replace') == ACCESS_ALLOW_MARK + '\n'
+    finally:
+        os.close(fd)
+
+
+def _access_apply_allow(st, notes):
+    """cron.allow and at.allow: made once, never changed after. A file that is there and is not ours is
+    the operator's: left alone and not removed. A file that is ours stays as it is (a user added by
+    hand stays in it)."""
+    made = list(st.get('allow_made') or [])
+    text = None
+    for path in (ACCESS_CRON_ALLOW, ACCESS_AT_ALLOW):
+        try:
+            os.lstat(path)
+            exists = True
+        except FileNotFoundError:
+            exists = False
+        except OSError:
+            continue
+        if not exists and path in made:
+            notes.append('%s was removed by the operator: not made again' % path)
+            continue
+        if exists:
+            if _access_allow_ours(path):
+                if path not in made:
+                    made.append(path)       # state was lost: it is still ours
+            else:
+                notes.append('%s was already there: left as it is' % path)
+            continue
+        gid, mode = _access_allow_group(path)
+        if text is None:
+            text = _access_allow_text().encode()
+        _write_root_file(path, text, mode)
+        made.append(path)                   # recorded before the group change, so a failure takes it back
+        st['allow_made'] = made
+        if gid:
+            os.chown(path, -1, gid)         # the group only: the owner is root already
+        _access_restorecon(path)
+    st['allow_made'] = made
+
+
+def _access_apply_cron(st, notes=None):
     modes = st.setdefault('cron_modes', {})
     for p, want in ACCESS_CRON:
         _access_narrow(p, want, modes)
+    _access_apply_allow(st, notes if notes is not None else [])
 
 
 def _access_status():
@@ -9972,7 +10454,17 @@ def _access_status():
             continue                  # gone since the listing
         if s.st_uid == ACCESS_OWNER_UID and stat.S_IMODE(s.st_mode) & 0o077:
             files_ok = False
+    allow = {}
+    made = _access_state_load().get('allow_made') or []
+    for p in (ACCESS_CRON_ALLOW, ACCESS_AT_ALLOW):
+        try:
+            s = os.lstat(p)
+            allow[p] = {'present': True, 'ours': p in made and _access_allow_ours(p),
+                        'mode': oct(stat.S_IMODE(s.st_mode))}
+        except OSError:
+            allow[p] = {'present': False, 'ours': False, 'mode': None, 'removed': p in made}
     return {'ok': True,
+            'allow': allow,
             'ssh': {'dropin_present': ssh_match is not None, 'dropin_matches': bool(ssh_match),
                     'not_in_effect': [] if err else _access_not_in_effect(eff),
                     'effective_error': err, 'files_ok': files_ok},
@@ -9996,6 +10488,12 @@ def _access_revert_files(st):
                 _access_set_mode(p, old)
             except OSError as e:
                 problems.append(f'{p}: {e}')
+    for p in st.get('allow_made') or []:
+        try:
+            if _access_allow_ours(p):       # only a file that still carries our mark
+                _access_remove(p)
+        except OSError as e:
+            problems.append(f'{p}: {e}')
     try:
         if _access_remove(ACCESS_SSHD_DROPIN):
             ok, text = _access_sshd_reload()
@@ -10028,7 +10526,7 @@ def _access_apply():
     try:
         err = _access_apply_ssh(st, notes, skips) or _access_apply_sudo(notes, skips)
         if not err:
-            _access_apply_cron(st)
+            _access_apply_cron(st, notes)
             st['skipped'] = skips
             _access_state_save(st)
     except Exception as e:                  # a timeout or an OSError part-way is a failed step too
@@ -10079,7 +10577,7 @@ def _do_access_harden(req):
 # Fleet constants, never operator fields: image digests, memory limits, ports, retention, paths.
 # The operator fields are the allow-list addresses, the server address (certificate name) and
 # the typed `purge` flag. Each is validated here; the console's checks are not trusted.
-WSRV_VERSION = '4.14.11'
+WSRV_VERSION = '4.14.12'
 WSRV_HOME = '/opt/infratak-wazuh'
 WSRV_PROJECT = 'infratak-wazuh'
 WSRV_COMPOSE = WSRV_HOME + '/compose.yml'
@@ -10100,12 +10598,12 @@ WSRV_MAX_ALLOW = 64
 WSRV_ALERTS_MAX_BYTES = 256 * 1024
 WSRV_ALERTS_MAX_LINE = 16 * 1024
 WSRV_CONFIRM_PURGE = 'delete wazuh data'
-# manifest-list digests (amd64 + arm64), read from Docker Hub on Dec 1, 2026. The pin moves only
+# manifest-list digests (amd64 + arm64), read from Docker Hub on Dec 28, 2026 (4.14.12, ops #2812). The pin moves only
 # through an [upgrade] issue and a full test (Security Q5).
 WSRV_IMAGES = {
-    'manager': 'wazuh/wazuh-manager:4.14.11@sha256:3d0e5752ea98cb3b036530074cd9851dce6ab1fa01122e0d939226b766389a6d',
-    'indexer': 'wazuh/wazuh-indexer:4.14.11@sha256:6855bea0a883fda201cba1b9969a744d01559bb4ee05aa4703b937edee0c11e5',
-    'dashboard': 'wazuh/wazuh-dashboard:4.14.11@sha256:38ad3289540e4c5d42a4e434c82299f092ae8aeb1e10bc28a472fdc268ffb752',
+    'manager': 'wazuh/wazuh-manager:4.14.12@sha256:f7886406c49da4aa4fe3636f3e9e2d564c8b97c45e72c28d6c73f011114a2290',
+    'indexer': 'wazuh/wazuh-indexer:4.14.12@sha256:0f2510adb97bd9fb7032138728c4cb71bc296824f6f399a7fd3412ff37b5dfcf',
+    'dashboard': 'wazuh/wazuh-dashboard:4.14.12@sha256:c4e3395ac49013d4d948ddbe90614927e6753462a6796c7deda393af94c3caf8',
 }
 WSRV_CONTAINERS = {k: f'infratak-wazuh-{k}' for k in WSRV_IMAGES}
 # Passwords Wazuh ships (every user, not only the indexer admin; Security Q2.1). A generated
@@ -12268,6 +12766,8 @@ def _evaluate(req):
             _check_tak58_upgrade_db(req)
         elif op == 'tak58_setup_db':
             _check_tak58_setup_db(req)
+        elif op == 'tak_check_coreconfig':
+            _check_tak_check_coreconfig(req)    # ops #2776
         elif op == 'tak_java_default':
             _check_tak_java_default(req)    # 10.5.0 T1
         elif op == 'java_cacerts_sync':
@@ -12293,6 +12793,8 @@ def _evaluate(req):
             _check_gd_render(req)           # ops #645 W2 part 2a
         elif op == 'gd_remove':
             _check_gd_remove(req)           # ops #645 W2 part 2b
+        elif op == 'relay_return_routes':
+            _check_relay_return_routes(req)  # ops #2749
         elif op == 'caddy_reload':
             _check_caddy_reload(req)        # ops #814
         elif op == 'unload_tls':
@@ -12303,6 +12805,8 @@ def _evaluate(req):
             _check_wazuh_server(req)        # ops #1421 phase 2a
         elif op == 'access_harden':
             _check_access_harden(req)       # ops #1103 wave 2
+        elif op == 'custom_module':
+            _check_custom_module(req)       # Marketplace custom modules
         else:
             return ('DENY', f'unknown op: {op}')
         return ('ALLOW', '')
@@ -12414,9 +12918,9 @@ def _dispatch(req, peer):
         verdict, reason = _evaluate(inner)
         return {'ok': True, 'verdict': verdict, 'reason': reason, 'enforce': ENFORCE}
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
-              'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
+              'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_check_coreconfig', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
               'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
-              'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls'):
+              'relay_return_routes', 'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls', 'custom_module'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
             summary = req.get('container', '')
@@ -12444,12 +12948,16 @@ def _dispatch(req, peer):
             summary = _TAK58_UPGRADE_DB
         elif op == 'tak58_setup_db':
             summary = _TAK58_SETUP_DB
+        elif op == 'tak_check_coreconfig':
+            summary = '/opt/tak/CoreConfig.xml (check only)'
         elif op == 'tak_java_default':
             summary = f"java -> {str(req.get('major'))[:8]}"
         elif op == 'gd_render':
             summary = f"{GD_DIR}/{str(req.get('name'))[:80]} keys={','.join(sorted(map(str, req.get('values') or {})))[:200]}"
         elif op == 'gd_remove':
             summary = f"{GD_DIR}/{str(req.get('name'))[:80]}"
+        elif op == 'relay_return_routes':
+            summary = f"{RELAY_RR_PATH} action={str(req.get('action'))[:20]}"   # never the text
         elif op == 'caddy_reload':
             summary = CADDY_RELOAD_FILE
         elif op == 'unload_tls':
@@ -12463,6 +12971,9 @@ def _dispatch(req, peer):
             summary = f"action={str(req.get('action'))[:20]} server={str(req.get('server', '-'))[:80]} addresses={_n}"
         elif op == 'access_harden':
             summary = f"action={req.get('action')}"
+        elif op == 'custom_module':
+            # fields only, never file text (there is none)
+            summary = f"action={str(req.get('action'))[:20]} id={str(req.get('id'))[:20]}"
         else:
             summary = _summary(req)
         if verdict == 'DENY':
@@ -12491,6 +13002,8 @@ def _dispatch(req, peer):
             return _do_tak58_upgrade_db(req)
         if op == 'tak58_setup_db':
             return _do_tak58_setup_db(req)
+        if op == 'tak_check_coreconfig':
+            return _do_tak_check_coreconfig(req)
         if op == 'tak_java_default':
             return _do_tak_java_default(req)
         if op == 'java_cacerts_sync':
@@ -12509,6 +13022,8 @@ def _dispatch(req, peer):
             return _do_gd_render(req)
         if op == 'gd_remove':
             return _do_gd_remove(req)
+        if op == 'relay_return_routes':
+            return _do_relay_return_routes(req)
         if op == 'caddy_reload':
             return _do_caddy_reload(req)
         if op == 'unload_tls':
@@ -12519,6 +13034,8 @@ def _dispatch(req, peer):
             return _do_wazuh_server(req)
         if op == 'access_harden':
             return _do_access_harden(req)
+        if op == 'custom_module':
+            return _do_custom_module(req)
         return _do_pgminer_scan(req)
     if op == 'etl':
         # The console reaches the same verb on the main socket (status, uninstall
@@ -12949,6 +13466,630 @@ def _do_meshrelay_account(req):
     return {'ok': True, 'created': created, 'uid': pw.pw_uid, 'gid': pw.pw_gid}
 
 
+# ── Custom modules (Marketplace → Custom modules) ─────────────────────────────
+# A module the operator installs from their own private GitHub repository. Root never runs
+# the module's code: each module has its own system user (infratak-mod-<id>: no login shell,
+# no group but its own), install.sh runs as that user in a sandboxed transient unit, and the
+# module's service runs as that user from a unit THIS file writes from validated fields. The
+# console never sends unit text, Caddy text or a script for root. The Caddy route is part of
+# the console's generated Caddyfile (modules/custom_modules.caddy_lines). One op, fixed
+# actions, each a small job:
+#   create_user  the account and /opt/infratak-mod-<id>/{src,data}
+#   install      unpack the console's download (git archive of the pinned commit, no .git)
+#                as the module user, then run install.sh as the module user; on failure the
+#                previous src/ comes back
+#   write_unit   /etc/systemd/system/infratak-mod-<id>.service, then (re)start it and check
+#                that it listens on 127.0.0.1 only
+#   service      start / stop / restart / status of that unit only
+#   remove       stop and delete the unit, the folder and the account
+# Every check here repeats modules/custom_modules.py (tests keep them in step).
+CMOD_USER_PREFIX = 'infratak-mod-'
+CMOD_ROOT = '/opt'
+CMOD_UNIT_DIR = '/etc/systemd/system'
+CMOD_LOG_DIR = '/var/log'
+CMOD_INSTALL_TIMEOUT = 1800                    # seconds; install.sh is killed after this
+CMOD_SETTLE_CHECKS = 3                         # listener checks (1 s apart) after the port is up
+_CMOD_ID_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,18}')
+_CMOD_REL_RE = re.compile(r'[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}')
+_CMOD_ARG_RE = re.compile(r'[A-Za-z0-9@+=:,./_-]{1,200}')
+_CMOD_ENV_KEY_RE = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
+_CMOD_ENV_VALUE_RE = re.compile(r'[A-Za-z0-9@+=:,./_-]{0,200}')
+_CMOD_ENV_DENY_PREFIXES = ('INFRATAK_', 'LD_', 'SYSTEMD_')
+_CMOD_ENV_DENY = frozenset({'HOME', 'USER', 'LOGNAME', 'SHELL', 'PATH', 'NOTIFY_SOCKET'})
+_CMOD_PORT_MIN, _CMOD_PORT_MAX = 1025, 65535
+# Ports a module may never take, whatever the console says: SSH/HTTP(S), Caddy's admin API
+# and the loopback services of infra-TAK and the stacks it deploys.
+_CMOD_RESERVED_PORTS = frozenset((
+    2019, 3000, 5001, 5080, 5432, 6432, 8080, 8089, 8443, 8444, 8446, 8888, 9000, 9001,
+    9090, 9100, 9443, 9896, 9897, 9898, 9996, 9997, 9998, 9999, 1880, 18888))
+_CMOD_ACTIONS = {
+    'create_user': (set(), set()),
+    'install': ({'install', 'install_args', 'private_lan'}, set()),
+    'write_unit': ({'exec', 'env', 'port', 'private_lan'}, set()),
+    'service': ({'verb'}, set()),
+    'remove': (set(), set()),
+}
+_CMOD_VERBS = ('start', 'stop', 'restart', 'status')
+# Paths a module never sees, on top of ProtectHome= and the private /opt: the edge's
+# config and keys, the console's state, the broker's audit log, certificates, backups.
+_CMOD_HIDDEN = ('/etc/caddy', '/var/lib/caddy', '/var/lib/takwerx-console', '/var/log/takwerx-broker',
+                '/etc/letsencrypt', '/var/lib/infratak-backups', '/etc/takwerx', '/root')
+# Outbound addresses a module never reaches: the cloud metadata services (they hand out
+# instance credentials on a VPS) and the rest of link-local. 169.254.169.254 serves AWS, GCP,
+# Azure IMDS, DigitalOcean and others; fd00:ec2::254 is AWS's IPv6 one; 168.63.129.16 is
+# Azure's WireServer (a public address, so no range below covers it); 100.100.100.200 is
+# Alibaba's (inside 100.64/10, so private_lan=true would open it). The private LAN ranges
+# too, unless the manifest asked for them (the operator saw that before install). Loopback
+# stays reachable: Caddy reaches the module there, and the module can reach this server's
+# other loopback services (documented: a module is trusted code). The DNS servers in
+# /etc/resolv.conf are allowed by address, so name lookups work wherever they point, except a
+# metadata host (_CMOD_METADATA_HOSTS): systemd lets IPAddressAllow= win over IPAddressDeny=,
+# and the address cannot be opened for port 53 alone.
+_CMOD_METADATA_HOSTS = ('169.254.169.254', 'fd00:ec2::254', '168.63.129.16', '100.100.100.200')
+_CMOD_METADATA_DENY = ('169.254.0.0/16', 'fe80::/10', 'fd00:ec2::254/128', '168.63.129.16/32',
+                       '100.100.100.200/32')
+_CMOD_LAN_DENY = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7')
+CMOD_RESOLV_CONF = '/etc/resolv.conf'
+
+
+def _cmod_dns_servers(path=None):
+    """The nameserver addresses of resolv.conf, as host prefixes (max 3, like libc)."""
+    out = []
+    try:
+        with open(path or CMOD_RESOLV_CONF) as f:
+            for ln in f:
+                parts = ln.split()
+                if len(parts) >= 2 and parts[0] == 'nameserver':
+                    try:
+                        ip = ipaddress.ip_address(parts[1].split('%', 1)[0])
+                    except ValueError:
+                        continue
+                    if not ip.is_loopback:
+                        out.append(f'{ip}/{ip.max_prefixlen}')
+    except OSError:
+        pass
+    return out[:3]
+
+
+def _cmod_names(mod_id):
+    user = CMOD_USER_PREFIX + mod_id
+    return {'user': user, 'dir': f'{CMOD_ROOT}/{user}', 'unit': f'{user}.service',
+            'install_unit': f'{user}-install', 'log': f'{CMOD_LOG_DIR}/{user}.log'}
+
+
+def _cmod_rel_ok(v):
+    return (isinstance(v, str) and bool(_CMOD_REL_RE.fullmatch(v)) and not v.startswith('/')
+            and '..' not in v.split('/') and '//' not in v)
+
+
+def _cmod_port_ok(port):
+    return (isinstance(port, int) and not isinstance(port, bool)
+            and _CMOD_PORT_MIN <= port <= _CMOD_PORT_MAX and port not in _CMOD_RESERVED_PORTS)
+
+
+def _check_custom_module(req):
+    action = req.get('action')
+    if action not in _CMOD_ACTIONS:
+        raise Denied(f'custom_module: unknown action: {str(action)[:40]}')
+    required, optional = _CMOD_ACTIONS[action]
+    extra = set(req) - {'op', 'action', 'id', 'timeout'} - required - optional
+    if extra:
+        raise Denied(f'custom_module {action}: unexpected fields {sorted(extra)}')
+    missing = required - set(req)
+    if missing:
+        raise Denied(f'custom_module {action}: missing fields {sorted(missing)}')
+    mod_id = req.get('id')
+    if not isinstance(mod_id, str) or not _CMOD_ID_RE.fullmatch(mod_id):
+        raise Denied('custom_module: bad module id')
+    if 'private_lan' in req and not isinstance(req['private_lan'], bool):
+        raise Denied(f'custom_module {action}: private_lan must be true or false')
+    if action == 'install':
+        if not _cmod_rel_ok(req['install']):
+            raise Denied('custom_module install: the install script must be a path inside the repository')
+        args = req['install_args']
+        if not isinstance(args, list) or len(args) > 30 or not all(
+                isinstance(a, str) and _CMOD_ARG_RE.fullmatch(a) for a in args):
+            raise Denied('custom_module install: install_args must be plain words')
+    elif action == 'write_unit':
+        if not _cmod_port_ok(req['port']):
+            raise Denied(f'custom_module write_unit: port must be {_CMOD_PORT_MIN}-{_CMOD_PORT_MAX} '
+                         'and not one infra-TAK uses')
+        exe, env = req['exec'], req['env']
+        if not isinstance(exe, list) or not 1 <= len(exe) <= 30 or not _cmod_rel_ok(exe[0]) or not all(
+                isinstance(w, str) and _CMOD_ARG_RE.fullmatch(w) for w in exe[1:]):
+            raise Denied('custom_module write_unit: exec must be a program inside the module folder, '
+                         'then plain words')
+        if not isinstance(env, dict) or len(env) > 30:
+            raise Denied('custom_module write_unit: env must be an object')
+        for k, v in env.items():
+            if (not isinstance(k, str) or not _CMOD_ENV_KEY_RE.fullmatch(k) or k in _CMOD_ENV_DENY
+                    or k.startswith(_CMOD_ENV_DENY_PREFIXES)):
+                raise Denied(f'custom_module write_unit: env name not allowed: {str(k)[:64]}')
+            if not isinstance(v, str) or not _CMOD_ENV_VALUE_RE.fullmatch(v):
+                raise Denied(f'custom_module write_unit: env value of {k} must be a plain word')
+    elif action == 'service':
+        if req['verb'] not in _CMOD_VERBS:
+            raise Denied(f'custom_module service: verb must be one of {_CMOD_VERBS}')
+
+
+def _cmod_sandbox(mod_id, console_dir=None, private_lan=False, dns=None):
+    """systemd settings shared by the service and the install job: the module sees its own
+    folder under an empty /opt, no /home, none of _CMOD_HIDDEN, cannot gain privileges, and
+    cannot reach the metadata service (nor the private LAN unless private_lan)."""
+    n = _cmod_names(mod_id)
+    hidden = list(_CMOD_HIDDEN)
+    cdir = console_dir if console_dir is not None else _console_repo_dir()
+    if cdir and cdir.startswith('/') and not cdir.startswith(('/opt/', '/home/')) and cdir != '/nonexistent':
+        hidden.append(cdir)
+    return [('NoNewPrivileges', 'yes'), ('ProtectSystem', 'strict'), ('ProtectHome', 'yes'),
+            ('PrivateTmp', 'yes'), ('PrivateDevices', 'yes'), ('ProtectKernelTunables', 'yes'),
+            ('ProtectKernelModules', 'yes'), ('ProtectKernelLogs', 'yes'),
+            ('ProtectControlGroups', 'yes'), ('ProtectClock', 'yes'), ('ProtectHostname', 'yes'),
+            ('RestrictSUIDSGID', 'yes'), ('RestrictRealtime', 'yes'), ('RestrictNamespaces', 'yes'),
+            ('LockPersonality', 'yes'), ('CapabilityBoundingSet', ''), ('AmbientCapabilities', ''),
+            ('RestrictAddressFamilies', 'AF_INET AF_INET6 AF_UNIX'), ('UMask', '0077'),
+            ('TemporaryFileSystem', '/opt:ro'), ('BindPaths', n['dir']),
+            ('InaccessiblePaths', ' '.join('-' + p for p in hidden))] + _cmod_ip_rules(private_lan, dns)
+
+
+def _cmod_ip_rules(private_lan, dns=None):
+    deny = list(_CMOD_METADATA_DENY) + ([] if private_lan else list(_CMOD_LAN_DENY))
+    rules = [('IPAddressDeny', ' '.join(deny))]
+    allow = _cmod_dns_servers() if dns is None else list(dns)
+    allow = [a for a in allow if a.split('/', 1)[0] not in _CMOD_METADATA_HOSTS]
+    if allow:
+        rules.append(('IPAddressAllow', ' '.join(allow)))
+    return rules
+
+
+def _cmod_unit_text(mod_id, exe, env, port, console_dir=None, private_lan=False, dns=None):
+    """The whole unit, from fields. exe[0] is relative to src/; nothing in exe or env can
+    hold a space, quote, %, $, ; or backslash (_check_custom_module)."""
+    n = _cmod_names(mod_id)
+    src = n['dir'] + '/src'
+    lines = [f'# Written by infra-TAK for custom module {mod_id} from its infratak-module.json.',
+             '# Do not edit: infra-TAK rewrites it on every install and update.',
+             '[Unit]', f'Description=infra-TAK custom module {mod_id}',
+             'After=network-online.target', 'Wants=network-online.target', '',
+             '[Service]', 'Type=simple', f'User={n["user"]}', f'Group={n["user"]}',
+             f'WorkingDirectory={src}',
+             'ExecStart=' + ' '.join([f'{src}/{exe[0]}'] + list(exe[1:])),
+             f'Environment=HOME={n["dir"]}/data',
+             'Environment=PATH=/usr/local/bin:/usr/bin:/bin',
+             'Environment=INFRATAK_MODULE_HOST=127.0.0.1',
+             f'Environment=INFRATAK_MODULE_PORT={port}',
+             f'Environment=INFRATAK_MODULE_DATA={n["dir"]}/data']
+    lines += [f'Environment={k}={v}' for k, v in sorted(env.items())]
+    lines += ['Restart=on-failure', 'RestartSec=5',
+              f'StandardOutput=append:{n["log"]}', f'StandardError=append:{n["log"]}']
+    lines += [f'{k}={v}' for k, v in _cmod_sandbox(mod_id, console_dir, private_lan, dns)]
+    # The one port it may bind, where systemd can enforce it: SocketBind*= needs a systemd
+    # built with BPF_FRAMEWORK. Ubuntu 22.04 (249), 24.04 (255) and RHEL 9 (252) are not, so
+    # there the lines are accepted and do nothing. Where they do nothing, the only rule is the
+    # check _cmod_write_unit makes once, after each install and update: a listener other than
+    # 127.0.0.1:<port> stops the service. Nothing watches what the module binds later.
+    lines += [f'SocketBindAllow=tcp:{port}', 'SocketBindDeny=any', '',
+              '[Install]', 'WantedBy=multi-user.target', '']
+    return '\n'.join(lines)
+
+
+def _cmod_install_argv(mod_id, script, args, uid, gid, console_dir=None, private_lan=False, dns=None):
+    """systemd-run for install.sh as the module user: waits, sandboxed, killed after
+    CMOD_INSTALL_TIMEOUT, output appended to the module log."""
+    n = _cmod_names(mod_id)
+    src = n['dir'] + '/src'
+    argv = ['systemd-run', '--quiet', '--wait', '--collect', f'--unit={n["install_unit"]}',
+            f'--description=infra-TAK custom module {mod_id}: install.sh as {n["user"]}',
+            f'--uid={uid}', f'--gid={gid}', f'--working-directory={src}',
+            f'--property=RuntimeMaxSec={CMOD_INSTALL_TIMEOUT}',
+            f'--property=StandardOutput=append:{n["log"]}',
+            f'--property=StandardError=append:{n["log"]}',
+            f'--setenv=HOME={n["dir"]}/data', '--setenv=PATH=/usr/local/bin:/usr/bin:/bin',
+            '--setenv=LC_ALL=C.UTF-8', f'--setenv=INFRATAK_MODULE_DATA={n["dir"]}/data',
+            f'--setenv=INFRATAK_MODULE_ID={mod_id}']
+    argv += [f'--property={k}={v}' for k, v in _cmod_sandbox(mod_id, console_dir, private_lan, dns)]
+    return argv + ['--', '/bin/bash', f'{src}/{script}'] + list(args)
+
+
+def _cmod_user_problem(user):
+    """Why the account is unfit to run a module, or 'missing'/''. Exactly what create_user
+    makes: not uid/gid 0, no login shell, own group, in no other group."""
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        return 'missing'
+    if pw.pw_uid == 0 or pw.pw_gid == 0:
+        return f'{user} is uid/gid 0'
+    if pw.pw_shell not in _NO_LOGIN_SHELLS:
+        return f'{user} has a login shell: {pw.pw_shell}'
+    try:
+        primary = grp.getgrgid(pw.pw_gid).gr_name
+    except KeyError:
+        return f'{user} has a primary group that does not exist'
+    if primary != user:
+        return f'{user} has primary group {primary}, not {user}'
+    extra = sorted(g.gr_name for g in grp.getgrall() if user in g.gr_mem and g.gr_name != user)
+    if extra:
+        return f'{user} is in other groups: {", ".join(extra)}'
+    return ''
+
+
+def _cmod_tool(name):
+    return shutil.which(name, path=BROKER_TRUSTED_PATH)
+
+
+def _cmod_run(argv, timeout=60, **kw):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd='/',
+                           env={'PATH': BROKER_TRUSTED_PATH, 'LC_ALL': 'C'}, **kw)
+        return r.returncode, ((r.stdout or '') + (r.stderr or '')).strip()[-600:]
+    except subprocess.TimeoutExpired:
+        return 124, f'{os.path.basename(argv[0])} did not return in {timeout}s'
+    except OSError as e:
+        return 127, str(e)
+
+
+def _cmod_plain_dir(path, uid=0, gid=0):
+    """True when path is a real directory (not a link) owned by uid:gid."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == uid and st.st_gid == gid
+
+
+def _cmod_log(path, line):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return
+    try:
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o600)
+        os.write(fd, (line.rstrip('\n') + '\n').encode('utf-8', 'replace'))
+    finally:
+        os.close(fd)
+
+
+def _cmod_create_user(mod_id):
+    n = _cmod_names(mod_id)
+    user = n['user']
+    created = False
+    if _cmod_user_problem(user) == 'missing':
+        groupadd, useradd = _cmod_tool('groupadd'), _cmod_tool('useradd')
+        if not groupadd or not useradd:
+            return {'ok': False, 'code': 'ERROR', 'error': 'groupadd/useradd not found'}
+        try:
+            grp.getgrnam(user)
+        except KeyError:
+            _cmod_run([groupadd, '--system', user], timeout=30)
+        nologin = '/usr/sbin/nologin' if os.path.exists('/usr/sbin/nologin') else '/sbin/nologin'
+        rc, out = _cmod_run([useradd, '--system', '-g', user, '-M', '-d', n['dir'] + '/data',
+                             '-s', nologin, user], timeout=30)
+        if rc != 0 and _cmod_user_problem(user) == 'missing':
+            return {'ok': False, 'code': 'ERROR', 'error': f'useradd failed: {out[-200:]}'}
+        created = True
+    problem = _cmod_user_problem(user)
+    if problem:
+        return {'ok': False, 'code': 'ERROR', 'error': problem}
+    pw = pwd.getpwnam(user)
+    # /opt/infratak-mod-<id> is root's (the module cannot rename or replace what is in it);
+    # src/ and data/ are the module's, 0700, so other modules cannot read them either.
+    top = n['dir']
+    if os.path.lexists(top) and not _cmod_plain_dir(top):
+        return {'ok': False, 'code': 'DENIED',
+                'error': f'{top} exists and is not a root-owned folder: move it aside first'}
+    os.makedirs(top, mode=0o755, exist_ok=True)
+    os.chmod(top, 0o755)
+    for sub in ('src', 'data'):
+        p = f'{top}/{sub}'
+        if os.path.islink(p) or (os.path.lexists(p) and not os.path.isdir(p)):
+            return {'ok': False, 'code': 'DENIED', 'error': f'{p} is not a folder'}
+        if not os.path.lexists(p):
+            os.mkdir(p, 0o700)
+        fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchown(fd, pw.pw_uid, pw.pw_gid)
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+    _cmod_log(n['log'], f'==> [infra-TAK] {user} ready ({"created" if created else "already there"})')
+    return {'ok': True, 'created': created, 'uid': pw.pw_uid, 'gid': pw.pw_gid, 'dir': top}
+
+
+def _cmod_download_fd(mod_id):
+    """Open the console's download <console>/.config/custom-modules/<id>/src.tar without
+    following a link at any step below the console folder. It must be a plain file the
+    console user owns."""
+    base = _console_repo_dir()
+    parts = ['.config', 'custom-modules', mod_id, 'src.tar']
+    try:
+        console_uid = pwd.getpwnam(BROKER_USER).pw_uid
+    except KeyError:
+        console_uid = None
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for i, part in enumerate(parts):
+            last = i == len(parts) - 1
+            flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_NONBLOCK if last else os.O_DIRECTORY)
+            nfd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError('not a file')
+        if console_uid is not None and st.st_uid not in (console_uid, 0):
+            raise OSError('not the console\'s file')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _cmod_rm_tree(path):
+    """rm never follows a link; the parent is root's, so nothing can be swapped under it."""
+    rm = _cmod_tool('rm')
+    if rm and os.path.lexists(path):
+        _cmod_run([rm, '-rf', '--one-file-system', '--', path], timeout=600)
+    return not os.path.lexists(path)
+
+
+def _cmod_install(req):
+    mod_id = req['id']
+    n = _cmod_names(mod_id)
+    problem = _cmod_user_problem(n['user'])
+    if problem:
+        return {'ok': False, 'code': 'DENIED',
+                'error': 'run create_user first' if problem == 'missing' else problem}
+    pw = pwd.getpwnam(n['user'])
+    top, src, prev = n['dir'], n['dir'] + '/src', n['dir'] + '/src.prev'
+    if not _cmod_plain_dir(top):
+        return {'ok': False, 'code': 'DENIED', 'error': f'{top} is not a root-owned folder'}
+    tar, systemd_run, systemctl = _cmod_tool('tar'), _cmod_tool('systemd-run'), _cmod_tool('systemctl')
+    if not (tar and systemd_run and systemctl):
+        return {'ok': False, 'code': 'ERROR', 'error': 'tar/systemd-run/systemctl not found'}
+    try:
+        tfd = _cmod_download_fd(mod_id)
+    except OSError as e:
+        return {'ok': False, 'code': 'DENIED', 'error': f'the console\'s download is missing or unusable: {e}'}
+    _cmod_log(n['log'], f'==> [infra-TAK] install {mod_id} '
+                        f'({time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})')
+    try:
+        _cmod_run([systemctl, 'stop', n['unit']], timeout=120)
+        _cmod_rm_tree(prev)
+        had_src = os.path.isdir(src) and not os.path.islink(src)
+        if had_src:
+            os.rename(src, prev)
+        elif os.path.lexists(src):
+            _cmod_rm_tree(src)
+        os.mkdir(src, 0o700)
+        os.chown(src, pw.pw_uid, pw.pw_gid, follow_symlinks=False)
+        # tar reads the download on stdin and writes as the module user: root never parses it.
+        try:
+            r = subprocess.run([tar, '-x', '-f', '-', '--no-same-owner', '--no-same-permissions', '-C', src],
+                               stdin=tfd, capture_output=True, text=True, timeout=600, cwd='/',
+                               user=pw.pw_uid, group=pw.pw_gid, extra_groups=[], umask=0o077,
+                               env={'PATH': BROKER_TRUSTED_PATH, 'LC_ALL': 'C'})
+            rc, out = r.returncode, ((r.stdout or '') + (r.stderr or '')).strip()[-400:]
+        except subprocess.TimeoutExpired:
+            rc, out = 124, 'tar did not finish in 600s'
+        if rc != 0:
+            _cmod_log(n['log'], f'==> [infra-TAK] unpack failed: {out}')
+            return _cmod_rollback(n, had_src, f'unpacking the download failed: {out[-200:]}')
+        script = f'{src}/{req["install"]}'
+        if not os.path.isfile(script):
+            return _cmod_rollback(n, had_src, f'{req["install"]} is not in the repository')
+        _cmod_run([systemctl, 'reset-failed', n['install_unit']], timeout=30)
+        argv = [systemd_run] + _cmod_install_argv(mod_id, req['install'], req['install_args'],
+                                                  pw.pw_uid, pw.pw_gid,
+                                                  private_lan=req['private_lan'])[1:]
+        _cmod_log(n['log'], f'==> [infra-TAK] running {req["install"]} as {n["user"]}')
+        rc, out = _cmod_run(argv, timeout=CMOD_INSTALL_TIMEOUT + 120)
+        if rc != 0:
+            _cmod_log(n['log'], f'==> [infra-TAK] {req["install"]} failed (exit {rc}) {out}')
+            return _cmod_rollback(n, had_src, f'{req["install"]} failed (exit {rc}); see the log')
+        _cmod_log(n['log'], f'==> [infra-TAK] {req["install"]} finished')
+        return {'ok': True, 'rc': 0}
+    finally:
+        os.close(tfd)
+
+
+def _cmod_rollback(n, had_src, error):
+    """Put the previous src/ back and start the service again when there was one."""
+    src, prev = n['dir'] + '/src', n['dir'] + '/src.prev'
+    restored = False
+    if had_src and os.path.isdir(prev) and not os.path.islink(prev):
+        _cmod_rm_tree(src)
+        try:
+            os.rename(prev, src)
+            restored = True
+        except OSError:
+            pass
+    if restored and os.path.exists(f'{CMOD_UNIT_DIR}/{n["unit"]}'):
+        _cmod_run([_cmod_tool('systemctl') or 'systemctl', 'start', n['unit']], timeout=120)
+    _cmod_log(n['log'], f'==> [infra-TAK] {"previous version restored" if restored else "nothing to restore"}')
+    return {'ok': False, 'code': 'ERROR', 'error': error, 'restored': restored}
+
+
+def _cmod_listeners(uid, proc_net='/proc/net'):
+    """[(proto, ip, port)] of the sockets uid has bound for listening (TCP LISTEN, any UDP),
+    read from /proc/net/{tcp,tcp6,udp,udp6} (the uid column is the socket owner)."""
+    out = []
+    for name in ('tcp', 'tcp6', 'udp', 'udp6'):
+        try:
+            with open(os.path.join(proc_net, name)) as f:
+                rows = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            cols = row.split()
+            if len(cols) < 8 or cols[7] != str(uid):
+                continue
+            if name.startswith('tcp') and cols[3] != '0A':
+                continue
+            addr, _, port = cols[1].partition(':')
+            try:
+                raw = bytes.fromhex(addr)
+                if len(raw) == 4:
+                    ip = str(ipaddress.IPv4Address(raw[::-1]))
+                else:
+                    words = b''.join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
+                    ip6 = ipaddress.IPv6Address(words)
+                    ip = str(ip6.ipv4_mapped or ip6)
+                out.append((name.rstrip('6'), ip, int(port, 16)))
+            except ValueError:
+                continue
+    return out
+
+
+def _cmod_loopback(ip):
+    try:
+        return ipaddress.ip_address(ip).is_loopback
+    except ValueError:
+        return False
+
+
+def _cmod_bad_listeners(seen, port):
+    """The sockets that break the one-port rule: anything not on loopback, and any TCP listener
+    on a port other than the module's own (a loopback port it takes could be one that Authentik
+    or another stack needs after a reboot). SocketBindDeny= would refuse these in bind(2), but
+    not on every systemd (_cmod_unit_text). This check runs once, after each install and
+    update (_cmod_write_unit); it does not watch the module afterwards."""
+    return [s for s in seen if not _cmod_loopback(s[1]) or (s[0] == 'tcp' and s[2] != port)]
+
+
+def _cmod_write_unit(req, wait=15.0, sleep=time.sleep):
+    mod_id = req['id']
+    n = _cmod_names(mod_id)
+    problem = _cmod_user_problem(n['user'])
+    if problem:
+        return {'ok': False, 'code': 'DENIED', 'error': problem}
+    systemctl = _cmod_tool('systemctl')
+    if not systemctl:
+        return {'ok': False, 'code': 'ERROR', 'error': 'systemctl not found'}
+    exe_path = f'{n["dir"]}/src/{req["exec"][0]}'
+    if not os.path.isfile(exe_path):
+        return {'ok': False, 'code': 'ERROR', 'error': f'{req["exec"][0]} is not there after install.sh'}
+    text = _cmod_unit_text(mod_id, req['exec'], req['env'], req['port'], private_lan=req['private_lan'])
+    path = f'{CMOD_UNIT_DIR}/{n["unit"]}'
+    tmp = f'{CMOD_UNIT_DIR}/.{n["unit"]}.tmp{os.getpid()}'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        os.write(fd, text.encode())
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o644)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    for verb in (['daemon-reload'], ['enable', n['unit']], ['restart', n['unit']]):
+        rc, out = _cmod_run([systemctl] + verb, timeout=120)
+        if rc != 0:
+            return {'ok': False, 'code': 'ERROR', 'error': f'systemctl {verb[0]} failed: {out[-200:]}'}
+    uid = pwd.getpwnam(n['user']).pw_uid
+    deadline = time.monotonic() + wait
+    seen = []
+    settle = 0
+    while True:
+        seen = _cmod_listeners(uid)
+        bad = _cmod_bad_listeners(seen, req['port'])
+        if bad:
+            _cmod_run([systemctl, 'disable', '--now', n['unit']], timeout=120)
+            _cmod_log(n['log'], f'==> [infra-TAK] stopped: listens on {bad[0][1]}:{bad[0][2]}, '
+                                f'not 127.0.0.1:{req["port"]}')
+            return {'ok': False, 'code': 'DENIED',
+                    'error': f'the service listened on {bad[0][1]}:{bad[0][2]}; it must bind '
+                             f'127.0.0.1:{req["port"]} only. It was stopped.'}
+        # Once its port is up, keep looking a few more seconds: a module that opens a second
+        # port just after its first is caught too. Still bounded by `wait`.
+        if any(s[0] == 'tcp' and s[2] == req['port'] for s in seen):
+            settle += 1
+        if settle > CMOD_SETTLE_CHECKS or time.monotonic() >= deadline:
+            break
+        sleep(1.0)
+    listening = any(s[0] == 'tcp' and s[2] == req['port'] for s in seen)
+    rc, state = _cmod_run([systemctl, 'is-active', n['unit']], timeout=30)
+    return {'ok': True, 'active': state.strip() == 'active', 'listening': listening}
+
+
+def _cmod_service(req):
+    n = _cmod_names(req['id'])
+    systemctl = _cmod_tool('systemctl')
+    if not systemctl:
+        return {'ok': False, 'code': 'ERROR', 'error': 'systemctl not found'}
+    if not os.path.exists(f'{CMOD_UNIT_DIR}/{n["unit"]}'):
+        return {'ok': True, 'unit': False, 'active': False, 'state': 'not installed'}
+    if req['verb'] != 'status':
+        rc, out = _cmod_run([systemctl, req['verb'], n['unit']], timeout=120)
+        if rc != 0:
+            return {'ok': False, 'code': 'ERROR', 'error': f'systemctl {req["verb"]} failed: {out[-200:]}'}
+    rc, state = _cmod_run([systemctl, 'is-active', n['unit']], timeout=30)
+    return {'ok': True, 'unit': True, 'active': state.strip() == 'active', 'state': state.strip()[:40]}
+
+
+def _cmod_remove(req):
+    mod_id = req['id']
+    n = _cmod_names(mod_id)
+    systemctl = _cmod_tool('systemctl')
+    if not systemctl:
+        return {'ok': False, 'code': 'ERROR', 'error': 'systemctl not found'}
+    _cmod_log(n['log'], f'==> [infra-TAK] remove {mod_id}')
+    _cmod_run([systemctl, 'stop', n['install_unit']], timeout=120)
+    _cmod_run([systemctl, 'disable', '--now', n['unit']], timeout=120)
+    unit_path = f'{CMOD_UNIT_DIR}/{n["unit"]}'
+    if os.path.lexists(unit_path):
+        os.unlink(unit_path)
+    _cmod_run([systemctl, 'daemon-reload'], timeout=120)
+    _cmod_run([systemctl, 'reset-failed', n['unit']], timeout=30)
+    problem = _cmod_user_problem(n['user'])
+    if problem == '':
+        pkill = _cmod_tool('pkill')
+        if pkill:
+            _cmod_run([pkill, '-KILL', '-u', n['user']], timeout=30)
+    top = n['dir']
+    if os.path.lexists(top):
+        if os.path.islink(top) or not os.path.isdir(top):
+            return {'ok': False, 'code': 'DENIED', 'error': f'{top} is not a folder; left alone'}
+        # src.prev first, by name: it is the copy an update keeps for rollback.
+        for part in (top + '/src.prev', top):
+            if not _cmod_rm_tree(part):
+                return {'ok': False, 'code': 'ERROR', 'error': f'could not delete {part}'}
+    if problem != 'missing':
+        if problem:
+            # Not an account create_user made: leave it, say so.
+            return {'ok': False, 'code': 'DENIED', 'error': f'{problem}; the account was left alone'}
+        userdel, groupdel = _cmod_tool('userdel'), _cmod_tool('groupdel')
+        if userdel:
+            _cmod_run([userdel, n['user']], timeout=30)
+        try:
+            grp.getgrnam(n['user'])
+            if groupdel:
+                _cmod_run([groupdel, n['user']], timeout=30)
+        except KeyError:
+            pass
+    # Last: the module's log goes too (written to above while the remove ran).
+    log = n['log']
+    if os.path.lexists(log) and not os.path.isdir(log):
+        try:
+            os.unlink(log)
+        except OSError:
+            return {'ok': False, 'code': 'ERROR', 'error': f'could not delete {log}'}
+    return {'ok': True}
+
+
+def _do_custom_module(req):
+    action = req['action']
+    if action == 'create_user':
+        return _cmod_create_user(req['id'])
+    if action == 'install':
+        return _cmod_install(req)
+    if action == 'write_unit':
+        return _cmod_write_unit(req)
+    if action == 'service':
+        return _cmod_service(req)
+    return _cmod_remove(req)
+
+
 def _unlink_mediamtx_socket():
     try:
         os.unlink(MEDIAMTX_SOCKET_PATH)
@@ -13104,6 +14245,24 @@ def _audit_line_ts(line):
         return None
 
 
+def _audit_ts_reader():
+    """_audit_line_ts with the last minute remembered, for reading a whole log in order. strptime on
+    each of about a million lines held the broker's start for 17-37 s (v10.4.0 T&E); the console
+    waits 30 s. Same answer for every line: anything but plain 'MM:SS' goes to _audit_line_ts."""
+    last_minute, base = None, None
+
+    def read(line):
+        nonlocal last_minute, base
+        sec = line[17:19]
+        if line[16:17] != ':' or len(sec) != 2 or not (sec.isascii() and sec.isdigit()) or sec > '59':
+            return _audit_line_ts(line)
+        minute = line[:16]
+        if minute != last_minute:
+            last_minute, base = minute, _audit_line_ts(minute + ':00')
+        return None if base is None else base + int(sec)
+    return read
+
+
 def _audit_clean_window(now=None):
     """Evaluate the ENFORCE flip gate against the broker's own audit history:
     returns (clean: bool, why: str, clean_since: str|None). Clean means the log
@@ -13113,13 +14272,14 @@ def _audit_clean_window(now=None):
     files = [AUDIT_LOG + (('.%d' % i) if i else '') for i in range(10, -1, -1)]
     oldest_ts = None
     newest_wd = None
+    line_ts = _audit_ts_reader()
     for fp in files:
         if not os.path.isfile(fp):
             continue
         try:
             with open(fp, errors='replace') as f:
                 for line in f:
-                    ts = _audit_line_ts(line)
+                    ts = line_ts(line)
                     if ts is None:
                         continue
                     if oldest_ts is None or ts < oldest_ts:

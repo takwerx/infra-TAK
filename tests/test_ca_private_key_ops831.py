@@ -565,16 +565,17 @@ def test_native_lockdown_closes_the_signing_keystores_and_every_ca_key(h, certs)
     assert not left
     for p in [certs / n for n in CA_BY_NAME]:
         assert _mode(p) == 0o600, f'{p.name} is {oct(_mode(p))}'
-    assert len(fixed) == 5, fixed            # the 4 signing keystores and INT-CA-00.key
-    assert ('ca_private_lockdown', f'dir={certs} files=5') in h.audits
+    # the 4 signing keystores and INT-CA-00.key, and (ops #2564) the server's own takserver.p12
+    assert len(fixed) == 6, fixed
+    assert ('ca_private_lockdown', f'dir={certs} files=6') in h.audits
     # nothing else moved: Node-RED reads admin.pem/admin.key as uid 1000, the folder stays open
     for f in certs.iterdir():
-        if f.name not in CA_BY_NAME:
+        if f.name not in CA_BY_NAME and f.name != 'takserver.p12':
             assert _mode(f) == before[f.name], f.name
     assert _mode(certs) & 0o055 == 0o055
 
 
-@pytest.mark.parametrize('name', ['admin.p12', 'admin.jks', 'admin.pem', 'admin-trusted.pem', 'takserver.p12',
+@pytest.mark.parametrize('name', ['admin.p12', 'admin.jks', 'admin.pem', 'admin-trusted.pem',
                                   'takserver.pem', 'svc.p12', 'truststore-INT-CA-02.jks', 'ca.pem'])
 def test_lockdown_leaves_client_and_server_files_alone(h, certs, name):
     """A client's NAME-trusted.pem holds the CA certificate; it must not make NAME a CA name."""

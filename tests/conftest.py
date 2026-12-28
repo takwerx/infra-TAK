@@ -117,6 +117,11 @@ builtins._ho = _hands_off_default
 builtins._module_hands_off = lambda key, settings=None: False
 builtins._hands_off_skip = lambda key, what: False
 builtins._hands_off_gate = lambda key, what: None
+# Guard Dog maintenance mode (ops #2276): the CloudTAK repair code asks these three before it acts. Default =
+# "maintenance is off", which every older hand-built namespace assumed.
+builtins._guarddog_maintenance_active = lambda: None
+builtins._maintenance_skip = lambda what: False
+builtins._cloudtak_standdown = lambda what: False
 
 
 class _HandsOffSkippedStub(Exception):
@@ -153,3 +158,13 @@ def _install_open_secret_w():
 
 
 _install_open_secret_w()
+
+
+# ops #2816 — the shared loader. About 570 test files cut functions out of app.py and run them in a namespace
+# built by hand, and every new helper call in a cut function broke some of them with NameError (the trap is in
+# lessons.md 8+ times). exec() of code cut out of app.py, in a bare dict, now gives that dict a lazy fallback:
+# a name the test did not set is defined from app.py itself, into the same dict, on first use. A name the test
+# set always wins. See tests/app_ns.py. New tests call app_ns.load(...) instead of building a name list.
+import app_ns as _app_ns  # noqa: E402
+
+builtins.exec = _app_ns.exec_hook

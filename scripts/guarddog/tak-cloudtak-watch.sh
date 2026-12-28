@@ -1,4 +1,8 @@
 #!/bin/bash
+# ops #2276: maintenance mode. The operator set an end time in the console (epoch seconds in
+# /var/lib/takguard/maintenance). Change nothing until it passes. Same rules as gd_maintenance in the lib.
+_gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
+[ -n "$_gd_mt" ] && [ "${#_gd_mt}" -le 10 ] && [ "$(date +%s)" -lt "$_gd_mt" ] 2>/dev/null && [ "$_gd_mt" -le $(( $(date +%s) + 262800 )) ] && exit 0
 # Guard Dog: CloudTAK container health. On 3 consecutive failures: alert and restart containers.
 
 SERVER_IDENTIFIER=$(cat /opt/tak-guarddog/server_identifier 2>/dev/null || echo "$(hostname)")
@@ -28,6 +32,9 @@ UPTIME_SECS=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
 # installs that do not match it and this watchdog exited 0 without ever watching.
 source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
 type gd_stack_restore_standdown >/dev/null 2>&1 && gd_stack_restore_standdown tak-cloudtak-watch && exit 0
+# ops #2273: same CPU back-off as the TAK Portal guard (see gd_backoff_skip in the lib), placed
+# BEFORE gd_find_stack_dir because that function starts with a `docker inspect`.
+type gd_backoff_skip >/dev/null 2>&1 && gd_backoff_skip cloudtak && exit 0
 CT_DIR="$(gd_find_stack_dir CloudTAK cloudtak-api-1)"
 [ -z "$CT_DIR" ] && exit 0
 
@@ -155,6 +162,8 @@ fi
 # when HTTPS got no answer at all — same rule as send-alert-email.sh.
 _ct_request_repair() {
   local _o="" _sch
+  # ops #2276: the operator may have started maintenance since this run began. Ask the console for nothing.
+  type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-cloudtak-watch && exit 0
   for _sch in https http; do
     _o="$(curl -s -k -X POST "$_sch://127.0.0.1:${CONSOLE_PORT:-5001}/api/guarddog/cloudtak-repair" \
       --connect-timeout 5 --max-time 90 2>/dev/null)" && [ -n "$_o" ] && break
@@ -413,6 +422,8 @@ EOF_ETL
     if [ "$_etl_n" -ge "$MAX_FAILS" ]; then
       _log "etl | ETL Runner (cloudtak-etl-shim-1) not running for $_etl_n checks — starting it"
       # No -f: compose reads COMPOSE_FILE from .env, which carries the ETL overlay.
+      # ops #2276: re-check right before the change (the run may be older than the maintenance switch).
+      type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-cloudtak-watch && exit 0
       (cd "$CT_DIR" && docker compose up -d etl-shim) >/dev/null 2>&1
       echo 0 > "$_ETL_FAIL"
       if [ ! -f "$_ETL_SENT" ]; then
@@ -460,6 +471,8 @@ if [ -f "$COOLDOWN_FILE" ]; then
   fi
 fi
 
+# ops #2276: re-check right before the restart (and the mail that goes with it).
+type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-cloudtak-watch && exit 0
 TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 mkdir -p /var/log/takguard
 echo "$TS | restart | CloudTAK container not up — restarting" >> /var/log/takguard/restarts.log
