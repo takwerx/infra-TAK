@@ -10,7 +10,7 @@
 # - runs as an unprivileged user; no host networking, no Docker socket, no capabilities
 # - no EXPOSE'd public port: compose publishes the control API on 127.0.0.1 only
 # python:3.12-slim = Python 3.12.16 (ops #824)
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 ARG SIM_VERSION=dev
 ENV PYTHONUNBUFFERED=1 \
