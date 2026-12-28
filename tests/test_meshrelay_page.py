@@ -40,3 +40,22 @@ def test_the_header_shows_the_meshrelay_logo(installed):
     header = html[:html.index('MESHRELAY</div>')]
     assert '<img src="/static/logos/meshrelay-logo.png"' in header and '&#128251;' not in html
     assert (REPO / 'static/logos/meshrelay-logo.png').is_file()
+
+
+def _address(html):
+    m = re.search(r'<div class="url-box" style="margin-top:14px">(.*?)</div>', html)
+    return m and m.group(1)
+
+
+@pytest.mark.parametrize('url', ['https://meshrelay.example.org', 'http://meshrelay.example.org:8080'])
+def test_the_dashboard_address_opens_in_a_new_tab(url):
+    a = _address(_render(mr_url=url))
+    assert a.startswith(f'<a href="{url}/" target="_blank" rel="noopener noreferrer"')
+    assert a.endswith(f'>{url}/</a>')
+
+
+def test_the_address_is_escaped_and_only_a_web_address_becomes_a_link():
+    a = _address(_render(mr_url='https://x"><script>1</script>'))
+    assert '<script>' not in a and 'x&#34;&gt;' in a
+    assert _address(_render(mr_url='javascript:alert(1)//')) == 'javascript:alert(1)///'
+    assert _address(_render(mr_url='')) is None

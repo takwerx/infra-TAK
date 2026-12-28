@@ -54,7 +54,7 @@
     {% if mr_channel.state == 'testing' %}<br><span style="color:var(--text-dim)">Available:</span> <b class="mono" id="mrAvailable">{{ mr_channel.available_tag }}</b> <span style="color:var(--yellow)">&mdash; not tested yet. takwerx has not tested this release.</span>{% endif %}
     {% if mr_channel.on_unvetted %}<br><span style="color:var(--yellow)">This server runs a version newer than the one takwerx tested. Update keeps it and will not move it back.</span>{% endif %}
   </p>
-  {% if mr_url %}<div class="url-box" style="margin-top:14px">{{ mr_url }}/</div>{% endif %}
+  {% if mr_url %}<div class="url-box" style="margin-top:14px">{% if mr_url.startswith(('https://', 'http://')) %}<a href="{{ mr_url|e }}/" target="_blank" rel="noopener noreferrer" style="color:var(--cyan);text-decoration:none">{{ mr_url|e }}/</a>{% else %}{{ mr_url|e }}/{% endif %}</div>{% endif %}
   <p style="font-size:12px;color:var(--text-dim);margin-top:10px">Phones connect to this server's address on UDP {{ mr_ptt_port }}.</p>
   {% if mr_directory %}<p style="font-size:12px;color:var(--text-dim);margin-top:6px" id="mrDirectory">Directory connection: {{ mr_directory }}</p>{% endif %}
   <div class="row">
