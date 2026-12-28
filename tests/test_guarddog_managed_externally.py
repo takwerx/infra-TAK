@@ -18,8 +18,8 @@
 
 The outside tool writes /etc/infratak/tak-managed-externally (see
 test_console_managed_externally.py for the console's side). While the file exists, the
-watches that restart TAK Server or alert on it stand down, and the health endpoint answers
-for the host only. Without the file nothing changes.
+watches that restart TAK Server or alert on it stand down, and the health endpoint checks only
+that 8089 is listening. Without the file nothing changes.
 
 Proofs:
   1. the trust rule (a regular file owned by root that nobody else can write, in a folder owned
@@ -32,8 +32,8 @@ Proofs:
      work (the control case, so a pass means the file is what stopped it);
   3. tak-post-start.sh with the file still waits for 8089 and opens the client gate, but neither
      restarts messaging nor recycles sessions; without it, in the same state, it does both;
-  4. /health: with a trusted file it runs no TAK check, says "managed externally" without the
-     tool's name and answers healthy.
+  4. /health: with a trusted file it checks only port 8089, healthy or not by that, and says
+     "managed externally" without the tool's name.
 """
 
 import ast
@@ -254,32 +254,40 @@ def _health_module():
     return mod
 
 
-def _endpoint(marker, uid=os.getuid()):
+def _endpoint(marker, uid=os.getuid(), listening=False):
     mod = _health_module()
     mod._conf = {}
     mod.TAK_MANAGED_EXTERNALLY_FILE, mod.TAK_MANAGED_OWNER_UID = str(marker), uid
     ran = []
-    mod._run = lambda cmd, **kw: ran.append(cmd)   # None: as if the check could not run
+
+    def run(cmd, **kw):
+        ran.append(cmd)
+        if cmd[0] == 'ss' and listening is not None:
+            out = 'State Recv-Q Send-Q Local Peer\n' + ('LISTEN 0 4096 *:8089 *:*\n' if listening else '')
+            return subprocess.CompletedProcess(cmd, 0, out, '')
+        return None                                # as if the check could not run
+    mod._run = run
     return mod, ran
 
 
 @pytest.mark.parametrize('content', ['cluster-TAK (https://ops.example.com/)\n', ''])
-def test_health_with_the_file(box, content):
+@pytest.mark.parametrize('listening, up', [(True, True), (False, False), (None, False)])
+def test_health_with_the_file_follows_port_8089(box, content, listening, up):
     box.put(content)
-    mod, ran = _endpoint(box.marker)
-    assert mod.run_checks() == {'tak': 'managed externally', 'healthy': True}
-    assert ran == []
+    mod, ran = _endpoint(box.marker, listening=listening)
+    assert mod.run_checks() == {'tak': 'managed externally', 'port_8089': up, 'healthy': up}
+    assert ran == [['ss', '-ltn', 'sport = :8089']]
 
 
 def test_health_with_the_file_still_checks_the_remote_db(box, monkeypatch):
     box.put('x\n')
-    mod, _ = _endpoint(box.marker)
+    mod, _ = _endpoint(box.marker, listening=True)
     mod._conf = {'db_host': '192.0.2.1', 'db_port': 9}
 
     def refuse(*a, **kw):
         raise OSError('refused')
     monkeypatch.setattr(mod.socket, 'create_connection', refuse)
-    assert mod.run_checks() == {'tak': 'managed externally', 'remote_db': False, 'healthy': False}
+    assert mod.run_checks() == {'tak': 'managed externally', 'port_8089': True, 'remote_db': False, 'healthy': False}
 
 
 def test_health_without_the_file_is_unchanged(box):
