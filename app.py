@@ -12124,6 +12124,9 @@ def _w1_apply_mfa(h, log):
             log('W1: VERIFY FAILED — MFA binding missing on app %s' % slug); return False
         if _w1_ak_get(ak_url, f'core/applications/{slug}/', ak_headers).get('policy_engine_mode') != 'all':
             log('W1: VERIFY FAILED — %s policy_engine_mode is not "all"' % slug); return False
+        if slug == 'meshrelay':
+            # its two access bindings meant "either"; under `all` they mean "both" (modules/meshrelay.py)
+            _ensure_app_access_policies(ak_url, ak_headers, plog=log)
     w1['ak_app_slug'] = 'infratak'  # console marker for W4 assertion compatibility
 
     # 3) WS3: kill the recovery-flow session bypass — without this, anyone holding a
@@ -12384,6 +12387,8 @@ def _w1_reassert_app_mfa(log=None):
             entry['binding_pk'] = bind_pk
             changed += 1
             _log('W1 re-assert: MFA gate bound to late-created app %s' % slug)
+            if slug == 'meshrelay':     # as in _w1_apply_mfa
+                _ensure_app_access_policies(ak_url, ak_headers, plog=_log)
         if changed:
             save_hardening(h)
         _w1_unbind_recovery_login(h, _log)
@@ -86435,7 +86440,7 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
         # "Allow authentik Admins" to it after any console restart and locked regular users out (P0, Nov 29).
         # Only this one slug is added; no wildcard, never "all apps".
         user_visible_slugs = ['tak-portal', 'stream', 'mediamtx', 'ldap', 'tak-server-sso']   # = takserver_sso.SLUG (tests/test_takserver_sso_ops1550.py pins that)
-        # MeshRelay's OIDC client (modules/meshrelay.py OIDC_SLUG; not 'meshrelay', the admins-only
+        # MeshRelay's OIDC client (modules/meshrelay.py OIDC_SLUG; not 'meshrelay', the
         # forward-auth application, which stays restricted). MeshRelay v4.16.0's self-service phone
         # setup page signs ordinary users in through this client, so they must be allowed to
         # authorize it. It gives no dashboard: MeshRelay refuses a dashboard sign-in from anyone in
@@ -86615,6 +86620,29 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
                     _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
                          f"regular users may not reach the user portal")
                 continue
+
+            # MeshRelay's dashboard gate: administrators, TAK Portal agency admins and MeshRelay's
+            # own role groups (modules/meshrelay.py ACCESS_POLICY, which gives no role: MeshRelay
+            # decides that). When it is switched off or cannot be set, default-deny below keeps the
+            # app restricted.
+            if app_slug == 'meshrelay':
+                try:
+                    _mr = mod_registry.meshrelay
+
+                    def _mr_req(path, method='GET', data=None):
+                        return _mr._ak_http(f'{ak_url}/api/v3', ak_headers, path, method, data)
+
+                    if load_settings().get(_mr.ACCESS_AUTO_KEY) is False:
+                        _mr.close_dashboard_access(_mr_req, app_pk, policy_pk, _log)
+                    elif _mr.ensure_dashboard_access(_mr_req, app_pk, policy_pk,
+                                                      app.get('policy_engine_mode'), _log):
+                        _log(f"  ✓ {app_name}: restricted to authentik Admins, agency admins and "
+                             f"meshrelay-* groups")
+                        continue
+                except Exception as _e:
+                    ok = False
+                    _log(f"  ✗ {app_name}: could NOT set 'Allow MeshRelay roles' ({str(_e)[:80]}) — "
+                         f"agency admins may not reach the MeshRelay dashboard")
 
             # LDAP apps are matched by provider (above), so keep them out of default-deny
             # even when the slug is not the literal 'ldap'.
@@ -157600,6 +157628,7 @@ _MODULE_CTX = {
     '_wazuh_agent_op': _wazuh_agent_op,     # ops #1421
     '_wazuh_server_op': _wazuh_server_op,   # ops #1421 phase 2a
     '_ensure_authentik_meshrelay_app': _ensure_authentik_meshrelay_app,
+    '_ensure_app_access_policies': _ensure_app_access_policies,
     '_fw_deny': _fw_deny,
     # TAK UAS Log: its newest release, and where the operator's own Caddy blocks start
     '_gh_latest_release_tag': _gh_latest_release_tag,
