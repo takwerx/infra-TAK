@@ -63,7 +63,7 @@ Guard Dog is designed so that **a restart does not trigger another monitor to re
 
 ## Health endpoint
 
-Guard Dog runs a small HTTP service on **port 8080**. The path `/health` returns 200 when TAK Server is considered healthy (port 8089 and processes). infra-TAK's Caddy config also exposes this as `https://<infratak-host>/health`, so Uptime Robot can check over normal HTTPS/443 without opening 8080 publicly. **Use that URL as-is (no port)** in Uptime Robot.
+Guard Dog runs a small HTTP service on **port 8080**. The path `/health` returns 200 when TAK Server is considered healthy (port 8089 and processes; only port 8089 when [another tool runs TAK Server](#scope)). infra-TAK's Caddy config also exposes this as `https://<infratak-host>/health`, so Uptime Robot can check over normal HTTPS/443 without opening 8080 publicly. **Use that URL as-is (no port)** in Uptime Robot.
 
 ### Dedicated health domain (e.g. health.example.com)
 
@@ -138,7 +138,7 @@ Guard Dog monitors **TAK Server** (port 8089, processes, PostgreSQL, CoT DB size
 
 The post-start orchestrator still waits for TAK Server and still opens the 8089 client gate, but neither restarts messaging nor recycles client sessions. Its unit still pulls `takserver.service` up at boot (`Wants=`), and TAK Server's boot sequencer still runs; a tool that decides when TAK Server starts should stop it with an `ExecCondition` drop-in or mask the unit, not only disable it.
 
-`/health` still answers whether TAK Server is up, but only by port 8089: with nothing listening there it returns 503, during a planned stop by the outside tool too. It does not check `takserver.service` or the messaging and API processes, since the tool may run TAK Server its own way, so it can say healthy while the API is down. It adds `"tak": "managed externally"`, without the tool's name, since it needs no sign-in; on a two-server install it still checks the remote database. The CoT database size and retention alerts, the reboot detector, host checks (disk, network, certificates) and the other modules carry on as before.
+`/health` then checks TAK Server only by whether something listens on port 8089 on this host: with nothing there it returns 503, during a planned stop by the outside tool too. It does not check `takserver.service` or the messaging and API processes, since the tool may run TAK Server its own way, so it can say healthy while the API is down. A container's published port or a proxy on this host can keep 8089 listening while TAK Server is down, and a Kubernetes `hostPort` or Service can forward 8089 with no listener on the host, where `/health` stays 503: there, watch TAK Server with the outside tool. It adds `"tak": "managed externally"`, without the tool's name, since it needs no sign-in; on a two-server install it still checks the remote database. The CoT database size and retention alerts, the reboot detector, host checks (disk, network, certificates) and the other modules carry on as before.
 
 ## Certificate Rotation Workflow
 
