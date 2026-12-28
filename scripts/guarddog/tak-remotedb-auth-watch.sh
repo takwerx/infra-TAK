@@ -54,16 +54,70 @@ RESYNC_COOLDOWN_FILE="/var/lib/takguard/remotedb_auth_last_resync"
 # ops #1511: a copy of CoreConfig.xml holds passwords, so it is 640 and owned like the live file.
 # A plain `cp` gave the copy the live file's mode (a wide mode stayed wide) and the default
 # umask let it be created readable by every local user. $1 = source, $2 = copy.
-# `--remove-destination` unlinks the target and creates a new file in the same cp run, so a link
-# that the tak account plants at the copy's name (tak owns /opt/tak), even one planted just
-# before this line, is replaced and never written through (a separate `rm` first left a gap).
-# The chmod and chown after it still resolve the name; that needs a hijacked tak account and
-# exact timing, and the chown is `-h`.
+# ops #2612: the tak account owns the folder, so it can put a link at either name at any moment.
+# One step does the whole copy and never follows a name twice: it opens the folder once, opens
+# the source in it without following a link (a link, a file that is not a regular file and a
+# file with a second hard link are refused, and the message names the file), removes the old
+# copy by name (a link there is removed, never written through) and makes the new copy with
+# O_EXCL. Mode and owner are set on the open file, not on the name. Both names must be in the
+# same folder. Exit 1 on any refusal or error.
 cc_private_copy() {
   local src="$1" dst="$2"
-  ( umask 077; sudo cp --remove-destination "$src" "$dst" ) 2>/dev/null || return 1
-  sudo chmod 640 "$dst" 2>/dev/null
-  sudo chown -h --reference="$src" "$dst" 2>/dev/null
+  sudo python3 -I -c '
+import os, stat, sys
+src, dst = sys.argv[1], sys.argv[2]
+def stop(why):
+    sys.stderr.write("cc_private_copy: " + why + "\n")
+    sys.exit(1)
+folder, name = os.path.split(src)
+dfolder, dname = os.path.split(dst)
+if not name or not dname or (folder or ".") != (dfolder or "."):
+    stop("the copy " + dst + " must be in the folder of " + src)
+try:
+    dfd = os.open(folder or ".", os.O_RDONLY | os.O_DIRECTORY)
+except OSError as e:
+    stop("cannot open the folder of " + src + ": " + (e.strerror or "error"))
+try:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+except OSError as e:
+    stop(src + " is a link or cannot be opened, not copied: " + (e.strerror or "error"))
+st = os.fstat(fd)
+if not stat.S_ISREG(st.st_mode):
+    stop(src + " is not a regular file, not copied")
+if st.st_nlink != 1:
+    stop(src + " has more than one hard link, not copied")
+data = b""
+while True:
+    part = os.read(fd, 1 << 20)
+    if not part:
+        break
+    data += part
+    if len(data) > (8 << 20):
+        stop(src + " is larger than 8 MiB, not copied")
+try:
+    os.unlink(dname, dir_fd=dfd)
+except FileNotFoundError:
+    pass
+except OSError as e:
+    stop("cannot replace " + dst + ": " + (e.strerror or "error"))
+try:
+    out = os.open(dname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+except OSError as e:
+    stop(dst + " appeared again while the copy was made, not written: " + (e.strerror or "error"))
+try:
+    try:
+        os.fchown(out, st.st_uid, st.st_gid)
+    except OSError:
+        if os.geteuid() == 0:
+            raise
+    os.fchmod(out, 0o640)
+    view = memoryview(data)
+    while view:
+        view = view[os.write(out, view):]
+    os.fsync(out)
+except OSError as e:
+    stop("cannot write " + dst + ": " + (e.strerror or "error"))
+' "$src" "$dst" || return 1
   return 0
 }
 
@@ -95,11 +149,14 @@ pg_login_ok() {
 #                    of FILE. The file is changed in place (same owner, mode and labels).
 # The password is data only: every character of it is written as it is.
 # Exit codes of `set`: 0 written, 3 refused (empty, or a control character), 4 FILE has no
-# <connection ... password="..."> (nothing written), 5 FILE is not a regular file.
+# <connection ... password="..."> (nothing written), 5 FILE is a link, is not a regular file or
+# has a second hard link (ops #2612: the tak account owns the folder and can put a link at the
+# name, so the folder is opened once and FILE is opened in it without following a link). On 5
+# one line on stderr names the file; it never holds the password.
 # Kept in a variable and run with `python3 -I -c` (bash 3.2 mis-scans quotes in a heredoc that
 # is inside a pipe or <( ), see _gd-tak-lib.sh).
 read -r -d '' _CC_PW_PY <<'PY' || true
-import os, re, stat, sys
+import errno, os, re, stat, sys
 NAMED = {"lt": "<", "gt": ">", "amp": "&", "quot": '"', "apos": "'"}
 REF = re.compile(r"&(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|lt|gt|amp|quot|apos);")
 def ref(m):
@@ -122,9 +179,23 @@ if mode != "set" or len(sys.argv) != 3:
 if pw == "" or any(ord(c) < 32 or ord(c) == 127 for c in pw):
     sys.exit(3)
 xml = pw.replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;")
-fd = os.open(sys.argv[2], os.O_RDWR)
-if not stat.S_ISREG(os.fstat(fd).st_mode):
+def refuse(why):
+    sys.stderr.write(sys.argv[2] + " " + why + ", not changed\n")
     sys.exit(5)
+folder, name = os.path.split(sys.argv[2])
+try:
+    dfd = os.open(folder or ".", os.O_RDONLY | os.O_DIRECTORY)
+    fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+except OSError as e:
+    if e.errno in (errno.ELOOP, errno.EMLINK):
+        refuse("is a link")
+    sys.stderr.write(sys.argv[2] + " cannot be opened: " + (e.strerror or "error") + "\n")
+    sys.exit(1)
+st = os.fstat(fd)
+if not stat.S_ISREG(st.st_mode):
+    refuse("is not a regular file")
+if st.st_nlink != 1:
+    refuse("has more than one hard link")
 with os.fdopen(fd, "r+b") as f:
     old = f.read().decode("utf-8", "surrogateescape")
     new, n = re.subn(r'(<connection[^>]*password=")[^"]*(")', lambda m: m.group(1) + xml + m.group(2), old)
@@ -335,11 +406,23 @@ if [ -n "$FRESH_PW" ]; then
     exit 0
   fi
   # Patch CoreConfig.xml with the fresh password
-  cc_private_copy "$CORE_CONFIG" "${CORE_CONFIG}.pre-resync.bak" || true
-  # ops #1530: the password goes to the helper on stdin, never on a command line (every
-  # local account can read those in `ps`).
-  printf '%s\n' "$FRESH_PW" | sudo python3 -I -c "$_CC_PW_PY" set "$CORE_CONFIG" 2>/dev/null
-  PATCH_RC=$?
+  # ops #2612: a refused copy stops the repair. The live file is then a link or not a plain
+  # file (the next step would refuse it too), or the copy cannot be written, and CoreConfig.xml
+  # is not rewritten in place without a copy of it.
+  PATCH_WHY=""
+  if PATCH_WHY=$(cc_private_copy "$CORE_CONFIG" "${CORE_CONFIG}.pre-resync.bak" 2>&1 >/dev/null); then
+    # ops #1530: the password goes to the helper on stdin, never on a command line (every
+    # local account can read those in `ps`).
+    PATCH_WHY=$(printf '%s\n' "$FRESH_PW" | sudo python3 -I -c "$_CC_PW_PY" set "$CORE_CONFIG" 2>&1 >/dev/null)
+    PATCH_RC=$?
+  else
+    PATCH_RC=6
+  fi
+  # The reason comes from our own two steps (a file name and a fixed text, never the password).
+  PATCH_WHY=$(printf '%s' "$PATCH_WHY" | head -n 1 | tr -cd '[:print:]' | cut -c1-300)
+  if [ -n "$FRESH_PW" ] && [ -n "$PATCH_WHY" ]; then
+    PATCH_WHY=${PATCH_WHY//"$FRESH_PW"/[hidden]}
+  fi
 
   if [ "$PATCH_RC" -eq 0 ]; then
     sudo systemctl restart takserver 2>/dev/null
@@ -351,7 +434,7 @@ if [ -n "$FRESH_PW" ]; then
   elif [ "$PATCH_RC" -eq 4 ]; then
     RESYNC_MSG="Failed to patch CoreConfig.xml with fresh password: it has no <connection ... password=...> to change. CoreConfig.xml and TAK Server were not touched."
   else
-    RESYNC_MSG="Failed to patch CoreConfig.xml with fresh password (step exit $PATCH_RC). TAK Server was not restarted."
+    RESYNC_MSG="Failed to patch CoreConfig.xml with fresh password (step exit $PATCH_RC${PATCH_WHY:+: $PATCH_WHY}). TAK Server was not restarted."
   fi
 elif $FRESH_MATCHES; then
   RESYNC_MSG="Password on Server One matches CoreConfig.xml but auth still fails. Check pg_hba.conf or PostgreSQL status on Server One."

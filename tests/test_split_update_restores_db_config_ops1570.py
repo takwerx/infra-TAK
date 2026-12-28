@@ -155,6 +155,7 @@ def _update(fn, tak_connections='3/3', restore=None, tls_cfg=None):
             '_tak_upgrade_apt_install': lambda *a, **k: 0,
             '_tak_systemctl': lambda a: 'systemctl %s takserver' % a,
             '_tak_snapshot': lambda label, ulog: (True, {'db_dump': True}),
+            '_tak_precheck_coreconfig': lambda *a, **k: True,     # ops #2776: the CoreConfig check has its own tests
             '_tak_downgrade_needs_dump': lambda name, snap: '',
             'load_settings': lambda: {}, 'save_settings': lambda s: None,
             '_read_priv': lambda p: '', '_read_coreconfig': lambda: '', '_write_priv': lambda *a, **k: None,

@@ -18,6 +18,9 @@ _gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
 # the JVM's class-load log prints the class name in *-console.log on every start.
 # Defense until TAK fixes the leak upstream; the clean restart below clears the rows.
 source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
+# A lib from before ops #2612 has no gd_tak_owner_run. The work folder is then not cleared
+# (and the system log says so); it is never cleared as root instead.
+type gd_tak_owner_run >/dev/null 2>&1 || gd_tak_owner_run() { return 1; }
 type gd_stack_restore_standdown >/dev/null 2>&1 && gd_stack_restore_standdown tak-oom-watch && exit 0
 
 SERVER_IDENTIFIER=$(cat /opt/tak-guarddog/server_identifier 2>/dev/null || echo "$(hostname)")
@@ -138,13 +141,76 @@ Consider reviewing Data Retention settings in TAK Server UI.
     sleep 2
     gd_is_container || pkill -9 -u tak 2>/dev/null || true
     sleep 1
-    rm -rf /opt/tak/work
+    # ops #2612: the names below are in folders that the TAK account owns. The work folder
+    # is cleared as that account (gd_tak_owner_run in _gd-tak-lib.sh), never as root.
+    gd_tak_owner_run rm -rf /opt/tak/work \
+      || logger -t takguard "could not clear /opt/tak/work as the owner of the TAK folder"
     # TAK writes to a new file on startup; rotate ONLY the log file(s) that tripped
     # (a main log and/or a -console log) and keep the last 3 pre-OOM copies of each.
     _rot_ts="$(date +%Y%m%d-%H%M%S)"
+    _GD_ROTATE_PY='import os, stat, sys
+path, ts = sys.argv[1], sys.argv[2]
+follow = sys.argv[3:] == ["follow"]
+folder, name = os.path.split(path)
+def stop(why, code=3):
+    sys.stderr.write(why + "\n")
+    sys.exit(code)
+if follow and os.geteuid() == 0:
+    stop(folder + " is a link; it is not followed as root")
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+if follow:
+    flags = os.O_RDONLY | os.O_DIRECTORY
+try:
+    dfd = os.open(folder, flags)
+except OSError as e:
+    why = folder + " is not a plain folder (" + (e.strerror or "error") + ")"
+    try:
+        is_link = not follow and stat.S_ISLNK(os.lstat(folder).st_mode)
+    except OSError:
+        is_link = False
+    stop(why, 4 if is_link else 3)
+try:
+    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+except OSError as e:
+    stop(path + ": " + (e.strerror or "error"))
+if not stat.S_ISREG(st.st_mode):
+    stop(path + " is not a regular file")
+try:
+    os.rename(name, name + ".pre-oom-" + ts, src_dir_fd=dfd, dst_dir_fd=dfd)
+except OSError as e:
+    stop(path + ": " + (e.strerror or "error"))
+old = []
+for n in os.listdir(dfd):
+    if not n.startswith(name + ".pre-oom-"):
+        continue
+    try:
+        s = os.stat(n, dir_fd=dfd, follow_symlinks=False)
+    except OSError:
+        continue
+    if not stat.S_ISDIR(s.st_mode):
+        old.append((s.st_mtime, n))
+old.sort(reverse=True)
+for _, n in old[3:]:
+    try:
+        os.unlink(n, dir_fd=dfd)
+    except OSError:
+        pass'
+    # One step for each log, on the open log folder: a link at the folder name stops it, a
+    # link at a file name is renamed or removed as a link (never followed), and a folder at
+    # a copy name is left alone. A step that stops is written to the system log.
+    # A log folder that is a link (exit 4) is rotated as the owner of the TAK folder, through
+    # the link: that account reaches only what it reaches already. With a root owner the step
+    # refuses to follow the link, and the system log says so (the logs stay as they are).
     for _f in $HIT_FILES; do
-      mv "$_f" "$_f.pre-oom-$_rot_ts" 2>/dev/null || true
-      ls -t "$_f.pre-oom-"* 2>/dev/null | tail -n +4 | xargs rm -f 2>/dev/null || true
+      _rot_why=$(python3 -I -c "$_GD_ROTATE_PY" "$_f" "$_rot_ts" 2>&1 >/dev/null)
+      _rot_rc=$?
+      if [ "$_rot_rc" = 4 ]; then
+        _rot_first=$_rot_why
+        _rot_why=$(gd_tak_owner_run python3 -I -c "$_GD_ROTATE_PY" "$_f" "$_rot_ts" follow 2>&1 >/dev/null)
+        _rot_rc=$?
+        _rot_why=${_rot_why:-$_rot_first; the owner of the TAK folder is not known}
+      fi
+      [ "$_rot_rc" = 0 ] || logger -t takguard "tak-oom-watch: log not rotated: ${_rot_why:-no reason given}"
     done
     gd_tak_start
   fi

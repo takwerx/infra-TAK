@@ -197,6 +197,10 @@ class Update(base.Hub):
             '_get_authentik_env_value': lambda s, k: None,
             '_caddy_regenerate_if_fqdn': lambda: None,
         }
+        # ops #2612 part 3: the configure step hands the checked runner on stdin. Stand-in: the
+        # same shell text through the stand-in sudo (the stand-in tree has no configure.sh).
+        ns['_fedhub_db_configure_run'] = lambda cfg, s, timeout=60: self._module_run(
+            cfg, ns['_fedhub_db_configure_cmd'](s, timeout), timeout)
         ns.update(getattr(self, 'extra_ns', None) or {})   # ops #2610: a test can stand in for a helper
         from _vendor_ns import load_vendor_helpers     # ops #1872: the MongoDB key is fingerprint-checked by a shared helper
         load_vendor_helpers(ns)

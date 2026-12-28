@@ -453,6 +453,8 @@ def test_old_shell_strings_are_still_in_the_deploy_function_unchanged():
         "ok_dbcfg, dbcfg_out = _module_run(cfg, f'test -x {db_script} && sudo {db_script} 2>&1 || echo SKIP', timeout=60)",
         "if dbcfg_out and 'SKIP' not in dbcfg_out:",
         'plog(dbcfg_out[-1500:] if len(dbcfg_out) > 1500 else dbcfg_out)',
+        # ops #2612 part 3: the step hands the checked runner on stdin (`_fedhub_db_configure_run`).
+        'ok_dbcfg, dbcfg_out = _module_run(cfg, _fedhub_db_configure_cmd(db_script), timeout=60)',
     }
     missing = [m for m in missing if m not in by_2643]
     # ops #2610 (PR D) moved these on purpose: on a remote hub host and a root console the steps in the hub

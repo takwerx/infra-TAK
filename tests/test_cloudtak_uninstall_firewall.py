@@ -54,6 +54,9 @@ def _close(cfg, backend='ufw', fail=()):
         '_module_fw': module_fw,
         '_fw_backend': lambda: backend,
         '_sudo_wrap': lambda cmd: list(cmd),
+        # ops #2816: the console-side video-port rule (ops #737) has its own test; here it must not run, or its
+        # `ufw` calls land in `raw`. (Before the shared loader its NameError was swallowed by the closer.)
+        '_cloudtak_console_video_fw': lambda *a, **k: None,
         'subprocess': types.SimpleNamespace(
             run=lambda argv, **k: raw.append(list(argv)) or types.SimpleNamespace(returncode=0)),
     }
