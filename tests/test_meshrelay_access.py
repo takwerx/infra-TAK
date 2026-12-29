@@ -479,6 +479,24 @@ def test_update_across_v4230_widens_the_gate_and_rollback_narrows_it_again(box, 
     assert box.ak.bound(M.OIDC_SLUG) == []
 
 
+@pytest.mark.parametrize('mode', ['any', 'all'])
+def test_rollback_with_no_recorded_previous_narrows_the_gate_without_a_console_restart(box, monkeypatch, mode):
+    """Nothing says which version the backup holds, so the gate falls back to the role groups. An
+    Update opens it again."""
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    D._pin(monkeypatch, NEW, box.web)
+    D._deploy(box)
+    box.ak.apps['meshrelay']['policy_engine_mode'] = mode
+    _converge(box.ak, settings=box.settings)
+    _gate_is_right(box.ak, NEW)
+    assert 'previous' not in box.settings['meshrelay']
+    M.rollback(box.ctx(), plog=lambda m: None)
+    assert box.settings['meshrelay']['tag'] == M.UNKNOWN_TAG
+    _gate_is_right(box.ak, M.UNKNOWN_TAG)
+    assert M.update(box.ctx(), plog=lambda m: None).get('success')
+    _gate_is_right(box.ak, NEW)
+
+
 def test_a_failed_update_leaves_the_gate_of_the_running_version(box, monkeypatch):
     """The box went v4.22.0 -> v4.23.0, then an Update to a newer one fails and is put back. It runs
     v4.23.0, so the gate stays wide."""

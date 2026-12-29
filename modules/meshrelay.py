@@ -1068,6 +1068,12 @@ def get_version_info(ctx):
     return {'version': have, 'latest': want, 'update_available': upd}
 
 
+# Recorded after a Rollback to a backup whose version nobody wrote down. It is no version number, so
+# every version check reads it as "older" (access gate, Caddy exceptions, directory, sign-on), while
+# the page still offers Update.
+UNKNOWN_TAG = 'unknown'
+
+
 def installed_version(ctx):
     s = ctx['load_settings']()
     return (s.get('meshrelay') or {}).get('tag', '')
@@ -2104,19 +2110,18 @@ def update(ctx, plog=None, release=None):
             return {'success': False,
                     'error': NEWER_THAN_VETTED_REPLY.format(have=installed_version(ctx), want=rel['tag'])}
         stage, binpath, web_root = _stage_release(ctx, plog, arch, rel)
-        old = installed_version(ctx)
+        old = installed_version(ctx) or UNKNOWN_TAG
         # Stop first: root reads the web files out of the `ptt` folder for the backup, and a
         # live `ptt` process could swap one for a link meanwhile (Security, ops #980).
         _priv(ctx, ['systemctl', 'stop', UNIT])
         stopped = True
         plog("💾 Backing up the current binary and web files")
         _priv(ctx, ['rm', '-rf', BACKUP_DIR])
-        # The backup made next holds the version that runs now, so a `previous` recorded with the
-        # old backup is wrong from here on: when this update fails, rollback() would write it down
-        # as the running version. A successful update records the new one below.
+        # `previous` names the version the backup holds, from here on the one that runs now. When
+        # this update fails, rollback() writes it down as the running version.
         s = ctx['load_settings']()
-        if (s.get('meshrelay') or {}).pop('previous', None):
-            ctx['save_settings'](s)
+        s['meshrelay'] = dict(s.get('meshrelay') or {}, previous=old)
+        ctx['save_settings'](s)
         _priv(ctx, ['mkdir', '-p', BACKUP_DIR])
         _priv(ctx, ['cp', BIN_PATH, BACKUP_DIR + '/ptt-server'])
         _install_tree(ctx, WEB_DIR, BACKUP_DIR + '/web')
@@ -2269,21 +2274,25 @@ def rollback(ctx, plog=None):
     if _have_web_backup():
         _priv(ctx, ['rm', '-rf', WEB_DIR])
         _install_tree(ctx, BACKUP_DIR + '/web', WEB_DIR)
+    s = ctx['load_settings']()
+    rec = s.get('meshrelay') or {}
+    # No `previous`: nothing says which version the backup holds. The tag of the version we left
+    # would be a guess that keeps the Caddy exceptions and the wide gate of a newer release open.
+    held = rec.get('previous') or UNKNOWN_TAG
+    if held != rec.get('tag'):
+        # the recorded checksum belonged to the version we left. `previous` stays: the backup still
+        # holds that version, for a second Rollback or one after a Deploy.
+        s['meshrelay'] = {'tag': held, 'arch': rec.get('arch', ''), 'previous': held}
+        ctx['save_settings'](s)
     _restore_data(ctx, plog)
     _priv(ctx, ['systemctl', 'start', UNIT])
-    s = ctx['load_settings']()
-    prev = (s.get('meshrelay') or {}).get('previous')
-    # no `previous`: an Update failed before it recorded the new version, so the record already
-    # names the version the backup holds, and the site and the gate still fit it
-    if prev:
-        # tag back to the old one; the recorded checksum and `previous` belonged to the version we left
-        s['meshrelay'] = {'tag': prev, 'arch': (s.get('meshrelay') or {}).get('arch', '')}
-        ctx['save_settings'](s)
-    _audit(ctx, 'meshrelay_rollback', 'tag=%s' % (prev or (s.get('meshrelay') or {}).get('tag', '')))
+    _audit(ctx, 'meshrelay_rollback', 'tag=%s' % held)
     plog("↩ Rolled back to the previous version")
-    if prev:
-        _refresh_caddy(ctx, plog)
-        _reassert_access(ctx, plog)     # who the gate admits depends on the version, too
+    if held == UNKNOWN_TAG:
+        plog("  ⚠ Its version is not on record: the dashboard is limited to administrators and MeshRelay's "
+             "role groups, and the phone setup pages are closed, until the next Update or Deploy")
+    _refresh_caddy(ctx, plog)
+    _reassert_access(ctx, plog)     # who the gate admits depends on the version, too
 
 
 def uninstall(ctx, job, params):
