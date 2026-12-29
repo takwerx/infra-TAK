@@ -5090,6 +5090,18 @@ def _tak_is_container():
     The control shim (Phase 3) routes systemctl/exec sites on this."""
     return _tak_install_method() == 'container'
 
+
+def _tak_container_external_db_error(mode, method):
+    """ops #2927: the container install (arm64, or a docker zip) always runs its own local
+    takserver-db container and never reads a managed database. Return a refusal message when
+    External / Managed DB is asked for on the container path, else None."""
+    if (mode or '').strip().lower() == 'external_db' and method == 'container':
+        return ('External / Managed DB is not available when TAK Server installs as a container '
+                '(ARM64, or the takserver-docker zip). The container install always uses its own '
+                'local database, so a managed database would be ignored. Choose One Server, or '
+                'use the .deb/.rpm package on a supported platform for External / Managed DB.')
+    return None
+
 # --------------------------------------------------------------------------
 # v10.0.1 — Container TAK Server constants + control shim (Phase 3)
 # --------------------------------------------------------------------------
@@ -18468,6 +18480,10 @@ def takserver_save_deployment_config():
     ident_err = _tak_db_ident_error(cfg)
     if ident_err:
         return jsonify({'success': False, 'error': ident_err}), 400
+    # ops #2927: do not save External / Managed DB on a container box (it would be ignored).
+    _ctr_err = _tak_container_external_db_error(cfg.get('mode'), _tak_install_method())
+    if _ctr_err:
+        return jsonify({'success': False, 'error': _ctr_err}), 400
     settings = load_settings()
     settings['tak_deployment'] = cfg
     save_settings(settings)
@@ -131845,6 +131861,11 @@ def deploy_takserver():
     is_two_server = requested_mode == 'two_server'
     is_external_db = requested_mode == 'external_db'
     if is_external_db:
+        # ops #2927: refuse first on a container box; its deploy never uses a managed database.
+        _early_method = (data.get('install_method') if data.get('install_method') in ('native', 'container') else None) or _tak_install_method()
+        _ctr_err = _tak_container_external_db_error(requested_mode, _early_method)
+        if _ctr_err:
+            return jsonify({'error': _ctr_err}), 400
         _edb_cfg = tak_deploy_cfg.get('external_db', {})
         if not (_edb_cfg.get('host') or '').strip():
             return jsonify({'error': 'External DB: no database host configured. Fill in the host, save config, and run Provision Database (step 2) + Test Connection (step 3) before deploying.'}), 400
@@ -131895,6 +131916,10 @@ def deploy_takserver():
         if not _has_native and _has_zip:
             _method = 'container'
     if _method == 'container':
+        # ops #2927: also catches the zip-only upload that switched a native box to this path.
+        _ctr_err = _tak_container_external_db_error(requested_mode, _method)
+        if _ctr_err:
+            return jsonify({'error': _ctr_err}), 400
         zips = [f for f in os.listdir(UPLOAD_DIR) if f.lower().endswith('.zip') and 'docker' in f.lower()]
         zips, _old_msg = _tak_usable_docker_zips(zips)        # ops #2435
         if _old_msg:
