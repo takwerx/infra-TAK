@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import threading
 import types
 
@@ -79,13 +80,44 @@ def test_cloudtak_gets_the_username_and_the_key_tak_server_trusts():
     assert 'offline_access' not in json.dumps(ak.t)
 
 
-def test_the_scope_gives_the_username_as_a_verified_email():
+def _claims(signing_in, everybody):
+    """Runs the Authentik expression for one user, against a user table that matches as `iexact` does."""
+    class Rows:
+        def __init__(self, names):
+            self.names = names
+
+        def exclude(self, pk):
+            return Rows({k: v for k, v in self.names.items() if k != pk})
+
+        def filter(self, username__iexact):
+            return Rows({k: v for k, v in self.names.items() if v.upper() == username__iexact.upper()})
+
+        def exists(self):
+            return bool(self.names)
+
     class User:
-        username, email = 'AJ.Johansson', ''
-    request = type('R', (), {'user': User})
+        objects = Rows(dict(enumerate(everybody)))
+
+        def __init__(self, pk):
+            self.pk, self.username, self.email = pk, everybody[pk], ''
+
     scope = {}
-    exec('def f(request):\n    ' + cs.MAPPING_EXPRESSION, scope)
-    assert scope['f'](request) == {'email': 'AJ.Johansson', 'email_verified': True}
+    exec('def f(request):\n' + textwrap.indent(cs.MAPPING_EXPRESSION, '    '), scope)
+    return scope['f'](type('R', (), {'user': User(everybody.index(signing_in))}))
+
+
+def test_the_scope_gives_the_username_as_a_verified_email():
+    assert _claims('AJ.Johansson', ['AJ.Johansson', 'someone']) == {'email': 'AJ.Johansson', 'email_verified': True}
+
+
+@pytest.mark.parametrize('signing_in, everybody', [
+    ('JSmith', ['jsmith', 'JSmith']),
+    ('jsmith', ['jsmith', 'JSmith']),
+    ('Kim', ['kim', 'Kim']),                 # the Kelvin sign: lowercase makes it a plain k
+])
+def test_two_accounts_that_differ_only_in_capitals_get_no_sign_in(signing_in, everybody):
+    """CloudTAK lowercases the name, so these two would share one CloudTAK account (seen on test12, ops #62)."""
+    assert _claims(signing_in, everybody)['email_verified'] is False
 
 
 def test_a_second_run_makes_nothing_new_and_repairs_what_changed():

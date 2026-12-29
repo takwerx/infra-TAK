@@ -21,7 +21,7 @@ which settings CloudTAK gets, and `converge()`, which takes the Authentik calls 
 does the rest. A CloudTAK older than MIN_VERSION hides the card.
 
 Facts this file relies on (read in the code of CloudTAK v14.20.0 and @tak-ps/node-tak 12.44.0, Dec 22, 2026;
-none of it was seen on a box yet):
+sign-in, certificate and the capital-letter case seen on a box Dec 29 with CloudTAK v14.21.0):
   * CloudTAK names the user by the `email` claim, in lowercase, and refuses a login when `email_verified` is
     not true (api/stateless/lib/oidc.ts identityFromClaims). It never looks at `preferred_username`.
   * It then asks TAK Server for a certificate with the user's access token. TAK Server takes the user name from
@@ -37,8 +37,9 @@ none of it was seen on a box yet):
   * With `enforced`, only CloudTAK system administrators can use a password, at /login?local=true. We never turn
     it on: password login stays as it is.
 
-Open, needs a box: a username with capital letters. CloudTAK sends it in lowercase, and TAK Server may want it as
-it is in the token.
+A username with capital letters works: CloudTAK makes the profile in lowercase and TAK Server gives the
+certificate. Two Authentik users whose names differ only in capitals get no single sign-on (neither of them),
+because CloudTAK would put both into one account. Password sign-in is not changed.
 """
 
 import re
@@ -49,7 +50,11 @@ MIN_VERSION = (14, 20, 0)
 SLUG = 'cloudtak-sso'                       # app.py _ensure_app_access_policies must list it for all users
 PROVIDER_NAME = 'CloudTAK SSO'
 MAPPING_NAME = 'infra-TAK CloudTAK username (as email)'
-MAPPING_EXPRESSION = 'return {"email": request.user.username, "email_verified": True}'
+MAPPING_EXPRESSION = '''name = request.user.username
+# CloudTAK lowercases the name, so accounts that differ only in capitals would share one CloudTAK account
+others = request.user.__class__.objects.exclude(pk=request.user.pk)
+twin = any([others.filter(username__iexact=n).exists() for n in (name, name.lower())])
+return {"email": name, "email_verified": not twin}'''
 SCOPES = 'openid profile email'
 ENV_PREFIX = 'CLOUDTAK_Config_oidc_'
 ENV_KEYS = tuple(ENV_PREFIX + k for k in ('enabled', 'enforced', 'name', 'discovery', 'client', 'secret', 'redirect', 'scopes'))
