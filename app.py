@@ -15491,9 +15491,46 @@ def _diag_filename(generated_at):
     return f"infratak-diagnostics-{name}-{re.sub(r'[^0-9T]', '', generated_at or '')}.txt"
 
 
-def _diag_build_email(to_addr, subject, report, filename):
+# What the person typed and the picture they chose travel with the report (ops #2952).
+# Neither is kept: they arrive with the email or download request and go no further.
+_DIAG_NOTES_MAX = 5000
+_DIAG_SHOT_MAX = 5 * 1024 * 1024   # still under Postfix's 10 MB default once base64'd
+_DIAG_SHOT_TYPES = ((b'\x89PNG\r\n\x1a\n', 'png'), (b'\xff\xd8\xff', 'jpeg'))
+_DIAG_SHOT_TOO_BIG = 'The screenshot is larger than 5 MB'
+
+
+def _diag_user_notes():
+    """(notes, error). Read from form data only, so a page that posts JSON sends none."""
+    notes = (request.form.get('notes') or '').replace('\r\n', '\n').strip()
+    if len(notes) > _DIAG_NOTES_MAX:
+        return '', f'"What is happening?" is limited to {_DIAG_NOTES_MAX} characters'
+    return notes, None
+
+
+def _diag_with_notes(report, notes, settings):
+    """The person's words first, redacted like the rest. No notes: the report unchanged."""
+    if not notes:
+        return report
+    return f'===== What is happening? =====\n{_diag_redact(notes, settings)}\n\n{report}'
+
+
+def _diag_screenshot(upload):
+    """((subtype, bytes) or None, error). The type comes from the file's first bytes, never its name."""
+    if upload is None or not upload.filename:
+        return None, None
+    data = upload.read(_DIAG_SHOT_MAX + 1)
+    if len(data) > _DIAG_SHOT_MAX:
+        return None, _DIAG_SHOT_TOO_BIG
+    for magic, subtype in _DIAG_SHOT_TYPES:
+        if data.startswith(magic):
+            return (subtype, data), None
+    return None, 'The screenshot must be a PNG or JPG file'
+
+
+def _diag_build_email(to_addr, subject, report, filename, screenshot=None):
     """The report in the body (readable on a phone with nothing to open) AND as a .txt
     attachment (easy to save and forward). `to_addr` must already be validated."""
+    from email.mime.image import MIMEImage
     from email.mime.multipart import MIMEMultipart
     from email.mime.text import MIMEText
     relay = load_settings().get('email_relay') or {}
@@ -15506,15 +15543,22 @@ def _diag_build_email(to_addr, subject, report, filename):
     part = MIMEText(report, 'plain', 'utf-8')
     part.add_header('Content-Disposition', 'attachment', filename=filename)
     msg.attach(part)
+    if screenshot:
+        subtype, data = screenshot
+        image = MIMEImage(data, _subtype=subtype)
+        ext = 'jpg' if subtype == 'jpeg' else subtype
+        image.add_header('Content-Disposition', 'attachment',
+                         filename=f"{filename.rsplit('.', 1)[0]}-screenshot.{ext}")
+        msg.attach(image)
     return from_addr, msg
 
 
-def _diag_send_email(to_addr, subject, report, filename):
+def _diag_send_email(to_addr, subject, report, filename, screenshot=None):
     """Send through the Email Relay (localhost:25 → Postfix), the same path Guard Dog uses.
     Its own sender because _guarddog_send_alert_email_via_relay sends a body only, and Guard
     Dog's alert path is not changed by this feature (PLAN-v10.2.1 §2)."""
     import smtplib
-    from_addr, msg = _diag_build_email(to_addr, subject, report, filename)
+    from_addr, msg = _diag_build_email(to_addr, subject, report, filename, screenshot)
     with smtplib.SMTP('localhost', 25, timeout=30) as smtp:
         smtp.sendmail(from_addr, [to_addr], msg.as_string())
 
@@ -15538,7 +15582,7 @@ def support_diagnostics_status():
         return jsonify(dict(_DIAG_JOB))
 
 
-@app.route('/api/support/diagnostics/download')
+@app.route('/api/support/diagnostics/download', methods=['GET', 'POST'])
 @login_required
 def support_diagnostics_download():
     from flask import Response
@@ -15546,6 +15590,10 @@ def support_diagnostics_download():
         report, when = _DIAG_JOB['report'], _DIAG_JOB['generated_at']
     if not report:
         return jsonify({'success': False, 'error': 'Run diagnostics first'}), 404
+    notes, error = _diag_user_notes()
+    if error:
+        return jsonify({'success': False, 'error': error}), 400
+    report = _diag_with_notes(report, notes, load_settings())
     return Response(report, mimetype='text/plain', headers={
         'Content-Disposition': f'attachment; filename="{_diag_filename(when)}"'})
 
@@ -15553,7 +15601,9 @@ def support_diagnostics_download():
 @app.route('/api/support/diagnostics/email', methods=['POST'])
 @login_required
 def support_diagnostics_email():
-    raw = ((request.get_json(silent=True) or {}).get('to') or '').strip()
+    if (request.content_length or 0) > _DIAG_SHOT_MAX + 256 * 1024:
+        return jsonify({'success': False, 'error': _DIAG_SHOT_TOO_BIG}), 413
+    raw = ((request.get_json(silent=True) or request.form).get('to') or '').strip()
     # Exactly ONE address. _safe_alert_emails() splits on whitespace and commas, so
     # "a@b.com\r\nBcc: x@y.com" would quietly become two recipients; refuse instead.
     to = _safe_alert_email(raw)
@@ -15567,9 +15617,15 @@ def support_diagnostics_email():
         report, when = _DIAG_JOB['report'], _DIAG_JOB['generated_at']
     if not report:
         return jsonify({'success': False, 'error': 'Run diagnostics first'}), 400
+    notes, error = _diag_user_notes()
+    if not error:
+        screenshot, error = _diag_screenshot(request.files.get('screenshot'))
+    if error:
+        return jsonify({'success': False, 'error': error}), 400
+    report = _diag_with_notes(report, notes, settings)
     subject = f"infra-TAK diagnostics — {settings.get('fqdn') or settings.get('server_ip') or 'box'} — v{VERSION}"
     try:
-        _diag_send_email(to, subject, report, _diag_filename(when))
+        _diag_send_email(to, subject, report, _diag_filename(when), screenshot)
     except Exception as e:
         return jsonify({'success': False, 'error': f'Send failed: {str(e)[:200]}'}), 500
     print(f'[diagnostics] report emailed to {to}', flush=True)
