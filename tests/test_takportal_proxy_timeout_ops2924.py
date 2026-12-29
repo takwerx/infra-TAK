@@ -47,7 +47,7 @@ BODY = {'name': 'TAK Portal Proxy', 'authorization_flow': 'f1', 'invalidation_fl
         'access_token_validity': 'hours=24', 'cookie_domain': '.example.com'}
 
 _HELPERS = ('_ak_find_proxy_provider', '_ak_ensure_proxy_provider', '_ak_get_application',
-            '_ak_ensure_takportal_app')
+            '_ak_ensure_proxy_app', '_ak_ensure_takportal_app')
 
 
 def _func_src(name):

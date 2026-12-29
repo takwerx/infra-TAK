@@ -43721,6 +43721,7 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             plog('✓ Federation Hub UI started on port 9100')
 
         # --- Auto-enable Authentik OAuth on fresh deploys when Authentik is installed ---
+        proxy_app_failed = False   # ops #2925
         try:
             settings = load_settings()
             fqdn = (settings.get('fqdn') or '').strip()
@@ -43796,7 +43797,9 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
 
                     ak_token2 = _get_authentik_env_value(settings, 'AUTHENTIK_TOKEN') or _get_authentik_env_value(settings, 'AUTHENTIK_BOOTSTRAP_TOKEN')
                     if ak_token2 and fqdn:
-                        _ensure_authentik_fedhub_proxy_app(fqdn, ak_token2, plog=plog, settings=settings)
+                        if not _ensure_authentik_fedhub_proxy_app(fqdn, ak_token2, plog=plog, settings=settings):
+                            # ops #2925: a provider with no application makes the Federation Hub site answer 404.
+                            proxy_app_failed = True
                         try:
                             ak_url = _get_authentik_api_url(settings)
                             ak_headers = {'Authorization': f'Bearer {ak_token2}', 'Content-Type': 'application/json'}
@@ -43886,7 +43889,10 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
         if is_remote:
             plog('Note: unattended-upgrades remains disabled after deploy/update; re-enable from Console > Unattended Upgrades when ready.')
         plog('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
-        status_dict.update({'running': False, 'complete': True, 'error': False})
+        if proxy_app_failed:
+            plog("✗ Federation Hub runs, but the Authentik application 'Federation Hub' was not made, so the site answers 404.")
+            plog('  Run Deploy again when Authentik is healthy.')
+        status_dict.update({'running': False, 'complete': True, 'error': proxy_app_failed})
         _caddy_regenerate_if_fqdn()
     except Exception as e:
         plog(f'✗ {e}')
@@ -80495,7 +80501,12 @@ def _run_webodm_deploy_remote(settings, deploy_cfg, plog):
     ak_token = _get_authentik_env_value(s, 'AUTHENTIK_TOKEN') or _get_authentik_env_value(s, 'AUTHENTIK_BOOTSTRAP_TOKEN')
     if fqdn and ak_token:
         plog('━━━ Configuring Authentik for WebODM ━━━')
-        _ensure_authentik_webodm_app(fqdn, ak_token, plog=plog, settings=s)
+        if not _ensure_authentik_webodm_app(fqdn, ak_token, plog=plog, settings=s):
+            # ops #2925: a provider with no application makes the WebODM site answer 404.
+            plog("✗ WebODM runs on the remote host, but the Authentik application 'WebODM' was not made.")
+            _webodm_deploy_status.update({'running': False, 'complete': False,
+                'error': "Authentik application 'WebODM' was not made. Run Deploy again when Authentik is healthy."})
+            return
     else:
         plog('  Authentik not configured — skipping proxy provider setup')
     plog('✓ WebODM deployed on remote.')
@@ -80672,7 +80683,12 @@ def _run_webodm_deploy(settings):
         ak_token = _get_authentik_env_value(s, 'AUTHENTIK_TOKEN') or _get_authentik_env_value(s, 'AUTHENTIK_BOOTSTRAP_TOKEN')
         if fqdn and ak_token:
             plog('Configuring Authentik for WebODM…')
-            _ensure_authentik_webodm_app(fqdn, ak_token, plog=plog, settings=s)
+            if not _ensure_authentik_webodm_app(fqdn, ak_token, plog=plog, settings=s):
+                # ops #2925: a provider with no application makes the WebODM site answer 404.
+                plog("✗ WebODM runs, but the Authentik application 'WebODM' was not made.")
+                _webodm_deploy_status.update({'running': False, 'complete': False,
+                    'error': "Authentik application 'WebODM' was not made. Run Deploy again when Authentik is healthy."})
+                return
         else:
             plog('Authentik not configured — skipping proxy provider setup.')
         plog('WebODM deployed successfully.')
@@ -82950,6 +82966,7 @@ def _ensure_authentik_nodered_app(fqdn, ak_token, plog=None, flow_pk=None, inv_f
     import urllib.error
     _ak_headers = {'Authorization': f'Bearer {ak_token}', 'Content-Type': 'application/json'}
     _ak_url = _get_authentik_api_url(settings) if settings else 'http://127.0.0.1:9090'
+    app_ok = False
 
     try:
         if not flow_pk or not inv_flow_pk:
@@ -82976,63 +82993,17 @@ def _ensure_authentik_nodered_app(fqdn, ak_token, plog=None, flow_pk=None, inv_f
                 return False
             log("  ✓ Got authorization and invalidation flows")
 
-        # Create proxy provider (same payload structure as TAK Portal)
-        provider_pk = None
-        try:
-            _nr_host = f'https://{_pub_hostport(_get_service_domain(settings, "nodered") if settings else f"nodered.{fqdn}")}'
-            _cookie = f'.{fqdn.split(":")[0]}'
-            req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/',
-                data=json.dumps({'name': 'Node-RED Proxy', 'authorization_flow': flow_pk,
-                    'invalidation_flow': inv_flow_pk,
-                    'external_host': _nr_host, 'mode': 'forward_single',
-                    'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _cookie}).encode(),
-                headers=_ak_headers, method='POST')
-            resp = _urlreq.urlopen(req, timeout=10)
-            provider_pk = json.loads(resp.read().decode())['pk']
-            log("  ✓ Proxy provider created")
-        except Exception as e:
-            if hasattr(e, 'code') and e.code == 400:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/?search=Node-RED', headers=_ak_headers)
-                resp = _urlreq.urlopen(req, timeout=10)
-                results = json.loads(resp.read().decode())['results']
-                if results:
-                    provider_pk = results[0]['pk']
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/{provider_pk}/',
-                            data=json.dumps({'external_host': _nr_host, 'cookie_domain': _cookie}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                log("  ✓ Proxy provider already exists (external_host updated)")
-            else:
-                log(f"  ⚠ Proxy provider error: {str(e)[:100]}")
-
-        # Create application
-        if provider_pk:
-            try:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/',
-                    data=json.dumps({'name': 'Node-RED', 'slug': 'node-red',
-                        'provider': provider_pk, 'open_in_new_tab': True}).encode(),
-                    headers=_ak_headers, method='POST')
-                _urlreq.urlopen(req, timeout=10)
-                log("  ✓ Application 'Node-RED' created")
-            except Exception as e:
-                if hasattr(e, 'code') and e.code == 400:
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/node-red/',
-                            data=json.dumps({'provider': provider_pk}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                    log("  ✓ Application 'Node-RED' updated")
-                else:
-                    log(f"  ⚠ Application error: {str(e)[:80]}")
-
-            # 5) Add to embedded outpost
-            _outpost_add_providers_safe(_ak_url, _ak_headers, [provider_pk], plog=log)
-            # 6) Restrict to authentik Admins — MUST run here, not only in the
+        # ops #2925: provider + application + outpost in one helper that survives a timed-out POST.
+        _nr_host = f'https://{_pub_hostport(_get_service_domain(settings, "nodered") if settings else f"nodered.{fqdn}")}'
+        _cookie = f'.{fqdn.split(":")[0]}'
+        provider_pk, app_ok = _ak_ensure_forward_auth_app(_ak_url, _ak_headers,
+            {'name': 'Node-RED Proxy', 'authorization_flow': flow_pk,
+             'invalidation_flow': inv_flow_pk,
+             'external_host': _nr_host, 'mode': 'forward_single',
+             'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _cookie},
+            'Node-RED', 'node-red', plog=log)
+        if app_ok:
+            # Restrict to authentik Admins — MUST run here, not only in the
             # Authentik deploy/reconfigure paths. Fleet deploy order is
             # Caddy → Authentik → … → Node-RED, so at Authentik-deploy time
             # `_is_module_deployed(settings,'nodered')` is False and the app does
@@ -83042,11 +83013,9 @@ def _ensure_authentik_nodered_app(fqdn, ak_token, plog=None, flow_pk=None, inv_f
             # `authentik-<ABBR>-AgencyAdmin`, not `authentik Admins`) therefore
             # saw the Node-RED tile — only GLOBAL admins should. Idempotent.
             _ensure_app_access_policies(_ak_url, _ak_headers, plog=log)
-        else:
-            log("  ⚠ Could not create or find Node-RED proxy provider")
     except Exception as e:
         log(f"  ⚠ Forward auth setup error: {str(e)[:100]}")
-    return True
+    return app_ok
 
 def _ensure_authentik_webodm_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_pk=None, settings=None):
     """Create WebODM proxy provider + application in Authentik, add to embedded outpost.
@@ -83060,6 +83029,7 @@ def _ensure_authentik_webodm_app(fqdn, ak_token, plog=None, flow_pk=None, inv_fl
     import urllib.error
     _ak_headers = {'Authorization': f'Bearer {ak_token}', 'Content-Type': 'application/json'}
     _ak_url = _get_authentik_api_url(settings) if settings else 'http://127.0.0.1:9090'
+    app_ok = False
 
     try:
         if not flow_pk or not inv_flow_pk:
@@ -83086,61 +83056,15 @@ def _ensure_authentik_webodm_app(fqdn, ak_token, plog=None, flow_pk=None, inv_fl
                 return False
             log("  ✓ Got authorization and invalidation flows")
 
-        provider_pk = None
-        try:
-            _wo_host = f'https://{_pub_hostport(_get_service_domain(settings, "webodm") if settings else f"webodm.{fqdn}")}'
-            _cookie = f'.{fqdn.split(":")[0]}'
-            req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/',
-                data=json.dumps({'name': 'WebODM Proxy', 'authorization_flow': flow_pk,
-                    'invalidation_flow': inv_flow_pk,
-                    'external_host': _wo_host, 'mode': 'forward_single',
-                    'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _cookie}).encode(),
-                headers=_ak_headers, method='POST')
-            resp = _urlreq.urlopen(req, timeout=10)
-            provider_pk = json.loads(resp.read().decode())['pk']
-            log("  ✓ Proxy provider created")
-        except Exception as e:
-            if hasattr(e, 'code') and e.code == 400:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/?search=WebODM', headers=_ak_headers)
-                resp = _urlreq.urlopen(req, timeout=10)
-                results = json.loads(resp.read().decode())['results']
-                if results:
-                    provider_pk = results[0]['pk']
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/{provider_pk}/',
-                            data=json.dumps({'external_host': _wo_host, 'cookie_domain': _cookie}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                log("  ✓ Proxy provider already exists (external_host updated)")
-            else:
-                log(f"  ⚠ Proxy provider error: {str(e)[:100]}")
-
-        if provider_pk:
-            try:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/',
-                    data=json.dumps({'name': 'WebODM', 'slug': 'webodm',
-                        'provider': provider_pk, 'open_in_new_tab': True}).encode(),
-                    headers=_ak_headers, method='POST')
-                _urlreq.urlopen(req, timeout=10)
-                log("  ✓ Application 'WebODM' created")
-            except Exception as e:
-                if hasattr(e, 'code') and e.code == 400:
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/webodm/',
-                            data=json.dumps({'provider': provider_pk}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                    log("  ✓ Application 'WebODM' updated")
-                else:
-                    log(f"  ⚠ Application error: {str(e)[:80]}")
-
-            _outpost_add_providers_safe(_ak_url, _ak_headers, [provider_pk], plog=log)
-        else:
-            log("  ⚠ Could not create or find WebODM proxy provider")
+        # ops #2925: provider + application + outpost in one helper that survives a timed-out POST.
+        _wo_host = f'https://{_pub_hostport(_get_service_domain(settings, "webodm") if settings else f"webodm.{fqdn}")}'
+        _cookie = f'.{fqdn.split(":")[0]}'
+        provider_pk, app_ok = _ak_ensure_forward_auth_app(_ak_url, _ak_headers,
+            {'name': 'WebODM Proxy', 'authorization_flow': flow_pk,
+             'invalidation_flow': inv_flow_pk,
+             'external_host': _wo_host, 'mode': 'forward_single',
+             'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _cookie},
+            'WebODM', 'webodm', plog=log)
     except Exception as e:
         log(f"  ⚠ Forward auth setup error: {str(e)[:100]}")
 
@@ -83156,7 +83080,7 @@ def _ensure_authentik_webodm_app(fqdn, ak_token, plog=None, flow_pk=None, inv_fl
         ak_public = _get_authentik_base_url(settings) if settings else ''
         if not ak_public.startswith('https://'):
             log('  ⚠ No public https Authentik URL — skipping WebODM OIDC login setup')
-            return True
+            return app_ok
         wo_base = f'https://{_pub_hostport(_get_service_domain(settings, "webodm") if settings else f"webodm.{fqdn}")}'
         redirect_uris_obj = [{'matching_mode': 'strict', 'url': f'{wo_base}/oidc/callback/'}]
 
@@ -83284,8 +83208,7 @@ def _ensure_authentik_webodm_app(fqdn, ak_token, plog=None, flow_pk=None, inv_fl
             log('  ⚠ No OIDC client secret — WebODM keeps manual login only')
     except Exception as e:
         log(f'  ⚠ WebODM OIDC setup error: {str(e)[:120]}')
-    return True
-
+    return app_ok
 
 def _ensure_authentik_tvr_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_pk=None, settings=None):
     """Create TAK Video Restreamer proxy provider + application in Authentik, add to embedded outpost.
@@ -83299,6 +83222,7 @@ def _ensure_authentik_tvr_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_
     import urllib.error
     _ak_headers = {'Authorization': f'Bearer {ak_token}', 'Content-Type': 'application/json'}
     _ak_url = _get_authentik_api_url(settings) if settings else 'http://127.0.0.1:9090'
+    app_ok = False
 
     try:
         if not flow_pk or not inv_flow_pk:
@@ -83325,65 +83249,18 @@ def _ensure_authentik_tvr_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_
                 return False
             log("  ✓ Got authorization and invalidation flows")
 
-        provider_pk = None
-        try:
-            _tvr_host = f'https://{_pub_hostport(_get_service_domain(settings, "tak_video_restreamer") if settings else f"stream.{fqdn}")}'
-            _cookie = f'.{fqdn.split(":")[0]}'
-            req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/',
-                data=json.dumps({'name': 'TAK Video Restreamer Proxy', 'authorization_flow': flow_pk,
-                    'invalidation_flow': inv_flow_pk,
-                    'external_host': _tvr_host, 'mode': 'forward_single',
-                    'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _cookie}).encode(),
-                headers=_ak_headers, method='POST')
-            resp = _urlreq.urlopen(req, timeout=10)
-            provider_pk = json.loads(resp.read().decode())['pk']
-            log("  ✓ Proxy provider created")
-        except Exception as e:
-            if hasattr(e, 'code') and e.code == 400:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/?search=TAK+Video+Restreamer', headers=_ak_headers)
-                resp = _urlreq.urlopen(req, timeout=10)
-                results = json.loads(resp.read().decode())['results']
-                if results:
-                    provider_pk = results[0]['pk']
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/{provider_pk}/',
-                            data=json.dumps({'external_host': _tvr_host, 'cookie_domain': _cookie}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                log("  ✓ Proxy provider already exists (external_host updated)")
-            else:
-                log(f"  ⚠ Proxy provider error: {str(e)[:100]}")
-
-        if provider_pk:
-            try:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/',
-                    data=json.dumps({'name': 'TAK Video Restreamer', 'slug': 'tak-video-restreamer',
-                        'provider': provider_pk, 'open_in_new_tab': True}).encode(),
-                    headers=_ak_headers, method='POST')
-                _urlreq.urlopen(req, timeout=10)
-                log("  ✓ Application 'TAK Video Restreamer' created")
-            except Exception as e:
-                if hasattr(e, 'code') and e.code == 400:
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/tak-video-restreamer/',
-                            data=json.dumps({'provider': provider_pk}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                    log("  ✓ Application 'TAK Video Restreamer' updated")
-                else:
-                    log(f"  ⚠ Application error: {str(e)[:80]}")
-
-            _outpost_add_providers_safe(_ak_url, _ak_headers, [provider_pk], plog=log)
-        else:
-            log("  ⚠ Could not create or find TAK Video Restreamer proxy provider")
+        # ops #2925: provider + application + outpost in one helper that survives a timed-out POST.
+        _tvr_host = f'https://{_pub_hostport(_get_service_domain(settings, "tak_video_restreamer") if settings else f"stream.{fqdn}")}'
+        _cookie = f'.{fqdn.split(":")[0]}'
+        provider_pk, app_ok = _ak_ensure_forward_auth_app(_ak_url, _ak_headers,
+            {'name': 'TAK Video Restreamer Proxy', 'authorization_flow': flow_pk,
+             'invalidation_flow': inv_flow_pk,
+             'external_host': _tvr_host, 'mode': 'forward_single',
+             'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _cookie},
+            'TAK Video Restreamer', 'tak-video-restreamer', plog=log)
     except Exception as e:
         log(f"  ⚠ Forward auth setup error: {str(e)[:100]}")
-    return True
-
+    return app_ok
 
 def _wazuh_agent_op(req, timeout=900):
     """ops #1421: one call to the broker's `wazuh_agent` op (Security #1422 C3). Through the
@@ -83565,6 +83442,7 @@ def _ensure_authentik_fedhub_proxy_app(fqdn, ak_token, plog=None, flow_pk=None, 
     import urllib.error
     _ak_headers = {'Authorization': f'Bearer {ak_token}', 'Content-Type': 'application/json'}
     _ak_url = _get_authentik_api_url(settings) if settings else 'http://127.0.0.1:9090'
+    app_ok = False
 
     try:
         if not flow_pk or not inv_flow_pk:
@@ -83592,62 +83470,16 @@ def _ensure_authentik_fedhub_proxy_app(fqdn, ak_token, plog=None, flow_pk=None, 
             log("  ✓ Got authorization and invalidation flows")
 
         fedhub_domain = _get_service_domain(settings, 'fedhub') if settings else f'fedhub.{fqdn}'
-        provider_pk = None
-        try:
-            req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/',
-                data=json.dumps({'name': 'Federation Hub Proxy', 'authorization_flow': flow_pk,
-                    'invalidation_flow': inv_flow_pk,
-                    'external_host': f'https://{_pub_hostport(fedhub_domain)}', 'mode': 'forward_single',
-                    'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': f'.{fqdn.split(":")[0]}'}).encode(),
-                headers=_ak_headers, method='POST')
-            resp = _urlreq.urlopen(req, timeout=10)
-            provider_pk = json.loads(resp.read().decode())['pk']
-            log("  ✓ Federation Hub proxy provider created")
-        except Exception as e:
-            if hasattr(e, 'code') and e.code == 400:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/?search={urllib.parse.quote("Federation Hub")}', headers=_ak_headers)
-                resp = _urlreq.urlopen(req, timeout=10)
-                results = json.loads(resp.read().decode())['results']
-                if results:
-                    provider_pk = results[0]['pk']
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/{provider_pk}/',
-                            data=json.dumps({'external_host': f'https://{_pub_hostport(fedhub_domain)}', 'cookie_domain': f'.{fqdn.split(":")[0]}'}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                log("  ✓ Federation Hub proxy provider already exists (external_host updated)")
-            else:
-                log(f"  ⚠ Proxy provider error: {str(e)[:100]}")
-
-        if provider_pk:
-            try:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/',
-                    data=json.dumps({'name': 'Federation Hub', 'slug': 'federation-hub',
-                        'provider': provider_pk, 'open_in_new_tab': True}).encode(),
-                    headers=_ak_headers, method='POST')
-                _urlreq.urlopen(req, timeout=10)
-                log("  ✓ Application 'Federation Hub' created")
-            except Exception as e:
-                if hasattr(e, 'code') and e.code == 400:
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/federation-hub/',
-                            data=json.dumps({'provider': provider_pk}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                    log("  ✓ Application 'Federation Hub' updated")
-                else:
-                    log(f"  ⚠ Application error: {str(e)[:80]}")
-
-            _outpost_add_providers_safe(_ak_url, _ak_headers, [provider_pk], plog=log)
-        else:
-            log("  ⚠ Could not create or find Federation Hub proxy provider")
+        # ops #2925: provider + application + outpost in one helper that survives a timed-out POST.
+        provider_pk, app_ok = _ak_ensure_forward_auth_app(_ak_url, _ak_headers,
+            {'name': 'Federation Hub Proxy', 'authorization_flow': flow_pk,
+             'invalidation_flow': inv_flow_pk,
+             'external_host': f'https://{_pub_hostport(fedhub_domain)}', 'mode': 'forward_single',
+             'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': f'.{fqdn.split(":")[0]}'},
+            'Federation Hub', 'federation-hub', plog=log)
     except Exception as e:
         log(f"  ⚠ Forward auth setup error: {str(e)[:100]}")
-    return True
+    return app_ok
 
 def _ensure_authentik_console_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_pk=None, ak_url=None):
     """Create infra-TAK Console proxy providers (infratak + console) and applications in Authentik, add to embedded outpost.
@@ -86199,14 +86031,39 @@ def _ak_get_application(ak_url, ak_headers, slug):
 
 
 def _ak_ensure_takportal_app(ak_url, ak_headers, provider_pk, plog=None, repoint=False):
-    """ops #2924: make the `tak-portal` application and check Authentik lists it. True only when it exists.
+    """ops #2924: make the `tak-portal` application and check Authentik lists it. True only when it exists."""
+    return _ak_ensure_proxy_app(ak_url, ak_headers, 'TAK Portal', 'tak-portal', provider_pk,
+                                plog=plog, repoint=repoint)
+
+
+def _ak_ensure_forward_auth_app(ak_url, ak_headers, provider_body, app_name, slug, plog=None):
+    """ops #2925: the proxy provider, the application and the embedded outpost for one module.
+
+    Node-RED, WebODM, TVR and Fed Hub share this. Returns (provider_pk, app_ok). app_ok is True
+    only when Authentik lists the application at the end. A provider with no application makes the
+    site answer 404, so the caller must not report success without it."""
+    log = plog or (lambda m: None)
+    provider_pk = _ak_ensure_proxy_provider(ak_url, ak_headers, provider_body, plog=log)
+    if not provider_pk:
+        log(f"  ⚠ Could not create or find {app_name} proxy provider")
+        return None, False
+    app_ok = _ak_ensure_proxy_app(ak_url, ak_headers, app_name, slug, provider_pk, plog=log, repoint=True)
+    if not app_ok:
+        log(f"  ✗ The Authentik application '{app_name}' was not made, so the site answers 404 until it exists.")
+        log("    Run this deploy again when Authentik is healthy.")
+    # The provider goes on the outpost either way: when the application is made later it just works.
+    _outpost_add_providers_safe(ak_url, ak_headers, [provider_pk], plog=log)
+    return provider_pk, app_ok
+
+
+def _ak_ensure_proxy_app(ak_url, ak_headers, name, slug, provider_pk, plog=None, repoint=False):
+    """ops #2924, #2925: make the application `slug` and check Authentik lists it. True only when it exists.
 
     After a timeout we look the application up before we try again, because the server may have
     made it. An application with no provider is set to ours. An application on another provider is
-    set to ours only when repoint is True (the deploy); the console-start heal leaves it alone."""
+    set to ours only when repoint is True (a deploy); the console-start heal leaves it alone."""
     import urllib.request as _req
     log = plog or (lambda m: None)
-    slug = 'tak-portal'
 
     def _have(app):
         cur = app.get('provider')
@@ -86214,7 +86071,7 @@ def _ak_ensure_takportal_app(ak_url, ak_headers, provider_pk, plog=None, repoint
             try:
                 _req.urlopen(_req.Request(f'{ak_url}/api/v3/core/applications/{slug}/',
                     data=json.dumps({'provider': provider_pk}).encode(), headers=ak_headers, method='PATCH'), timeout=30)
-                log("  ✓ Application 'TAK Portal' set to the TAK Portal provider")
+                log(f"  ✓ Application '{name}' set to the {name} provider")
             except Exception as e:
                 log(f"  ⚠ Application provider update: {str(e)[:80]}")
         return True
@@ -86222,20 +86079,20 @@ def _ak_ensure_takportal_app(ak_url, ak_headers, provider_pk, plog=None, repoint
     for attempt in range(1, 4):
         app = _ak_get_application(ak_url, ak_headers, slug)
         if app:
-            log("  ✓ Application 'TAK Portal' already exists")
+            log(f"  ✓ Application '{name}' already exists")
             return _have(app)
         try:
             _req.urlopen(_req.Request(f'{ak_url}/api/v3/core/applications/',
-                data=json.dumps({'name': 'TAK Portal', 'slug': slug,
+                data=json.dumps({'name': name, 'slug': slug,
                     'provider': provider_pk, 'open_in_new_tab': True}).encode(),
                 headers=ak_headers, method='POST'), timeout=30)
-            log("  ✓ Application 'TAK Portal' created")
+            log(f"  ✓ Application '{name}' created")
             return True
         except Exception as e:
             if getattr(e, 'code', None) == 400:
                 app = _ak_get_application(ak_url, ak_headers, slug)
                 if app:
-                    log("  ✓ Application 'TAK Portal' already exists")
+                    log(f"  ✓ Application '{name}' already exists")
                     return _have(app)
                 log(f"  ⚠ Application refused (HTTP 400): {str(e)[:80]}")
                 return False
@@ -87982,7 +87839,12 @@ volumes:
     ak_token = _get_authentik_env_value(settings, 'AUTHENTIK_TOKEN') or _get_authentik_env_value(settings, 'AUTHENTIK_BOOTSTRAP_TOKEN')
     if domain and ak_token:
         plog("  Configuring Authentik for Node-RED...")
-        _ensure_authentik_nodered_app(domain, ak_token, plog, settings=settings)
+        if not _ensure_authentik_nodered_app(domain, ak_token, plog, settings=settings):
+            # ops #2925: a provider with no application makes nodered.<domain> answer 404.
+            plog("✗ Node-RED runs on the remote host, but the Authentik application 'Node-RED' was not made.")
+            plog(f"  nodered.{domain} answers 404 until it exists. Run Deploy again when Authentik is healthy.")
+            nodered_deploy_status.update({'running': False, 'complete': False, 'error': True})
+            return
     plog("✓ Node-RED deployed on remote.")
     nodered_deploy_status.update({'running': False, 'complete': True, 'error': False})
 
@@ -88298,6 +88160,7 @@ volumes:
                 plog("  Node-RED itself is running on port 1880.")
         else:
             plog("  No domain configured — access via http://<server>:1880")
+        ak_app_failed = False   # ops #2925
         if not nodered_deploy_status.get('cancelled') and domain and os.path.exists(os.path.expanduser('~/authentik/.env')):
             try:
                 plog("")
@@ -88308,10 +88171,14 @@ volumes:
                         if line.strip().startswith('AUTHENTIK_BOOTSTRAP_TOKEN='):
                             ak_token = line.strip().split('=', 1)[1].strip()
                             break
-                _ensure_authentik_nodered_app(domain, ak_token, plog, settings=settings)
+                if not _ensure_authentik_nodered_app(domain, ak_token, plog, settings=settings):
+                    # ops #2925: a provider with no application makes nodered.<domain> answer 404.
+                    ak_app_failed = True
+                    plog(f"  ✗ The Authentik application 'Node-RED' was not made, so nodered.{domain} answers 404.")
+                    plog("    Node-RED is running. Run this deploy again when Authentik is healthy.")
                 plog("")
                 plog("  Waiting 2 minutes for Authentik outpost to sync...")
-                for i in range(24):
+                for i in range(0 if ak_app_failed else 24):
                     if nodered_deploy_status.get('cancelled'):
                         plog("  ⚠ Cancelled by user")
                         break
@@ -88319,7 +88186,7 @@ volumes:
                     remaining = 120 - (i + 1) * 5
                     if remaining > 0 and remaining % 30 == 0:
                         plog(f"  ⏳ {remaining} seconds remaining...")
-                if not nodered_deploy_status.get('cancelled'):
+                if not nodered_deploy_status.get('cancelled') and not ak_app_failed:
                     plog("  ✓ Sync complete — Node-RED is ready behind Authentik")
             except Exception as _ak_e:
                 plog(f"  ✗ Authentik SSO setup for Node-RED FAILED: {str(_ak_e)[:200]}")
@@ -88328,9 +88195,14 @@ volumes:
         plog("")
         if nodered_deploy_status.get('cancelled'):
             plog("Deployment cancelled.")
+        elif ak_app_failed:
+            plog("✗ Node-RED deploy did not finish: the Authentik application is missing.")
         else:
             plog("✅ Node-RED deployed. Open the flow editor and build your flows.")
-        nodered_deploy_status.update({'running': False, 'complete': not nodered_deploy_status.get('cancelled', False), 'error': False})
+        if ak_app_failed:
+            nodered_deploy_status.update({'running': False, 'complete': False, 'error': True})
+        else:
+            nodered_deploy_status.update({'running': False, 'complete': not nodered_deploy_status.get('cancelled', False), 'error': False})
     except Exception as e:
         plog(f"✗ Error: {str(e)}")
         nodered_deploy_status.update({'running': False, 'error': True})
