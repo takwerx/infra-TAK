@@ -249,9 +249,13 @@ class Packs:
                 raise Refused(self.busy())
             shutil.rmtree(folder)
 
+    def only(self, user):
+        """True when no other module on this box uses the packs."""
+        return not any(used() for n, used in self.users.items() if n != user)
+
     def release(self, user):
         """`user` is being uninstalled. The packs go when no other module on this box uses them; True when they went."""
-        if any(used() for n, used in self.users.items() if n != user) or not os.path.isdir(self.folder):
+        if not self.only(user) or not os.path.isdir(self.folder):
             return False
         shutil.rmtree(self.folder, ignore_errors=True)
         return not os.path.isdir(self.folder)

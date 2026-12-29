@@ -112,6 +112,8 @@ from modules import patch_now_signed as _pns   # ops #2856: signed patch-now lis
 from modules import release_sig as _rsig       # ops #2856: release tag signature check
 from modules import takserver_sso as _sso
 from modules import portal_users as _portal   # ops #2556: regular-user portal (hidden until done)
+from modules import cesium_viewer as _cv   # ops #2463: 3D viewer of the Cesium page
+from modules import map_packs as _map_packs   # ops #2463: maps the viewer shares with the Simulator
 from modules import logtimes as _logtimes     # ops #1679: times on every module log panel
 from modules import logstatus as _logstatus   # ops #1679 part 2: live status rows above the panes
 
@@ -2966,6 +2968,22 @@ def apply_security_headers(response):
         "base-uri 'self'; "
         "form-action 'self'"
     )
+    # ops #2463: the 3D viewer and every file it loads. It runs no inline script; CesiumJS needs WebAssembly and
+    # workers; the only outside host is the USGS picture server, so a 3D Tiles set cannot call another one.
+    if not strict and (request.path == '/cesium-tiles/viewer' or request.path.startswith('/cesium-tiles/viewer/')):
+        csp = (
+            "default-src 'self'; "
+            "script-src 'self' 'wasm-unsafe-eval'; "
+            "worker-src 'self' blob:; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob: https://imagery.nationalmap.gov; "
+            "font-src 'self'; "
+            "connect-src 'self' data: blob: https://imagery.nationalmap.gov; "
+            "object-src 'none'; "
+            "frame-ancestors 'none'; "
+            "base-uri 'self'; "
+            "form-action 'self'"
+        )
     response.headers['Content-Security-Policy'] = csp
     # HSTS only when request itself is HTTPS (direct or via trusted proxy header).
     xf_proto = (request.headers.get('X-Forwarded-Proto') or '').lower()
@@ -80754,6 +80772,24 @@ def cesium_tiles_page():
     return r
 
 
+_cesium_viewer = _cv.Viewer(os.path.expanduser('~/cesium-viewer'), _map_packs.PACKS, _cesium_dir, audit)
+_map_packs.PACKS.users[_cv.KEY] = _cesium_viewer.installed
+
+
+@app.route('/cesium-tiles/viewer')
+@login_required
+def cesium_viewer_page():
+    """ops #2463: the 3D viewer. It opens with the module off or with no domain too; it needs neither."""
+    from flask import make_response
+    r = make_response(render_template('cesium_viewer.html', version=VERSION))
+    r.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
+    return r
+
+
+for _r in _cv.routes(_cesium_viewer, lambda: _require_admin_password()):
+    app.add_url_rule(_r['url'], endpoint=_r['endpoint'], view_func=login_required(_r['view']), methods=_r['methods'])
+
+
 def _cesium_list_datasets(settings):
     """Scan ~/cesium-tiles/ and return a list of dataset dicts for each subdir with tileset.json."""
     import glob as _glob
@@ -80834,6 +80870,11 @@ def cesium_tiles_uninstall():
     if _denied:
         return _denied
     import shutil
+    # ops #2463: the 3D viewer goes first, and the maps when the Simulator does not use them. It refuses while it downloads.
+    try:
+        _cesium_viewer.remove()
+    except (_cv.Refused, OSError) as e:
+        return jsonify({'success': False, 'error': str(e)})
     s = load_settings()
     s['cesium_tiles_enabled'] = False
     save_settings(s)

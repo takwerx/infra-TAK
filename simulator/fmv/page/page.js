@@ -7,25 +7,8 @@
     const job = await (await fetch('job.json')).json();
     const { width, height, bounds: b, terrain: g } = job;
     const heights = new Float32Array(await (await fetch('pack/terrain.f32')).arrayBuffer());
-    const deg = Cesium.Math.toDegrees, rad = Cesium.Math.toRadians, clamp = (v) => Math.min(1, Math.max(0, v));
-
-    // the same bilinear rule as ao.Pack.msl(), so the ground in the picture is the ground in the KLV
-    const ground = (lat, lon) => {
-      const y = clamp((b.north - lat) / (b.north - b.south)) * (g.rows - 1), x = clamp((lon - b.west) / (b.east - b.west)) * (g.cols - 1);
-      const r = Math.min(Math.floor(y), g.rows - 2), c = Math.min(Math.floor(x), g.cols - 2), fy = y - r, fx = x - c, i = r * g.cols + c;
-      return (heights[i] * (1 - fx) + heights[i + 1] * fx) * (1 - fy) + (heights[i + g.cols] * (1 - fx) + heights[i + g.cols + 1] * fx) * fy + job.geoid;
-    };
-    const scheme = new Cesium.GeographicTilingScheme(), N = 33;
-    const terrain = new Cesium.CustomHeightmapTerrainProvider({
-      width: N, height: N, tilingScheme: scheme,
-      callback: (x, y, level) => {
-        const t = scheme.tileXYToRectangle(x, y, level), out = new Float32Array(N * N);
-        for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-          out[j * N + i] = ground(deg(t.north - (t.north - t.south) * j / (N - 1)), deg(t.west + (t.east - t.west) * i / (N - 1)));
-        }
-        return out;
-      },
-    });
+    const rad = Cesium.Math.toRadians;
+    const terrain = packGround({ bounds: b, terrain: g, geoid: job.geoid, heights }).provider;
     const box = document.getElementById('c');
     box.style.width = width + 'px'; box.style.height = height + 'px';
     const picture = await Cesium.SingleTileImageryProvider.fromUrl('pack/' + job.imagery, { rectangle: Cesium.Rectangle.fromDegrees(b.west, b.south, b.east, b.north) });

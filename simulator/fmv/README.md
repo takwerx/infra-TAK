@@ -16,7 +16,7 @@ Put the `.ts` and the `.json` in `scenarios/fmv/` and name it in the scenario to
 |---|---|
 | `klv.py` | ST 0601 encoder |
 | `tsmux.py` | adds the KLV track to the video |
-| `ao.py` | map packs: one picture, one height grid, a manifest with source and license |
+| `ao.py` | map packs: one picture, one height grid, a manifest with source, license and date |
 | `pose.py` | the engine's own flight, and where the camera's rays meet the ground |
 | `render.py`, `page/` | CesiumJS in a headless Chromium on the CPU, one picture for each frame |
 | `make.py` | the command |
@@ -37,6 +37,7 @@ Good to know
 - A looped video repeats its times.
 - A camera with a fixed place (`static`) looks in a random direction. The marker shows the direction of the video.
 
-From the console: TAK Simulator page, card "Synthetic drone video" (`modules/simulator_fmv.py`). `usgs.py` downloads a map
-from USGS (NAIP pictures and 3DEP heights, United States only). It was written from the documentation and tested with
-hand-made answers: the first real download still has to be checked.
+From the console: TAK Simulator page, card "Synthetic drone video" (`modules/simulator_fmv.py`). The maps are in
+`~/map-packs` (`modules/map_packs.py`), and the 3D viewer of the Cesium page uses the same ones, with the same ground
+(`page/ground.js`) and the same CesiumJS (`get_cesium.py`). `usgs.py` downloads a map from USGS (NAIP pictures and 3DEP
+heights, United States only). Its server is often busy, so a map can take a few minutes.

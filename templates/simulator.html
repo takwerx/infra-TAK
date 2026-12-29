@@ -219,7 +219,7 @@ table.lanes{width:100%;border-collapse:collapse;font-size:12px}table.lanes th{fo
 <div class="modal-overlay" id="sim-uninstall-modal">
 <div class="modal">
 <h3>⚠ Remove TAK Simulator?</h3>
-<p>Stops any running scenario (deletes go out), removes the container and image, deletes the simulator identities from Authentik, and removes the install directory including uploaded scenarios.</p>
+<p>Stops any running scenario (deletes go out), removes the container and image, deletes the simulator identities from Authentik, and removes the install directory including uploaded scenarios and drone videos. The offline maps go too when the 3D viewer (Cesium page) is not set up.</p>
 <label style="display:flex;gap:8px;align-items:center;font-size:12px;color:var(--text-secondary);margin-bottom:12px"><input type="checkbox" id="sim-remove-channel"> Also remove the <span class="mono">{{ default_channel|e }}</span> channel (viewers lose their membership)</label>
 <label class="form-label">Admin Password</label>
 <input class="form-input" id="sim-uninstall-password" type="password" placeholder="Confirm your password" autocomplete="off">
