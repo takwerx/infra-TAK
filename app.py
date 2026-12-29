@@ -14441,6 +14441,64 @@ def _diag_section_authentik(settings):
     return out
 
 
+# ops #2951: one SSH call to the database box of a two-server pair. Read-only.
+_DIAG_PAIR_PROBE_CMD = (
+    ". /etc/os-release 2>/dev/null; echo \"OS=${PRETTY_NAME:-unknown}\"; "
+    "echo \"DBVER=$(dpkg-query -W -f '${Version}' takserver-database 2>/dev/null "
+    "|| rpm -q --qf '%{VERSION}-%{RELEASE}' takserver-database 2>/dev/null)\"; true")
+
+
+def _diag_split_pair_lines(tak_cfg, probe=None, core_version='', core_os='', port_open=None):
+    """ops #2951: for a two-server pair, the core and database package versions, the OS of each
+    box, and whether this console can reach the database box (SSH, and its PostgreSQL port).
+    The NC-TAK report named none of these, so a version or OS mismatch was a guess. Never
+    raises; one failed probe is a line in the report. No password or key is printed."""
+    probe = probe or _ssh_probe
+    out = []
+    try:
+        s1 = (tak_cfg or {}).get('server_one', {}) or {}
+        host = (s1.get('host') or '').strip()
+        if (tak_cfg or {}).get('mode') != 'two_server' or not host:
+            return out
+        port = int(((tak_cfg or {}).get('database', {}) or {}).get('port') or 5432)
+        if s1.get('use_localhost') or host in ('127.0.0.1', 'localhost', '::1'):
+            out.append('two-server pair: the database "box" is this box (use_localhost)')
+            return out
+        ok, text = probe(s1, _DIAG_PAIR_PROBE_CMD, timeout=12)
+        text = (text or '').strip()
+        db_os, db_ver = '', ''
+        for line in text.splitlines():
+            if line.startswith('OS='):
+                db_os = line[3:].strip()
+            elif line.startswith('DBVER='):
+                v = line[6:].strip()
+                db_ver = v if v[:1].isdigit() else ''
+        if port_open is None:
+            def port_open(h, p):
+                try:
+                    socket.create_connection((h, p), timeout=5).close()
+                    return True
+                except OSError:
+                    return False
+        out.append(f"two-server pair, core (this box): {core_version or 'not installed / unreadable'}"
+                   f" on {core_os or 'unknown OS'}")
+        if ok:
+            out.append(f"two-server pair, database box {host}: takserver-database "
+                       f"{db_ver or 'NOT INSTALLED / unreadable'} on {db_os or 'unknown OS'}")
+        else:
+            why = text.splitlines()[-1][:160] if text else 'no answer'
+            out.append(f"two-server pair, database box {host}: not read, SSH from this console FAILED: {why}")
+        out.append(f"console to database box: SSH {'ok' if ok else 'FAILED'}; "
+                   f"PostgreSQL port {port} {'open' if port_open(host, port) else 'NOT reachable'}")
+        cv = re.sub(r'^\d+:', '', core_version or '')
+        if ok and db_ver and cv and cv != db_ver:
+            out.append(f"WARNING: core {cv} and database {db_ver} are different releases. "
+                       "A two-server update needs the same release on both.")
+    except Exception as e:
+        out.append(f"two-server pair: could not be read ({type(e).__name__}: {str(e)[:120]})")
+    return out
+
+
 def _diag_section_takserver(settings):
     try:
         method = _tak_install_method()
@@ -14535,6 +14593,24 @@ def _diag_section_takserver(settings):
     _mode = _get_tak_deployment_config(settings).get('mode')
     if _mode in ('two_server', 'external_db'):
         out.append(f"cot database sessions: not shown — the database is not on this box ({_mode})")
+        if _mode == 'two_server':
+            _os_name = ''
+            try:
+                with open('/etc/os-release') as _f:
+                    _m = re.search(r'^PRETTY_NAME="?([^"\n]*)', _f.read(), re.M)
+                    _os_name = _m.group(1) if _m else ''
+            except OSError:
+                pass
+            _core_ver = ''
+            for _pkg in ('takserver-core', 'takserver'):
+                _v = (_diag_cmd(['dpkg-query', '-W', '-f=${Version}', _pkg], priv=False)
+                      if shutil.which('dpkg-query')
+                      else _diag_cmd(['rpm', '-q', '--qf', '%{VERSION}-%{RELEASE}', _pkg], priv=False))
+                if _v[:1].isdigit():
+                    _core_ver = _v
+                    break
+            out.extend(_diag_split_pair_lines(_get_tak_deployment_config(settings),
+                                              core_version=_core_ver, core_os=_os_name))
     else:
         out.extend(_cot_stall_report())
         # ops #306: whether a "failed 5.8 migration" left the database unusable is one number.
@@ -14600,6 +14676,7 @@ def _diag_tak_update_history(tail=150):
     hist = _tak_update_history()
     if not hist:
         out.append('TAK Server updates recorded by this console: none (recording began in v10.2.2)')
+        out.extend(_tak_refusal_lines())   # ops #2951: a refused update never starts a run
         return out
     # 'running' is a checkpoint (v10.2.11). Only the newest can still be live; any other —
     # or the newest when no worker is running — was cut off mid-run.
@@ -14616,6 +14693,7 @@ def _diag_tak_update_history(tail=150):
         out.append(f"log of the latest update that did not succeed or is still running ({bad.get('finished')}, "
                    f"{bad.get('kind')}), last {min(len(lines), tail)} of {bad.get('total_lines', len(lines))} lines:")
         out.extend('    ' + str(l)[:300] for l in lines[-tail:])
+    out.extend(_tak_refusal_lines())   # ops #2951
     return out
 
 
@@ -15113,10 +15191,13 @@ def _diag_section_failed_install(settings):
     if not tak_has_tail and deploy_status.get('error') and deploy_log:
         out.append('TAK Server deploy log of this console session (a deploy that failed before it was recorded):')
         out.extend('    ' + l[:240] for l in _mod_log_tail(deploy_log))
+    refused = _tak_refusal_lines()   # ops #2951: refused before any worker started, so no run record exists
     if not shown and not (deploy_status.get('error') and deploy_log):
         out.append('no failed or cut-off install, deploy or update is recorded on this box'
+                   + (' — but the console REFUSED TAK Server update or upload request(s), listed below' if refused else '')
                    + ('' if tak_here else ' — and TAK Server is not installed, so no install attempt reached the '
                       'deploy step on this console'))
+    out.extend(refused)
     return out
 
 
@@ -121387,8 +121468,114 @@ def takserver_uninstall():
         steps.append(f'Caddy regen warning (non-fatal): {caddy_err}')
     return jsonify({'success': True, 'steps': steps})
 
+# ── ops #2951: a refused TAK Server update or package upload leaves a record ─────────────
+# An operator of a two-server box reported that the core package "would not go onto the
+# server". His Diagnostics report said "TAK Server updates recorded by this console: none"
+# and "no failed or cut-off install, deploy or update is recorded on this box". Both were
+# true and no help: the update page and the upload route refuse (HTTP 400/409) BEFORE any
+# worker starts, and only a worker writes a record. The refusal text reached the operator's
+# screen and nowhere else. This keeps the last few refusals and Diagnostics prints them.
+# Recording never changes the answer: a failed write is swallowed.
+TAK_REFUSAL_LOG = os.path.join(CONFIG_DIR, 'takserver_refusals.json')
+_TAK_REFUSAL_KEEP = 10
+_TAK_REFUSAL_LOCK = threading.Lock()
+
+
+def _tak_refusals():
+    """Recorded refusals, newest first ([] when none, unreadable or not a list)."""
+    try:
+        with open(TAK_REFUSAL_LOG) as f:
+            h = json.load(f)
+        return [e for e in h if isinstance(e, dict)] if isinstance(h, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _tak_refusal_record(stage, code, message, files=None):
+    """Save one refusal (console-owned, mode 600). Never raises."""
+    try:
+        entry = {'time': time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime()),
+                 'stage': str(stage), 'code': int(code), 'message': str(message or '')[:600],
+                 'files': [os.path.basename(str(n))[:120] for n in (files or []) if n][:6]}
+        with _TAK_REFUSAL_LOCK:
+            hist = [entry] + _tak_refusals()
+            tmp = TAK_REFUSAL_LOG + '.tmp'
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                json.dump(hist[:_TAK_REFUSAL_KEEP], f)
+            os.replace(tmp, TAK_REFUSAL_LOG)
+    except Exception:
+        pass
+
+
+def _tak_refusal_of(rv):
+    """(status code, message) of what a view returned: Response, (Response, code), dict."""
+    resp, code = rv, None
+    if isinstance(rv, tuple):
+        resp = rv[0] if rv else None
+        code = next((x for x in rv[1:] if isinstance(x, int)), None)
+    if code is None:
+        code = getattr(resp, 'status_code', 200)
+    data = resp if isinstance(resp, dict) else None
+    if data is None and hasattr(resp, 'get_json'):
+        try:
+            data = resp.get_json(silent=True)
+        except Exception:
+            data = None
+    msg = ''
+    if isinstance(data, dict):
+        msg = data.get('error') or data.get('message') or ''
+    return code, msg
+
+
+def _tak_record_refusals(stage):
+    """Decorator (under @login_required): record every answer of 400 or more, and every
+    exception, of a TAK Server update or upload route. The answer itself is not changed."""
+    def deco(fn):
+        @wraps(fn)
+        def wrapper(*a, **kw):
+            def _files():
+                try:
+                    return [x.filename for x in request.files.getlist('files')]
+                except Exception:
+                    return []
+            try:
+                rv = fn(*a, **kw)
+            except Exception as e:
+                code = getattr(e, 'code', None)
+                if not isinstance(code, int):
+                    code = 500
+                _tak_refusal_record(stage, code, getattr(e, 'description', None) or
+                                    '%s: %s' % (type(e).__name__, str(e)[:200]), _files())
+                raise
+            try:
+                code, msg = _tak_refusal_of(rv)
+            except Exception:
+                code, msg = 200, ''
+            if code >= 400:
+                _tak_refusal_record(stage, code, msg, _files() if stage == 'upload' else None)
+            return rv
+        return wrapper
+    return deco
+
+
+def _tak_refusal_lines():
+    """Diagnostics lines for the recorded refusals ([] when there are none)."""
+    hist = _tak_refusals()
+    if not hist:
+        return []
+    out = ['TAK Server %s REFUSED by this console, no worker ran (newest first; this is the text the page showed):'
+           % ('request(s)' if len(hist) > 1 else 'request')]
+    for h in hist:
+        files = ', '.join(h.get('files') or [])
+        out.append(f"  {h.get('time', '?')}  {h.get('stage', '?')}  HTTP {h.get('code', '?')}"
+                   + (f"  files: {files}" if files else '') + f"  {str(h.get('message') or '-')[:400]}")
+    return out
+
+
 @app.route('/api/upload/takserver', methods=['POST'])
 @login_required
+@_tak_record_refusals('upload')
 def upload_takserver_package():
     if 'files' not in request.files:
         return jsonify({'error': 'No files uploaded'}), 400
@@ -124824,6 +125011,7 @@ def _tak_already_on_58():
 
 @app.route('/api/takserver/update', methods=['POST'])
 @login_required
+@_tak_record_refusals('update')
 def takserver_update():
     """Run TAK Server upgrade. Two-server: core first (local), then database (SSH to Server One)."""
     if not os.path.exists('/opt/tak'):
