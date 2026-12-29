@@ -5732,7 +5732,7 @@ def _pkg_lock_wait(log_fn=None, log_list=None):
             break
     return True
 
-def _pkg_install(pkgs, repo=None, log_fn=None, timeout=1800):
+def _pkg_install(pkgs, repo=None, log_fn=None, timeout=1800, epel=False):
     """Install package(s) with the host package manager. Returns (ok, output).
       apt → DEBIAN_FRONTEND=noninteractive apt-get install -y …
       dnf → (optionally `dnf install -y <repo-rpm-or-url>` first) then dnf install -y …
@@ -5745,7 +5745,9 @@ def _pkg_install(pkgs, repo=None, log_fn=None, timeout=1800):
         if repo:
             subprocess.run(_sudo_wrap(['dnf', 'install', '-y', repo]),
                            capture_output=True, text=True, timeout=timeout)
-        cmd = _sudo_wrap(['dnf', 'install', '-y'] + list(pkgs))
+        # ops #1103: with EPEL off (Hardened W11) a package that lives only in EPEL names the repo for this one command.
+        _ep = ['--enablerepo=epel'] if (epel and _epel_flag()) else []
+        cmd = _sudo_wrap(['dnf', 'install', '-y'] + _ep + list(pkgs))
         env = None
     else:
         cmd = _sudo_wrap(['apt-get', 'install', '-y'] + list(pkgs))
@@ -13512,6 +13514,140 @@ def _ensure_tmp_noexec(plog=None):
         return False
 
 
+# ============================================================================
+# ops #1103 STIG plan — W11: EPEL off (RHEL family, Hardened posture only).
+# The scan rule ensure_epel_repos_disabled wants no enabled repo with "epel" in its id. The broker's
+# fixed-shape op `epel_repos` (an action and nothing else) sets enabled=0 in those sections and
+# records which ones it changed; revert turns back on only those. EPEL is also where the
+# TAK Server database packages (postgis, hdf5, xerces-c) and fail2ban come from, so while W11 is
+# on, the dnf calls that install them pass `--enablerepo=epel` (_epel_flag). Standard posture:
+# nothing changes, and _epel_flag() is empty.
+# ============================================================================
+def _ep_call(action):
+    """Run the epel_repos op. Returns (ok, result dict or error text)."""
+    if not _sys.platform.startswith('linux'):
+        return True, {'ok': True, 'skipped': 'not Linux'}
+    if action not in ('status', 'apply', 'revert'):
+        return False, 'bad action %r' % (action,)
+    if _broker_should_route() and _broker_available():
+        try:
+            r = _broker_request({'op': 'epel_repos', 'action': action}, timeout=120)
+        except BrokerError as e:
+            return False, 'broker unreachable: %s' % e
+        except Exception as e:
+            return False, 'broker request failed: %s' % str(e)[:200]
+        if not r.get('ok'):
+            err = (r.get('error') or 'broker refused the request')[:300]
+            if 'unknown op' in err:
+                return False, 'broker too old, restart pending (%s)' % err
+            return False, err
+        return True, r
+    if os.getuid() != 0:
+        return False, 'console is neither root nor broker-routed: cannot edit the repo files'
+    try:
+        m = _broker_module()
+        m._check_epel_repos({'action': action})
+        r = m._do_epel_repos({'action': action})
+    except Exception as e:
+        return False, str(e)[:300]
+    if not r.get('ok'):
+        return False, (r.get('error') or 'epel_repos failed')[:300]
+    return True, r
+
+
+def _ep_apply(h, log):
+    """Turn the EPEL repos off. Idempotent. False on any error; the caller rolls the others back."""
+    ok, r = _ep_call('apply')
+    if not ok:
+        log('W11: failed (%s)' % r)
+        return False
+    ids = (r.get('changed') or []) if isinstance(r, dict) else []
+    h.setdefault('applied', {})['W11_epel'] = {'repos': list(ids)}
+    log('W11: EPEL repos off%s' % ((' (%s)' % ', '.join(ids)) if ids else ' (none on this host)'))
+    return True
+
+
+def _ep_revert(h, log):
+    """Turn back on the EPEL repos W11 turned off. Safe on a box that never had W11."""
+    (h.get('applied') or {}).pop('W11_epel', None)
+    ok, r = _ep_call('revert')
+    if not ok:
+        log('W11: revert problem (%s)' % r)
+        return True
+    log('W11: reverted: the EPEL repos W11 turned off are on again')
+    return True
+
+
+def _ep_verify(h):
+    if 'W11_epel' not in (h.get('applied') or {}):
+        return (False, 'EPEL not turned off')
+    ok, r = _ep_call('status')
+    if not ok:
+        return (False, str(r)[:200])
+    if not isinstance(r, dict) or r.get('skipped'):
+        return (True, 'not applicable on this host')
+    if r.get('enabled'):
+        return (False, 'EPEL still on: %s' % ', '.join(r['enabled']))
+    return (True, 'no EPEL repo is on')
+
+
+def _hardening_control_w11():
+    """W11 — EPEL repos off (RHEL family)."""
+    return {'key': 'W11_epel', 'title': 'Extra repository EPEL off',
+            'desc': 'Repositories whose name has "epel" are turned off, so no package from outside the '
+                    'distribution and TAK Server sources updates by itself. infra-TAK turns EPEL on '
+                    'for one command when TAK Server or fail2ban needs a package from it. Turning '
+                    'Hardened off puts back the repos this control turned off. Ubuntu: nothing to do.',
+            'apply': _ep_apply, 'verify': _ep_verify, 'revert': _ep_revert}
+
+
+def _epel_flag(repo_dir='/etc/yum.repos.d'):
+    """`--enablerepo=epel ` (with a trailing space) for a dnf command that may need an EPEL package,
+    else ''. Non-empty only on a box where W11 is applied and an [epel] repo exists, so Standard
+    posture, Ubuntu and a box with no EPEL run exactly the command they ran before (dnf may refuse
+    an unknown repo id)."""
+    try:
+        if not _sys.platform.startswith('linux') or not os.path.isdir(repo_dir):
+            return ''
+        if 'W11_epel' not in (load_hardening().get('applied') or {}):
+            return ''
+        for name in os.listdir(repo_dir):
+            if not name.endswith('.repo'):
+                continue
+            try:
+                with open(os.path.join(repo_dir, name)) as f:
+                    if re.search(r'(?m)^\s*\[epel\]\s*$', f.read()):
+                        return '--enablerepo=epel '
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return ''
+
+
+def _ensure_epel_off(plog=None):
+    """Update Now: a box that is already Hardened gets W11 at console start. Standard: nothing.
+    Idempotent. Best effort: never raises. Ubuntu and an old broker are logged and left alone."""
+    log = plog or (lambda m: print(m, flush=True))
+    try:
+        if not is_hardened():
+            return False
+        h = load_hardening()
+        verdict = _ep_verify(h)
+        if verdict[0]:
+            return False
+        lines = ['was: %s' % verdict[1]]
+        done = _ep_apply(h, lines.append)
+        if done:
+            save_hardening(h)
+        log('Startup migration: EPEL off %s (ops #1103): %s' % (
+            'applied' if done else 'NOT applied', '; '.join(lines)[:300]))
+        return bool(done)
+    except Exception as e:
+        log('Startup migration: EPEL off skipped (non-fatal): %s' % str(e)[:160])
+        return False
+
+
 def _hardening_registry():
     """Ordered control list. Apply runs in order; revert runs in reverse.
     W1 (the risky auth flip) is always LAST so a working revert exists before it."""
@@ -13524,6 +13660,7 @@ def _hardening_registry():
         _hardening_control_w8(),
         _hardening_control_w9(),
         _hardening_control_w10(),
+        _hardening_control_w11(),
         _hardening_control_w1(),
     ]
 
@@ -22483,7 +22620,7 @@ def takserver_two_server_deploy_server_two():
         if not _tak_ensure_java(core_pkg, log.append):         # 10.5.0 T1
             return jsonify({'success': False, 'error': 'Java is not ready for this TAK Server '
                             'package on Server Two. Nothing was installed.', 'log': log}), 400
-        _core_ok = run_cmd(f'cd {UPLOAD_DIR} && dnf install -y ./{core_pkg} --setopt=clean_requirements_on_remove=false 2>&1', "Installing takserver-core (dnf)...")
+        _core_ok = run_cmd(f'cd {UPLOAD_DIR} && dnf install -y {_epel_flag()}./{core_pkg} --setopt=clean_requirements_on_remove=false 2>&1', "Installing takserver-core (dnf)...")
         if _tak_required_java(core_pkg) < 25:                   # 5.9 keeps its Java 25 default
             run_cmd(f'alternatives --set java java-17-openjdk.{_pg_arch} 2>/dev/null; true', check=False, quiet=True)
         # Idempotency: dnf exits non-zero on a re-install ("Transaction test error" when the
@@ -131349,11 +131486,11 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
         # erase the DB to resolve a conflict).
         ulog(""); ulog("Installing upgrade package: " + pkg_name)
         _schema_log_from = len(upgrade_log)          # 10.5.0 T2: what the package prints from here
-        rc(f'dnf install -y {shlex.quote(rpm_path)} --setopt=clean_requirements_on_remove=false 2>&1', "Upgrading via dnf (guide §5.2.1)...")
+        rc(f'dnf install -y {_epel_flag()}{shlex.quote(rpm_path)} --setopt=clean_requirements_on_remove=false 2>&1', "Upgrading via dnf (guide §5.2.1)...")
         _dnf_ok = bool(_rc_last['ok'])
         if not os.path.exists('/opt/tak'):
             ulog("  /opt/tak missing after dnf install — forcing reinstall...")
-            rc(f'dnf reinstall -y {shlex.quote(rpm_path)} 2>&1 || dnf install -y {shlex.quote(rpm_path)} --setopt=clean_requirements_on_remove=false 2>&1')
+            rc(f'dnf reinstall -y {_epel_flag()}{shlex.quote(rpm_path)} 2>&1 || dnf install -y {_epel_flag()}{shlex.quote(rpm_path)} --setopt=clean_requirements_on_remove=false 2>&1')
         if not os.path.exists('/opt/tak'):
             ulog("✗ FATAL: /opt/tak not found after rpm upgrade — check `rpm -q takserver` / `dnf history`.")
             _tak_update_state_note(ulog, external_db, snap_label)
@@ -133391,7 +133528,7 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
 
         # ━━━ Step 2/5: Upgrade Core (this host, dnf) ━━━
         ulog(""); ulog("━━━ Step 2/5: Upgrading Core (this host) ━━━")
-        _core_ok = rc(f'dnf install -y {shlex.quote(core_rpm_path)} --setopt=clean_requirements_on_remove=false 2>&1',
+        _core_ok = rc(f'dnf install -y {_epel_flag()}{shlex.quote(core_rpm_path)} --setopt=clean_requirements_on_remove=false 2>&1',
                       "Upgrading takserver-core via dnf (guide §5.2.1)...")
         # Idempotency: dnf can exit non-zero on a re-install / scriptlet hiccup though the
         # package installed fine (mirrors the deploy pre-stage fix). rpm -q = truth. ops #1336:
@@ -136537,10 +136674,10 @@ def run_takserver_deploy(config):
             if _pre.startswith('takserver') and not os.path.exists('/opt/tak'):
                 log_step("  Detected half-removed takserver (rpm installed, /opt/tak missing) — removing before reinstall...")
                 subprocess.run(_sudo_wrap(['dnf', 'remove', '-y', 'takserver']), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
-            run_cmd(f'dnf install -y {pkg} 2>&1', "Installing TAK Server rpm (resolving deps from PGDG/EPEL/CRB)...", check=False)
+            run_cmd(f'dnf install -y {_epel_flag()}{pkg} 2>&1', "Installing TAK Server rpm (resolving deps from PGDG/EPEL/CRB)...", check=False)
             if not os.path.exists('/opt/tak'):
                 log_step("  /opt/tak missing after install — forcing reinstall...")
-                run_cmd(f'dnf reinstall -y {pkg} 2>&1 || dnf install -y {pkg} 2>&1', check=False)
+                run_cmd(f'dnf reinstall -y {_epel_flag()}{pkg} 2>&1 || dnf install -y {_epel_flag()}{pkg} 2>&1', check=False)
             if not os.path.exists('/opt/tak'):
                 log_step("✗ FATAL: /opt/tak not found after rpm install — run `dnf remove -y takserver && rm -rf /opt/tak` on the host and retry")
                 deploy_status.update({'error': True, 'running': False}); return
@@ -152777,7 +152914,7 @@ def _fail2ban_install_and_configure(plog):
     # box (no TAK Server yet) does not have: enable it first (ops #1006).
     plog("fail2ban migration: installing fail2ban")
     _pkg_ensure_epel(log_fn=plog)
-    pkg_ok, pkg_out = _pkg_install('fail2ban', log_fn=plog)
+    pkg_ok, pkg_out = _pkg_install('fail2ban', log_fn=plog, epel=True)
     if not pkg_ok:
         plog(f"fail2ban migration: FAILED — package install error: {pkg_out[-300:]}")
         return False
@@ -157449,6 +157586,12 @@ def _startup_migrations():
             _ensure_tmp_noexec()
         except Exception as _tx_err:
             print(f"Startup migration: noexec on /tmp error (non-fatal): {_tx_err}")
+
+        # ops #1103 STIG plan: and EPEL off (RHEL family).
+        try:
+            _ensure_epel_off()
+        except Exception as _ep_err:
+            print(f"Startup migration: EPEL off error (non-fatal): {_ep_err}")
 
         # v0.9.24 Item 3 + v0.9.26-alpha hotfix #3: Bump PgBouncer pool sizing
         # on existing installs. v0.9.23 shipped 25/5 (30-conn ceiling); v0.9.24

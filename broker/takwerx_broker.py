@@ -13717,6 +13717,8 @@ def _evaluate(req):
             _check_access_harden(req)       # ops #1103 wave 2
         elif op == 'tmp_noexec':
             _check_tmp_noexec(req)          # ops #1103 STIG
+        elif op == 'epel_repos':
+            _check_epel_repos(req)          # ops #1103 STIG
         else:
             return ('DENY', f'unknown op: {op}')
         return ('ALLOW', '')
@@ -13830,7 +13832,7 @@ def _dispatch(req, peer):
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
               'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_check_coreconfig', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
               'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
-              'relay_return_routes', 'access_harden', 'tmp_noexec', 'wazuh_agent', 'wazuh_server', 'unload_tls',
+              'relay_return_routes', 'access_harden', 'tmp_noexec', 'epel_repos', 'wazuh_agent', 'wazuh_server', 'unload_tls',
               'video_port_guard'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
@@ -13886,7 +13888,7 @@ def _dispatch(req, peer):
             summary = f"action={str(req.get('action'))[:20]} server={str(req.get('server', '-'))[:80]} addresses={_n}"
         elif op == 'access_harden':
             summary = f"action={req.get('action')}"
-        elif op == 'tmp_noexec':
+        elif op in ('tmp_noexec', 'epel_repos'):
             summary = f"action={req.get('action')}"
         else:
             summary = _summary(req)
@@ -13952,6 +13954,8 @@ def _dispatch(req, peer):
             return _do_access_harden(req)
         if op == 'tmp_noexec':
             return _do_tmp_noexec(req)
+        if op == 'epel_repos':
+            return _do_epel_repos(req)
         return _do_pgminer_scan(req)
     if op == 'etl':
         # The console reaches the same verb on the main socket (status, uninstall
@@ -15769,6 +15773,198 @@ def _do_tmp_noexec(req):
         if action == 'apply':
             return _tmp_noexec_apply()
         return _tmp_noexec_revert()
+
+
+# ---------------------------------------------------------------------------
+# ops #1103: EPEL off in the Hardened posture (STIG ensure_epel_repos_disabled). The rule
+# passes when no repo whose id holds "epel" is enabled. The op `epel_repos` has fixed actions
+# and takes no path or repo name. `apply` sets `enabled=0` in each enabled EPEL section of
+# /etc/yum.repos.d/*.repo and records which sections it changed in a root-owned state file
+# (under a denied prefix, so the console cannot write it). `revert` puts `enabled=1` back in
+# only those sections: a repo the operator had already turned off stays off. TAK Server's own
+# dnf calls then pass `--enablerepo=epel` (the console does that while the state exists).
+# ---------------------------------------------------------------------------
+EPEL_STATE = '/var/lib/takwerx-broker/epel-off.json'
+EPEL_REPO_DIR = '/etc/yum.repos.d'
+EPEL_ACTIONS = ('status', 'apply', 'revert')
+_EPEL_LOCK = threading.Lock()
+_EPEL_SECTION_RE = re.compile(r'^\s*\[([^\]\s]+)\]\s*(?:[#;].*)?$')
+_EPEL_ENABLED_RE = re.compile(r'^(\s*enabled\s*=\s*)([^\s#;]*)(.*)$', re.I)
+_EPEL_ID_RE = re.compile(r'^[A-Za-z0-9_.:+-]+$')
+_EPEL_FILE_RE = re.compile(r'^[A-Za-z0-9_.+-]+\.repo$')
+
+
+def _check_epel_repos(req):
+    if set(req) - {'op', 'timeout', 'action'}:
+        raise Denied('epel_repos: takes only an action')
+    if req.get('action') not in EPEL_ACTIONS:
+        raise Denied(f'epel_repos: action must be one of {EPEL_ACTIONS}')
+
+
+def _epel_is_epel(rid):
+    return 'epel' in rid.lower()
+
+
+def _epel_sections(text):
+    """[(id, enabled, header_index, enabled_index or None)] for each section of one .repo file.
+    A section with no `enabled` line is enabled (the dnf default)."""
+    lines = text.splitlines(keepends=True)
+    out, cur = [], None
+    for i, ln in enumerate(lines):
+        m = _EPEL_SECTION_RE.match(ln.rstrip('\r\n'))
+        if m:
+            cur = [m.group(1), True, i, None]
+            out.append(cur)
+            continue
+        if cur is not None:
+            m = _EPEL_ENABLED_RE.match(ln.rstrip('\r\n'))
+            if m:
+                cur[1] = m.group(2).strip().lower() in ('1', 'true', 'yes', 'on')
+                cur[3] = i
+    return [tuple(x) for x in out]
+
+
+def _epel_set(text, ids, value):
+    """The file text with `enabled=<value>` in the sections named in `ids`. Other lines stay."""
+    lines = text.splitlines(keepends=True)
+    nl = '\r\n' if lines and lines[0].endswith('\r\n') else '\n'
+    inserts = {}
+    for rid, _en, hdr, idx in _epel_sections(text):
+        if rid not in ids:
+            continue
+        if idx is None:
+            inserts[hdr] = 'enabled=%d%s' % (value, nl)
+        else:
+            m = _EPEL_ENABLED_RE.match(lines[idx].rstrip('\r\n'))
+            end = lines[idx][len(lines[idx].rstrip('\r\n')):]
+            lines[idx] = '%s%d%s%s' % (m.group(1), value, m.group(3), end)
+    out = []
+    for i, ln in enumerate(lines):
+        out.append(ln)
+        if i in inserts:
+            if not ln.endswith('\n'):
+                out[-1] = ln + nl
+            out.append(inserts[i])
+    return ''.join(out)
+
+
+def _epel_files(repo_dir=None):
+    d = repo_dir or EPEL_REPO_DIR
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return []
+    return [os.path.join(d, n) for n in names
+            if _EPEL_FILE_RE.match(n) and os.path.isfile(os.path.join(d, n))
+            and not os.path.islink(os.path.join(d, n))]
+
+
+def _epel_read_state(state=None):
+    try:
+        with open(state or EPEL_STATE) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    for name, ids in (data.get('files') or {}).items() if isinstance(data, dict) else ():
+        if _EPEL_FILE_RE.match(str(name)) and isinstance(ids, list):
+            ok = [i for i in ids if isinstance(i, str) and _EPEL_ID_RE.match(i)]
+            if ok:
+                out[name] = ok
+    return out
+
+
+def _epel_write_file(path, text):
+    mode = os.stat(path).st_mode & 0o7777
+    tmp = path + '.takwerx-tmp'
+    with open(tmp, 'w') as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def _epel_status(repo_dir=None, state=None):
+    repos = {}
+    for path in _epel_files(repo_dir):
+        try:
+            with open(path) as f:
+                text = f.read()
+        except OSError:
+            continue
+        for rid, en, _h, _i in _epel_sections(text):
+            if _epel_is_epel(rid):
+                repos[rid] = en
+    recorded = _epel_read_state(state)
+    return {'ok': True, 'repos': repos, 'enabled': sorted(r for r, e in repos.items() if e),
+            'changed': sorted(i for ids in recorded.values() for i in ids),
+            'state': bool(recorded)}
+
+
+def _epel_apply(repo_dir=None, state=None):
+    state = state or EPEL_STATE
+    recorded = _epel_read_state(state)
+    todo = {}
+    for path in _epel_files(repo_dir):
+        try:
+            with open(path) as f:
+                text = f.read()
+        except OSError:
+            continue
+        ids = [rid for rid, en, _h, _i in _epel_sections(text) if en and _epel_is_epel(rid)]
+        if ids:
+            todo[path] = (text, ids)
+    if todo:
+        # Write the state first: a stop half way still leaves the way back.
+        for path, (_t, ids) in todo.items():
+            name = os.path.basename(path)
+            recorded[name] = sorted(set(recorded.get(name, [])) | set(ids))
+        os.makedirs(os.path.dirname(state), mode=0o700, exist_ok=True)
+        tmp = state + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump({'files': recorded}, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, state)
+        for path, (text, ids) in todo.items():
+            _epel_write_file(path, _epel_set(text, set(ids), 0))
+    st = _epel_status(repo_dir, state)
+    if st['enabled']:
+        st['ok'] = False
+        st['error'] = 'still enabled: %s' % ', '.join(st['enabled'])
+    return st
+
+
+def _epel_revert(repo_dir=None, state=None):
+    state = state or EPEL_STATE
+    d = repo_dir or EPEL_REPO_DIR
+    for name, ids in _epel_read_state(state).items():
+        path = os.path.join(d, name)
+        if not os.path.isfile(path) or os.path.islink(path):
+            continue
+        with open(path) as f:
+            text = f.read()
+        off = {rid for rid, en, _h, _i in _epel_sections(text) if not en and rid in ids}
+        if off:
+            _epel_write_file(path, _epel_set(text, off, 1))
+    try:
+        os.remove(state)
+    except FileNotFoundError:
+        pass
+    st = _epel_status(repo_dir, state)
+    st['reverted'] = True
+    return st
+
+
+def _do_epel_repos(req):
+    action = req.get('action')
+    with _EPEL_LOCK:
+        if not os.path.isdir(EPEL_REPO_DIR):
+            return {'ok': True, 'skipped': 'no yum repos on this host', 'repos': {}, 'enabled': [],
+                    'changed': [], 'state': False}
+        if action == 'status':
+            return _epel_status()
+        if action == 'apply':
+            return _epel_apply()
+        return _epel_revert()
 
 
 def serve():

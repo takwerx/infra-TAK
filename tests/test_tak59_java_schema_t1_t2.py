@@ -274,12 +274,12 @@ def test_remote_java_reading_is_linear_on_a_hostile_answer_and_the_source_has_no
 # ── every install path takes the Java step BEFORE its package install ───────
 
 @pytest.mark.parametrize('fn,java,install', [
-    ('run_takserver_deploy', '_tak_ensure_java(pkg, log_step)', "dnf install -y {pkg}"),
+    ('run_takserver_deploy', '_tak_ensure_java(pkg, log_step)', "dnf install -y {_epel_flag()}{pkg}"),
     ('run_takserver_deploy', '_tak_ensure_java(pkg, log_step)', 'apt-get install -y --allow-downgrades {pkg}'),
-    ('takserver_two_server_deploy_server_two', '_tak_ensure_java(core_pkg, log.append)', 'dnf install -y ./{core_pkg}'),
+    ('takserver_two_server_deploy_server_two', '_tak_ensure_java(core_pkg, log.append)', 'dnf install -y {_epel_flag()}./{core_pkg}'),
     ('takserver_two_server_deploy_server_one', '_tak_ensure_java_remote(s1, db_pkg', '_setup_server_one(s1,'),
     ('run_takserver_upgrade', '_tak_ensure_java(pkg_name, ulog)', '_tak_upgrade_apt_install('),
-    ('run_takserver_upgrade_rhel', '_tak_ensure_java(pkg_name, ulog)', 'dnf install -y {shlex.quote(rpm_path)}'),
+    ('run_takserver_upgrade_rhel', '_tak_ensure_java(pkg_name, ulog)', 'dnf install -y {_epel_flag()}{shlex.quote(rpm_path)}'),
     ('run_takserver_58_migration', '_tak_ensure_java(pkg_path, _say)', "'Stopping TAK Server…'"),
     ('run_takserver_58_two_server_migration', '_tak_ensure_java_remote(s1_cfg, db_pkg_path, say)', "'Stopping TAK Server on the core…'"),
     ('run_takserver_upgrade_two_server', '_tak_ensure_java_remote(s1_cfg, db_pkg_path, ulog)', 'Step 1/4: Stopping TAK Server'),
