@@ -131304,7 +131304,8 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
             ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the install lines "
                  "above), then run the update again with the same two packages.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
-        ulog("✓ Database package upgraded on Server One (PostgreSQL running, cot present)")
+        ulog("✓ Database package upgraded on Server One"
+             + (" (PostgreSQL running, cot present)" if db_name.endswith('.rpm') else ""))
 
         # Re-fetch password from Server One — the DB rpm upgrade may have regenerated it.
         fresh_pw, _pw_err = _fetch_db_password_from_server_one(s1_cfg)
