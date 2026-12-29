@@ -234,13 +234,64 @@ def test_deploy_stops_a_running_service_before_it_replaces_the_binary(box):
     assert stops and copies and stops[0] < copies[0]
 
 
-def test_rollback_leaves_no_stale_checksum_or_previous_in_the_record(box, monkeypatch):
+def test_rollback_leaves_no_stale_checksum_and_names_what_the_backup_holds(box, monkeypatch):
     box.files[M.CONFIG_PATH] = M.seed_config_text()
     box.settings['meshrelay'] = {'tag': 'v4.6.0', 'arch': 'amd64', 'sha256': 'a' * 64, 'previous': 'v4.5.0'}
     monkeypatch.setattr(M, '_have_backup', lambda: True)
     monkeypatch.setattr(M, '_have_web_backup', lambda: False)
     M.rollback(box.ctx(), plog=box.logs.append)
-    assert box.settings['meshrelay'] == {'tag': 'v4.5.0', 'arch': 'amd64'}
+    assert box.settings['meshrelay'] == {'tag': 'v4.5.0', 'arch': 'amd64', 'previous': 'v4.5.0'}
+
+
+def test_rollback_again_and_after_a_deploy_still_records_what_the_backup_holds(box, monkeypatch):
+    box.files[M.CONFIG_PATH] = M.seed_config_text()
+    box.settings['meshrelay'] = {'tag': 'v4.6.0', 'arch': 'amd64', 'sha256': 'a' * 64, 'previous': 'v4.5.0'}
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    monkeypatch.setattr(M, '_have_web_backup', lambda: False)
+    for _ in range(2):
+        M.rollback(box.ctx(), plog=box.logs.append)
+        assert box.settings['meshrelay']['tag'] == 'v4.5.0'
+    _run_deploy(box)
+    assert box.settings['meshrelay']['tag'] == 'v4.6.0'
+    M.rollback(box.ctx(), plog=box.logs.append)
+    assert box.settings['meshrelay']['tag'] == 'v4.5.0'
+
+
+@pytest.mark.parametrize('record', [{'tag': 'v4.6.0', 'arch': 'amd64', 'sha256': 'a' * 64},
+                                    {'tag': 'v4.6.0', 'arch': 'amd64', 'previous': ''}, {}])
+def test_rollback_with_no_recorded_previous_never_keeps_the_newer_tag(box, monkeypatch, record):
+    box.files[M.CONFIG_PATH] = M.seed_config_text()
+    box.settings['meshrelay'] = record
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    monkeypatch.setattr(M, '_have_web_backup', lambda: False)
+    M.rollback(box.ctx(), plog=box.logs.append)
+    tag = box.settings['meshrelay']['tag']
+    assert tag == M.UNKNOWN_TAG and 'sha256' not in box.settings['meshrelay']
+    assert ('meshrelay_rollback', 'tag=unknown') in box.audits
+    assert not (M.access_for_everyone(tag) or M.setup_page_ok(box.settings, tag) or M.enroll_page_ok(box.settings, tag)
+                or M.directory_version_ok(box.settings, tag))
+    # the way out: the page offers Update, and it works
+    assert M.get_version_info(box.ctx())['update_available'] is True
+    assert M.update(box.ctx(), plog=box.logs.append)['success'] is True
+    assert box.settings['meshrelay']['tag'] == 'v4.6.0' and box.settings['meshrelay']['previous'] == M.UNKNOWN_TAG
+
+
+def test_a_rollback_that_cannot_start_the_service_has_already_recorded_the_older_version(box, monkeypatch):
+    box.files[M.CONFIG_PATH] = M.seed_config_text()
+    box.settings['meshrelay'] = {'tag': 'v4.6.0', 'arch': 'amd64', 'previous': 'v4.5.0'}
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    monkeypatch.setattr(M, '_have_web_backup', lambda: False)
+    real = M._priv
+
+    def priv(ctx, argv, **k):
+        if list(argv) == ['systemctl', 'start', M.UNIT]:
+            raise RuntimeError('refused')
+        return real(ctx, argv, **k)
+
+    monkeypatch.setattr(M, '_priv', priv)
+    with pytest.raises(RuntimeError):
+        M.rollback(box.ctx(), plog=box.logs.append)
+    assert box.settings['meshrelay']['tag'] == 'v4.5.0'
 
 
 def test_rollback_after_a_second_deploy_still_records_the_version_the_backup_holds(box, monkeypatch):
@@ -289,7 +340,7 @@ def test_a_failed_update_leaves_the_running_version_in_the_record(box, monkeypat
     box.settings['meshrelay'] = dict({'tag': 'v4.5.0', 'arch': 'amd64', 'sha256': 'b' * 64}, **before)
     monkeypatch.setattr(M, '_have_backup', lambda: True)
     monkeypatch.setattr(M, '_have_web_backup', lambda: True)
-    want = {'tag': 'v4.5.0', 'arch': 'amd64', 'sha256': 'b' * 64}
+    want = {'tag': 'v4.5.0', 'arch': 'amd64', 'sha256': 'b' * 64, 'previous': 'v4.5.0'}
     _fail_update(box, monkeypatch, how)
     assert box.settings['meshrelay'] == want
     if how != 'backup':
