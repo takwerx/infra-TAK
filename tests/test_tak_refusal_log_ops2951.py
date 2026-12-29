@@ -24,6 +24,7 @@ import threading
 import time
 
 import pytest
+import app_ns
 from flask import Flask, jsonify, request
 from functools import wraps
 
@@ -34,21 +35,14 @@ _HELPERS = ('_tak_refusals', '_tak_refusal_record', '_tak_refusal_of',
             '_tak_record_refusals', '_tak_refusal_lines')
 
 
-def _cut(name):
-    m = re.search(rf'^def {name}\(.*?(?=^\S)', APP, re.S | re.M)
-    assert m, f'{name} is not in app.py (ops #2951 refusal log missing)'
-    return m.group(0)
-
-
 @pytest.fixture
 def ns(tmp_path):
-    n = {'os': os, 'json': json, 'time': time, 'threading': threading, 'wraps': wraps,
-         'request': request,
-         'TAK_REFUSAL_LOG': str(tmp_path / 'takserver_refusals.json'),
-         '_TAK_REFUSAL_KEEP': 10, '_TAK_REFUSAL_LOCK': threading.Lock()}
-    for f in _HELPERS:
-        exec(compile(_cut(f), 'app.py:' + f, 'exec'), n)
-    return n
+    """The helpers come out of app.py through the shared loader (ops #2816), so a new helper call
+    in app.py never breaks this file with NameError."""
+    return app_ns.load(*_HELPERS, os=os, json=json, time=time, threading=threading, wraps=wraps,
+                       request=request,
+                       TAK_REFUSAL_LOG=str(tmp_path / 'takserver_refusals.json'),
+                       _TAK_REFUSAL_KEEP=10, _TAK_REFUSAL_LOCK=threading.Lock())
 
 
 @pytest.fixture
@@ -167,7 +161,7 @@ def diag(ns):
                'tak_updates': []})
     ns['_tak_update_history'] = lambda: ns['tak_updates']
     for f in ('_diag_tak_update_history', '_diag_section_failed_install'):
-        exec(compile(_cut(f), 'app.py:' + f, 'exec'), ns)
+        ns[f] = app_ns.load(f, ns=ns)[f]
     return ns
 
 
