@@ -29,7 +29,6 @@ domain, one module only, agency deployments, a failed start, docker down.
 import json
 import os
 import pathlib
-import re
 import sys
 import threading
 import types
@@ -39,6 +38,8 @@ import pytest
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / 'tests'))
+
+import app_ns  # noqa: E402
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 
 import modules.atlas as atlas  # noqa: E402
@@ -48,12 +49,6 @@ from modules import atlas_remote_assist as ara  # noqa: E402
 KEYS_IN_COMPOSE = ('      TAKMDM_REMOTE_ASSIST_URL: ${TAKMDM_REMOTE_ASSIST_URL:-}\n'
                    '      TAKMDM_REMOTE_ASSIST_SECRET: ${TAKMDM_REMOTE_ASSIST_SECRET:-}\n')
 S40 = 'h' * 40
-
-
-def _fn(name):
-    m = re.search(r'^def %s\(.*?(?=^\S)' % re.escape(name), APP, re.S | re.M)
-    assert m, f'{name} not found in app.py'
-    return m.group(0)
 
 
 # --------------------------------------------------------------------------- pure helpers
@@ -161,7 +156,7 @@ class Box:
         sp = types.SimpleNamespace(run=self._ra_run)
         def open_secret_w(path):
             return _SecretFile(path)
-        self.ns = {
+        stubs = {
             'os': os, 'threading': threading, 'subprocess': sp, '_ara': ara,
             'load_settings': lambda: json.loads(json.dumps(host.settings)),
             'save_settings': lambda s: (host.settings.clear(), host.settings.update(s)),
@@ -177,12 +172,9 @@ class Box:
                     'clear_remote_assist_link': atlas.clear_remote_assist_link}},
                 get_ctx=lambda: {}),
         }
-        for name in ('_remote_assist_compose_files', '_remote_assist_compose_cmd',
-                     '_remote_assist_env_value', '_remote_assist_write_env'):
-            exec(compile(_fn(name), 'app.py', 'exec'), self.ns)
-        start = APP.index('_atlas_ra_link_lock = threading.Lock()')
-        end = APP.index('# ops #138: Postgres reads POSTGRES_PASSWORD once')
-        exec(compile(APP[start:end], 'app.py', 'exec'), self.ns)
+        self.ns = app_ns.load('_remote_assist_compose_files', '_remote_assist_compose_cmd',
+                              '_remote_assist_env_value', '_remote_assist_write_env', '_atlas_ra_link_lock',
+                              '_atlas_remote_assist_converge', '_atlas_remote_assist_converge_locked', **stubs)
 
     def add_atlas(self, slug, supports=True):
         inst = ai.make(slug, 'fixed', 10, 8000 + len(self.instances))

@@ -47,7 +47,7 @@ def _ns(**extra):
 
 def test_no_guard_dog_script_writes_watchdog_log_and_diagnostics_no_longer_reads_it():
     writers = [p for p in (REPO / 'scripts' / 'guarddog').iterdir()
-               if 'watchdog.log' in p.read_text(errors='replace')]
+               if p.is_file() and 'watchdog.log' in p.read_text(errors='replace')]
     assert writers == []
     assert 'watchdog.log' not in re.sub(r'#.*', '', _cut('_diag_section_guarddog'))
     assert "'/var/log/takguard/restarts.log'" in _cut('_diag_section_guarddog')
