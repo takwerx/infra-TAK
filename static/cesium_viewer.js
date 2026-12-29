@@ -233,6 +233,7 @@
     window.eval = (s) => { if (s === 'this') return window; throw new EvalError('This page runs no code from text.'); };
     try { await script(lib + 'Cesium.js'); } finally { window.eval = own; }
     if (!window.Cesium) throw new Error('This browser cannot run CesiumJS. Use a current browser.');
+    window.CESIUM_WORKERS = undefined;                              // its workers inside Cesium.js start from blob: scripts, which the CSP refuses; now it uses the files
     Cesium.RequestScheduler.maximumRequestsPerServer = 4;           // the console has 8 threads for everybody
     Cesium.CreditDisplay.cesiumCredit = new Cesium.Credit('CesiumJS', true);
     try {

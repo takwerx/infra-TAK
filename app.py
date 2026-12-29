@@ -2976,7 +2976,7 @@ def apply_security_headers(response):
         csp = (
             "default-src 'self'; "
             f"script-src 'self' 'wasm-unsafe-eval'{ktx2}; "
-            "worker-src 'self' blob:; "
+            "worker-src 'self'; "
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: blob: https://imagery.nationalmap.gov; "
             "font-src 'self'; "
