@@ -19,7 +19,8 @@
 - A remote Authentik's 9090 and LDAP 389/636, and a remote CloudTAK's API, tiles, video,
   PostGIS and store ports, get the DOCKER-USER port guard (the ops #615 helper) before the
   containers start, on Update config, and on every console start.
-- A remote CloudTAK with no domain keeps 5000/5002 open: the browser goes there directly.
+- A remote CloudTAK's map and tiles ports (5000/5002) are on the lock list with a domain and
+  without one (ops #2842; tests/test_cloudtak_remote_ports_ops2842.py).
 - A fresh LOCAL Authentik binds its published ports to 127.0.0.1 in the compose patcher the
   deploy already runs.
 The pure helpers run for real here; the deploy and startup wiring are checked on the source.
@@ -46,7 +47,8 @@ _FUNCS = ('_docker_port_guard_files', '_remote_docker_port_guard', '_remote_modu
           '_ensure_authentik_compose_patches', '_remote_cloudtak_guard_ports', '_get_service_domain',
           '_authentik_volume_is_docker_socket', '_authentik_strip_docker_socket',   # ops #1103
           '_authentik_redis_image_target',   # ops #1147: the patcher pins an existing redis service
-          '_cloudtak_webrtc_remote_video')   # ops #2122: the guard also locks Go Live's signalling port
+          '_cloudtak_webrtc_remote_video',   # ops #2122: the guard also locks Go Live's signalling port
+          '_cloudtak_deploy_domain_problem')   # ops #2842: the guard says what a no-domain box needs
 
 
 def _ns(module_run=None, server_ip=None):
@@ -168,18 +170,16 @@ def test_remote_cloudtak_with_a_domain_locks_the_caddy_upstreams_too():
         assert f'--ctorigdstport {p} --ctdir ORIGINAL' in script, p
 
 
-@pytest.mark.parametrize('settings,open_ports', [
-    ({}, (5000, 5002)),                                   # no domain: the browser goes to :5000/:5002
-    ({'fqdn': 'example.org'}, ()),
-    ({'cloudtak_map_domain': 'map.example.org', 'cloudtak_tiles_domain': 'tiles.example.org',
-      'cloudtak_video_domain': 'video.example.org'}, ()),
-    ({'cloudtak_map_domain': 'map.example.org'}, (5000, 5002)),  # CloudTAK's env needs all three
+@pytest.mark.parametrize('settings', [
+    {},                                                   # no domain (ops #2842: locked all the same)
+    {'fqdn': 'example.org'},
+    {'cloudtak_map_domain': 'map.example.org', 'cloudtak_tiles_domain': 'tiles.example.org',
+     'cloudtak_video_domain': 'video.example.org'},
+    {'cloudtak_map_domain': 'map.example.org'},           # one name of three
 ])
-def test_remote_cloudtak_guard_ports_follow_the_domain(settings, open_ports):
+def test_remote_cloudtak_guard_ports_do_not_depend_on_the_domain(settings):
     ports = _ns()['_remote_cloudtak_guard_ports'](settings)
-    for p in (5000, 5002):
-        assert (p in ports) == (p not in open_ports), p
-    for p in (5433, 9000, 9002, 5003, 9997, 18888):
+    for p in (5000, 5002, 5433, 9000, 9002, 5003, 9997, 18888):
         assert p in ports, p
 
 
