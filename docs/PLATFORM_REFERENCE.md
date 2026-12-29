@@ -194,6 +194,13 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - The OOM guard's text `Out of memory in data region` is the same string in 5.9's `ignite-core` 2.18.0 (5.8-RELEASE105 has the same version).
 - Port 10800 (Ignite thin client, loopback only): `SYS.METRICS` lists no data-region (`io.dataregion.*`) rows on the lane box, so the region's size cannot be read there without turning region metrics on. Use the JVM's memory (`ps`) to watch the leak.
 
+## TAK Server SchemaManager `upgrade`: when it drops extensions (Azure `azure.extensions`) (ops #2895)
+
+**Source (official):** `SchemaManager.jar` from the tak.gov packages 5.7-RELEASE62, 5.8-RELEASE116 and 5.9-RELEASE43 (bytecode of `com.bbn.tak.schema.UpgradeCommand.execute` read with `javap -c`, and every `db/migration/*.sql` in the jar). Checked Mon Dec 28, 2026. Code-only, not a box run.
+- 5.7-RELEASE62: `UpgradeCommand` calls `SchemaManager.purge()` (DROP EXTENSION IF EXISTS fuzzystrmatch, postgis_topology, postgis) **only** in the branch "No TAK server data found. Rebuilding database from scratch.", that is, an empty database.
+- 5.8-RELEASE116 and 5.9-RELEASE43: `UpgradeCommand` never calls `purge()`. The registered commands are clone, help, upgrade, validate, SetupRds and SetupGenericDatabase (no purge command). No migration SQL (up to V106 in R116, V109 in R43) names an extension.
+- So on Azure, an `azure.extensions` list that leaves out FUZZYSTRMATCH or POSTGIS_TOPOLOGY breaks a **new** 5.7 build (measured az-test-rds Sep 19, 2026), and cannot break a TAK update of an existing schema. Provision still blocks on a short list; the pre-update check only warns.
+
 ## TAK Server 5.8: never restart `takserver-messaging` alone (ops #2223, infra-TAK #1087)
 
 **Source:** TAK Server's own logs and API on a native box. TAK runs five JVMs. The messaging JVM is the only Apache Ignite server node. The API, plugin-manager (`takserver-pm`) and retention JVMs join it as Ignite clients.
@@ -220,6 +227,17 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-01: when 1.22.0 rejects the config, the editor's Upgrade rolls back by itself ("did not stay running ... Rolled back to v1.21.4, which is running again"), the config file is as it was, and the old version runs.
 - The `recordPath without '%z'` warning also appears in 1.21.4 (same lines in `internal/conf/path.go`); the editor's recordPath has no `%z`. It is a log line, not an error.
 - On a box with Guard Dog's boot sequencer, MediaMTX is stopped about 35 seconds after boot on purpose (`tak-boot-sequencer.sh`) and is back about 5 minutes later; a check right after a reboot sees it inactive.
+
+## MediaMTX 1.22.1 behind Caddy: an outside viewer is localhost unless `hlsTrustedProxies` is set (ops #2877)
+
+**Source (official):** `mediamtx.yml` at the v1.22.1 tag (https://github.com/bluenviron/mediamtx/blob/v1.22.1/mediamtx.yml): `hlsTrustedProxies`: "IPs or CIDRs of proxies placed before the HLS server. If the server receives a request from one of these entries, IP in logs will be taken from the X-Forwarded-For header." Default `[]`. The same file has `apiTrustedProxies`, `metricsTrustedProxies`, `pprofTrustedProxies`, `playbackTrustedProxies`, `webrtcTrustedProxies`, `rtspTrustedProxies`, `rtmpTrustedProxies` and `moqTrustedProxies`, all default `[]`.
+
+- ✅ verified 2026-12-28 on a fresh-install ubuntu-22.04 box (Caddy 2.11.9, MediaMTX v1.22.1, infra-TAK's `authInternalUsers`: `any` from 127.0.0.1 and ::1 with read, publish and api, and `hlsviewer` with a password), with a live test stream, probed through Caddy from the box's own LAN address (not 127.0.0.1) with `curl -L` and a cookie jar: with `hlsTrustedProxies: ['127.0.0.1']` an outside request with no sign-in = 401, with a faked `X-Forwarded-For: 127.0.0.1` = 401 (Caddy replaces the header), with the `hlsviewer` login = 200. With the key removed (MediaMTX restarted) the same requests with no sign-in = 200: the stream plays for anyone. The upstream comment says only "IP in logs"; the observed result is that the same address decides which `authInternalUsers` entry matches.
+- ✅ verified 2026-12-28: the HLS server's first answer is a 302 with a `cookieCheck=1` cookie; a probe without `-L` and a cookie jar sees only the 302, not the 401 or the 200.
+- ✅ verified 2026-12-28: Caddy sends only `/hls-proxy/*` to MediaMTX (HLS, 127.0.0.1:8888); the web editor gets the rest. The MediaMTX API listens on 127.0.0.1:9898 and is not behind Caddy. `webrtc`, `metrics`, `pprof` and `playback` are `no` in both deploy templates, so their trusted-proxy keys are not needed there; RTSP (8554) is not behind Caddy. A `/hls-proxy/v3/paths/list` request answered 200 on the key-less file, but that is the HLS server answering, not the MediaMTX API. Publishing is not possible over HLS.
+- Template history: both deploy templates and `modules/tvr.py` write the key since 2026-02-23. A `mediamtx.yml` from before that, or written by another installer, has none, and no update step added it until ops #2877 (`_startup_converge_mediamtx_hls_trusted_proxy`, runs at console start; adds the key only when absent, never for a binary that does not hold the key name).
+- ✅ verified 2026-12-28 on the box's MediaMTX v1.22.1 binary: the key names `hlsTrustedProxies` and `apiTrustedProxies` are inside the binary (`grep -c -a`); a made-up name is not.
+- Assumed (not checked): CloudTAK's media container runs its own MediaMTX with its own file; it is not covered here.
 
 ## CloudTAK: documentation site
 
