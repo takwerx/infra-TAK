@@ -982,6 +982,19 @@ window.takDbRefreshStart=function(){
 <div id="snap-dl-msg" style="margin-top:10px;font-size:12px;color:var(--red)"></div>
 </div>
 </div>
+<div class="modal-overlay" id="snap-ul-modal">
+<div class="modal">
+<h3>⬆ Upload snapshot</h3>
+<p>A restore from <span id="snap-ul-name" style="font-family:JetBrains Mono,monospace"></span> replaces certificates, users and the database. Upload only a file that you trust. Enter the console password to upload it.</p>
+<label class="form-label">Admin Password</label>
+<input class="form-input" id="snap-ul-password" type="password" placeholder="Confirm your password" autocomplete="current-password" onkeydown="if(event.key==='Enter')doUploadSnapshot()">
+<div class="modal-actions">
+<button type="button" class="control-btn" onclick="cancelUploadSnapshot()">Cancel</button>
+<button type="button" class="control-btn" onclick="doUploadSnapshot()">Upload</button>
+</div>
+<div id="snap-ul-err" style="margin-top:10px;font-size:12px;color:var(--red)"></div>
+</div>
+</div>
 <footer class="footer"></footer>
 <script src="/log-tools.js?v={{ version }}"></script>
 <script>
@@ -1155,6 +1168,47 @@ function uploadSnapshot(input){
     if(msg){msg.style.color='var(--red)';msg.textContent='File must be a .tar.gz archive';}
     input.value='';return;
   }
+  var m=document.getElementById('snap-ul-modal'),p=document.getElementById('snap-ul-password'),e=document.getElementById('snap-ul-err'),n=document.getElementById('snap-ul-name');
+  if(n)n.textContent=file.name;
+  if(e)e.textContent='';
+  if(p)p.value='';
+  if(m)m.classList.add('open');
+  if(p)p.focus();
+}
+var _snapUlBusy=false;
+function cancelUploadSnapshot(){
+  var i=document.getElementById('snap-upload-input'),m=document.getElementById('snap-ul-modal'),p=document.getElementById('snap-ul-password');
+  if(i)i.value='';
+  if(p)p.value='';
+  if(m)m.classList.remove('open');
+}
+// ops #2888: the upload asks for the console password. It is checked first with check=1,
+// so that a wrong password does not cost a large upload.
+function doUploadSnapshot(){
+  var p=document.getElementById('snap-ul-password'),e=document.getElementById('snap-ul-err'),pw=p?p.value:'';
+  var input=document.getElementById('snap-upload-input'),file=input&&input.files&&input.files[0];
+  if(!file){cancelUploadSnapshot();return;}
+  if(!pw){if(e)e.textContent='Enter the console password';if(p)p.focus();return;}
+  if(_snapUlBusy)return;
+  _snapUlBusy=true;
+  if(e){e.style.color='var(--text-dim)';e.textContent='Checking…';}
+  function fail(msg){_snapUlBusy=false;if(e){e.style.color='var(--red)';e.textContent=String(msg||'Upload refused').slice(0,200);}}
+  var fd=new FormData();
+  fd.append('check','1');
+  fd.append('admin_password',pw);
+  fetch('/api/takserver/snapshot/upload',{method:'POST',credentials:'same-origin',body:fd})
+    .then(function(r){return r.json().then(function(d){return {ok:r.ok,d:d};},function(){return {ok:false,d:{error:'Upload refused ('+r.status+')'}};});})
+    .then(function(x){
+      if(!x.ok||!x.d.ok){fail(x.d.error);if(p){p.value='';p.focus();}return;}
+      _snapUlBusy=false;
+      if(p)p.value='';
+      var m=document.getElementById('snap-ul-modal');if(m)m.classList.remove('open');
+      _sendSnapshot(input,file,pw);
+    }).catch(function(){fail('Network error');});
+}
+function _sendSnapshot(input,file,pw){
+  var msg=document.getElementById('snap-upload-msg');
+  var lbl=document.getElementById('snap-upload-label');
   function _fmtBytes(b){
     if(b>=1073741824)return (b/1073741824).toFixed(1)+' GB';
     if(b>=1048576)return (b/1048576).toFixed(1)+' MB';
@@ -1174,6 +1228,7 @@ function uploadSnapshot(input){
   }
   if(lbl)lbl.style.opacity='0.5';
   var fd=new FormData();
+  fd.append('admin_password',pw);
   fd.append('file',file);
   var xhr=new XMLHttpRequest();
   xhr.open('POST','/api/takserver/snapshot/upload',true);

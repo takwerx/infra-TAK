@@ -125089,6 +125089,21 @@ def _tak_rollback(label, plog=None):
             plog(f"  rollback [{label}]: refused — {_too_new}")
             return False, _too_new
 
+    # ops #2888: on a non-root console the broker restores only a database file it signed. Ask
+    # before anything changes: a refusal after the certs and CoreConfig are in leaves the files
+    # of one server with the database of another.
+    if _rb_local_db and _broker_should_route() and _broker_available():
+        try:
+            _sig = _broker_request({'op': 'pg_restore', 'path': pg_dump_path, 'db': 'cot',
+                                    'list_only': True, 'timeout': 600}, timeout=660)
+        except Exception as _se:
+            return False, f"Could not check the snapshot database ({str(_se)[:160]}). Nothing was changed."
+        if _sig.get('code') == 'DENIED':
+            _why = ('This console cannot restore the database of this snapshot: the file was not '
+                    'made on this server, or it is older than v10.0.8. Nothing was changed.')
+            plog(f"  rollback [{label}]: refused — {_why}")
+            return False, _why
+
     # ops #1337: a rollback is the one action that deletes the current state. Take a snapshot of
     # it first, so a bad rollback can itself be undone. Best effort: a database that cannot be
     # dumped (the reason for many rollbacks) must not stop the rollback, so a failure only warns.
@@ -125142,7 +125157,18 @@ def _tak_rollback(label, plog=None):
     cc_src = os.path.join(snap_path, 'CoreConfig.xml')
     if os.path.exists(cc_src):
         try:
+            _cc_owner = 'tak:tak'
+            if _tak_is_container():
+                try:
+                    _cc_st = os.stat('/opt/tak/CoreConfig.xml')
+                    _cc_owner = f'{_cc_st.st_uid}:{_cc_st.st_gid}'
+                except OSError:
+                    _cc_owner = None
             subprocess.run(_sudo_wrap(['cp','-p',cc_src,'/opt/tak/CoreConfig.xml']), capture_output=True, check=True)
+            # ops #2888: cp -p keeps the owner of the snapshot file. In an uploaded snapshot
+            # that is not the account TAK runs as, and TAK could not read its config.
+            if _cc_owner:
+                subprocess.run(_sudo_wrap(['chown','-h',_cc_owner,'/opt/tak/CoreConfig.xml']), capture_output=True, check=True)
             plog("  rollback: CoreConfig.xml restored")
         except Exception as e:
             plog(f"  rollback: CoreConfig restore failed: {e}")
@@ -126886,8 +126912,28 @@ def _tak_snapshot_member_ids(member, cache):
     return ids[0], ids[1]
 
 
-def _tak_snapshot_unpack(archive_path):
+def _tak_snapshot_space_check(need, folders):
+    """ops #2888: ValueError when a disk cannot take `need` bytes once for each folder on it."""
+    disks = {}
+    for folder in folders:
+        try:
+            dev = os.stat(folder).st_dev
+        except OSError:
+            continue
+        disks[dev] = (folder, disks.get(dev, (folder, 0))[1] + need)
+    for folder, total in disks.values():
+        free = shutil.disk_usage(folder).free
+        if free < total + 100 * 1024 * 1024:
+            raise ValueError(f'Not enough free disk space for this snapshot: it needs '
+                             f'{total // (1024 * 1024) + 100} MB and {free // (1024 * 1024)} MB '
+                             f'is free on the disk that holds {folder}.')
+
+
+def _tak_snapshot_unpack(archive_path, stage_dir=None):
     """ops #2610: unpack an uploaded snapshot archive into a NEW folder below SNAPSHOT_DIR.
+
+    ops #2888: with `stage_dir` (an empty folder of this console) the new folder is made there
+    instead, for _tak_snapshot_install_brokered.
 
     A snapshot archive holds one top folder (its name is the snapshot label) with plain
     files and folders in it. Anything else is refused with ValueError before a byte is
@@ -126956,6 +127002,10 @@ def _tak_snapshot_unpack(archive_path):
             raise ValueError(f'Unsafe archive: the snapshot folder name {top!r} is not a '
                              f'valid label (letters, digits, dot, dash and underscore only).')
 
+        tak_folder = os.path.dirname(SNAPSHOT_DIR)
+        _tak_snapshot_space_check(sum(m.size for m, _rel in plan if m.isreg()),
+                                  [stage_dir, tak_folder] if stage_dir else [tak_folder])
+
         dflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
         fflags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                   | getattr(os, 'O_CLOEXEC', 0))
@@ -126990,7 +127040,7 @@ def _tak_snapshot_unpack(archive_path):
                 raise
             return fd
 
-        sfd = _tak_snapshot_dir_fd()
+        sfd = os.open(stage_dir, dflags) if stage_dir else _tak_snapshot_dir_fd()
         try:
             label = top
             try:
@@ -127041,12 +127091,15 @@ def _tak_snapshot_unpack(archive_path):
                     dfd = _open_dir(tfd, rel, False)
                     try:
                         dm = dir_members.get(rel)
-                        _attrs(dfd, dm, (dm.mode & 0o777) if dm is not None else 0o755)
+                        # ops #2888: a staged folder stays removable by this console
+                        _attrs(dfd, dm, ((dm.mode & 0o777) if dm is not None else 0o755)
+                               | (0o700 if stage_dir else 0))
                     finally:
                         os.close(dfd)
                 # The new folder itself stays this console's own (an on-box snapshot folder
                 # is root's too), with no write bit for group or others.
-                os.fchmod(tfd, (top_member.mode & 0o755) if top_member is not None else 0o755)
+                os.fchmod(tfd, ((top_member.mode & 0o755) if top_member is not None else 0o755)
+                          | (0o700 if stage_dir else 0))
             except BaseException:
                 # Nothing half-made stays. The new folder is emptied through the fd this
                 # function holds, then its (now empty) name is removed.
@@ -127065,10 +127118,75 @@ def _tak_snapshot_unpack(archive_path):
     return label, total
 
 
+def _tak_snapshot_install_brokered(staged, label):
+    """ops #2888: copy an unpacked upload from `staged` into a NEW folder below SNAPSHOT_DIR
+    on a non-root console. Each step goes through the broker. Returns the label used.
+
+    The new folder is root's and mode 700 until every file is in it. A failed step removes it.
+    Folders end up 755, as in an on-box snapshot, so this console can look inside; files keep
+    their modes. All are root-owned: a restore sets the owners that TAK Server needs."""
+    def _run(args):
+        r = subprocess.run(_sudo_wrap(args), capture_output=True, text=True, timeout=600)
+        if r.returncode != 0:
+            raise OSError(f'{args[0]} failed: {(r.stderr or "").strip()[-200:]}')
+
+    def _batches(paths):
+        return (paths[i:i + 200] for i in range(0, len(paths), 200))
+
+    def _stop(err):
+        raise err
+
+    # mkdir -p would make the TAK Server folder itself
+    if not os.path.isdir(os.path.dirname(SNAPSHOT_DIR)):
+        raise ValueError('TAK Server is not installed on this server.')
+    _run(['mkdir', '-p', SNAPSHOT_DIR])
+    name = label
+    if os.path.lexists(os.path.join(SNAPSHOT_DIR, name)):
+        name = label + '_' + str(int(time.time()))[-6:]
+    dst = os.path.join(SNAPSHOT_DIR, name)
+    _run(['mkdir', dst])                        # fails when the name is in use: never merged
+    try:
+        _run(['chmod', '700', dst])
+        src = os.path.join(staged, label)
+        folders, copies, modes = [], {}, {}
+        for root, subdirs, files in os.walk(src, onerror=_stop):
+            rel = os.path.relpath(root, src)
+            into = dst if rel == '.' else os.path.join(dst, rel)
+            folders.extend(os.path.join(into, d) for d in subdirs)
+            for f in files:
+                copies.setdefault(into, []).append(os.path.join(root, f))
+                modes.setdefault(os.stat(os.path.join(root, f)).st_mode & 0o777,
+                                 []).append(os.path.join(into, f))
+        for batch in _batches(folders):         # os.walk is top down: parents come first
+            _run(['mkdir'] + batch)
+        for into, sources in copies.items():
+            for batch in _batches(sources):
+                _run(['cp'] + batch + [into])
+        for mode, paths in modes.items():
+            for batch in _batches(paths):
+                _run(['chmod', format(mode, 'o')] + batch)
+        for batch in _batches(folders + [dst]):  # last: until here only root can enter
+            _run(['chmod', '755'] + batch)
+    except BaseException:
+        try:
+            subprocess.run(_sudo_wrap(['rm', '-rf', dst]), capture_output=True, timeout=600)
+        except Exception:
+            pass
+        raise
+    return name
+
+
 @app.route('/api/takserver/snapshot/upload', methods=['POST'])
 @login_required
 def takserver_snapshot_upload_api():
     """Accept a snapshot .tar.gz, validate its structure, extract to SNAPSHOT_DIR, and register it."""
+    # ops #2888: an uploaded snapshot can replace certs, users and the database on restore.
+    denied = _require_admin_password({'password': request.form.get('admin_password') or ''})
+    if denied:
+        return denied
+    if request.form.get('check'):
+        return jsonify({'ok': True})            # password check before the file is sent
+
     uploaded = request.files.get('file')
     if not uploaded or not uploaded.filename:
         return jsonify({'ok': False, 'error': 'No file provided'}), 400
@@ -127077,28 +127195,24 @@ def takserver_snapshot_upload_api():
     if not filename.endswith('.tar.gz'):
         return jsonify({'ok': False, 'error': 'File must be a .tar.gz archive'}), 400
 
-    # v10.0.5 non-root: snapshot UPLOAD is PARKED (non-blocking). Doing it safely
-    # under the non-root console means extracting an operator-supplied archive on
-    # the console side, which needs a traversal-hardened extractor (new attack
-    # surface). Until that lands, refuse cleanly instead of throwing an EPERM 500
-    # when writing into the root-owned /opt/tak/snapshots. On-box snapshots (the
-    # rollback safety net) and download are unaffected; restore an uploaded archive
-    # on a root console, or use download→rollback on the same box.
-    if _broker_should_route() and _broker_available():
-        return jsonify({'ok': False, 'error':
-            'Snapshot upload is not yet supported on the non-root (least-privilege) '
-            'console. On-box snapshots and download still work — use those, or import '
-            'the archive on a root console.'}), 501
-
     # ops #2610: the upload is saved in a folder only this console can enter, outside
     # the TAK Server folder. _tak_snapshot_unpack then checks the archive and writes it
     # into a new folder itself: no `tar -x` runs in a folder another account can change.
+    # ops #2888: a non-root console cannot write below SNAPSHOT_DIR, so it unpacks next to
+    # the upload and has the broker copy the files in.
+    brokered = _broker_should_route() and _broker_available()
     tmp_dir = tempfile.mkdtemp(prefix='infratak-snapshot-upload-')
     tmp_path = os.path.join(tmp_dir, 'upload.tar.gz')
     try:
         uploaded.save(tmp_path)
         try:
-            extracted_label, total = _tak_snapshot_unpack(tmp_path)
+            if brokered:
+                staged = os.path.join(tmp_dir, 'staged')
+                os.mkdir(staged, 0o700)
+                extracted_label, total = _tak_snapshot_unpack(tmp_path, staged)
+                extracted_label = _tak_snapshot_install_brokered(staged, extracted_label)
+            else:
+                extracted_label, total = _tak_snapshot_unpack(tmp_path)
         except ValueError as e:
             return jsonify({'ok': False, 'error': str(e)[:300]}), 400
         extracted_path = os.path.join(SNAPSHOT_DIR, extracted_label)
