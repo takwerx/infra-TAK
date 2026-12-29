@@ -325,3 +325,79 @@ def test_route_gives_none_on_a_local_database_box(tmp_path):
         dirname=os.path.dirname))
     n['takserver_update']()
     assert got and not got[0].get('external_db')
+
+
+# ── 5. Azure: the azure.extensions allow-list is checked before the update, and only WARNS ───
+#
+# Lead ask: on an Azure host, read `show azure.extensions` before the install and compare it
+# with the same 4 names Test Connection needs (one shared list, not a copy). It warns and
+# never blocks: UpgradeCommand in 5.8 R116 and 5.9 R43 never calls SchemaManager.purge(), and
+# 5.7 R62 calls it only for an empty database (bytecode, 2026-12-28), so a short list cannot
+# break an update of an existing schema.
+
+AZ_EDB = dict(EDB, host='tak-db.postgres.database.azure.com')
+RDS_EDB = dict(EDB, host='tak.abc123.us-west-2.rds.amazonaws.com')
+
+
+def _const(name):
+    return re.search(rf'^{name} = .*?(?=^\S)', APP, re.S | re.M).group(0)
+
+
+def _precheck(edb, allow_list):
+    """Run the real precheck with a fake psql. allow_list: str (the SHOW output) or None (fails)."""
+    psql, said = [], []
+
+    def run(cmd, *a, **kw):
+        psql.append(cmd)
+        if allow_list is None:
+            return types.SimpleNamespace(returncode=2, stdout='', stderr='permission denied')
+        return types.SimpleNamespace(returncode=0, stdout=allow_list + '\n', stderr='')
+    n = {'os': os, 'subprocess': types.SimpleNamespace(run=run),
+         '_tak_min_schema_version': lambda pkg: 100,
+         '_tak58_external_schema_version': lambda e: 106}
+    exec(_const('_AZURE_EXTENSIONS_RECOMMENDED'), n)
+    exec(_const('_AZURE_EXTENSIONS_REQUIRED'), n)
+    for fn in ('_azure_extensions_missing', '_azure_extensions_portal_hint',
+               '_azure_extensions_probe', '_tak_external_azure_extensions_note',
+               '_tak_external_schema_precheck'):
+        exec(compile(_cut(fn), 'app.py:' + fn, 'exec'), n)
+    res = n['_tak_external_schema_precheck'](edb, DEB, said.append)
+    return res, '\n'.join(said), psql
+
+
+def test_azure_short_allow_list_warns_names_the_missing_ones_and_does_not_block():
+    res, text, psql = _precheck(AZ_EDB, 'postgis,pgcrypto')
+    assert res is None, 'a short Azure allow-list must not block the update'
+    assert 'FUZZYSTRMATCH, POSTGIS_TOPOLOGY' in text, text
+    assert 'Azure Portal' in text and 'tak-db' in text and 'azure.extensions' in text, text
+    assert 'The update goes on' in text, text
+    assert psql and 'show azure.extensions;' in psql[0]
+
+
+def test_azure_unreadable_allow_list_warns_and_does_not_block():
+    res, text, _ = _precheck(AZ_EDB, None)
+    assert res is None
+    assert 'Could not read azure.extensions' in text and 'The update goes on' in text, text
+
+
+def test_azure_complete_allow_list_says_so():
+    res, text, _ = _precheck(AZ_EDB, 'FUZZYSTRMATCH,POSTGIS,POSTGIS_TOPOLOGY,ADDRESS_STANDARDIZER,PGCRYPTO')
+    assert res is None
+    assert 'allows all 4 required' in text and '△' not in text, text
+
+
+@pytest.mark.parametrize('edb', [RDS_EDB, EDB], ids=['aws-rds', 'self-hosted'])
+def test_aws_and_self_hosted_are_not_asked_for_azure_extensions(edb):
+    res, text, psql = _precheck(edb, 'postgis')
+    assert res is None
+    assert not psql and 'azure' not in text.lower(), (psql, text)
+
+
+def test_one_azure_extension_list_is_shared_not_copied():
+    # Provision, Test Connection and the update precheck all read _AZURE_EXTENSIONS_REQUIRED.
+    assert APP.count("'POSTGIS', 'PGCRYPTO', 'FUZZYSTRMATCH', 'POSTGIS_TOPOLOGY'") == 0
+    assert '_AZ_EXT_REASON' not in APP
+    for fn in ('takserver_external_db_provision', 'takserver_external_db_test_connection',
+               '_tak_external_azure_extensions_note'):
+        src = _cut(fn)
+        assert src and ('_azure_extensions_missing' in src or '_azure_extensions_probe' in src), fn

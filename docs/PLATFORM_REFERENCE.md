@@ -194,6 +194,13 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - The OOM guard's text `Out of memory in data region` is the same string in 5.9's `ignite-core` 2.18.0 (5.8-RELEASE105 has the same version).
 - Port 10800 (Ignite thin client, loopback only): `SYS.METRICS` lists no data-region (`io.dataregion.*`) rows on the lane box, so the region's size cannot be read there without turning region metrics on. Use the JVM's memory (`ps`) to watch the leak.
 
+## TAK Server SchemaManager `upgrade`: when it drops extensions (Azure `azure.extensions`) (ops #2895)
+
+**Source (official):** `SchemaManager.jar` from the tak.gov packages 5.7-RELEASE62, 5.8-RELEASE116 and 5.9-RELEASE43 (bytecode of `com.bbn.tak.schema.UpgradeCommand.execute` read with `javap -c`, and every `db/migration/*.sql` in the jar). Checked Mon Dec 28, 2026. Code-only, not a box run.
+- 5.7-RELEASE62: `UpgradeCommand` calls `SchemaManager.purge()` (DROP EXTENSION IF EXISTS fuzzystrmatch, postgis_topology, postgis) **only** in the branch "No TAK server data found. Rebuilding database from scratch.", that is, an empty database.
+- 5.8-RELEASE116 and 5.9-RELEASE43: `UpgradeCommand` never calls `purge()`. The registered commands are clone, help, upgrade, validate, SetupRds and SetupGenericDatabase (no purge command). No migration SQL (up to V106 in R116, V109 in R43) names an extension.
+- So on Azure, an `azure.extensions` list that leaves out FUZZYSTRMATCH or POSTGIS_TOPOLOGY breaks a **new** 5.7 build (measured az-test-rds Sep 19, 2026), and cannot break a TAK update of an existing schema. Provision still blocks on a short list; the pre-update check only warns.
+
 ## TAK Server 5.8: never restart `takserver-messaging` alone (ops #2223, infra-TAK #1087)
 
 **Source:** TAK Server's own logs and API on a native box. TAK runs five JVMs. The messaging JVM is the only Apache Ignite server node. The API, plugin-manager (`takserver-pm`) and retention JVMs join it as Ignite clients.
