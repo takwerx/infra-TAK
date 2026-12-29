@@ -68876,7 +68876,8 @@ def cloudtak_update_preview_api():
         return jsonify({'applies': pv['applies'], 'installed': pv['installed'], 'target': pv['target'],
                         'counts': pv['counts'], 'lines': pv['lines'],
                         'plugin_blockers': blockers,
-                        'plugin_blocker_lines': _cloudtak_plugin_blocker_lines(blockers, target) if blockers else []})
+                        'plugin_blocker_lines': _cloudtak_plugin_blocker_lines(
+                            blockers, target, None if is_remote else os.path.expanduser('~/CloudTAK')) if blockers else []})
     except Exception:
         return jsonify({'applies': False, 'lines': []})
 
@@ -78703,11 +78704,61 @@ def _cloudtak_plugin_security_blockers(ct_dir, target, remote_cfg=None):
     return _cloudtak_plugin_routes_without_security(ct_dir, remote_cfg=remote_cfg)
 
 
-def _cloudtak_plugin_blocker_lines(names, target):
-    return [f"These CloudTAK plugins need a newer version before CloudTAK {target} can start: {', '.join(names)}. "
-            "Their API routes have no login rule, and CloudTAK 14.21.1 and newer refuse to start with such a route. "
-            "Update stops here and changes nothing. Remove the plugin in the TAK Portal Marketplace, "
-            "or wait for its new version, then press Update again."]
+# ops #2943: the route file name is not the name the TAK Portal Marketplace shows. The Dispatcher plugin
+# ships three route files (plugin-dispatcher.ts, plugin-addressing.ts, plugin-takcad.ts), and
+# plugin-sidebar-config.ts belongs to "Sidebar Configurator". The operator looks for the Marketplace name.
+_CT_PLUGIN_MARKETPLACE_NAMES = {
+    'dispatcher': 'Dispatcher', 'addressing': 'Dispatcher', 'takcad': 'Dispatcher',
+    'sidebar-config': 'Sidebar Configurator', 'cam-depot': 'Cam Depot',
+    'terrain-data-downloader': 'Terrain Data Downloader', 'crosstak': 'CrossTAK',
+}
+
+
+def _cloudtak_plugin_in_marketplace_copy(name, ct_dir):
+    """ops #2943: True when TAK Portal keeps a Marketplace copy that holds plugin-NAME.ts, so the Marketplace
+    installed it. A plugin put in by hand has no such copy. Read-only. Never raises: False on any problem."""
+    try:
+        root = os.path.join(ct_dir, 'cloudtak-marketplace-plugins')
+        for d in os.listdir(root):
+            ci = os.path.join(root, d, 'core-integration', 'api')
+            if d.startswith('.') or not os.path.isdir(ci):
+                continue
+            for _dp, _dn, fns in os.walk(ci):
+                if f'plugin-{name}.ts' in fns:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _cloudtak_plugin_blocker_lines(names, target, ct_dir=None):
+    """ops #2943: what to tell the operator when old plugin copies stop the update. The newest version of a
+    plugin usually passes the scan already, so the first step is to UPDATE it in the Marketplace; removing it
+    is the last step. A plugin the Marketplace did not install (route file with no Marketplace name and no
+    Marketplace copy) gets its own line: it is updated the way it was installed. ct_dir None: names only."""
+    market, other = [], []
+    for n in names:
+        label = _CT_PLUGIN_MARKETPLACE_NAMES.get(n)
+        if label:
+            if label not in market:
+                market.append(label)
+        elif ct_dir and not _cloudtak_plugin_in_marketplace_copy(n, ct_dir):
+            if n not in other:
+                other.append(n)
+        elif n not in market:
+            market.append(n)
+    lines = [f"These CloudTAK plugins are old copies with a route that has no login rule: {', '.join(market + other)}. "
+             f"CloudTAK 14.21.1 and newer refuse to start with such a route, so the update to CloudTAK {target} "
+             "stops here and changes nothing. A newer version of the plugin usually fixes this."]
+    if market:
+        lines.append(f"First update {', '.join(market)} in TAK Portal → CloudTAK Marketplace: press Queue All Updates "
+                     "(or Update on each plugin), then Deploy. Then press CloudTAK Update again. "
+                     "Remove a plugin in the Marketplace only if it has no newer version.")
+    if other:
+        lines.append(f"{', '.join(other)} did not come from the Marketplace. Update it the way you installed it "
+                     "(for example its own install script from its repository), then press CloudTAK Update again. "
+                     "Remove it only if it has no newer version.")
+    return lines
 
 
 # ── ops #2790: put the CloudTAK API back after a Marketplace plugin keeps it from starting ──
@@ -79113,13 +79164,14 @@ def _cloudtak_plugin_guard_work(ct_dir, plog, watch_s=None, sleep=None):
         out['state'] = 'recovered'
         out['detail'] = f"removed {who}"
         plog(f"  ✓ CloudTAK API is back. Plugin {who} was removed from CloudTAK because its API routes have no login rule.")
-        plog("    Other plugins were not touched. Ask the plugin author to add `security` to each route, then install it again.")
-        plog("    Uninstall it in TAK Portal → CloudTAK Marketplace too, so TAK Portal does not list it as installed.")
+        plog("    Other plugins were not touched. Check if the plugin has a newer version: TAK Portal → CloudTAK Marketplace → Queue All Updates, then Deploy.")
+        plog("    If it has no newer version, uninstall it in the Marketplace too, so TAK Portal does not list it as installed. Ask the plugin author to add `security` to each route.")
         _cloudtak_plugin_guard_note(
             f"CloudTAK plugin removed automatically | Plugin: {who} | Why: its API routes have no login rule and "
             f"CloudTAK 14.21.1 and newer refuse to start with such a route (the API was restarting) | Done: moved the "
             f"plugin file to {CLOUDTAK_PLUGIN_QUARANTINE_DIR}, rebuilt and started the API | Now: the API is up | "
-            f"To do: uninstall {who} in TAK Portal → CloudTAK Marketplace; install it again when its author adds security")
+            f"To do: update {who} in TAK Portal → CloudTAK Marketplace (Queue All Updates, then Deploy); if it has no newer version, "
+            f"uninstall it there and install it again when its author adds security")
         return out
     except Exception as e:
         out['state'] = 'failed'
@@ -79752,7 +79804,8 @@ def run_cloudtak_update():
             _sec_block = _cloudtak_plugin_security_blockers(os.path.expanduser('~/CloudTAK'), release_tag,
                                                             remote_cfg=(remote_cfg if is_remote and remote_host else None))
             if _sec_block:
-                for _l in _cloudtak_plugin_blocker_lines(_sec_block, release_tag):
+                for _l in _cloudtak_plugin_blocker_lines(_sec_block, release_tag,
+                                                          None if is_remote else os.path.expanduser('~/CloudTAK')):
                     plog(f"✗ {_l}")
                 plog("  Nothing was changed and CloudTAK is still running as before.")
                 cloudtak_deploy_status.update({'running': False, 'error': True})
@@ -80342,7 +80395,8 @@ def run_cloudtak_update():
                     plog("  CloudTAK is running the previous version again — the update was undone, nothing was lost.")
                 else:
                     plog("  ⚠ CloudTAK could not be put back on the previous version — open the CloudTAK page.")
-                plog("  A plugin you installed from the TAK Portal Marketplace is the usual cause. Uninstall it there, then press Update again.")
+                plog("  A plugin you installed from the TAK Portal Marketplace is the usual cause. Update it there first (Queue All Updates). "
+                     "Uninstall it only if it has no newer version. Then press Update again.")
             plog(f"✗ CloudTAK update failed: {_why_unstable}")
             cloudtak_deploy_status.update({'running': False, 'error': True})
             return
