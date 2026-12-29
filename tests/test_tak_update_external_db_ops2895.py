@@ -19,10 +19,12 @@ import os
 import pathlib
 import re
 import shlex
+import subprocess
 import types
 
 import pytest
 
+import app_ns
 from tak59_stubs import merge_tak59
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -91,11 +93,14 @@ class _Box:
 
 def _ns(box, log, status, names):
     n = {
-        'os': types.SimpleNamespace(path=types.SimpleNamespace(
+        'os': types.SimpleNamespace(getuid=lambda: 0, path=types.SimpleNamespace(
             exists=lambda p: True, isfile=lambda p: False, basename=os.path.basename,
             dirname=os.path.dirname, join=os.path.join)),
         're': re, 'shlex': shlex, 'datetime': datetime.datetime, 'print': lambda *a, **k: None,
-        'subprocess': types.SimpleNamespace(run=box.run, TimeoutExpired=TimeoutError),
+        'subprocess': types.SimpleNamespace(run=box.run, TimeoutExpired=TimeoutError,
+                                            PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT),
+        '_tak_is_container': lambda: False,
+        '_tak_precheck_coreconfig': lambda *a, **k: True,     # ops #2776: the CoreConfig check has its own tests
         'upgrade_log': log, 'upgrade_status': status,
         '_tak_systemctl': lambda a: f'systemctl {a} takserver',
         '_tak58_schema_version': box.local_schema,
@@ -121,19 +126,12 @@ def _ns(box, log, status, names):
         '_verify_takserver_dpkg_ok': lambda ulog: True,
     }
     merge_tak59(n)
-    for fn in names:
-        src = _cut(fn)
-        if src:
-            exec(compile(src, 'app.py:' + fn, 'exec'), n)
-    return n
-
-
-_HELPERS = ['_is_azure_pg_host', '_tak_external_schema_precheck','_tak_external_schema_update', '_tak_update_state_note']
+    return app_ns.load(*names, ns=n)
 
 
 def _deb(box, external_db=EDB, pkg=DEB):
     log, status = [], {'running': True, 'complete': False, 'error': False}
-    n = _ns(box, log, status, _HELPERS + ['run_takserver_upgrade'])
+    n = _ns(box, log, status, ['run_takserver_upgrade'])
     fn = n['run_takserver_upgrade']
     if external_db is None:
         fn('/tmp/' + pkg)
@@ -147,7 +145,7 @@ def _deb(box, external_db=EDB, pkg=DEB):
 
 def _rpm(box, external_db=EDB, pkg=RPM):
     log, status = [], {'running': True, 'complete': False, 'error': False}
-    n = _ns(box, log, status, _HELPERS + ['_tak_rpm_installed_matches', 'run_takserver_upgrade_rhel'])
+    n = _ns(box, log, status, ['run_takserver_upgrade_rhel'])
     n['run_takserver_upgrade_rhel']('/tmp/' + pkg, external_db=external_db)
     return status, '\n'.join(str(x) for x in log)
 
@@ -170,6 +168,7 @@ def test_deb_update_on_external_db_runs_schemamanager_before_the_restart():
     sm = [i for i, c in enumerate(box.cmds) if 'SchemaManager.jar upgrade' in c]
     rs = [i for i, c in enumerate(box.cmds) if c.startswith('systemctl restart')]
     assert sm and rs and sm[0] < rs[0], box.cmds
+    assert box.cmds[sm[0]].startswith('runuser -u tak -- java '), box.cmds[sm[0]]     # ops #2612
     assert box.tak == 'active'          # TAK runs at the end, no Start press
 
 
@@ -339,10 +338,6 @@ AZ_EDB = dict(EDB, host='tak-db.postgres.database.azure.com')
 RDS_EDB = dict(EDB, host='tak.abc123.us-west-2.rds.amazonaws.com')
 
 
-def _const(name):
-    return re.search(rf'^{name} = .*?(?=^\S)', APP, re.S | re.M).group(0)
-
-
 def _precheck(edb, allow_list):
     """Run the real precheck with a fake psql. allow_list: str (the SHOW output) or None (fails)."""
     psql, said = [], []
@@ -352,15 +347,10 @@ def _precheck(edb, allow_list):
         if allow_list is None:
             return types.SimpleNamespace(returncode=2, stdout='', stderr='permission denied')
         return types.SimpleNamespace(returncode=0, stdout=allow_list + '\n', stderr='')
-    n = {'os': os, 'subprocess': types.SimpleNamespace(run=run),
-         '_tak_min_schema_version': lambda pkg: 100,
-         '_tak58_external_schema_version': lambda e: 106}
-    exec(_const('_AZURE_EXTENSIONS_RECOMMENDED'), n)
-    exec(_const('_AZURE_EXTENSIONS_REQUIRED'), n)
-    for fn in ('_azure_extensions_missing', '_azure_extensions_portal_hint',
-               '_azure_extensions_probe', '_tak_external_azure_extensions_note',
-               '_is_azure_pg_host', '_tak_external_schema_precheck'):
-        exec(compile(_cut(fn), 'app.py:' + fn, 'exec'), n)
+    n = app_ns.load('_tak_external_schema_precheck', os=os,
+                    subprocess=types.SimpleNamespace(run=run),
+                    _tak_min_schema_version=lambda pkg: 100,
+                    _tak58_external_schema_version=lambda e: 106)
     res = n['_tak_external_schema_precheck'](edb, DEB, said.append)
     return res, '\n'.join(said), psql
 
@@ -399,9 +389,7 @@ def test_azure_complete_allow_list_says_so():
 ])
 def test_azure_host_is_an_exact_suffix_match_not_a_substring(host, want):
     # CodeQL py/incomplete-url-substring-sanitization (Lead, Mon Dec 28): suffix on the host name.
-    n = {}
-    exec(compile(_cut('_is_azure_pg_host'), 'app.py:_is_azure_pg_host', 'exec'), n)
-    assert n['_is_azure_pg_host'](host) is want
+    assert app_ns.load('_is_azure_pg_host')['_is_azure_pg_host'](host) is want
 
 
 def test_update_precheck_has_no_azure_substring_test():

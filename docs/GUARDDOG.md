@@ -10,7 +10,7 @@ Guard Dog is TAK Server health monitoring and auto-recovery: nine monitors plus 
 | **Process**   | 1 min  | Verifies all 5 TAK Server Java processes (messaging, api, config, plugins, retention) | Auto-restart after 3 consecutive failures |
 | **Network**   | 1 min  | Pings 1.1.1.1 and 8.8.8.8 | Alert only (no restart) — helps tell network vs server issues |
 | **PostgreSQL**| 5 min  | Checks PostgreSQL is running | Attempts restart and sends alert |
-| **CoT database size** | 6 hr | Monitors the TAK Server CoT (Cursor on Target) database size | Alert when over 25GB (warning) or 40GB (critical). Retention deletes rows but PostgreSQL does not free disk until **VACUUM**; alert includes tips (retention, tak-db-cleanup.service, VACUUM). |
+| **CoT database size** | 6 hr | Monitors the TAK Server CoT (Cursor on Target) database size | Alert when over 25GB (warning) or 40GB (critical). The critical email repeats once a day while the database stays at 40GB or more. Retention deletes rows but PostgreSQL does not free disk until **VACUUM**; alert includes tips (retention, tak-db-cleanup.service, VACUUM). |
 
 **How to run VACUUM:** On the **TAK Server** page in the console, use **Database maintenance (CoT)** → **Run VACUUM ANALYZE** (safe while TAK is running). For maximum space reclaim, use **VACUUM FULL** during a maintenance window (it locks tables).
 
@@ -46,7 +46,7 @@ Guard Dog is designed so that **a restart does not trigger another monitor to re
   All TAK Guard Dog scripts share a single restart counter (`tak_restart_count_24h`). After 3 restarts in 24 hours, Guard Dog logs `SKIP … manual intervention required` and stops. Prevents infinite loops from destroying the system.
 
 - **Clean restart**  
-  Instead of `systemctl restart takserver` (which orphans Java processes on TAK's LSB init script), Guard Dog does: `stop → pkill -9 -u tak → rm -rf /opt/tak/work → start`. This kills orphan Java processes and clears the Ignite cache.
+  Instead of `systemctl restart takserver` (which orphans Java processes on TAK's LSB init script), Guard Dog does: `stop → pkill -9 -u tak → rm -rf /opt/tak/work → start`. This kills orphan Java processes and clears the Ignite cache. The `rm` step, and the log rotation of the OOM watch, run as the account that owns `/opt/tak`, not as root.
 
 - **Boot sequencer (staggered start)**  
   When Guard Dog is deployed, it installs two systemd hooks that orchestrate the full boot sequence:
@@ -158,6 +158,12 @@ With no script, write the end time yourself: `echo $(( $(date +%s) + 4*3600 )) |
 ## Scope
 
 Guard Dog monitors **TAK Server** (port 8089, processes, PostgreSQL, CoT DB size, OOM, disk, network, certificate, Root CA / Intermediate CA). When installed, Guard Dog also monitors Authentik, MediaMTX, Node-RED, and CloudTAK (alert and restart on failure). For those, use each module's page for status and the **health endpoint + Uptime Robot** for outside-in checks. Re-deploy Guard Dog to add monitors for services you install later.
+
+**TAK Server run by another tool:** while a trusted `/etc/infratak/tak-managed-externally` is there (see [CONSOLE-ACTIONS.md](CONSOLE-ACTIONS.md#tak-server-run-by-another-tool)), the jobs that restart TAK Server, alert on it or change its database stand down: process, OOM, JVM, client sessions, the remote database watch and its password resync, the local database watch (which would restart PostgreSQL), auto-VACUUM, the weekly repack and the retention guard. Their alerts stop with them. Each job writes one line to `restarts.log` when it stands down and one when the file goes. The port 8089 watch stands down without a line.
+
+The post-start orchestrator still waits for TAK Server and still opens the 8089 client gate, but neither restarts messaging nor recycles client sessions. Its unit still pulls `takserver.service` up at boot (`Wants=`), and TAK Server's boot sequencer still runs; a tool that decides when TAK Server starts should stop it with an `ExecCondition` drop-in or mask the unit, not only disable it.
+
+`/health` reports `"tak": "managed externally"` instead of the TAK Server checks, without the tool's name, since it needs no sign-in; on a two-server install it still checks the remote database, and `healthy` follows that. So `healthy` can be true while TAK Server is down: watch TAK Server itself with the outside tool, or point an uptime monitor at port 8089. The CoT database size and retention alerts, the reboot detector, host checks (disk, network, certificates) and the other modules carry on as before.
 
 ## Certificate Rotation Workflow
 

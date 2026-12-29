@@ -45,20 +45,20 @@ from . import register_module, job_log, job_start, job_state
 KEY = 'wazuh'
 UNIT = 'wazuh-agent'
 SETTINGS_KEY = 'wazuh'
-PIN_VERSION = '4.14.11'
-PIN_RELEASE = '4.14.11-1'
+PIN_VERSION = '4.14.12'
+PIN_RELEASE = '4.14.12-1'
 
 # The same four files and hashes as broker/takwerx_broker.py WAZUH_PKG_PINS (Security's table,
 # ops #1422). The broker is the authority; a test keeps this copy equal to it.
 PINS = {
-    'wazuh-agent_4.14.11-1_amd64.deb':
-        'af1dd6e83350ecdb3e9c26a6467e3cc701766bf5519f63b3f213148dd5e8e89d',
-    'wazuh-agent_4.14.11-1_arm64.deb':
-        '28a57d4bb7cb0c441f7b8046b8f15afd37819f0d768663326b4367dd8a8e0318',
-    'wazuh-agent-4.14.11-1.x86_64.rpm':
-        '17362b1e88be0e53704c9c98664c5a92c560ab0abee8e08fcf6c95d6b7f4f316',
-    'wazuh-agent-4.14.11-1.aarch64.rpm':
-        '6e53002ecb212d35d13714c4efe87bf37d2ec1f8725852aad2f59346ded82684',
+    'wazuh-agent_4.14.12-1_amd64.deb':
+        '10400dd31d93939bf2720bf4d93db5818d067b23dc6cbe90d936b414ab020f6b',
+    'wazuh-agent_4.14.12-1_arm64.deb':
+        '6e535f6885faa6aea5f28e3d4d92c288b449ffdde49c379e94dfaecd829534b5',
+    'wazuh-agent-4.14.12-1.x86_64.rpm':
+        'e88574965576621ea5040526090f4d54a8f62d67dcbc6ec19097363787777f30',
+    'wazuh-agent-4.14.12-1.aarch64.rpm':
+        'f28c45071c251a034c0bd6e673b6942799d312b550986a402f11cfeabc9b6597',
 }
 URL_APT = 'https://packages.wazuh.com/4.x/apt/pool/main/w/wazuh-agent/'
 URL_YUM = 'https://packages.wazuh.com/4.x/yum/'

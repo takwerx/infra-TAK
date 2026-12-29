@@ -109,7 +109,9 @@ def box(tmp_path):
         (state / 'process_fail_count').write_text('%d\n' % fails)
         if container:
             (gd / 'guarddog.conf').write_text('{"tak_mode": "container"}')
-        env = {'PATH': '%s:/usr/bin:/bin:/usr/sbin:/sbin' % stubs, 'MISSING': missing}
+        env = {'PATH': '%s:/usr/bin:/bin:/usr/sbin:/sbin' % stubs,
+               'GD_TAK_DIR': str(tmp_path / 'tak'),   # the lib's TAK folder (ops #2612)
+               'MISSING': missing}
         env.update(extra)
         r = subprocess.run(['bash', str(sp)], capture_output=True, text=True, env=env, timeout=60)
         assert r.returncode == 0, r.stderr
