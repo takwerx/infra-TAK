@@ -25,14 +25,16 @@ The fix: the four `_ensure_authentik_*_app` functions use the #2924 provider hel
 name after a timeout, one longer retry) and one application helper, return True only when Authentik
 lists the application at the end, and each deploy fails (not "deployed") when it returns False.
 
-app.py cannot be imported in a test, so the functions are cut out of it and run against a stand-in
-Authentik. The stand-in refuses a PATCH of a proxy provider that has no `mode` (HTTP 400 on Authentik
+app.py cannot be imported in a test, so tests/app_ns.py loads the functions and they run against a
+stand-in Authentik. The stand-in refuses a PATCH of a proxy provider that has no `mode` (HTTP 400 on Authentik
 2026.8.5, ops #708).
 """
 import ast
 import json
 import pathlib
 import socket
+import sys
+import types
 import urllib.error
 import urllib.request
 
@@ -42,11 +44,11 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 TVR = (REPO / 'modules' / 'tvr.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
+sys.path.insert(0, str(REPO / 'tests'))
+import app_ns  # noqa: E402
+
 AK = 'http://127.0.0.1:9090'
 FQDN = 'example.com'
-
-_HELPERS = ('_ak_find_proxy_provider', '_ak_ensure_proxy_provider', '_ak_get_application',
-            '_ak_ensure_proxy_app', '_ak_ensure_forward_auth_app')
 
 # function, provider name, application name, slug, host the provider must carry
 MODULES = {
@@ -143,21 +145,15 @@ class FakeAuthentik:
 
 def _run(monkeypatch, fake, mod):
     """Run the real _ensure_authentik_<mod>_app against the stand-in. Returns (result, log lines, ns)."""
-    ns = {'json': json, 'time': __import__('time'),
-          '_get_authentik_api_url': lambda s: AK,
-          '_pub_hostport': lambda h, s=None: h,
-          '_get_service_domain': lambda s, n: f'{n}.{FQDN}',
-          '_PROXY_SESSION_VALIDITY': 'hours=24',
-          'outpost': [], 'policies': []}
+    func = MODULES[mod][0]
+    ns = app_ns.load(func, json=json, time=types.SimpleNamespace(sleep=lambda s: None),
+                     _get_authentik_api_url=lambda s: AK,
+                     _pub_hostport=lambda h, s=None: h,
+                     _get_service_domain=lambda s, n: f'{n}.{FQDN}',
+                     _PROXY_SESSION_VALIDITY='hours=24', outpost=[], policies=[])
     ns['_outpost_add_providers_safe'] = lambda ak, h, pks, plog=None: ns['outpost'].append(list(pks))
     ns['_ensure_app_access_policies'] = lambda ak, h, plog=None: ns['policies'].append(True)
-    for name in _HELPERS:
-        if any(isinstance(n, ast.FunctionDef) and n.name == name for n in ast.walk(TREE)):
-            exec(_func_src(name), ns)
-    func = MODULES[mod][0]
-    exec(_func_src(func), ns)
     monkeypatch.setattr(urllib.request, 'urlopen', fake.urlopen)
-    monkeypatch.setattr(ns['time'], 'sleep', lambda s: None)
     lines = []
     # settings=None: the functions then build the host from the fqdn and skip the WebODM OIDC part.
     out = ns[func](FQDN, 't', plog=lines.append, flow_pk='f1', inv_flow_pk='f2', settings=None)
@@ -279,17 +275,11 @@ def test_nodered_gets_its_admin_policy_only_with_an_application(monkeypatch):
 
 # ── the helper keeps the TAK Portal behaviour of #2924 ───────────────────────
 
-def test_takportal_wrapper_still_makes_tak_portal():
-    ns = {'json': json, 'time': __import__('time')}
-    for name in ('_ak_get_application', '_ak_ensure_proxy_app', '_ak_ensure_takportal_app'):
-        exec(_func_src(name), ns)
+def test_takportal_wrapper_still_makes_tak_portal(monkeypatch):
     fake = FakeAuthentik()
-    real = urllib.request.urlopen
-    urllib.request.urlopen = fake.urlopen
-    try:
-        assert ns['_ak_ensure_takportal_app'](AK, {}, 11, None) is True
-    finally:
-        urllib.request.urlopen = real
+    monkeypatch.setattr(urllib.request, 'urlopen', fake.urlopen)
+    ns = app_ns.load('_ak_ensure_takportal_app', json=json, time=types.SimpleNamespace(sleep=lambda s: None))
+    assert ns['_ak_ensure_takportal_app'](AK, {}, 11, None) is True
     assert fake.apps['tak-portal']['name'] == 'TAK Portal' and fake.apps['tak-portal']['provider'] == 11
 
 

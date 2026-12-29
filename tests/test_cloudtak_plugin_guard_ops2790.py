@@ -33,7 +33,11 @@ import ast
 import os
 import pathlib
 import re
+import errno
+import shutil
+import stat
 import subprocess
+import threading
 from datetime import datetime
 
 import pytest
@@ -45,11 +49,15 @@ _FUNCS = ['_cloudtak_version_tuple', '_cloudtak_plugin_file_lacks_security',
           '_cloudtak_plugin_quarantine', '_cloudtak_plugin_quarantine_restore',
           '_cloudtak_plugin_guard_note', '_cloudtak_plugin_guard_wait_quiet',
           '_cloudtak_plugin_guard_created', '_cloudtak_plugin_guard_start_dependencies',
-          '_cloudtak_plugin_guard_run']
+          '_cloudtak_plugin_guard_run',
+          # ops #2797: the guard runs one at a time and reports itself; the move checks the real path
+          '_cloudtak_plugin_guard_work', '_cloudtak_plugin_guard_busy', '_cloudtak_plugin_routes_dir',
+          '_cloudtak_plugin_quarantine_open', '_cloudtak_plugin_move_file']
 _CONSTS = ['_CT_STRICT_SECURITY_VERSION', '_CT_PLUGIN_ROUTE_RE', '_CT_PLUGIN_HELPER_DEF_RE',
            '_CT_PLUGIN_SPREAD_RE', '_CT_PLUGIN_ROUTE_LOG_RE', '_CT_PLUGIN_GUARD_NAME_RE',
            'CLOUDTAK_PLUGIN_QUARANTINE_DIR', 'CLOUDTAK_PLUGIN_GUARD_WATCH_S',
-           'CLOUDTAK_PLUGIN_GUARD_QUIET_S', 'CLOUDTAK_PLUGIN_GUARD_QUIET_MAX_S', '_CT_PLUGIN_GUARD_CONTAINER_RE']
+           'CLOUDTAK_PLUGIN_GUARD_QUIET_S', 'CLOUDTAK_PLUGIN_GUARD_QUIET_MAX_S', '_CT_PLUGIN_GUARD_CONTAINER_RE',
+           'cloudtak_plugin_guard_status', '_cloudtak_plugin_guard_lock', '_CT_PLUGIN_QUARANTINE_FLAGS']
 
 # The route section of terrain-data-downloader (TAK Portal Marketplace), as installed on test6, Dec 7
 # 2026: 8 routes, each `schema.<verb>(path, { name, group, description, res }, handler)`, the login
@@ -106,6 +114,7 @@ def _ns(tmp_path, **over):
     assert not missing, f'ops #2790: the guard is missing from app.py: {sorted(missing)}'
     calls = []
     ns = {'re': re, 'os': os, 'subprocess': subprocess, 'datetime': datetime, 'calls': calls,
+          'errno': errno, 'shutil': shutil, '_stat': stat, 'threading': threading,
           'time': __import__('time'), 'logged': [],
           '_cloudtak_stack_busy_procs': lambda: [],
           '_module_hands_off': lambda k: False, '_guarddog_maintenance_active': lambda: False,

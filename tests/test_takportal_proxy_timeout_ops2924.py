@@ -26,29 +26,30 @@ after a timeout; the application is made, and checked, from that; the deploy fai
 when no application exists at the end; and the console-start heal makes a missing application for a
 provider that is already there (the state of a box that hit this).
 
-app.py cannot be imported in a test, so the functions are cut out of it and run against a stand-in
-Authentik. The stand-in refuses a PATCH of a proxy provider that has no `mode` (HTTP 400 on Authentik
+app.py cannot be imported in a test, so tests/app_ns.py loads the functions and they run against a
+stand-in Authentik. The stand-in refuses a PATCH of a proxy provider that has no `mode` (HTTP 400 on Authentik
 2026.8.5, ops #708).
 """
 import ast
 import json
 import pathlib
 import socket
+import sys
+import types
 import urllib.error
 import urllib.request
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
+sys.path.insert(0, str(REPO / 'tests'))
+import app_ns  # noqa: E402
+
 AK = 'http://127.0.0.1:9090'
 HEADERS = {'Authorization': 'Bearer t'}
 BODY = {'name': 'TAK Portal Proxy', 'authorization_flow': 'f1', 'invalidation_flow': 'f2',
         'external_host': 'https://takportal.example.com', 'mode': 'forward_single',
         'access_token_validity': 'hours=24', 'cookie_domain': '.example.com'}
-
-_HELPERS = ('_ak_find_proxy_provider', '_ak_ensure_proxy_provider', '_ak_get_application',
-            '_ak_ensure_proxy_app', '_ak_ensure_takportal_app')
-
 
 def _func_src(name):
     found = [ast.get_source_segment(APP, n) for n in ast.walk(TREE)
@@ -133,16 +134,9 @@ class FakeAuthentik:
         return prov
 
 
-def _ns(monkeypatch, fake, extra_names=()):
-    ns = {'json': json, 'time': __import__('time')}
-    for name in _HELPERS:
-        if any(isinstance(n, ast.FunctionDef) and n.name == name for n in ast.walk(TREE)):
-            exec(_func_src(name), ns)
-    for name in extra_names:
-        exec(_func_src(name), ns)
+def _ns(monkeypatch, fake, *names, **stubs):
     monkeypatch.setattr(urllib.request, 'urlopen', fake.urlopen)
-    monkeypatch.setattr(ns['time'], 'sleep', lambda s: None)
-    return ns
+    return app_ns.load(*names, time=types.SimpleNamespace(sleep=lambda s: None), **stubs)
 
 
 def _logs():
@@ -156,7 +150,7 @@ def test_timeout_but_server_made_it_gives_the_provider(monkeypatch):
     """The incident: the POST times out on the client, the server made the provider."""
     fake = FakeAuthentik()
     fake.faults = [('provider_post', 'timeout_but_made')]
-    ns = _ns(monkeypatch, fake)
+    ns = _ns(monkeypatch, fake, '_ak_ensure_proxy_provider')
     lines, log = _logs()
     pk = ns['_ak_ensure_proxy_provider'](AK, HEADERS, BODY, log)
     assert pk == next(iter(fake.providers))
@@ -166,7 +160,7 @@ def test_timeout_but_server_made_it_gives_the_provider(monkeypatch):
 def test_timeout_then_ok_retries_with_a_longer_timeout(monkeypatch):
     fake = FakeAuthentik()
     fake.faults = [('provider_post', 'timeout')]
-    ns = _ns(monkeypatch, fake)
+    ns = _ns(monkeypatch, fake, '_ak_ensure_proxy_provider')
     pk = ns['_ak_ensure_proxy_provider'](AK, HEADERS, BODY, None)
     assert pk in fake.providers
     assert len(fake.timeouts) == 2 and fake.timeouts[1] > fake.timeouts[0] >= 30
@@ -175,14 +169,14 @@ def test_timeout_then_ok_retries_with_a_longer_timeout(monkeypatch):
 def test_server_error_then_ok(monkeypatch):
     fake = FakeAuthentik()
     fake.faults = [('provider_post', 'http500')]
-    ns = _ns(monkeypatch, fake)
+    ns = _ns(monkeypatch, fake, '_ak_ensure_proxy_provider')
     assert ns['_ak_ensure_proxy_provider'](AK, HEADERS, BODY, None) in fake.providers
 
 
 def test_two_timeouts_and_no_provider_gives_none(monkeypatch):
     fake = FakeAuthentik()
     fake.faults = [('provider_post', 'timeout'), ('provider_post', 'timeout')]
-    ns = _ns(monkeypatch, fake)
+    ns = _ns(monkeypatch, fake, '_ak_ensure_proxy_provider')
     lines, log = _logs()
     assert ns['_ak_ensure_proxy_provider'](AK, HEADERS, BODY, log) is None
     assert any('Proxy provider error' in l for l in lines)
@@ -191,7 +185,7 @@ def test_two_timeouts_and_no_provider_gives_none(monkeypatch):
 def test_existing_provider_is_used_and_patched_with_mode(monkeypatch):
     fake = FakeAuthentik()
     fake._make_provider(dict(BODY, external_host='https://old.example.com'))
-    ns = _ns(monkeypatch, fake)
+    ns = _ns(monkeypatch, fake, '_ak_ensure_proxy_provider')
     pk = ns['_ak_ensure_proxy_provider'](AK, HEADERS, BODY, None)
     assert fake.providers[pk]['external_host'] == 'https://takportal.example.com'
     patches = [c for c in fake.calls if c[0] == 'PATCH']
@@ -202,7 +196,7 @@ def test_400_means_exists_and_the_patch_carries_mode(monkeypatch):
     """The list is empty on first look (Authentik was slow), then the POST says 400: use that provider."""
     fake = FakeAuthentik()
     prov = fake._make_provider(dict(BODY, external_host='https://old.example.com'))
-    ns = _ns(monkeypatch, fake)
+    ns = _ns(monkeypatch, fake, '_ak_ensure_proxy_provider', '_ak_find_proxy_provider')
     seen = {'n': 0}
     real_find = ns['_ak_find_proxy_provider']
 
@@ -219,7 +213,7 @@ def test_400_means_exists_and_the_patch_carries_mode(monkeypatch):
 
 def test_application_is_made(monkeypatch):
     fake = FakeAuthentik()
-    ns = _ns(monkeypatch, fake)
+    ns = _ns(monkeypatch, fake, '_ak_ensure_takportal_app')
     assert ns['_ak_ensure_takportal_app'](AK, HEADERS, 11, None) is True
     assert fake.apps['tak-portal']['provider'] == 11
 
@@ -227,7 +221,7 @@ def test_application_is_made(monkeypatch):
 def test_application_timeout_but_made_is_found(monkeypatch):
     fake = FakeAuthentik()
     fake.faults = [('app_post', 'timeout_but_made')]
-    ns = _ns(monkeypatch, fake)
+    ns = _ns(monkeypatch, fake, '_ak_ensure_takportal_app')
     assert ns['_ak_ensure_takportal_app'](AK, HEADERS, 11, None) is True
     assert list(fake.apps) == ['tak-portal']
 
@@ -235,7 +229,7 @@ def test_application_timeout_but_made_is_found(monkeypatch):
 def test_application_never_made_is_false(monkeypatch):
     fake = FakeAuthentik()
     fake.faults = [('app_post', 'timeout')] * 3
-    ns = _ns(monkeypatch, fake)
+    ns = _ns(monkeypatch, fake, '_ak_ensure_takportal_app')
     assert ns['_ak_ensure_takportal_app'](AK, HEADERS, 11, None) is False
     assert fake.apps == {}
 
@@ -243,7 +237,7 @@ def test_application_never_made_is_false(monkeypatch):
 def test_application_on_another_provider_repoints_only_in_deploy(monkeypatch):
     fake = FakeAuthentik()
     fake.apps['tak-portal'] = {'slug': 'tak-portal', 'provider': 5}
-    ns = _ns(monkeypatch, fake)
+    ns = _ns(monkeypatch, fake, '_ak_ensure_takportal_app')
     assert ns['_ak_ensure_takportal_app'](AK, HEADERS, 11, None) is True      # heal: operator's choice
     assert fake.apps['tak-portal']['provider'] == 5
     assert ns['_ak_ensure_takportal_app'](AK, HEADERS, 11, None, repoint=True) is True   # deploy
@@ -253,7 +247,7 @@ def test_application_on_another_provider_repoints_only_in_deploy(monkeypatch):
 def test_application_with_no_provider_is_set(monkeypatch):
     fake = FakeAuthentik()
     fake.apps['tak-portal'] = {'slug': 'tak-portal', 'provider': None}
-    ns = _ns(monkeypatch, fake)
+    ns = _ns(monkeypatch, fake, '_ak_ensure_takportal_app')
     assert ns['_ak_ensure_takportal_app'](AK, HEADERS, 11, None) is True
     assert fake.apps['tak-portal']['provider'] == 11
 
@@ -274,15 +268,13 @@ def test_deploy_uses_the_helpers_and_fails_without_an_application():
 # ── the heal (box already in the broken state) ───────────────────────────────
 
 def _heal_ns(monkeypatch, fake):
-    ns = _ns(monkeypatch, fake, extra_names=('_sync_authentik_takportal_provider_url',))
-    ns.update({'_get_authentik_api_url': lambda s: AK,
-               '_get_authentik_env_value': lambda s, k: 't' if k == 'AUTHENTIK_BOOTSTRAP_TOKEN' else '',
-               '_pub_hostport': lambda h, s=None: h,
-               '_get_service_domain': lambda s, n: 'takportal.example.com',
-               '_PROXY_SESSION_VALIDITY': 'hours=24',
-               '_outpost_add_providers_safe': lambda *a, **k: None,
-               '_repair_embedded_outpost_all_apps': lambda *a, **k: None})
-    return ns
+    return _ns(monkeypatch, fake, '_sync_authentik_takportal_provider_url',
+               _get_authentik_api_url=lambda s: AK,
+               _get_authentik_env_value=lambda s, k: 't' if k == 'AUTHENTIK_BOOTSTRAP_TOKEN' else '',
+               _pub_hostport=lambda h, s=None: h,
+               _get_service_domain=lambda s, n: 'takportal.example.com',
+               _outpost_add_providers_safe=lambda *a, **k: None,
+               _repair_embedded_outpost_all_apps=lambda *a, **k: None)
 
 
 def test_heal_makes_the_application_when_only_the_provider_exists(monkeypatch):

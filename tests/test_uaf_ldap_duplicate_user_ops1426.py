@@ -136,11 +136,13 @@ class Box:
             '_guarddog_send_alert_email_via_relay': lambda to, subj, body, force=False: box.mails.append((to, subj, body)) or True,
             'socket': type('S', (), {'gethostname': staticmethod(lambda: 'host')}),
         }
-        ns['os'] = type('O', (), {'path': type('P', (), {'exists': staticmethod(lambda p: True)})})
+        # getuid: a non-root console (ops #2612 P1: _tak_jar_argv adds runuser only for root).
+        ns['os'] = type('O', (), {'path': type('P', (), {'exists': staticmethod(lambda p: True)}),
+                                  'getuid': staticmethod(lambda: 1000)})
         for c in ('_TAK_UAF_CONFLICT_TICK_S', '_TAK_UAF_CONFLICT_REMIND_S', '_TAK_UAF_CONFLICT_REMOVED_MAIL_GAP_S'):
             ns[c] = _const(c)
         ns['_tak_uaf_conflict_last'] = {'at': 0.0}
-        for fn in ('_tak_uaf_file_users', '_tak_uaf_ldap_conflicts', '_tak_remove_flatfile_user',
+        for fn in ('_tak_jar_argv', '_tak_uaf_file_users', '_tak_uaf_ldap_conflicts', '_tak_remove_flatfile_user',
                    '_tak_uaf_conflict_alert', '_tak_uaf_conflict_check'):
             exec(_src(fn), ns)
         return ns

@@ -258,6 +258,58 @@ def test_rollback_after_a_second_deploy_still_records_the_version_the_backup_hol
     assert box.settings['meshrelay']['tag'] == 'v4.5.0'
 
 
+def _fail_update(b, monkeypatch, how):
+    """Run an Update to the pin (v4.6.0) that fails: at the health check, at the start after the
+    swap, or while the backup is made (before the swap)."""
+    c, real = b.ctx(), M._priv
+    failed = []
+
+    def priv(ctx, argv, **k):
+        at = {'start': ['systemctl', 'start', M.UNIT],
+              'backup': ['cp', M.BIN_PATH, M.BACKUP_DIR + '/ptt-server']}.get(how)
+        if list(argv) == at and not failed:
+            failed.append(1)
+            raise RuntimeError('refused')
+        return real(ctx, argv, **k)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(M, '_priv', priv)
+        if how == 'health':
+            mp.setattr(M, 'health', lambda ctx: (False, 'no answer'))
+        r = M.update(c, plog=b.logs.append)
+    assert r['success'] is False and (failed or how == 'health')
+
+
+@pytest.mark.parametrize('how', ['health', 'start', 'backup'])
+@pytest.mark.parametrize('before', [{'previous': 'v4.4.0'}, {}], ids=['updated before', 'first update'])
+def test_a_failed_update_leaves_the_running_version_in_the_record(box, monkeypatch, how, before):
+    """The failed Update has replaced the backup with the running v4.5.0. The record must still say
+    v4.5.0, not the v4.4.0 of the backup before it, also after a click on Rollback."""
+    box.files[M.CONFIG_PATH] = M.seed_config_text()
+    box.settings['meshrelay'] = dict({'tag': 'v4.5.0', 'arch': 'amd64', 'sha256': 'b' * 64}, **before)
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    monkeypatch.setattr(M, '_have_web_backup', lambda: True)
+    want = {'tag': 'v4.5.0', 'arch': 'amd64', 'sha256': 'b' * 64}
+    _fail_update(box, monkeypatch, how)
+    assert box.settings['meshrelay'] == want
+    if how != 'backup':
+        assert ('meshrelay_rollback', 'tag=v4.5.0') in box.audits
+    M.rollback(box.ctx(), plog=box.logs.append)
+    assert box.settings['meshrelay'] == want
+
+
+def test_an_update_that_works_after_a_failed_one_can_be_rolled_back(box, monkeypatch):
+    box.files[M.CONFIG_PATH] = M.seed_config_text()
+    box.settings['meshrelay'] = {'tag': 'v4.5.0', 'arch': 'amd64', 'previous': 'v4.4.0'}
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    monkeypatch.setattr(M, '_have_web_backup', lambda: True)
+    _fail_update(box, monkeypatch, 'health')
+    assert M.update(box.ctx(), plog=box.logs.append)['success'] is True
+    assert box.settings['meshrelay']['tag'] == 'v4.6.0' and box.settings['meshrelay']['previous'] == 'v4.5.0'
+    M.rollback(box.ctx(), plog=box.logs.append)
+    assert box.settings['meshrelay']['tag'] == 'v4.5.0'
+
+
 def test_update_and_rollback_never_touch_config(box, monkeypatch):
     box.files[M.CONFIG_PATH] = M.seed_config_text()
     box.settings['meshrelay'] = {'tag': 'v4.5.0'}
@@ -748,16 +800,16 @@ def test_an_empty_pin_fails_closed():
     assert M.pin_problem(empty) != ''
 
 
-def test_the_shipped_pin_is_ryans_public_v4200_with_the_hashes_of_its_files():
+def test_the_shipped_pin_is_ryans_public_v4231_with_the_hashes_of_its_files():
     """The values come from files downloaded from the public release and equal its
-    SHA256SUMS and the GitHub digests (ops #2484, Mon Dec 21, 2026). A drifted value would refuse every install."""
-    assert M.RELEASE['tag'] == 'v4.20.0'
+    SHA256SUMS and the GitHub digests (Mon Dec 28, 2026). A drifted value would refuse every install."""
+    assert M.RELEASE['tag'] == 'v4.23.1'
     assert M.RELEASE['assets']['amd64'] == (
-        'ptt-server-linux', 'a54fbdfe0e537dcfd0a24c95f566cc618af0b360f3bb0ec153a0536c976018bf')
+        'ptt-server-linux', 'd75a74a7c495c7013ba0ac59c00db8ae74b75d60d63d7a3264e687b1a2a9d726')
     assert M.RELEASE['assets']['arm64'] == (
-        'ptt-server-linux-arm64', '30ca5fc155a41f507f55890797065ed25df2efffe6329102af28c1041648dfce')
+        'ptt-server-linux-arm64', 'bb19b8068fb6cb9124988f4524908d6bf06030c94b2f25dda5505149b49881f0')
     assert M.RELEASE['web'] == (
-        'web.tar.gz', 'b4128d1f077c143e985d1d3aee69b496bf6371355cdfd1bfa61532936e321eaf')
+        'web.tar.gz', '5ae116bd21eeba96286d2b8cac3914ef327b02d91e01967541def333b2c45b0c')
     assert M.pin_problem(arch='amd64') == '' and M.pin_problem(arch='arm64') == ''
 
 
