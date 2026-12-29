@@ -85,6 +85,7 @@ COLOR_RE = re.compile(r'#[0-9a-fA-F]{6}')
 PHONE_RE = re.compile(r'\+?[0-9][0-9 ().-]{2,30}')
 TIME_RE = re.compile(r'([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]')
 STREAM_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
+ASSET_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')       # a synthetic FMV file made by simulator/fmv (ops #2463)
 PRINTABLE_RE = re.compile(r'^[\x20-\x7e -￿]*$')
 
 TEAMS = ('White', 'Yellow', 'Orange', 'Magenta', 'Red', 'Maroon', 'Purple', 'Dark Blue',
@@ -425,9 +426,11 @@ def _validate_entity(v, e, path, areas, defaults):
                            else _validate_detect(v, s['detect'], f'{path}.sensor.detect', out['interval_s'])),
             }
     if o.get('video') is not None:
-        vd = v.obj(o['video'], f'{path}.video', allowed=('stream',), required=('stream',))
+        vd = v.obj(o['video'], f'{path}.video', allowed=('stream', 'asset'), required=('stream',))
         if vd is not None:
             out['video'] = {'stream': v.string(vd.get('stream'), f'{path}.video.stream', 64, STREAM_RE)}
+            if vd.get('asset') is not None:       # ops #2463: play this recorded video, not the test picture
+                out['video']['asset'] = v.string(vd['asset'], f'{path}.video.asset', 64, ASSET_RE)
     if (out['path'] or {}).get('kind') == 'track' and (out['sensor'] or out['silent']):
         # sensors and detection work on the local plane; a globe-spanning track is not on it
         v.err(f'{path}.path', 'a track unit cannot carry a sensor or be silent')
@@ -639,6 +642,10 @@ def validate(doc, name=None, live=False):
     if n_streams > MAX_VIDEO_STREAMS:
         v.err('$.entities', f'{n_streams} different video streams; the Simulator makes at most '
                             f'{MAX_VIDEO_STREAMS} test pictures at one time. Let some entities share a stream.')
+    assets = {}
+    for e in entities:
+        if e.get('video') and assets.setdefault(e['video']['stream'], e['video'].get('asset')) != e['video'].get('asset'):
+            v.err('$.entities', f"stream {e['video']['stream']!r} has two different videos; give each video its own stream")
 
     evs_in = o.get('events', [])
     if not isinstance(evs_in, list):

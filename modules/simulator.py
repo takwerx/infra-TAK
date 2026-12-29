@@ -44,6 +44,7 @@ import urllib.parse
 import urllib.request
 
 from . import register_module, job_log, job_state
+from . import simulator_fmv as fmv
 
 SIM_KEY = 'simulator'
 SIM_CONTAINER = 'tak-simulator'
@@ -142,6 +143,26 @@ def _audit(msg):
     except Exception:
         pass
     print(f'[tak-simulator] {msg}', flush=True)
+
+
+def _usgs_mod():
+    from simulator.fmv import usgs
+    return usgs
+
+
+_fmv = None
+
+
+def _fmv_of(ctx):
+    """The synthetic video part of this page (ops #2463; modules/simulator_fmv.py). One object: it holds the running job."""
+    global _fmv
+    if _fmv is None:
+        sc = _scenario_mod()
+        _fmv = fmv.Fmv(SIM_INSTALL_DIR, SIM_SOURCE_DIR, ctx.get('VERSION', 'dev'),
+                       compose=lambda d, action, timeout: ctx['_broker_compose'](d, action, timeout=timeout),
+                       docker=lambda args: subprocess.run(ctx['_sudo_wrap'](['docker'] + args), capture_output=True, text=True, timeout=60),
+                       validate=lambda raw, name: sc.validate_bytes(raw, name, sc.MAX_STORED_BYTES), audit=_audit, usgs=_usgs_mod)
+    return _fmv
 
 
 def _scenario_mod():
@@ -645,6 +666,7 @@ def _video_base(ctx, settings):
 
 SIM_PUBLISH_HOST = 'host.docker.internal'      # compose maps it to the host gateway (extra_hosts)
 SIM_PUBLISH_PORT = 8554
+SIM_PUBLISH_SRT_PORT = 8890                     # synthetic videos (ops #2463): ffmpeg cannot send KLV over RTSP
 SIM_PUBLISH_USER = 'simulator'                  # the dedicated MediaMTX login (publish only)
 TVR_PUBLISH_USER = 'publish'                    # == modules/tvr.py TVR_PUBLISH_USER
 SIM_PUBLISH_PW_KEY = 'simulator_publish_password'
@@ -723,6 +745,8 @@ def _write_env(ctx, settings, token, version, plog):
         'SIM_SCENARIO_DIR=/scenarios',
         f'SIM_VIDEO_RTSP_BASE={_video_base(ctx, settings)}',
         f'SIM_VIDEO_PUBLISH_URL={pub["url"]}',
+        # MediaMTX only: Video Restreamer has no per-path rule, so it keeps the test picture
+        f'SIM_VIDEO_PUBLISH_SRT={f"srt://{SIM_PUBLISH_HOST}:{SIM_PUBLISH_SRT_PORT}" if pub["mode"] == "mediamtx" else ""}',
         f'SIM_VIDEO_PUBLISH_USER={pub["user"]}',
         f'SIM_VIDEO_PUBLISH_PASS={pub["password"]}',
         f'SIM_DEFAULT_CHANNEL={SIM_DEFAULT_CHANNEL}',
@@ -998,6 +1022,10 @@ def uninstall(ctx, job, params):
     st, _ = _ctl(settings, 'POST', '/stop', {}, timeout=40)
     if st == 200:
         steps.append('Running scenario stopped (delete events sent)')
+    try:
+        _fmv_of(ctx).remove()
+    except Exception:
+        pass                # the engine must go even when the video maker does not
     if os.path.isfile(os.path.join(SIM_INSTALL_DIR, 'docker-compose.yml')):
         ctx['_broker_compose'](SIM_INSTALL_DIR, 'down --rmi local', timeout=120)
         steps.append('Container and image removed')
@@ -1463,7 +1491,7 @@ def register(ctx):
             {'url': '/api/simulator/logs', 'methods': ['GET'], 'endpoint': 'simulator_logs', 'view': logs_view},
             {'url': '/api/simulator/rebuild', 'methods': ['POST'], 'endpoint': 'simulator_rebuild', 'view': rebuild_view},
             {'url': '/api/simulator/rebuild-status', 'methods': ['GET'], 'endpoint': 'simulator_rebuild_status', 'view': rebuild_status_view},
-        ],
+        ] + fmv.routes(lambda: _fmv_of(ctx), SIM_UPLOAD_PREFIX),
         'ports': [],                  # control API is 127.0.0.1:5090 only — no firewall rule (guide §9.3)
         'service_units': [],
         'settings_keys': SIM_SETTINGS_KEYS,

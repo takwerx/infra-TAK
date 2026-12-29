@@ -29,7 +29,7 @@ import time
 from datetime import datetime, timezone
 
 from . import scenario as sc
-from . import video
+from . import asset
 from .lane import Lane
 from .sim import Run, _plain
 
@@ -63,6 +63,7 @@ def config_from_env(env=None):
         'video_base': env.get('SIM_VIDEO_RTSP_BASE', ''),
         # ops #2287: where the engine publishes its own test video ('' = links only)
         'video_publish_url': env.get('SIM_VIDEO_PUBLISH_URL', ''),
+        'video_publish_srt': env.get('SIM_VIDEO_PUBLISH_SRT', ''),      # ops #2463: for synthetic videos with KLV
         'video_publish_user': env.get('SIM_VIDEO_PUBLISH_USER', ''),
         'video_publish_pass': env.get('SIM_VIDEO_PUBLISH_PASS', ''),
         'default_channel': env.get('SIM_DEFAULT_CHANNEL', 'tak_simulation'),
@@ -476,8 +477,10 @@ class Engine:
                 raise RuntimeError(f'could not connect to TAK Server {self.cfg["tak_host"]}:{self.cfg["tak_port"]} — {errs}')
             pub = None
             if self.cfg.get('video_base') and self.cfg.get('video_publish_url') and not self.cfg.get('dry_run'):
-                pub = video.Publishers(self.cfg['video_publish_url'], self.cfg.get('video_publish_user', ''),
-                                       self.cfg.get('video_publish_pass', ''), self.log)
+                pub = asset.AssetPublishers(self.cfg['video_publish_url'], self.cfg.get('video_publish_user', ''),
+                                            self.cfg.get('video_publish_pass', ''), self.log,
+                                            asset_dir=os.path.join(self.cfg['scenario_dir'], asset.ASSET_SUBDIR),
+                                            srt=self.cfg.get('video_publish_srt', ''))
             run = Run(doc, params, lanes, self.log, self.cfg['video_base'], default_channel, live=live,
                       publishers=pub)
             run.start()
