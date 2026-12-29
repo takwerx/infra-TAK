@@ -387,8 +387,10 @@ def test_bootstrap_nodered_script_does_not_make_the_key_world_readable_by_defaul
 def test_fedhub_p12_copy_is_made_by_the_ssh_user_mode_600():
     code = _code(APP)
     assert 'sudo cp {fh_dir}/certs/files/webadmin-fed.p12' not in code
-    assert code.count('_module_run(cfg, _fedhub_p12_copy_cmd(fh_dir)') == 2          # both places that copy it
-    assert 'sudo cat {fh_dir}/certs/files/webadmin-fed.p12 > "$t"' in code
+    assert code.count('_module_run(cfg, _fedhub_p12_copy_cmd(fh_dir') == 2          # both places that copy it
+    # ops #2610: the read is `sudo -n -u tak cat` on the link-safe path, `sudo cat` on the old one
+    cmd = _ns((), ('_fedhub_p12_copy_cmd',))['_fedhub_p12_copy_cmd']('{fh_dir}')
+    assert 'sudo cat {fh_dir}/certs/files/webadmin-fed.p12 > "$t"' in cmd
 
 
 def test_fedhub_p12_copy_command_leaves_an_owned_0600_file_and_never_an_empty_one(tmp_path):

@@ -1,19 +1,19 @@
 {
   "schema": 1,
-  "serial": 202612121034,
+  "serial": 202612261907,
   "entries": [
     {
       "prefix": "etl-active911",
       "name": "Active 911",
       "description": "Active 911 is a service that provides real-time emergency dispatch information to first responders. Alerts are written to CloudTAK Events with the responders of each alert as Assignments.",
       "source": "dfpc-coe/etl-active911",
-      "ref": "v4.16.0",
-      "sha": "46ae46d477e5d94dc81b0e1e70d1b9f91ab19625",
-      "version": "4.16.0",
+      "ref": "v4.17.0",
+      "sha": "3e1e7e07fa76578b357fc091d9cd785fbb7fe4c2",
+      "version": "4.17.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/46ae46d477e5d94dc81b0e1e70d1b9f91ab19625/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/46ae46d477e5d94dc81b0e1e70d1b9f91ab19625/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/3e1e7e07fa76578b357fc091d9cd785fbb7fe4c2/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/3e1e7e07fa76578b357fc091d9cd785fbb7fe4c2/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-active911",
       "compute": {
         "memory": 256,
@@ -27,20 +27,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-12-12 ops #2148 security review"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-adsbx",
       "name": "ADS-B Exchange",
       "description": "Ingests real-time ADS-B aircraft position data from ADS-B Exchange and posts aircraft tracks to the map.",
       "source": "dfpc-coe/etl-adsbx",
-      "ref": "v5.19.0",
-      "sha": "037125b214373c6c122651ed04f3f67dfe10e9e2",
-      "version": "5.19.0",
+      "ref": "v5.20.0",
+      "sha": "86593aac3412cb91c8c6ea6c6b69c26c4afbf851",
+      "version": "5.20.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-adsbx/037125b214373c6c122651ed04f3f67dfe10e9e2/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-adsbx/037125b214373c6c122651ed04f3f67dfe10e9e2/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-adsbx/86593aac3412cb91c8c6ea6c6b69c26c4afbf851/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-adsbx/86593aac3412cb91c8c6ea6c6b69c26c4afbf851/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-adsbx",
       "compute": {
         "memory": 1024,
@@ -54,20 +54,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-air-data",
       "name": "AirData",
       "description": "Ingests drone flight telemetry from AirData and posts aircraft positions to the map.",
       "source": "dfpc-coe/etl-air-data",
-      "ref": "v2.16.0",
-      "sha": "73169bd65ce591c62433789f095e62cb85142cc5",
-      "version": "2.16.0",
+      "ref": "v2.17.0",
+      "sha": "114dabc01300b8a36a2151e98033ec4d1d8845ce",
+      "version": "2.17.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-air-data/73169bd65ce591c62433789f095e62cb85142cc5/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-air-data/73169bd65ce591c62433789f095e62cb85142cc5/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-air-data/114dabc01300b8a36a2151e98033ec4d1d8845ce/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-air-data/114dabc01300b8a36a2151e98033ec4d1d8845ce/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-air-data",
       "compute": {
         "memory": 512,
@@ -81,20 +81,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-AlertWest",
       "name": "ALERTWest",
       "description": "Ingests ALERTWest camera locations, orientation and latest imagery from the public ALERTWest camera API and registers each camera site as a Core Device.",
       "source": "dfpc-coe/etl-AlertWest",
-      "ref": "v2.5.0",
-      "sha": "8ad42a8c3a10416f810ec3e1dfb0f8aec17a0818",
-      "version": "2.5.0",
+      "ref": "v2.6.0",
+      "sha": "f06b4683438fcf4ac17d407ab801948a3efd10e9",
+      "version": "2.6.0",
       "author": "COE",
       "community": false,
       "logo": null,
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-AlertWest/8ad42a8c3a10416f810ec3e1dfb0f8aec17a0818/README.md",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-AlertWest/f06b4683438fcf4ac17d407ab801948a3efd10e9/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-AlertWest",
       "compute": {
         "memory": 512,
@@ -108,20 +108,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-axon",
       "name": "Axon",
       "description": "Ingests device and unit locations from the Axon platform and posts them to the map.",
       "source": "dfpc-coe/etl-axon",
-      "ref": "v1.20.0",
-      "sha": "dadda43de514128e831d4cc7f01026bdd4aa41be",
-      "version": "1.20.0",
+      "ref": "v2.0.0",
+      "sha": "d5843d8bbd54297e81c753ffe0c6de2679a70286",
+      "version": "2.0.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-axon/dadda43de514128e831d4cc7f01026bdd4aa41be/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-axon/dadda43de514128e831d4cc7f01026bdd4aa41be/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-axon/d5843d8bbd54297e81c753ffe0c6de2679a70286/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-axon/d5843d8bbd54297e81c753ffe0c6de2679a70286/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-axon",
       "compute": {
         "memory": 512,
@@ -135,20 +135,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-brinc",
       "name": "BRINC",
       "description": "Pulls BRINC UAS drone telemetry into the TAK system and posts drone positions to the map.",
       "source": "dfpc-coe/etl-brinc",
-      "ref": "v1.10.0",
-      "sha": "b88e318a06a36856922f1d9ca33a31b513036050",
-      "version": "1.10.0",
+      "ref": "v1.11.0",
+      "sha": "a12c75a43fa2a533754824b76fb09837b1cfe5ff",
+      "version": "1.11.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-brinc/b88e318a06a36856922f1d9ca33a31b513036050/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-brinc/b88e318a06a36856922f1d9ca33a31b513036050/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-brinc/a12c75a43fa2a533754824b76fb09837b1cfe5ff/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-brinc/a12c75a43fa2a533754824b76fb09837b1cfe5ff/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-brinc",
       "compute": {
         "memory": 512,
@@ -162,20 +162,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-buddi",
       "name": "BUDDI",
       "description": "Ingests BUDDI GPS tracker locations and posts them to the map.",
       "source": "dfpc-coe/etl-buddi",
-      "ref": "v1.16.0",
-      "sha": "7cf935f6af3d48c212a4ae036637cf6412e8a789",
-      "version": "1.16.0",
+      "ref": "v1.17.0",
+      "sha": "ceac30a78cb99b4b3db5da134111cbe474cc8172",
+      "version": "1.17.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-buddi/7cf935f6af3d48c212a4ae036637cf6412e8a789/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-buddi/7cf935f6af3d48c212a4ae036637cf6412e8a789/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-buddi/ceac30a78cb99b4b3db5da134111cbe474cc8172/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-buddi/ceac30a78cb99b4b3db5da134111cbe474cc8172/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-buddi",
       "compute": {
         "memory": 512,
@@ -189,20 +189,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-caltopo",
       "name": "CalTopo",
       "description": "Ingests map objects from a shared CalTopo map, or the live Shared Locations of a CalTopo Team Account, and posts them to the map. Optionally creates a CalTopo Map in a Team Account for every CoreEvent created.",
       "source": "dfpc-coe/etl-caltopo",
-      "ref": "v5.21.0",
-      "sha": "22e3083b3ac4b847727b455b40dc2a557cc59ef2",
-      "version": "5.21.0",
+      "ref": "v5.22.0",
+      "sha": "85bb54ec49a06174e06ac68d9cc67dafd7881e0e",
+      "version": "5.22.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-caltopo/22e3083b3ac4b847727b455b40dc2a557cc59ef2/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-caltopo/22e3083b3ac4b847727b455b40dc2a557cc59ef2/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-caltopo/85bb54ec49a06174e06ac68d9cc67dafd7881e0e/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-caltopo/85bb54ec49a06174e06ac68d9cc67dafd7881e0e/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-caltopo",
       "compute": {
         "memory": 512,
@@ -216,20 +216,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-cellping",
       "name": "Cell Ping",
       "description": "Receives the cell phone location emails that carriers send in response to an exigent location request and posts the location & its uncertainty to the map as Cursor-on-Target.",
       "source": "dfpc-coe/etl-cellping",
-      "ref": "v1.5.0",
-      "sha": "06929a1825759a0d4da566a92262c4cb992e10d6",
-      "version": "1.5.0",
+      "ref": "v1.6.0",
+      "sha": "4fbc83caa150b10bba8fe366009a4ca1c1c0e6b1",
+      "version": "1.6.0",
       "author": "COE",
       "community": false,
       "logo": null,
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cellping/06929a1825759a0d4da566a92262c4cb992e10d6/README.md",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cellping/4fbc83caa150b10bba8fe366009a4ca1c1c0e6b1/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-cellping",
       "compute": {
         "memory": 256,
@@ -243,20 +243,20 @@
         "installable": false
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-central-square",
       "name": "CentralSquare",
       "description": "Ingests CentralSquare Public Safety Suite Professional CAD data from the Pro Suite REST API - active calls for service are written to CloudTAK Events with their dispatched units as Assignments and their command log on the Event Timeline, AVL unit locations are posted to the map.",
       "source": "dfpc-coe/etl-central-square",
-      "ref": "v1.14.0",
-      "sha": "9fb475fd7b5ae20999d6f9efc6a10670b71de47d",
-      "version": "1.14.0",
+      "ref": "v1.15.0",
+      "sha": "0173cc407697fa5d5e9cff7e6a7e867b8f487947",
+      "version": "1.15.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-central-square/9fb475fd7b5ae20999d6f9efc6a10670b71de47d/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-central-square/9fb475fd7b5ae20999d6f9efc6a10670b71de47d/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-central-square/0173cc407697fa5d5e9cff7e6a7e867b8f487947/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-central-square/0173cc407697fa5d5e9cff7e6a7e867b8f487947/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-central-square",
       "compute": {
         "memory": 512,
@@ -270,20 +270,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-caic",
       "name": "Colorado Avalanche Information Center",
       "description": "Ingests avalanche forecast zones and observations from the Colorado Avalanche Information Center (CAIC) and posts them to the map.",
       "source": "dfpc-coe/etl-caic",
-      "ref": "v3.20.0",
-      "sha": "43137e8b1e243834ebac44fc278cccb665b1d521",
-      "version": "3.20.0",
+      "ref": "v3.21.0",
+      "sha": "b2727bf7da95162329adee6c79fa2f7bc50a2dcd",
+      "version": "3.21.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-caic/43137e8b1e243834ebac44fc278cccb665b1d521/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-caic/43137e8b1e243834ebac44fc278cccb665b1d521/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-caic/b2727bf7da95162329adee6c79fa2f7bc50a2dcd/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-caic/b2727bf7da95162329adee6c79fa2f7bc50a2dcd/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-caic",
       "compute": {
         "memory": 512,
@@ -297,20 +297,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-cotrip-signs",
       "name": "COtrip Dynamic Message Signs",
       "description": "Ingests dynamic message sign locations and messages from the Colorado COtrip system and posts them to the map.",
       "source": "dfpc-coe/etl-cotrip-signs",
-      "ref": "v4.16.1",
-      "sha": "5e440aa8071c2d6abb169b44b3f5be685be1aaa6",
-      "version": "4.16.1",
+      "ref": "v4.17.0",
+      "sha": "3e6e506e69d1a9757b3b2216cd13bafa442eefce",
+      "version": "4.17.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-signs/5e440aa8071c2d6abb169b44b3f5be685be1aaa6/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-signs/5e440aa8071c2d6abb169b44b3f5be685be1aaa6/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-signs/3e6e506e69d1a9757b3b2216cd13bafa442eefce/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-signs/3e6e506e69d1a9757b3b2216cd13bafa442eefce/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-cotrip-signs",
       "compute": {
         "memory": 512,
@@ -324,20 +324,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-12-14 /module-scan (ops #2203)"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-cotrip-incidents",
       "name": "COtrip Incidents",
       "description": "Ingests road incident and closure data from the Colorado COtrip system and posts them to the map.",
       "source": "dfpc-coe/etl-cotrip-incidents",
-      "ref": "v5.16.1",
-      "sha": "5575769e622a62393ee7e1872c2aed6d00c48869",
-      "version": "5.16.1",
+      "ref": "v5.17.0",
+      "sha": "e035622619c5b7ada361bf27c6fd117975cc1a51",
+      "version": "5.17.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-incidents/5575769e622a62393ee7e1872c2aed6d00c48869/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-incidents/5575769e622a62393ee7e1872c2aed6d00c48869/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-incidents/e035622619c5b7ada361bf27c6fd117975cc1a51/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-incidents/e035622619c5b7ada361bf27c6fd117975cc1a51/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-cotrip-incidents",
       "compute": {
         "memory": 512,
@@ -351,20 +351,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-12-12 ops #2148 security review"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-cotrip-plows",
       "name": "COtrip Snowplows",
       "description": "Ingests snowplow locations from the Colorado COtrip system and posts them to the map.",
       "source": "dfpc-coe/etl-cotrip-plows",
-      "ref": "v4.16.1",
-      "sha": "0e2cd7b58bb126b41eadf64861f765431522db1d",
-      "version": "4.16.1",
+      "ref": "v4.17.0",
+      "sha": "5a200c00c3dab0298cb412f9673d47460f58a8ce",
+      "version": "4.17.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-plows/0e2cd7b58bb126b41eadf64861f765431522db1d/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-plows/0e2cd7b58bb126b41eadf64861f765431522db1d/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-plows/5a200c00c3dab0298cb412f9673d47460f58a8ce/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-plows/5a200c00c3dab0298cb412f9673d47460f58a8ce/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-cotrip-plows",
       "compute": {
         "memory": 512,
@@ -378,20 +378,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-12-12 ops #2148 security review"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-cotrip-cameras",
       "name": "COtrip Traffic Cameras",
       "description": "Ingests traffic camera locations and imagery metadata from the Colorado COtrip system and posts them to the map.",
       "source": "dfpc-coe/etl-cotrip-cameras",
-      "ref": "v2.17.0",
-      "sha": "1cacdb7d5e87025cea5e4a83b7f8b791fc2918ba",
-      "version": "2.17.0",
+      "ref": "v2.18.0",
+      "sha": "ece09d65e3784a9a9ada248d829c0bce7fd39197",
+      "version": "2.18.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-cameras/1cacdb7d5e87025cea5e4a83b7f8b791fc2918ba/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-cameras/1cacdb7d5e87025cea5e4a83b7f8b791fc2918ba/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-cameras/ece09d65e3784a9a9ada248d829c0bce7fd39197/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-cameras/ece09d65e3784a9a9ada248d829c0bce7fd39197/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-cotrip-cameras",
       "compute": {
         "memory": 512,
@@ -405,20 +405,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-cotrip-weather",
       "name": "COtrip Weather Stations",
       "description": "Ingests roadside weather station observations from the Colorado COtrip system and posts them to the map.",
       "source": "dfpc-coe/etl-cotrip-weather",
-      "ref": "v3.15.1",
-      "sha": "b7e6499d04a33441cf607b76fc1e380803ed49d5",
-      "version": "3.15.1",
+      "ref": "v3.16.0",
+      "sha": "7112ae20247d8a9f66bac0350ff279ee563cc10b",
+      "version": "3.16.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-weather/b7e6499d04a33441cf607b76fc1e380803ed49d5/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-weather/b7e6499d04a33441cf607b76fc1e380803ed49d5/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-weather/7112ae20247d8a9f66bac0350ff279ee563cc10b/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cotrip-weather/7112ae20247d8a9f66bac0350ff279ee563cc10b/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-cotrip-weather",
       "compute": {
         "memory": 512,
@@ -432,20 +432,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-12-14 /module-scan (ops #2203)"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-cot",
       "name": "Cursor-on-Target Webhook",
       "description": "Webhook endpoint that receives Cursor-on-Target events as GeoJSON or XML and posts them to the map.",
       "source": "dfpc-coe/etl-cot",
-      "ref": "v1.6.0",
-      "sha": "4d730d985c89e79682b069d47ba392e3bc722abf",
-      "version": "1.6.0",
+      "ref": "v1.7.0",
+      "sha": "e8808ed8e65f91ebcf8410d8ad7f1d0cd42098ad",
+      "version": "1.7.0",
       "author": "COE",
       "community": false,
       "logo": null,
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cot/4d730d985c89e79682b069d47ba392e3bc722abf/README.md",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-cot/e8808ed8e65f91ebcf8410d8ad7f1d0cd42098ad/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-cot",
       "compute": {
         "memory": 512,
@@ -459,24 +459,24 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-dji-flight-hub",
       "name": "DJI FlightHub 2",
-      "description": "Polls the DJI FlightHub 2 OpenAPI for aircraft, dock, and remote controller locations and posts them to the map as Cursor-on-Target.",
+      "description": "Polls the DJI FlightHub 2 OpenAPI for aircraft, dock, and remote controller locations and posts them to the map as Cursor-on-Target. After you create the layer, set its Timeout to 900 seconds by hand. The catalog compute value is not applied to layers.",
       "source": "dfpc-coe/etl-dji-flight-hub",
-      "ref": "v1.10.0",
-      "sha": "a713bb336c52aaf5614aadb36014c99c440bb9ce",
-      "version": "1.10.0",
+      "ref": "v1.13.0",
+      "sha": "2fa8e1c77e21a5bdfc8fd7174d89f6b6df33b453",
+      "version": "1.13.0",
       "author": "COE",
       "community": false,
       "logo": null,
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-dji-flight-hub/a713bb336c52aaf5614aadb36014c99c440bb9ce/README.md",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-dji-flight-hub/2fa8e1c77e21a5bdfc8fd7174d89f6b6df33b453/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-dji-flight-hub",
       "compute": {
         "memory": 512,
-        "timeout": 60
+        "timeout": 900
       },
       "flags": {
         "schedule": true,
@@ -486,20 +486,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-drone-sense",
       "name": "DroneSense",
       "description": "Ingests drone telemetry from DroneSense and posts aircraft positions to the map.",
       "source": "dfpc-coe/etl-drone-sense",
-      "ref": "v2.17.0",
-      "sha": "54ffa3510d5ad5d73124c333a4d280196ea3473f",
-      "version": "2.17.0",
+      "ref": "v2.18.0",
+      "sha": "a63d8e781a5e38071622917243edd0a0f8ad21df",
+      "version": "2.18.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-drone-sense/54ffa3510d5ad5d73124c333a4d280196ea3473f/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-drone-sense/54ffa3510d5ad5d73124c333a4d280196ea3473f/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-drone-sense/a63d8e781a5e38071622917243edd0a0f8ad21df/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-drone-sense/a63d8e781a5e38071622917243edd0a0f8ad21df/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-drone-sense",
       "compute": {
         "memory": 512,
@@ -513,20 +513,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-ensurity",
       "name": "Ensurity Mobile",
       "description": "Receives Ensurity Mobile vehicle telemetry via webhook and on a schedule and posts vehicle positions to the map.",
       "source": "dfpc-coe/etl-ensurity",
-      "ref": "v1.10.0",
-      "sha": "6b8642a37ea0f0f2d328887b66ae98277b70bce7",
-      "version": "1.10.0",
+      "ref": "v1.11.0",
+      "sha": "26914cf3aa1370d79c0fd26c144394fff63a72ca",
+      "version": "1.11.0",
       "author": "COE",
       "community": false,
       "logo": null,
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-ensurity/6b8642a37ea0f0f2d328887b66ae98277b70bce7/README.md",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-ensurity/26914cf3aa1370d79c0fd26c144394fff63a72ca/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-ensurity",
       "compute": {
         "memory": 512,
@@ -540,20 +540,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-arcgis",
       "name": "Esri ArcGIS",
       "description": "Synchronizes features with Esri ArcGIS: ingests ArcGIS Feature and Map Server layers to the map on a schedule and optionally pushes map features back out to ArcGIS.",
       "source": "dfpc-coe/etl-arcgis",
-      "ref": "v7.36.0",
-      "sha": "910fc609a3f6e60735351e3c83d76870a14e1400",
-      "version": "7.36.0",
+      "ref": "v7.38.0",
+      "sha": "1654c1043e513aa2d670a0919ca182704db84155",
+      "version": "7.38.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-arcgis/910fc609a3f6e60735351e3c83d76870a14e1400/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-arcgis/910fc609a3f6e60735351e3c83d76870a14e1400/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-arcgis/1654c1043e513aa2d670a0919ca182704db84155/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-arcgis/1654c1043e513aa2d670a0919ca182704db84155/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-arcgis",
       "compute": {
         "memory": 1024,
@@ -567,20 +567,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-18 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-everywhere-hub",
       "name": "Everywhere Hub",
       "description": "Ingests device and team tracking data from Everywhere Hub via webhook and scheduled cache refresh and posts positions to the map.",
       "source": "dfpc-coe/etl-everywhere-hub",
-      "ref": "v1.16.0",
-      "sha": "725254f0342a5cc7eb3dfd95a38f123fa933d88f",
-      "version": "1.16.0",
+      "ref": "v1.17.0",
+      "sha": "c5c3914bacd13aae6db68a8c4ea7d4dfeb87ffc0",
+      "version": "1.17.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-everywhere-hub/725254f0342a5cc7eb3dfd95a38f123fa933d88f/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-everywhere-hub/725254f0342a5cc7eb3dfd95a38f123fa933d88f/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-everywhere-hub/c5c3914bacd13aae6db68a8c4ea7d4dfeb87ffc0/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-everywhere-hub/c5c3914bacd13aae6db68a8c4ea7d4dfeb87ffc0/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-everywhere-hub",
       "compute": {
         "memory": 512,
@@ -594,20 +594,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-first-due",
       "name": "First Due",
       "description": "Ingests active CAD dispatches or AVL device locations from the First Due REST API - active dispatches are written to CloudTAK Events with their dispatched units as Assignments, AVL device locations are posted to the map.",
       "source": "dfpc-coe/etl-first-due",
-      "ref": "v1.6.0",
-      "sha": "ce1d4552a70ee8c2d90584f06360c9bdae0f7bdc",
-      "version": "1.6.0",
+      "ref": "v1.7.0",
+      "sha": "784288e1e247eeef4d08fad6c6c3b1a795d031bb",
+      "version": "1.7.0",
       "author": "COE",
       "community": false,
       "logo": null,
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-first-due/ce1d4552a70ee8c2d90584f06360c9bdae0f7bdc/README.md",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-first-due/784288e1e247eeef4d08fad6c6c3b1a795d031bb/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-first-due",
       "compute": {
         "memory": 512,
@@ -621,20 +621,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-23 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-inreach",
       "name": "Garmin inReach",
       "description": "Ingests satellite tracking positions from Garmin inReach and posts them to the map.",
       "source": "dfpc-coe/etl-inreach",
-      "ref": "v6.5.0",
-      "sha": "07b7fbf78daf8eaa2d696f926808960f895739d6",
-      "version": "6.5.0",
+      "ref": "v6.6.0",
+      "sha": "ef7e85cccdb3efb349abd37d917d299d6e159022",
+      "version": "6.6.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-inreach/07b7fbf78daf8eaa2d696f926808960f895739d6/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-inreach/07b7fbf78daf8eaa2d696f926808960f895739d6/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-inreach/ef7e85cccdb3efb349abd37d917d299d6e159022/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-inreach/ef7e85cccdb3efb349abd37d917d299d6e159022/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-inreach",
       "compute": {
         "memory": 512,
@@ -648,20 +648,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-geojson",
       "name": "GeoJSON",
       "description": "Fetches GeoJSON from a configurable HTTP endpoint and posts the features to the map.",
       "source": "dfpc-coe/etl-geojson",
-      "ref": "v2.16.0",
-      "sha": "4cebe08b1ad2b500ba12bbc4fc030349747a40bc",
-      "version": "2.16.0",
+      "ref": "v2.17.0",
+      "sha": "547685dc443ba05db68f0e3ab8323260688cbe1f",
+      "version": "2.17.0",
       "author": "COE",
       "community": false,
       "logo": null,
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-geojson/4cebe08b1ad2b500ba12bbc4fc030349747a40bc/README.md",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-geojson/547685dc443ba05db68f0e3ab8323260688cbe1f/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-geojson",
       "compute": {
         "memory": 512,
@@ -675,20 +675,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-geotab",
       "name": "Geotab",
       "description": "Ingests fleet vehicle telematics from Geotab and posts vehicle positions to the map.",
       "source": "dfpc-coe/etl-geotab",
-      "ref": "v3.14.0",
-      "sha": "5cd08fc1e21c8e2e5b3276052d79974037c67c3a",
-      "version": "3.14.0",
+      "ref": "v3.15.0",
+      "sha": "ba4c6d240ad4bb68c797c609b32a5f6249575c07",
+      "version": "3.15.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-geotab/5cd08fc1e21c8e2e5b3276052d79974037c67c3a/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-geotab/5cd08fc1e21c8e2e5b3276052d79974037c67c3a/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-geotab/ba4c6d240ad4bb68c797c609b32a5f6249575c07/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-geotab/ba4c6d240ad4bb68c797c609b32a5f6249575c07/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-geotab",
       "compute": {
         "memory": 1024,
@@ -702,20 +702,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-jeffcom",
       "name": "JeffCom 911",
       "description": "Ingests computer-aided dispatch (CAD) incidents and unit locations from JeffCom 911 via schedule and webhook and posts them to the map.",
       "source": "dfpc-coe/etl-jeffcom",
-      "ref": "v1.22.0",
-      "sha": "8f8ac489408a73f5c36b2192f04d0f708ff3dde4",
-      "version": "1.22.0",
+      "ref": "v1.23.0",
+      "sha": "9e070b84be280e7f44730815173e1062d6809c1a",
+      "version": "1.23.0",
       "author": "COE",
       "community": false,
       "logo": null,
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-jeffcom/8f8ac489408a73f5c36b2192f04d0f708ff3dde4/README.md",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-jeffcom/9e070b84be280e7f44730815173e1062d6809c1a/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-jeffcom",
       "compute": {
         "memory": 512,
@@ -729,20 +729,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-nasa-acero",
       "name": "NASA ACERO",
       "description": "Receives NASA ACERO aircraft and mission data via webhook and posts it to the map.",
       "source": "dfpc-coe/etl-nasa-acero",
-      "ref": "v1.12.0",
-      "sha": "e8977853631aba0fc6fd3cee81b16885cb0c26d4",
-      "version": "1.12.0",
+      "ref": "v1.13.0",
+      "sha": "2fcb7ad866e1079a8222a8eee73aed2f453101cc",
+      "version": "1.13.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-nasa-acero/e8977853631aba0fc6fd3cee81b16885cb0c26d4/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-nasa-acero/e8977853631aba0fc6fd3cee81b16885cb0c26d4/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-nasa-acero/2fcb7ad866e1079a8222a8eee73aed2f453101cc/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-nasa-acero/2fcb7ad866e1079a8222a8eee73aed2f453101cc/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-nasa-acero",
       "compute": {
         "memory": 512,
@@ -756,20 +756,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-optimus",
       "name": "Optimus",
       "description": "Ingests tracker positions from Optimus (Optimus Pro) and posts them to the map.",
       "source": "dfpc-coe/etl-optimus",
-      "ref": "v1.21.0",
-      "sha": "450dd991401df479f6a71facfa685c124aab1471",
-      "version": "1.21.0",
+      "ref": "v1.22.0",
+      "sha": "1d8f45678ee5f45c93dad4ad282a8a1cbad23591",
+      "version": "1.22.0",
       "author": "COE",
       "community": false,
       "logo": null,
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-optimus/450dd991401df479f6a71facfa685c124aab1471/README.md",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-optimus/1d8f45678ee5f45c93dad4ad282a8a1cbad23591/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-optimus",
       "compute": {
         "memory": 512,
@@ -783,20 +783,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-santa",
       "name": "Santa Tracker",
       "description": "Posts Santa's simulated position to the map as a seasonal tracking feature.",
       "source": "dfpc-coe/etl-santa",
-      "ref": "v2.14.0",
-      "sha": "f5218580dcf529e640d6e3a93cfda8fe3f15bfdc",
-      "version": "2.14.0",
+      "ref": "v2.15.0",
+      "sha": "4cc87d9549d7bde42afe738504130e0f57799913",
+      "version": "2.15.0",
       "author": "COE",
       "community": false,
       "logo": null,
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-santa/f5218580dcf529e640d6e3a93cfda8fe3f15bfdc/README.md",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-santa/4cc87d9549d7bde42afe738504130e0f57799913/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-santa",
       "compute": {
         "memory": 512,
@@ -810,20 +810,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-shotover",
       "name": "Shotover",
       "description": "Rotates CloudTAK video lease credentials and maintains server video injectors so Shotover camera feeds stay available in TAK.",
       "source": "dfpc-coe/etl-shotover",
-      "ref": "v2.15.0",
-      "sha": "281a07bddf186dc83ad8d43dabbf513e7230f90f",
-      "version": "2.15.0",
+      "ref": "v2.16.0",
+      "sha": "d1b1398f4e7ea57ee7045af511bfea92293dce74",
+      "version": "2.16.0",
       "author": "COE",
       "community": false,
       "logo": null,
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-shotover/281a07bddf186dc83ad8d43dabbf513e7230f90f/README.md",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-shotover/d1b1398f4e7ea57ee7045af511bfea92293dce74/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-shotover",
       "compute": {
         "memory": 512,
@@ -837,20 +837,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-skydio",
       "name": "Skydio",
       "description": "Streams live Skydio Cloud drone telemetry into TAK as Cursor-on-Target and receives Skydio webhook events for flight state, device alerts, and live stream status.",
       "source": "dfpc-coe/etl-skydio",
-      "ref": "v1.5.0",
-      "sha": "81a1d77bb5af9be4ac5639499b1ffd18572c85bc",
-      "version": "1.5.0",
+      "ref": "v1.6.0",
+      "sha": "4b4cb96faf5258c5cb33a16c3f250f305a184308",
+      "version": "1.6.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-skydio/81a1d77bb5af9be4ac5639499b1ffd18572c85bc/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-skydio/81a1d77bb5af9be4ac5639499b1ffd18572c85bc/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-skydio/4b4cb96faf5258c5cb33a16c3f250f305a184308/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-skydio/4b4cb96faf5258c5cb33a16c3f250f305a184308/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-skydio",
       "compute": {
         "memory": 1024,
@@ -864,20 +864,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-skymira",
       "name": "SkyMira",
       "description": "Ingests satellite vehicle tracking messages from SkyMira and posts vehicle positions to the map.",
       "source": "dfpc-coe/etl-skymira",
-      "ref": "v2.14.0",
-      "sha": "dd26df4ebf4843c79ae051bdc62186637303d03e",
-      "version": "2.14.0",
+      "ref": "v2.15.0",
+      "sha": "bea8da48346e59d07ce2e93869dd820ca94afbf6",
+      "version": "2.15.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-skymira/dd26df4ebf4843c79ae051bdc62186637303d03e/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-skymira/dd26df4ebf4843c79ae051bdc62186637303d03e/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-skymira/bea8da48346e59d07ce2e93869dd820ca94afbf6/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-skymira/bea8da48346e59d07ce2e93869dd820ca94afbf6/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-skymira",
       "compute": {
         "memory": 512,
@@ -891,20 +891,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-slack-bsar",
       "name": "Slack BSAR",
       "description": "Creates a Slack channel for every SAR CoreEvent placed on a CoreEvent Board or created in a TAK Server Channel, with a pinned card whose controls assign, close & prioritise the Event from Slack.",
       "source": "dfpc-coe/etl-slack-bsar",
-      "ref": "v1.16.0",
-      "sha": "f8ffa0a948ab87db5324f21a684edf76bbb61605",
-      "version": "1.16.0",
+      "ref": "v1.17.0",
+      "sha": "e2e7566777fef83e7451f94167467acaca838d5b",
+      "version": "1.17.0",
       "author": "COE",
       "community": false,
       "logo": null,
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-slack-bsar/f8ffa0a948ab87db5324f21a684edf76bbb61605/README.md",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-slack-bsar/e2e7566777fef83e7451f94167467acaca838d5b/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-slack-bsar",
       "compute": {
         "memory": 256,
@@ -918,20 +918,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-spider-tracks",
       "name": "Spidertracks",
       "description": "Ingests aircraft tracking positions from Spidertracks and posts them to the map.",
       "source": "dfpc-coe/etl-spider-tracks",
-      "ref": "v2.14.0",
-      "sha": "6b962ade07d9407fff64c7b6b12eb92fe869185f",
-      "version": "2.14.0",
+      "ref": "v2.15.0",
+      "sha": "231380e16f214d4e613781284df4e537b312ccbf",
+      "version": "2.15.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-spider-tracks/6b962ade07d9407fff64c7b6b12eb92fe869185f/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-spider-tracks/6b962ade07d9407fff64c7b6b12eb92fe869185f/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-spider-tracks/231380e16f214d4e613781284df4e537b312ccbf/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-spider-tracks/231380e16f214d4e613781284df4e537b312ccbf/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-spider-tracks",
       "compute": {
         "memory": 512,
@@ -945,20 +945,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-spot",
       "name": "SPOT",
       "description": "Ingests satellite GPS messenger positions from SPOT and posts them to the map.",
       "source": "dfpc-coe/etl-spot",
-      "ref": "v3.13.0",
-      "sha": "1d623bfc3163343ecde33bf5b8f0a9e9ceb9698e",
-      "version": "3.13.0",
+      "ref": "v3.14.0",
+      "sha": "f7a1b08037e40b2b6bc60800d99ff89292c04dd2",
+      "version": "3.14.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-spot/1d623bfc3163343ecde33bf5b8f0a9e9ceb9698e/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-spot/1d623bfc3163343ecde33bf5b8f0a9e9ceb9698e/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-spot/f7a1b08037e40b2b6bc60800d99ff89292c04dd2/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-spot/f7a1b08037e40b2b6bc60800d99ff89292c04dd2/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-spot",
       "compute": {
         "memory": 512,
@@ -972,7 +972,7 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-strato",
@@ -1006,13 +1006,13 @@
       "name": "USGS Stream Gauges",
       "description": "Ingests stream gauge water level and flow observations from the USGS and posts them to the map.",
       "source": "dfpc-coe/etl-usgs-gauges",
-      "ref": "v1.7.0",
-      "sha": "b96ff6dcdc6a222ebf11cea3da01ea6d8fd07ecd",
-      "version": "1.7.0",
+      "ref": "v1.8.0",
+      "sha": "ef4975e43769f99df4473ce0e3a726aadad30f33",
+      "version": "1.8.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-usgs-gauges/b96ff6dcdc6a222ebf11cea3da01ea6d8fd07ecd/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-usgs-gauges/b96ff6dcdc6a222ebf11cea3da01ea6d8fd07ecd/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-usgs-gauges/ef4975e43769f99df4473ce0e3a726aadad30f33/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-usgs-gauges/ef4975e43769f99df4473ce0e3a726aadad30f33/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-usgs-gauges",
       "compute": {
         "memory": 512,
@@ -1026,20 +1026,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-verkada",
       "name": "Verkada",
       "description": "Ingests Verkada camera locations and manages CloudTAK video leases so camera streams are available in TAK.",
       "source": "dfpc-coe/etl-verkada",
-      "ref": "v1.22.0",
-      "sha": "14c11fd608cb8cb1bf3c09630d833c96daf07b3f",
-      "version": "1.22.0",
+      "ref": "v1.23.0",
+      "sha": "31ad4989e416c92fc5e850d5990a0801d110b8fa",
+      "version": "1.23.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-verkada/14c11fd608cb8cb1bf3c09630d833c96daf07b3f/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-verkada/14c11fd608cb8cb1bf3c09630d833c96daf07b3f/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-verkada/31ad4989e416c92fc5e850d5990a0801d110b8fa/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-verkada/31ad4989e416c92fc5e850d5990a0801d110b8fa/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-verkada",
       "compute": {
         "memory": 512,
@@ -1053,20 +1053,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-waze",
       "name": "Waze",
       "description": "Ingests one collection of the Waze for Cities partner feed - user reported alerts, traffic jams or unusual traffic - and posts it to the map.",
       "source": "dfpc-coe/etl-waze",
-      "ref": "v1.4.0",
-      "sha": "cc6cf82c76b3f5c36339b3cd5352919a0099b096",
-      "version": "1.4.0",
+      "ref": "v1.5.0",
+      "sha": "b2647224182fa06f4c3ca71f41b2a7005ac9dd8c",
+      "version": "1.5.0",
       "author": "COE",
       "community": false,
       "logo": null,
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-waze/cc6cf82c76b3f5c36339b3cd5352919a0099b096/README.md",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-waze/b2647224182fa06f4c3ca71f41b2a7005ac9dd8c/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-waze",
       "compute": {
         "memory": 512,
@@ -1080,20 +1080,20 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-wildweb",
       "name": "WildWeb CAD",
       "description": "Ingests wildland fire incident dispatch data from WildWeb CAD and posts incidents to the map.",
       "source": "dfpc-coe/etl-wildweb",
-      "ref": "v4.16.0",
-      "sha": "acec1934aa5b31fc040eb9be5993bc9903549634",
-      "version": "4.16.0",
+      "ref": "v4.17.0",
+      "sha": "085e6cdd40ad097fffe8d5728add3817968d40f1",
+      "version": "4.17.0",
       "author": "COE",
       "community": false,
       "logo": null,
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-wildweb/acec1934aa5b31fc040eb9be5993bc9903549634/README.md",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-wildweb/085e6cdd40ad097fffe8d5728add3817968d40f1/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-wildweb",
       "compute": {
         "memory": 512,
@@ -1107,7 +1107,7 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-11-17 /module-scan"
+      "reviewed": "2026-12-25 /module-scan (ops #2720)"
     },
     {
       "prefix": "etl-caltopo-clptak",
@@ -1115,12 +1115,12 @@
       "description": "Ingests map objects from a shared CalTopo map, or the live Shared Locations of a CalTopo Team Account, and posts them to the map. Optionally forwards TAK positions to CalTopo Trackable Devices and creates a CalTopo Map in a Team Account for every CoreEvent created.",
       "source": "clptak/etl-caltopo",
       "ref": "deploy",
-      "sha": "3df8f15fe53ebefb1accae3f00044c00e1a6ad91",
+      "sha": "3d8ad1767d61afb8e51ae240e54ed468dd66224a",
       "version": "5.19.1",
       "author": "Paul (clptak)",
       "community": true,
-      "logo": "https://raw.githubusercontent.com/clptak/etl-caltopo/3df8f15fe53ebefb1accae3f00044c00e1a6ad91/logo.png",
-      "readme": "https://raw.githubusercontent.com/clptak/etl-caltopo/3df8f15fe53ebefb1accae3f00044c00e1a6ad91/README.md",
+      "logo": "https://raw.githubusercontent.com/clptak/etl-caltopo/3d8ad1767d61afb8e51ae240e54ed468dd66224a/logo.png",
+      "readme": "https://raw.githubusercontent.com/clptak/etl-caltopo/3d8ad1767d61afb8e51ae240e54ed468dd66224a/README.md",
       "repo_url": "https://github.com/clptak/etl-caltopo",
       "compute": {
         "memory": 512,
@@ -1135,7 +1135,34 @@
       },
       "has_capabilities": true,
       "note": "Fork of COE CalTopo: adds TAK->CalTopo Mission Sync, PLI forwarding to CalTopo Trackable Devices, and CalTopo App Tracks as live positions. Pinned to a branch SHA because the fork has no release tag yet.",
-      "reviewed": "2026-11-08 /module-scan"
+      "reviewed": "2026-12-22 /module-scan (ops #2578; tree-identical to 3df8f15 except one doc line)"
+    },
+    {
+      "prefix": "etl-traccar",
+      "name": "Traccar",
+      "description": "Reads the devices and last positions from a Traccar server and posts each device to the map as a marker. The user picks the channel in CloudTAK.",
+      "source": "takwerx/etl-traccar",
+      "ref": "main",
+      "sha": "4f6600d59b5462745c2fd25fcdc226b7587695ab",
+      "version": "0.1.0",
+      "author": "takwerx",
+      "community": true,
+      "logo": null,
+      "readme": "https://raw.githubusercontent.com/takwerx/etl-traccar/4f6600d59b5462745c2fd25fcdc226b7587695ab/README.md",
+      "repo_url": "https://github.com/takwerx/etl-traccar",
+      "compute": {
+        "memory": 512,
+        "timeout": 60
+      },
+      "flags": {
+        "schedule": true,
+        "webhook": false,
+        "email": false,
+        "outgoing": true,
+        "installable": true
+      },
+      "has_capabilities": true,
+      "reviewed": "2026-12-26 /module-scan (ops #2750; tree-identical to b9ff557 except one README line)"
     }
   ]
 }

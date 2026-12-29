@@ -1,0 +1,37 @@
+#!/bin/bash
+set -euo pipefail
+TAK_DOMAIN=tak.example.com
+CERT_CRT=/var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/tak.example.com/tak.example.com.crt
+CERT_KEY=/var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/tak.example.com/tak.example.com.key
+P12=/opt/tak/certs/files/takserver-le.p12
+JKS=/opt/tak/certs/files/takserver-le.jks
+LOG=/var/log/takserver-cert-renewal.log
+# ops #1530: the keystore password reaches keytool and openssl through the environment
+# (-storepass:env, -password env:, docker exec -e NAME), never the command line, which
+# every local account can read in `ps`.
+export INFRATAK_STOREPASS=atakatak
+log(){ echo "[$(date -Is)] $*" | tee -a "$LOG"; }
+[ -f "$CERT_CRT" ] && [ -f "$CERT_KEY" ] || { log "ERROR: Caddy cert files not found for $TAK_DOMAIN"; exit 1; }
+CADDY_FP=$(openssl x509 -in "$CERT_CRT" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
+TAK_FP=$(docker exec -e INFRATAK_STOREPASS takserver keytool -list -rfc -keystore "$JKS" -storepass:env INFRATAK_STOREPASS 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true)
+[ -n "$TAK_FP" ] && [ "$TAK_FP" = "$CADDY_FP" ] && { log "TAK keystore already current."; exit 0; }
+log "Refreshing TAK keystore from Caddy's current cert..."
+openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" -out "$P12" -name "$TAK_DOMAIN" -password env:INFRATAK_STOREPASS
+# The container must be able to READ the p12 before keytool runs, so set ownership FIRST and
+# take the uid/gid from the container rather than assuming 1000. The hardened TAK image runs as
+# uid 1001 (tak:0); a hardcoded 1000 left the p12 at mode 0640 owned by a uid the container is
+# not, and keytool died with "takserver-le.p12 (Permission denied)".
+TAK_UID=$(docker exec takserver id -u 2>/dev/null || echo 1000)
+TAK_GID=$(docker exec takserver id -g 2>/dev/null || echo 0)
+chown "$TAK_UID:$TAK_GID" "$P12" 2>/dev/null || true
+chmod 0640 "$P12" 2>/dev/null || true
+# Import into a TEMP keystore and swap it in only on success. NEVER delete the live keystore
+# first: CoreConfig's 8446 connector references takserver-le.jks, so when the import failed the
+# box was left with no keystore at all and TAK's entire API refused to start at the next restart
+# ("APPLICATION FAILED TO START / connector ... port 8446 failed to start"). set -e means a
+# failed import exits here with the working keystore still in place and TAK untouched.
+docker exec -e INFRATAK_STOREPASS takserver bash -c "cd /opt/tak/certs/files && rm -f takserver-le.jks.new && keytool -importkeystore -srcstorepass:env INFRATAK_STOREPASS -deststorepass:env INFRATAK_STOREPASS -destkeystore takserver-le.jks.new -srckeystore takserver-le.p12 -srcstoretype pkcs12 -noprompt && mv -f takserver-le.jks.new takserver-le.jks"
+chown "$TAK_UID:$TAK_GID" "$JKS" 2>/dev/null || true
+chmod 0640 "$JKS" 2>/dev/null || true
+docker restart takserver
+log "TAK keystore refreshed and container restarted."

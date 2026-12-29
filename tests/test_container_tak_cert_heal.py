@@ -210,7 +210,7 @@ def test_native_upgrade_carries_the_pre_install_values_in_place():
     changed = ns['_carry_cert_metadata']('/opt/tak', '/opt/tak', lambda m: None, old_text=OLD_META)
     assert set(changed) == {'STATE', 'CITY', 'ORGANIZATION', 'ORGANIZATIONAL_UNIT'}
     assert ns['_cert_metadata_literals'](files['/opt/tak/certs/cert-metadata.sh'])['CITY'] == 'SAC'
-    assert chains == [([['chown', 'tak:tak', '/opt/tak/certs/cert-metadata.sh'],
+    assert chains == [([['chown', '-h', 'tak:tak', '/opt/tak/certs/cert-metadata.sh'],
                         ['chmod', '600', '/opt/tak/certs/cert-metadata.sh']], 'and')]
     assert not log, 'native TAK runs makeCert as the host tak user, not the container uid'
 
@@ -257,7 +257,7 @@ def test_post_update_heals_before_reasserting_mode_and_container_gets_group0_640
     body = APP[APP.index('def _run_post_update():'):]
     body = body[:body.index('# Fix LDAP outpost AUTHENTIK_HOST')]
     assert body.index('_heal_cert_metadata_placeholders(') < body.index("_container_readable(_cm)")
-    assert "if _tak_is_container():" in body and "['chown', 'tak:tak', _cm]" in body
+    assert "if _tak_is_container():" in body and "['chown', '-h', 'tak:tak', _cm]" in body
     assert "target=_cloudtak_heal_after_ca_change" in body and 'daemon=True' in body   # v10.3.4: shared with Revoke
 
 
@@ -463,10 +463,13 @@ def test_bootstrap_ensure_reissues_a_cert_the_current_ca_did_not_sign():
         '_tak_exec': lambda c: c,
         '_chmod_priv': lambda p, m: ran.append(f'chmod {oct(m)} {p}'),
         'subprocess': types.SimpleNamespace(run=lambda cmd, **k: ran.append(cmd) or types.SimpleNamespace(
-            returncode=0, stdout='', stderr='')),
+            returncode=0, stdout='', stderr=''), PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT),
     }
-    _load(['_local_bootstrap_cert_ensure'], ns)
-    ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True, join=os.path.join))
+    ns['TAK_CONTAINER'] = 'takserver'
+    _load(['_tak_jar_argv', '_local_bootstrap_cert_ensure'], ns)
+    # getuid: a non-root console (ops #2612 P1: _tak_jar_argv adds runuser only for root).
+    ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True, join=os.path.join),
+                                     getuid=lambda: 1000)
     res = ns['_local_bootstrap_cert_ensure']({})
     assert res['success'] and res['regenerated'] and res['created'] and res['admin_flip_ok']
     assert any('makeCert.sh client cloudtak-svc-bootstrap' in c for c in ran)

@@ -46,7 +46,7 @@ Guard Dog is designed so that **a restart does not trigger another monitor to re
   All TAK Guard Dog scripts share a single restart counter (`tak_restart_count_24h`). After 3 restarts in 24 hours, Guard Dog logs `SKIP … manual intervention required` and stops. Prevents infinite loops from destroying the system.
 
 - **Clean restart**  
-  Instead of `systemctl restart takserver` (which orphans Java processes on TAK's LSB init script), Guard Dog does: `stop → pkill -9 -u tak → rm -rf /opt/tak/work → start`. This kills orphan Java processes and clears the Ignite cache.
+  Instead of `systemctl restart takserver` (which orphans Java processes on TAK's LSB init script), Guard Dog does: `stop → pkill -9 -u tak → rm -rf /opt/tak/work → start`. This kills orphan Java processes and clears the Ignite cache. The `rm` step, and the log rotation of the OOM watch, run as the account that owns `/opt/tak`, not as root.
 
 - **Boot sequencer (staggered start)**  
   When Guard Dog is deployed, it installs two systemd hooks that orchestrate the full boot sequence:
@@ -120,6 +120,31 @@ The **Updates** monitor (under Monitors) runs every **6 hours** and checks for n
 3. **Mail delivery** — Alerts go through the console to **localhost:25** (Postfix → your **Email Relay**). Deploy **Email Relay** in infra-TAK and use **Send test email** on the Guard Dog page to verify.
 4. **Log** — The script logs to `/var/log/takguard/updates.log` when it runs: "No updates available", "Updates available but already notified", or "Updates email sent to …" (or "FAILED" if mail failed). Run `tail -f /var/log/takguard/updates.log` after the next 6h run to confirm.
 
+## Maintenance mode (ops #2276, GH #1108)
+
+Use **Guard Dog → Maintenance mode** when you plan work on the server, for example when you stop CloudTAK or Authentik on purpose. Pick 1, 4, 8, 24 or 72 hours. Until the end time, Guard Dog changes nothing and sends no repair alerts. **End maintenance now** ends it early.
+
+**Why not just stop the timers?** A stopped timer does not stop a Guard Dog run that has already started. That run can still restart what you stopped. Maintenance mode is checked at the start of each watcher, and the long watchers (CloudTAK, Authentik, TAK Portal, process, retention) check again right before each restart, start or batch.
+
+**From the command line (the console may be stopped):** run these as root on the box.
+
+```
+sudo /opt/tak-guarddog/gd-maintenance.sh on 4        # 4 hours (1-72), or 30m for minutes
+sudo /opt/tak-guarddog/gd-maintenance.sh until 17:30 # the next 17:30 on the box clock
+sudo /opt/tak-guarddog/gd-maintenance.sh status
+sudo /opt/tak-guarddog/gd-maintenance.sh off
+```
+
+With no script, write the end time yourself: `echo $(( $(date +%s) + 4*3600 )) | sudo tee /var/lib/takguard/maintenance`. The console, the command and the file all show the same switch.
+
+**The console also waits.** During maintenance the console does not start or repair CloudTAK containers on its own: the CloudTAK auto-repair (the Guard Dog repair request and the after-update repair), the ETL runner start-up and hook converge, the CloudTAK port, media, ETL layer and icon self-heal, the API token refresh and the ICE watch. Each one logs "Guard Dog maintenance mode is on" and leaves the box as it is. A repair that is already running stops at its next pass and is not counted as a failure.
+
+- The only state is `/var/lib/takguard/maintenance`: one number, the end time in epoch seconds. A missing, empty, text, past or far-future value (more than 73 hours ahead) means "not in maintenance". Recovery by hand: `echo 0 > /var/lib/takguard/maintenance` or `rm` it.
+- Not paused on purpose: the 8089 gate release (`tak-client-gate`), the boot scripts (a reboot during maintenance still brings TAK up), the update-notice mail, and read-only collectors. The Dynamic DNS updater keeps pushing the box's public IP too: it changes nothing on the box, and a skipped push would leave the name stale. Only its "name does not point to this box" mail waits until maintenance ends. An **Online Compact** that you press yourself still runs. So do the buttons you press in the console (Update, Restart, Repair), and the repair chain after an update that you start: a half-updated box is worse than a short repair. One part of that chain waits: the sweep that starts every stopped service. Without this, a CloudTAK container that you stopped on purpose would start again after a console restart.
+- A watcher that is already running logs one line to `/var/log/takguard/restarts.log` when it stops for maintenance. The checks at the top of each watcher log nothing.
+- If the card says the Guard Dog scripts are older than the page, press **↻ Update Guard Dog** first. Old scripts ignore the switch.
+- Not the same as **Disable** (timers off, no end time) or **Hands off** (one module, no end time). Both can be on with maintenance mode.
+
 ## Where to do things (VACUUM, retention, etc.)
 
 | Task | Where | Notes |
@@ -133,6 +158,12 @@ The **Updates** monitor (under Monitors) runs every **6 hours** and checks for n
 ## Scope
 
 Guard Dog monitors **TAK Server** (port 8089, processes, PostgreSQL, CoT DB size, OOM, disk, network, certificate, Root CA / Intermediate CA). When installed, Guard Dog also monitors Authentik, MediaMTX, Node-RED, and CloudTAK (alert and restart on failure). For those, use each module's page for status and the **health endpoint + Uptime Robot** for outside-in checks. Re-deploy Guard Dog to add monitors for services you install later.
+
+**TAK Server run by another tool:** while a trusted `/etc/infratak/tak-managed-externally` is there (see [CONSOLE-ACTIONS.md](CONSOLE-ACTIONS.md#tak-server-run-by-another-tool)), the jobs that restart TAK Server, alert on it or change its database stand down: process, OOM, JVM, client sessions, the remote database watch and its password resync, the local database watch (which would restart PostgreSQL), auto-VACUUM, the weekly repack and the retention guard. Their alerts stop with them. Each job writes one line to `restarts.log` when it stands down and one when the file goes. The port 8089 watch stands down without a line.
+
+The post-start orchestrator still waits for TAK Server and still opens the 8089 client gate, but neither restarts messaging nor recycles client sessions. Its unit still pulls `takserver.service` up at boot (`Wants=`), and TAK Server's boot sequencer still runs; a tool that decides when TAK Server starts should stop it with an `ExecCondition` drop-in or mask the unit, not only disable it.
+
+`/health` reports `"tak": "managed externally"` instead of the TAK Server checks, without the tool's name, since it needs no sign-in; on a two-server install it still checks the remote database, and `healthy` follows that. So `healthy` can be true while TAK Server is down: watch TAK Server itself with the outside tool, or point an uptime monitor at port 8089. The CoT database size and retention alerts, the reboot detector, host checks (disk, network, certificates) and the other modules carry on as before.
 
 ## Certificate Rotation Workflow
 

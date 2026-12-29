@@ -1,4 +1,8 @@
 #!/bin/bash
+# ops #2276: maintenance mode. The operator set an end time in the console (epoch seconds in
+# /var/lib/takguard/maintenance). Change nothing until it passes. Same rules as gd_maintenance in the lib.
+_gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
+[ -n "$_gd_mt" ] && [ "${#_gd_mt}" -le 10 ] && [ "$(date +%s)" -lt "$_gd_mt" ] 2>/dev/null && [ "$_gd_mt" -le $(( $(date +%s) + 262800 )) ] && exit 0
 # Guard Dog: CoT database auto-VACUUM when dead tuple count is high.
 # Intended to run daily (systemd timer). Compares pg_stat_user_tables dead tuples
 # to a threshold; runs VACUUM ANALYZE only when needed (routine autovacuum may lag
@@ -20,6 +24,7 @@
 # SSH path and native local path are unchanged.
 source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
 type gd_stack_restore_standdown >/dev/null 2>&1 && gd_stack_restore_standdown tak-auto-vacuum && exit 0
+type gd_tak_managed_externally >/dev/null 2>&1 && gd_tak_managed_externally tak-auto-vacuum && exit 0
 # v10.3.0 W4.e: the console is upgrading / updating / rebooting the database server — stand down.
 type gd_dbserver_standdown >/dev/null 2>&1 && gd_dbserver_standdown tak-auto-vacuum && exit 0
 

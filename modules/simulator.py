@@ -1147,8 +1147,9 @@ def converge_startup(ctx, log=None):
     it worked; until then every console start tries again, at most AUTO_REBUILD_MAX_TRIES times per
     console version (`simulator_auto_rebuild_tries`), so a rebuild that cannot work is not run in a
     loop. A failed rebuild is shown on the page and Rebuild Now retries it. The engine's /health
-    decides: a different version, or no `test_video` key, means an older image. (2) Otherwise only
-    the MediaMTX publish entry is checked (a MediaMTX redeploy rewrites its yml and the entry is gone)."""
+    decides: a different version, or no `test_video` or `video_login` key, means an older image.
+    (2) Otherwise only the MediaMTX publish entry is checked (a MediaMTX redeploy rewrites its yml
+    and the entry is gone)."""
     _log = log or (lambda m: print(m, flush=True))
     settings = ctx['load_settings']()
     if not settings.get('simulator_enabled') or not os.path.isfile(os.path.join(SIM_INSTALL_DIR, 'docker-compose.yml')):
@@ -1164,10 +1165,12 @@ def converge_startup(ctx, log=None):
         if not old_engine:
             # Same version string, but the image may still be older than this console (a box on
             # a dev build between two releases, or a rebuild that was lost). Ask the engine: one
-            # that has no `test_video` key cannot publish. An engine that does not answer is left
-            # alone (no guess).
+            # that has no `test_video` key cannot publish, and one that has no `video_login` key
+            # still puts the publish login into the ffmpeg arguments (ops #2332). An engine that
+            # does not answer is left alone (no guess).
             st, res = _ctl(settings, 'GET', '/health', timeout=5)
-            old_engine = st == 200 and isinstance(res, dict) and 'test_video' not in res
+            old_engine = (st == 200 and isinstance(res, dict)
+                          and not ('test_video' in res and 'video_login' in res))
         if old_engine:
             tries = _auto_tries(settings, want)
             if tries >= AUTO_REBUILD_MAX_TRIES:

@@ -157,22 +157,67 @@ _OIDC_ISSUER_RE = re.compile(r'https://[A-Za-z0-9.-]+(:\d{1,5})?/application/o/'
 _OIDC_REDIRECT_RE = re.compile(r'https://[A-Za-z0-9.-]+(:\d{1,5})?' + re.escape(OIDC_CALLBACK))
 _OIDC_CLIENT_ID_RE = re.compile(r'[A-Za-z0-9._~-]{1,255}')
 
-# The pinned release: Ryan's public v4.16.0 (RyanR3/MeshRelayServer, AGPL-3.0, published
-# Sat Dec 5, 2026, 7:42 PM PT; tag commit caf8e04a43d9f0c7fa7ea8a68dda7652b5f9e92e, not signed).
+# Who gets past Authentik to the dashboard: a policy on the forward-auth application 'meshrelay'.
+# The console's default-deny gives every such application "Allow authentik Admins", which also turns
+# away the people MeshRelay itself lets sign in. This policy, beside the admins one, admits them. It
+# grants no role: MeshRelay decides that at its own sign-in, and shows an account that has none a
+# "No dashboard access" page with no data.
+#   * MeshRelay v4.23.0 and later: every active person in Authentik. An agency admin picks the
+#     dispatchers on MeshRelay's own Users page, with no Authentik group to match on. Service
+#     accounts, outposts and external users are not `internal` and stay out.
+#   * Older versions: only the groups they take a role from, TAK Portal's agency admins
+#     (authentik-<COUNTY>-<ABBR>-AgencyAdmin) and MeshRelay's own (meshrelay-*). An unknown version
+#     counts as older. The match is by name, so whoever can create a group can make one that passes.
+# Two bindings mean "either" only under policy_engine_mode=any. The Hardened posture sets `all` (so
+# that MFA is required too), where they would mean "both" and turn away everyone who is not in both.
+# There the policy names the administrators itself and takes the place of the admins one, as for
+# ATLAS and TAK UAS Log. It names them for the wide rule too, so that an administrator whose account
+# is not `internal` keeps the access the admins policy gave. The engine mode is never written here:
+# `any` on a Hardened box would switch MFA off.
+# An operator who made the policy by hand under this name keeps it: it is adopted, not made twice,
+# and its expression follows the installed version.
+ACCESS_APP_SLUG = 'meshrelay'
+ACCESS_POLICY = 'Allow MeshRelay roles'
+ACCESS_ADMINS_POLICY = 'Allow authentik Admins'  # the console's own (app.py _ensure_app_access_policies)
+ACCESS_BINDING_ORDER = 10
+ACCESS_EVERYONE_MIN_VERSION = 'v4.23.0'          # the first MeshRelay with dispatchers chosen on its Users page
+ACCESS_EXPRESSION = 'return request.user.is_active and request.user.type == "internal"'
+ACCESS_EXPRESSION_HARDENED = (
+    'return (\n'
+    '    ak_is_group_member(request.user, name="authentik Admins")\n'
+    '    or (request.user.is_active and request.user.type == "internal")\n'
+    ')')
+ACCESS_EXPRESSION_GROUPS = (
+    'return (\n'
+    '    ak_is_group_member(request.user, name__endswith="-AgencyAdmin")\n'
+    '    or ak_is_group_member(request.user, name__startswith="meshrelay-")\n'
+    ')')
+ACCESS_EXPRESSION_GROUPS_HARDENED = (
+    'return (\n'
+    '    ak_is_group_member(request.user, name="authentik Admins")\n'
+    '    or ak_is_group_member(request.user, name__endswith="-AgencyAdmin")\n'
+    '    or ak_is_group_member(request.user, name__startswith="meshrelay-")\n'
+    ')')
+# On unless settings.json says `"meshrelay_access_auto": false`: then the dashboard is for authentik
+# Admins only again, from the next Deploy, Update or console start.
+ACCESS_AUTO_KEY = 'meshrelay_access_auto'
+
+# The pinned release: Ryan's public v4.23.1 (RyanR3/MeshRelayServer, AGPL-3.0, published
+# Mon Dec 28, 2026, 8:44 PM PT; tag commit 3d1d18bbcf1ee055d016ababe72b979e67374558, not signed).
 # The SHA-256 values below were computed from files downloaded from the public release
-# (ops #1864) and match the release's SHA256SUMS and GitHub's own asset digests. Raise the
-# pin only in a PR, with every value re-checked the same way. An empty or wrong value
-# makes the install refuse (pin_problem).
+# (v4.20.0 was ops #2484, v4.16.0 ops #1864) and match the release's SHA256SUMS and GitHub's own asset
+# digests. Raise the pin only in a PR, with every value re-checked the same way. An empty or
+# wrong value makes the install refuse (pin_problem).
 RELEASE = {
-    'tag': 'v4.16.0',
+    'tag': 'v4.23.1',
     'assets': {
         # arch -> (file name in the release, sha256)
         'amd64': ('ptt-server-linux',
-                  'e508f472995b585887426fce9acb62067c4451c74024ade213e7be50ac8f79aa'),
+                  'd75a74a7c495c7013ba0ac59c00db8ae74b75d60d63d7a3264e687b1a2a9d726'),
         'arm64': ('ptt-server-linux-arm64',
-                  '1bf2447aebc613a4135c2e7d4ad82e55406a5d9184f6c8800eb4018094b14d0c'),
+                  'bb19b8068fb6cb9124988f4524908d6bf06030c94b2f25dda5505149b49881f0'),
     },
-    'web': ('web.tar.gz', '8f6310f0b402855ab1bf56e33bcf0eb90b3123cd8be237b3bec078a054eb1f72'),
+    'web': ('web.tar.gz', '5ae116bd21eeba96286d2b8cac3914ef327b02d91e01967541def333b2c45b0c'),
 }
 
 # Vetted vs Available (ops #1739), the same two words TAK Portal shows. Vetted is RELEASE above: the
@@ -417,7 +462,7 @@ def enroll_page_ok(settings, tag):
 
 # Self-service phone setup (MeshRelay v4.16.0 and later, the server's self_enroll.go). An ordinary
 # user opens /enroll, signs in at Authentik through the server's own OIDC client, and is shown only
-# their own one-time phone code. The page cannot sit behind the admins-only forward_auth, so these
+# their own one-time phone code. The page cannot sit behind the restricted forward_auth, so these
 # two paths, and nothing else, go straight to the loopback dashboard port. Why path tricks do not
 # widen it:
 #   * Caddy's `path` matcher compares the decoded path after cleaning it (dot segments resolved,
@@ -466,7 +511,7 @@ def _enroll_lines():
 
 # The enrolment sign-in comes back through the dashboard sign-on's one registered redirect,
 # GET /api/oidc/callback (the server keeps what each sign-in is for in its own record, never in the
-# request). Behind the admins-only forward_auth an ordinary user would be stopped there, so this one
+# request). Behind the restricted forward_auth an ordinary user would be stopped there, so this one
 # exact path, GET only, also goes straight to the server. Kept apart from ENROLL_MATCHER: it is a
 # dashboard path, opened only because the enrolment page needs it. It finishes only a sign-in this
 # browser started (the state must be in the server's record and in this browser's state cookie). A
@@ -486,8 +531,48 @@ def _oidc_callback_lines():
             "        }"]
 
 
+# Setup invites (MeshRelay v4.19.0 and later, the server's setup_invites.go). An admin makes a
+# one-use phone setup code and link on the Users page. The link opens /setup on the dashboard
+# host. A phone user has no session, so /setup and /setup/* skip forward_auth (ops #2484; the
+# release notes say a proxy must let these two paths through). Why this is safe:
+#   * /setup is a static page. The server answers exactly five files (the page, setup.js,
+#     setup.css, qrcode.js, logo.png), GET and HEAD only, and 404s every other /setup path. The
+#     page reads no session, no user file and no setting. Its script makes no network call, and the
+#     server sends connect-src 'none'.
+#   * The setup details (server, port, user, agency, code) travel in the part of the link after #.
+#     A browser never sends that part to the server or to Caddy, so it is in no log.
+#   * The code is checked only when a phone signs in on UDP 5000, never through Caddy.
+#   * GET and HEAD only here, so a POST to /setup is not matched and stays behind forward_auth.
+#   * Same path rules as /enroll: Caddy's `path` matcher compares the cleaned, decoded path
+#     (/setup/../api/users is /api/users; /setupx matches nothing). It is case-insensitive, so
+#     /SETUP passes; the server's routes are case-sensitive and answer it with its sign-in redirect.
+#   * /guest, /guest/* and /ws/guest (web guests, v4.17.0, off until an admin makes a guest event)
+#     are NOT opened. That is a separate decision.
+SETUP_MIN_VERSION = 'v4.19.0'
+SETUP_MATCHER = '@meshrelay_setup'
+SETUP_PATHS = ('/setup', '/setup/*')
+
+
+def setup_page_ok(settings, tag):
+    """True when MeshRelay `tag` has the setup invite page (/setup, v4.19.0 and later). Older
+    installs get no /setup block, byte for byte. The caller hands the answer to append_caddy_vhost."""
+    t, want = _tpv.version_tuple(tag), _tpv.version_tuple(SETUP_MIN_VERSION)
+    return bool(t and t >= want)
+
+
+def _setup_lines():
+    return ["        # MeshRelay setup invite page: a static page, GET and HEAD only (ops #2484)",
+            f"        {SETUP_MATCHER} {{",
+            "            method GET HEAD",
+            f"            path {' '.join(SETUP_PATHS)}",
+            "        }",
+            f"        handle {SETUP_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }"]
+
+
 def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue, root_url, forward_auth_lines=(),
-                       enroll=False):
+                       enroll=False, setup=False):
     """Append the dashboard's Caddy site block to `lines` (Security condition 3).
 
     Phones use UDP 5000 only (the app's web router has no route a phone calls), so the whole
@@ -501,7 +586,11 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
     phone setup page, so /enroll and /enroll/* skip forward_auth (see ENROLL_PATHS), and so do
     GET /style.css and GET /logo.png, the two files that page loads (ENROLL_ASSET_PATHS), and
     GET /api/oidc/callback, where that page's sign-in comes back (OIDC_CALLBACK_MATCHER). Only with
-    Authentik; without it the host stays a 503."""
+    Authentik; without it the host stays a 503.
+
+    `setup` (setup_page_ok()): the installed MeshRelay is v4.19.0 or later, so GET and HEAD on
+    /setup and /setup/* skip forward_auth too (SETUP_PATHS). Same condition: only with Authentik.
+    /guest, /guest/* and /ws/guest stay behind forward_auth."""
     lines.append("# MeshRelay PTT server dashboard (ops #973)")
     lines.append(f"{host} {{")
     if authentik:
@@ -512,6 +601,8 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
         if enroll:
             lines.extend(_enroll_lines())
             lines.extend(_oidc_callback_lines())
+        if setup:
+            lines.extend(_setup_lines())
         lines.extend(forward_auth_lines)
         lines.append(f"        reverse_proxy 127.0.0.1:{WEB_PORT}")
         lines.append("    }")
@@ -1268,6 +1359,175 @@ def remove_oidc_app(req):
     return removed, left
 
 
+def _in_force(binding):
+    return bool(binding.get('enabled', True)) and not binding.get('negate')
+
+
+def _is_admins_binding(binding):
+    return (binding.get('policy_obj') or {}).get('name') == ACCESS_ADMINS_POLICY and _in_force(binding)
+
+
+def _access_policy(req):
+    rows = _results(req, f'policies/expression/?name={urllib.parse.quote(ACCESS_POLICY)}&page_size=100',
+                    'the access policies')
+    return next((p for p in rows if p.get('name') == ACCESS_POLICY), None)
+
+
+def _app_bindings(req, app_pk):
+    return _results(req, f'policies/bindings/?target={app_pk}&page_size=100', 'the access bindings')
+
+
+def _bind(req, app_pk, policy_pk, order=0):
+    st, _ = req('policies/bindings/', 'POST', {'target': app_pk, 'policy': policy_pk, 'order': order,
+                                               'negate': False, 'enabled': True, 'timeout': 30})
+    if st not in (200, 201):
+        raise RuntimeError(f'could not bind the access policy: HTTP {st}')
+
+
+def _unbind(req, binding):
+    st, _ = req(f'policies/bindings/{binding["pk"]}/', 'DELETE')
+    if st not in (200, 204, 404):
+        raise RuntimeError(f'could not remove an access binding: HTTP {st}')
+
+
+def _drop_access_policy(req, policy):
+    """Delete ACCESS_POLICY unless something is still bound to it. True when it was deleted."""
+    rows = _results(req, f'policies/bindings/?policy={policy["pk"]}&page_size=100', 'the access bindings')
+    if any(str(b.get('policy')) == str(policy['pk']) for b in rows):
+        return False
+    st, _ = req(f'policies/expression/{policy["pk"]}/', 'DELETE')
+    if st not in (200, 204, 404):
+        raise RuntimeError(f'could not delete the policy {ACCESS_POLICY}: HTTP {st}')
+    return True
+
+
+def _bind_admins(req, app_pk, admins_policy_pk):
+    """Put "Allow authentik Admins" on the application unless it is there, and read it back."""
+    if any(_is_admins_binding(b) for b in _app_bindings(req, app_pk)):
+        return
+    _bind(req, app_pk, admins_policy_pk)
+    if not any(_is_admins_binding(b) for b in _app_bindings(req, app_pk)):
+        raise RuntimeError(f'the policy {ACCESS_ADMINS_POLICY} did not stay on the application')
+
+
+def access_for_everyone(tag):
+    """True when MeshRelay `tag` sorts out every signed-in person itself, so the gate may let them
+    all through. False when the version is not known: the gate then stays narrow."""
+    t = _tpv.version_tuple(tag)
+    return bool(t and t >= _tpv.version_tuple(ACCESS_EVERYONE_MIN_VERSION))
+
+
+def ensure_dashboard_access(req, app_pk, admins_policy_pk, engine_mode, tag, plog):
+    """Put ACCESS_POLICY on the forward-auth application (idempotent): beside "Allow authentik
+    Admins" under engine mode `any`, in its place under `all`. `tag` is the installed MeshRelay,
+    which decides who the policy admits. An existing policy and binding are kept. The application is never without a binding and ACCESS_POLICY is never its only one unless
+    it names the administrators. Other bindings (MFA, an operator's own) stay. False when our
+    binding was switched off by hand in Authentik: the caller then keeps the application admins
+    only. Raises when Authentik refuses a step."""
+    hardened = engine_mode == 'all'
+    if not hardened:
+        _bind_admins(req, app_pk, admins_policy_pk)
+    plain, longer = ((ACCESS_EXPRESSION, ACCESS_EXPRESSION_HARDENED) if access_for_everyone(tag)
+                     else (ACCESS_EXPRESSION_GROUPS, ACCESS_EXPRESSION_GROUPS_HARDENED))
+    want = longer if hardened else plain
+    # beside the admins binding both texts admit the same people, so a box that is no longer
+    # Hardened keeps the longer one
+    good = [x.split() for x in ((want,) if hardened else (plain, longer))]
+    policy = _access_policy(req)
+    if policy is None:
+        st, policy = req('policies/expression/', 'POST', {
+            'name': ACCESS_POLICY, 'expression': want, 'execution_logging': False})
+        if st not in (200, 201) or not (policy or {}).get('pk'):
+            raise RuntimeError(f'could not create the policy {ACCESS_POLICY}: HTTP {st}')
+        plog(f"  ✓ Access policy '{ACCESS_POLICY}' created")
+    elif (policy.get('expression') or '').split() not in good:
+        st, _ = req(f'policies/expression/{policy["pk"]}/', 'PATCH', {'expression': want})
+        if st != 200:
+            raise RuntimeError(f'could not update the policy {ACCESS_POLICY}: HTTP {st}')
+        plog(f"  ✓ Access policy '{ACCESS_POLICY}' updated")
+
+    def ours(rows):
+        return [b for b in rows if str(b.get('policy')) == str(policy['pk'])]
+
+    rows = _app_bindings(req, app_pk)
+    if not ours(rows):
+        _bind(req, app_pk, policy['pk'], ACCESS_BINDING_ORDER)
+        rows = _app_bindings(req, app_pk)
+        if not any(_in_force(b) for b in ours(rows)):
+            raise RuntimeError(f'the policy {ACCESS_POLICY} did not stay on the application')
+    elif not any(_in_force(b) for b in ours(rows)):
+        plog(f"  '{ACCESS_POLICY}' is switched off on the MeshRelay application in Authentik, left so")
+        return False
+    if hardened:
+        for b in rows:
+            if _is_admins_binding(b):
+                _unbind(req, b)
+    return True
+
+
+def close_dashboard_access(req, app_pk, admins_policy_pk, plog):
+    """The switch is off: "Allow authentik Admins" goes back on first, then ACCESS_POLICY comes
+    off, so the application is never without a binding."""
+    policy = _access_policy(req)
+    if policy is None:
+        return
+    ours = [b for b in _app_bindings(req, app_pk) if str(b.get('policy')) == str(policy['pk'])]
+    if ours:
+        _bind_admins(req, app_pk, admins_policy_pk)
+        for b in ours:
+            _unbind(req, b)
+        plog(f"  ✓ '{ACCESS_POLICY}' taken off the MeshRelay application ({ACCESS_AUTO_KEY} is off)")
+    _drop_access_policy(req, policy)
+
+
+def remove_dashboard_access(req):
+    """Uninstall: delete ACCESS_POLICY, but only once its application is gone (its bindings go with
+    it). Deleting a policy deletes its bindings, and an application with none is open to every
+    signed-in user. Returns a step for the log, or ''."""
+    policy = _access_policy(req)
+    if policy is None:
+        return ''
+    st, _ = req(f'core/applications/{ACCESS_APP_SLUG}/')
+    if st != 404:
+        return f"Access policy '{ACCESS_POLICY}' kept: its application is still in Authentik"
+    if _drop_access_policy(req, policy):
+        return f"Access policy '{ACCESS_POLICY}' removed from Authentik"
+    return f"Access policy '{ACCESS_POLICY}' kept: something else in Authentik uses it"
+
+
+def access_remove(ctx, settings):
+    """Uninstall, after the forward-auth application is deregistered. Steps for the log."""
+    try:
+        req = _ak_requester(ctx, settings)
+        step = remove_dashboard_access(req) if req else ''
+        return [step] if step else []
+    except Exception as e:
+        _LOG.error('MeshRelay access policy cleanup failed: %s', e)
+        return ['Access policy cleanup in Authentik skipped, see the console log']
+
+
+def _reassert_access(ctx, plog):
+    """Run the console's access converge now (app.py _ensure_app_access_policies, which calls
+    ensure_dashboard_access): a Deploy or an Update does not restart the console, and a new
+    application is open to every signed-in user until it has a binding. Never raises."""
+    try:
+        converge = (ctx or {}).get('_ensure_app_access_policies')
+        if not converge:
+            return
+        s = ctx['load_settings']()
+        # the bootstrap token first, like the console's own converge: it needs a superuser
+        token = (ctx['_get_authentik_env_value'](s, 'AUTHENTIK_BOOTSTRAP_TOKEN')
+                 or ctx['_get_authentik_env_value'](s, 'AUTHENTIK_TOKEN'))
+        if not token or not (s.get('fqdn') or '').strip():
+            return
+        base = ctx['_get_authentik_api_url'](s) if ctx.get('_get_authentik_api_url') else 'http://127.0.0.1:9090'
+        if not converge(base, {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'}, plog):
+            plog("  ⚠ Access policies not fully applied, tried again at the next console start")
+    except Exception as e:
+        _LOG.error('MeshRelay access policy step failed: %s', e)
+        plog("  ⚠ Access policies not checked, see the console log")
+
+
 def _ak_requester(ctx, settings):
     """req(path, method, data) bound to this box's Authentik, or None. Tests hand in their own
     Authentik as ctx['meshrelay_ak_request'] (same pattern as meshrelay_fetch)."""
@@ -1703,6 +1963,7 @@ def deploy(ctx, job, params):
             plog("⚠ Authentik token not found: the dashboard stays closed (Caddy answers 503) until it is set up")
         if fqdn and ak_token:
             _reassert_mfa(ctx, plog)
+            _reassert_access(ctx, plog)     # after it: a Hardened box's engine mode decides the bindings
         ok, msg = ctx['_f2b_arm_meshrelay_jail'](plog)
         plog(f"{'✓' if ok else '⚠'} Phone-login jail: {msg}")
         host = (ctx['_get_service_domain'](s, 'meshrelay') or '').strip()
@@ -1847,6 +2108,12 @@ def update(ctx, plog=None, release=None):
         stopped = True
         plog("💾 Backing up the current binary and web files")
         _priv(ctx, ['rm', '-rf', BACKUP_DIR])
+        # The backup made next holds the version that runs now, so a `previous` recorded with the
+        # old backup is wrong from here on: when this update fails, rollback() would write it down
+        # as the running version. A successful update records the new one below.
+        s = ctx['load_settings']()
+        if (s.get('meshrelay') or {}).pop('previous', None):
+            ctx['save_settings'](s)
         _priv(ctx, ['mkdir', '-p', BACKUP_DIR])
         _priv(ctx, ['cp', BIN_PATH, BACKUP_DIR + '/ptt-server'])
         _install_tree(ctx, WEB_DIR, BACKUP_DIR + '/web')
@@ -1894,6 +2161,7 @@ def update(ctx, plog=None, release=None):
             plog(TRANSCRIBE_REFRESH_NOTE)
         _rearm_jail(ctx, plog)
         _refresh_caddy(ctx, plog)
+        _reassert_access(ctx, plog)
         return {'success': True}
     except Exception as e:
         plog(f"✗ Update failed: {str(e)[:300]}")
@@ -2002,14 +2270,17 @@ def rollback(ctx, plog=None):
     _priv(ctx, ['systemctl', 'start', UNIT])
     s = ctx['load_settings']()
     prev = (s.get('meshrelay') or {}).get('previous')
+    # no `previous`: an Update failed before it recorded the new version, so the record already
+    # names the version the backup holds, and the site and the gate still fit it
     if prev:
         # tag back to the old one; the recorded checksum and `previous` belonged to the version we left
         s['meshrelay'] = {'tag': prev, 'arch': (s.get('meshrelay') or {}).get('arch', '')}
         ctx['save_settings'](s)
-    _audit(ctx, 'meshrelay_rollback', 'tag=%s' % (prev or ''))
+    _audit(ctx, 'meshrelay_rollback', 'tag=%s' % (prev or (s.get('meshrelay') or {}).get('tag', '')))
     plog("↩ Rolled back to the previous version")
     if prev:
         _refresh_caddy(ctx, plog)
+        _reassert_access(ctx, plog)     # who the gate admits depends on the version, too
 
 
 def uninstall(ctx, job, params):
@@ -2043,6 +2314,7 @@ def uninstall(ctx, job, params):
     steps.append('Caddy subdomain removed')
     ctx['_deregister_authentik_proxy_app'](s, 'meshrelay', 'MeshRelay Proxy')
     steps.append('Authentik proxy app deregistered')
+    steps += access_remove(ctx, s)
     ctx['_f2b_disarm_meshrelay_jail']()
     steps.append('Phone-login jail removed')
     _audit(ctx, 'meshrelay_uninstall', 'keep_data=%s' % bool((params or {}).get('keep_data')))
@@ -2159,5 +2431,5 @@ def register(ctx):
         'ports': [f'{PTT_PORT}/udp'],   # the web port listens on 127.0.0.1 only (web_bind) + firewall deny rule
         'service_units': [UNIT],
         'settings_keys': ['meshrelay', 'meshrelay_github_token', FIRST_PW_KEY, FIRST_PW_AT_KEY,
-                          DIR_KEY, DIR_ANY_VERSION_KEY, OIDC_KEY, OIDC_AUTO_KEY],
+                          DIR_KEY, DIR_ANY_VERSION_KEY, ACCESS_AUTO_KEY, OIDC_KEY, OIDC_AUTO_KEY],
     })

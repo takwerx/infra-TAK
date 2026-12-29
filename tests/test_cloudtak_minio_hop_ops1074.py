@@ -199,6 +199,7 @@ def _run_update_top(tmp_path, hop_tag, store=True, target='v14.0.0'):
           '_get_cloudtak_latest_release_tag': lambda use_cache=True, max_major=None: hop_tag,
           '_cloudtak_running_version': lambda *a, **k: '13.113.0',
           '_cloudtak_update_space_problem': lambda *a, **k: None,
+          '_cloudtak_plugin_security_blockers': lambda *a, **k: [],   # ops #1523: not under test here
           '_mod_result_versions': lambda *a, **k: calls.append(('versions', k)),
           '_cloudtak_git_prep': git_prep, '_cloudtak_legacy_minio_image': lambda d: '', '_ssh_probe': lambda *a, **k: (False, ''),
           'subprocess': type('S', (), {'run': staticmethod(lambda *a, **k: type('R', (), {'returncode': 0, 'stdout': 'abc', 'stderr': ''})())}),

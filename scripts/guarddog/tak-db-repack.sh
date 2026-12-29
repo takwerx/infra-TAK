@@ -1,4 +1,9 @@
 #!/bin/bash
+# ops #2276: maintenance mode. The operator set an end time in the console (epoch seconds in
+# /var/lib/takguard/maintenance). Change nothing until it passes. Same rules as gd_maintenance in the lib.
+# An operator-pressed Online Compact (repack_force) is a direct order: it is not a Guard Dog repair, so it still runs.
+_gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
+[ ! -f /var/lib/takguard/repack_force ] && [ -n "$_gd_mt" ] && [ "${#_gd_mt}" -le 10 ] && [ "$(date +%s)" -lt "$_gd_mt" ] 2>/dev/null && [ "$_gd_mt" -le $(( $(date +%s) + 262800 )) ] && exit 0
 # Guard Dog: Online table repack for CoT database.
 # Uses pg_repack to reclaim actual disk space without locking tables
 # (unlike VACUUM FULL which requires exclusive lock / downtime).
@@ -37,6 +42,7 @@
 #     install is logged as that, not as "not available on this platform".
 source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
 type gd_stack_restore_standdown >/dev/null 2>&1 && gd_stack_restore_standdown tak-db-repack && exit 0
+type gd_tak_managed_externally >/dev/null 2>&1 && gd_tak_managed_externally tak-db-repack && exit 0
 # v10.3.0 W4.e: the console is upgrading / updating / rebooting the database server — stand down.
 type gd_dbserver_standdown >/dev/null 2>&1 && gd_dbserver_standdown tak-db-repack && exit 0
 

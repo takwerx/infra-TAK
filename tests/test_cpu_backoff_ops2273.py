@@ -506,7 +506,8 @@ def test_authentik_snapshot_polls_pass_the_broker_timeout(fn):
     fake_subprocess = types.SimpleNamespace(run=run, DEVNULL=subprocess.DEVNULL,
                                             TimeoutExpired=subprocess.TimeoutExpired)
     import json
-    ns = _app_ns(('_broker_env_for', fn), subprocess=fake_subprocess, json=json, _sudo_wrap=lambda c: c)
+    ns = _app_ns(('_broker_env_for', fn), subprocess=fake_subprocess, json=json, _sudo_wrap=lambda c: c,
+                 _remote_authentik_cfg=lambda: None)
     ns[fn]()
     assert seen['timeout'] == 15
     assert seen['env']['TAKWERX_BROKER_TIMEOUT'] == '13'      # the broker stops psql before the console gives up

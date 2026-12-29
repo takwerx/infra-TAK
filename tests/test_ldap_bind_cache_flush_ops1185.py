@@ -31,6 +31,7 @@ new direct binder and for a new cache.
 
 import json
 import re
+import shlex
 import types
 
 from test_tak_ldap_recycle import APP, _const, _src
@@ -368,7 +369,8 @@ def test_provider_already_direct_has_no_cache_to_flush():
 # ---- the pieces that read the box ----------------------------------------------------------
 
 def _snapshot_fn(stdout, rc=0):
-    ns = {'json': json, '_sudo_wrap': lambda c: c,
+    ns = {'json': json, '_sudo_wrap': lambda c: c, 'shlex': shlex,
+          '_remote_authentik_cfg': lambda: None,     # one box: the local read (ops #2600)
           '_broker_env_for': lambda timeout: None,
           'subprocess': types.SimpleNamespace(
               run=lambda *a, **k: types.SimpleNamespace(returncode=rc, stdout=stdout, stderr=''),
@@ -390,7 +392,8 @@ def test_snapshot_gives_none_when_the_database_cannot_be_read():
 
 def _built_fn(stdout, rc=0):
     seen = []
-    ns = {'_sudo_wrap': lambda c: c,
+    ns = {'_sudo_wrap': lambda c: c, 'shlex': shlex,
+          '_remote_authentik_cfg': lambda: None,     # one box: the local read (ops #2600)
           'subprocess': types.SimpleNamespace(
               run=lambda cmd, **k: seen.append(cmd) or types.SimpleNamespace(returncode=rc, stdout=stdout, stderr=''),
               DEVNULL=None, TimeoutExpired=TimeoutError)}

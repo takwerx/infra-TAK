@@ -58,6 +58,8 @@ def ns(tmp_path):
     # ops #1530: every update ends by making the CoreConfig files private again
     n['cc_private'] = []
     n['_coreconfig_private_after_tak_change'] = lambda log: n['cc_private'].append(log)
+    # ops #2639: the check before the worker has its own tests; here it finds no link
+    n['_tak_update_link_refusal'] = lambda kind, a, kw: ''
     for f in ('_tak_update_history', '_tak_update_record', '_tak_update_job', '_diag_tak_update_history'):
         exec(compile(_cut(f), 'app.py:' + f, 'exec'), n)
     return n

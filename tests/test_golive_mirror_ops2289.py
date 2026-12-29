@@ -434,6 +434,27 @@ def test_shipped_print_calls_never_name_the_source():
                     assert bad not in text.replace('type(e).__name__', ''), (fn, text)
 
 
+def test_a_starved_cpu_skips_looks_but_never_for_good():
+    """Each look is a `docker exec psql`, so it follows the CPU back-off of ops #2273."""
+    looks, naps = [], []
+
+    class Stop(Exception):
+        pass
+
+    def sleep(s):
+        naps.append(s)
+        if len(naps) > 11:
+            raise Stop
+    g = {'time': type('T', (), {'sleep': staticmethod(sleep)}), 'print': print, 'GOLIVE_MIRROR_POLL_S': 10,
+         '_golive_mirror_tick': lambda st: looks.append(len(naps)), '_cpu_starved': lambda: True,
+         '_CPU_BACKOFF_MAX_SKIPS': 4, '_cpu_backoff_skips': {}}
+    exec(_seg('_cpu_backoff_skip'), g)
+    exec(_seg('_golive_mirror_loop'), g)
+    with pytest.raises(Stop):
+        g['_golive_mirror_loop']()
+    assert looks == [5, 10]          # every fifth look still happens
+
+
 def test_thread_is_started_once_at_module_level():
     starts = [n for n in TREE.body if isinstance(n, ast.Try) and 'golive_mirror_loop' in ast.unparse(n)]
     assert len(starts) == 1 and "name='golive-mirror'" in ast.unparse(starts[0])

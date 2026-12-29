@@ -161,9 +161,11 @@ class Box:
             '_read_priv': lambda p: open(self._real(p)).read(),
             '_write_priv': lambda p, t: open(self._real(p), 'w').write(t),
             # the box's own commands, run in the scratch folder; the TAK account's chown/chmod are no-ops
-            '_rotate_tak_cert_cmd': lambda cmd: ('true' if 'chown tak:tak' in cmd or 'systemctl' in cmd else
+            '_rotate_tak_cert_cmd': lambda cmd: ('true' if 'chown -h tak:tak' in cmd or 'systemctl' in cmd else
                                                  cmd.replace('runuser -u tak -- ', '')
                                                     .replace('/opt/tak/certs', str(certs))),
+            # ops #2545: the cert-metadata.sh owner and mode step (argv, not a shell string now): a no-op too
+            '_cert_metadata_native_owner_mode': lambda log=None: True,
             # steps after the CA is made: record that they ran, succeed
             '_patch_openssl_string_mask': lambda *a, **k: None,
             '_patch_cert_metadata_password': lambda *a, **k: None,

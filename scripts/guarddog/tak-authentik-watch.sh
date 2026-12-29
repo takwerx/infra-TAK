@@ -1,4 +1,8 @@
 #!/bin/bash
+# ops #2276: maintenance mode. The operator set an end time in the console (epoch seconds in
+# /var/lib/takguard/maintenance). Change nothing until it passes. Same rules as gd_maintenance in the lib.
+_gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
+[ -n "$_gd_mt" ] && [ "${#_gd_mt}" -le 10 ] && [ "$(date +%s)" -lt "$_gd_mt" ] 2>/dev/null && [ "$_gd_mt" -le $(( $(date +%s) + 262800 )) ] && exit 0
 # Guard Dog: Authentik health monitor.
 # Checks both HTTP (server) and LDAP (outpost) independently.
 # - HTTP failure × 3 → restart server+worker; full down + up -d only when postgresql or redis is
@@ -205,6 +209,7 @@ _ak_lock_open() {
 # Returns non-zero WITHOUT running anything if the lock cannot be taken in time.
 _ak_compose_locked() {
   _tag="$1"; shift
+  type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-authentik-watch && exit 0   # ops #2276: re-check right before a change
   if ! command -v flock >/dev/null 2>&1; then
     # util-linux is present on Debian and RHEL alike, so this should not happen —
     # but degrade to today's behaviour rather than stop managing Authentik.
@@ -257,6 +262,7 @@ _ak_verify_ldap_groups() {
 # the worst possible moment — it is the window that left postgresql created and
 # never started. Down and up are one critical section, not two.
 _ak_compose_restart_locked() {
+  type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-authentik-watch && exit 0   # ops #2276: re-check right before a change
   if ! command -v flock >/dev/null 2>&1; then
     _log "compose-lock | flock unavailable — running full restart UNLOCKED"
     docker compose down --timeout 30 2>&1 && docker compose up -d 2>&1
@@ -606,6 +612,7 @@ If the host is still overloaded after 2 hours, Guard Dog will restart Authentik 
 
       _ak_pick_restart_mode
       NEXT_COOLDOWN=$(_backoff_secs $(( RECENT + 1 )))
+      type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-authentik-watch && exit 0   # ops #2276: re-check before the decision is logged
       _log "restart | Authentik HTTP unhealthy ($PROBE_DESC) for $FAILS checks — $MODE restart (restart $(( RECENT + 1 )) in 6h; next allowed after $(( NEXT_COOLDOWN / 60 )) min)"
       SUBJ="Guard Dog: Authentik restarted on $SERVER_IDENTIFIER"
       BODY="Authentik server failed HTTP health check ($PROBE_DESC) for $FAILS consecutive checks.
@@ -643,6 +650,7 @@ if [ "$HTTP_OK" -eq 1 ]; then
     if [ "$LDAP_FAILS" -ge "$MAX_FAILS" ] && _ak_hands_off; then
       _ak_hands_off_alert "The Authentik LDAP outpost (port 389) failed its health check for $LDAP_FAILS consecutive checks. Authentik server HTTP is healthy."
     elif [ "$LDAP_FAILS" -ge "$MAX_FAILS" ] && _cooldown_ok "$COOLDOWN_LDAP"; then
+      type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-authentik-watch && exit 0   # ops #2276: re-check before the decision is logged
       _log "restart | LDAP outpost down for $LDAP_FAILS checks — recreating LDAP container"
       SUBJ="Guard Dog: Authentik LDAP restarted on $SERVER_IDENTIFIER"
       BODY="Authentik LDAP outpost (port 389) failed health check for $LDAP_FAILS consecutive checks.
@@ -704,6 +712,7 @@ EOF
     elif [ "${BUSY:-0}" -ge "$HERD_BUSY_MIN" ]; then
       _ak_pick_restart_mode
       NEXT_COOLDOWN=$(_backoff_secs $(( RECENT + 1 )))
+      type gd_maintenance >/dev/null 2>&1 && gd_maintenance tak-authentik-watch && exit 0   # ops #2276: re-check before the decision is logged
       _log "restart | LDAP flow herd not draining (${BUSY} of the last ${HERD_WINDOW_MIN} min ran >= ${HERD_PER_MIN} LDAP flows; the last ${HERD_TAIL_MIN} min ran ${TAIL} vs a peak of ${PEAK}/min) — $MODE restart (restart $(( RECENT + 1 )) in 6h; next allowed after $(( NEXT_COOLDOWN / 60 )) min)"
       _alert "Guard Dog: Authentik LDAP logins backed up, restarted on $SERVER_IDENTIFIER" \
 "Authentik's LDAP login flow has been running non-stop: ${BUSY} of the last ${HERD_WINDOW_MIN} minutes each ran ${HERD_PER_MIN} or more LDAP flows (a healthy box runs a short burst about once an hour).

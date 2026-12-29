@@ -297,7 +297,8 @@ def _tak_job_ns(h, version):
     import time
     src = APP[APP.index('def _tak_update_job('):APP.index('plugin_install_log = []')]
     h.update(time=time, _tak_update_record=lambda *a, **k: None, _get_takserver_version_info=version,
-             _coreconfig_private_after_tak_change=lambda log: None)      # ops #1530, tested on its own
+             _coreconfig_private_after_tak_change=lambda log: None,      # ops #1530, tested on its own
+             _tak_update_link_refusal=lambda kind, a, kw: '')            # ops #2639, tested on its own
     exec(compile(src, 'app.py', 'exec'), h)
     return h['_tak_update_job']
 

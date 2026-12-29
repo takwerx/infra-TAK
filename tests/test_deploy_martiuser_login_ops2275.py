@@ -44,7 +44,7 @@ CONF = ('<Configuration><repository enable="true"><connection '
         'url="jdbc:postgresql://127.0.0.1:5432/cot" username="martiuser" '
         'password="%s" /></repository></Configuration>')
 
-NAMES = ('_tak_deploy_core_db_conn', '_tak_deploy_martiuser_login',
+NAMES = ('_redact_db_secret', '_tak_deploy_core_db_conn', '_tak_deploy_martiuser_login',
          '_tak_deploy_check_martiuser_login')
 
 
@@ -114,7 +114,8 @@ class _World:
     def ns(self):
         w = self
         fake_time = types.SimpleNamespace(sleep=lambda s: w.sleeps.append(s))
-        fake_sp = types.SimpleNamespace(run=w.run, TimeoutExpired=subprocess.TimeoutExpired)
+        fake_sp = types.SimpleNamespace(run=w.run, TimeoutExpired=subprocess.TimeoutExpired,
+                                        SubprocessError=subprocess.SubprocessError)
         ns = {
             'html': html, 're': re, 'os': os, 'time': fake_time, 'subprocess': fake_sp,
             'CORECONFIG_PATH': '/opt/tak/CoreConfig.xml',
@@ -208,6 +209,29 @@ def test_failed_alter_stops_the_deploy():
     assert _gate(w) is False
     assert w.setup_calls == 0
     assert any('✗' in m for m in w.said)
+
+
+def test_a_failed_repair_never_logs_the_password():
+    """psql quotes a statement it cannot run, and the text of a timeout holds the whole command."""
+    w = _World(conf=CONF % PW, db_password='x')
+    w.pg_exec = lambda args, **kw: types.SimpleNamespace(
+        returncode=1, stdout='', stderr='ERROR:  syntax error\nLINE 1: ' + args[-1])
+    assert _gate(w) is False
+    assert any('syntax error' in m for m in w.said) and PW_RAW not in ' '.join(w.said)
+
+    w = _World(conf=CONF % PW, db_password='x')
+
+    def _hangs(args, timeout=None, **kw):
+        raise subprocess.TimeoutExpired(args, timeout)
+    w.pg_exec = _hangs
+    assert _gate(w) is False and w.setup_calls == 0
+    assert any('TimeoutExpired' in m for m in w.said) and PW_RAW not in ' '.join(w.said)
+
+
+def test_the_58_repair_redacts_too():
+    fn = next(ast.get_source_segment(APP, n) for n in ast.parse(APP).body
+              if getattr(n, 'name', '') == '_tak58_heal_md5_scram')
+    assert fn.count("_redact_db_secret(") == 2 and "% str(e)" not in fn
 
 
 def test_refused_login_for_another_user_is_not_repaired():

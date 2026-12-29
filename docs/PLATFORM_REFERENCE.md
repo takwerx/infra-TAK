@@ -221,6 +221,17 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - The `recordPath without '%z'` warning also appears in 1.21.4 (same lines in `internal/conf/path.go`); the editor's recordPath has no `%z`. It is a log line, not an error.
 - On a box with Guard Dog's boot sequencer, MediaMTX is stopped about 35 seconds after boot on purpose (`tak-boot-sequencer.sh`) and is back about 5 minutes later; a check right after a reboot sees it inactive.
 
+## MediaMTX 1.22.1 behind Caddy: an outside viewer is localhost unless `hlsTrustedProxies` is set (ops #2877)
+
+**Source (official):** `mediamtx.yml` at the v1.22.1 tag (https://github.com/bluenviron/mediamtx/blob/v1.22.1/mediamtx.yml): `hlsTrustedProxies`: "IPs or CIDRs of proxies placed before the HLS server. If the server receives a request from one of these entries, IP in logs will be taken from the X-Forwarded-For header." Default `[]`. The same file has `apiTrustedProxies`, `metricsTrustedProxies`, `pprofTrustedProxies`, `playbackTrustedProxies`, `webrtcTrustedProxies`, `rtspTrustedProxies`, `rtmpTrustedProxies` and `moqTrustedProxies`, all default `[]`.
+
+- ✅ verified 2026-12-28 on a fresh-install ubuntu-22.04 box (Caddy 2.11.9, MediaMTX v1.22.1, infra-TAK's `authInternalUsers`: `any` from 127.0.0.1 and ::1 with read, publish and api, and `hlsviewer` with a password), with a live test stream, probed through Caddy from the box's own LAN address (not 127.0.0.1) with `curl -L` and a cookie jar: with `hlsTrustedProxies: ['127.0.0.1']` an outside request with no sign-in = 401, with a faked `X-Forwarded-For: 127.0.0.1` = 401 (Caddy replaces the header), with the `hlsviewer` login = 200. With the key removed (MediaMTX restarted) the same requests with no sign-in = 200: the stream plays for anyone. The upstream comment says only "IP in logs"; the observed result is that the same address decides which `authInternalUsers` entry matches.
+- ✅ verified 2026-12-28: the HLS server's first answer is a 302 with a `cookieCheck=1` cookie; a probe without `-L` and a cookie jar sees only the 302, not the 401 or the 200.
+- ✅ verified 2026-12-28: Caddy sends only `/hls-proxy/*` to MediaMTX (HLS, 127.0.0.1:8888); the web editor gets the rest. The MediaMTX API listens on 127.0.0.1:9898 and is not behind Caddy. `webrtc`, `metrics`, `pprof` and `playback` are `no` in both deploy templates, so their trusted-proxy keys are not needed there; RTSP (8554) is not behind Caddy. A `/hls-proxy/v3/paths/list` request answered 200 on the key-less file, but that is the HLS server answering, not the MediaMTX API. Publishing is not possible over HLS.
+- Template history: both deploy templates and `modules/tvr.py` write the key since 2026-02-23. A `mediamtx.yml` from before that, or written by another installer, has none, and no update step added it until ops #2877 (`_startup_converge_mediamtx_hls_trusted_proxy`, runs at console start; adds the key only when absent, never for a binary that does not hold the key name).
+- ✅ verified 2026-12-28 on the box's MediaMTX v1.22.1 binary: the key names `hlsTrustedProxies` and `apiTrustedProxies` are inside the binary (`grep -c -a`); a made-up name is not.
+- Assumed (not checked): CloudTAK's media container runs its own MediaMTX with its own file; it is not covered here.
+
 ## CloudTAK: documentation site
 
 **Source (official):** https://docs.cloudtak.io/ ("Get started with CloudTAK | CloudTAK Documentation"). The same site holds the integrations (ETL) pages at https://docs.cloudtak.io/integrations/, which the CloudTAK page already links.
@@ -313,6 +324,24 @@ Official: none found. This comes from one box (Rocky-9-EC2-Base-9.9-20261112.0, 
 - ✅ verified 2026-12-14 on the same box: module 1.2 (the same read, execute and entrypoint rules on `admin_home_t`, installed by hand) starts the console under Enforcing with 0 AVCs, https 200 and `NRestarts=0`. The console runs as `unconfined_service_t`. `gunicorn` keeps the label `admin_home_t`.
 - A `chcon -t bin_t` on `gunicorn` also works, but pip or a venv rebuild makes new files with the label of `/root` again. So the fix is a policy rule, not a relabel.
 - Assumed, not tested: an older Rocky 9.x policy let this pass.
+
+## Skydio: live telemetry and live video (ops #2548)
+
+**Source (official, read Mon Dec 21, 2026):** `https://apidocs.skydio.com/reference/live-telemetry.md`, `.../rtsp-streaming.md`, `.../authentication.md`, `.../vehicles_get_v0_vehicles.md`. REST is `https://api.skydio.com/api/v0/...` with the raw token in the `Authorization` header. Live Telemetry is a websocket at `wss://stream.skydio.com/data/<serial>`. Live video is `rtsps://<token id>:<token secret>@stream.skydio.com:322/<serial>/<color|thermal>` with digest auth.
+
+- Our design: the Node-RED Skydio feed turns telemetry into CoT. For video, the CoT carries `rtsp://<viewer>:<pass>@<stream name>:8554/skydio_<serial>_<color|thermal>`. The standalone MediaMTX answers that name with one regex path that pulls the real Skydio link on demand. The console card writes and removes that marked block in `mediamtx.yml` (`/api/mediamtx/skydio-video`). The Skydio token is in that file in plain text, so the file is mode 640 (owner `mediamtx`, group `takwerx`); the card never returns the token or the viewer password.
+- ✅ verified Dec 2026 (commit 574a5070) on test12 (Ubuntu) and nuc (Rocky 9, behind a relay): the card turns the block on, off and on again with no change; rollback then update keeps it; the web editor saves and re-reads it; the token does not appear in logs, API answers or the page; with the relay, the video host in the CoT is the relay name; a fake token gets HTTP 401 from Skydio.
+- ✅ verified Wed Dec 23, 2026 (commit 574a5070) on two fresh Ubuntu 22.04 home boxes with no domain, one x86 (nuc13-c) and one ARM (minirs1), each with the console, MediaMTX and Node-RED 4.1.18-22 just installed:
+  - MediaMTX not installed: the card state says `installed: false`; turning it on or off gives HTTP 409 "MediaMTX is not installed on this box" and no `mediamtx.yml` is made.
+  - Card on gives `changed` with 5 Skydio lines; on again gives `unchanged` with the same checksum; off gives `changed` and the file has the exact checksum it had before the card; off again gives `unchanged`. The mode stays 640 and the YAML parses.
+  - Viewer over the box's LAN address: a wrong password, no login and a stream name outside `skydio_*` are refused (401 or 404); the right viewer reaches the Skydio pull and Skydio answers 401 for the fake token (the client sees 400 after the 15 s start timeout). Requests from the box itself (127.0.0.1) skip the login by design.
+  - The token secret, the viewer password and the token id are not in the console journal, the MediaMTX journal or `settings.json`.
+  - Reboot with the card on: MediaMTX, the console and Node-RED come back, `mediamtx.yml` is byte for byte the same, `nodeWs` is still in `settings.js`.
+  - Node-RED uninstall with the card on removes the Skydio block (the answer lists "MediaMTX: Skydio video is off in MediaMTX") and the file returns to its pre-card checksum; the MediaMTX uninstall afterwards removes the config, and none of the three test strings is left on disk.
+  - The `ws` module resolves in the container (ws 7.5.13, Node 22.23.5) on x86 and on arm64.
+- ✅ verified Wed Dec 23, 2026 on the x86 box: an older Node-RED image (`nodered/node-red:4.0`, Node-RED 4.0.9, Node 20.19.0, ws 7.5.10) with no `nodeWs` in `settings.js`: `nodered/deploy.sh --no-pull` adds `nodeWs`, the container stays healthy, answers HTTP 200 on 1880 and logs no error.
+- **Assumed, not seen (no Skydio drone or real token was available):** that a live stream plays through MediaMTX with the on-demand regex path; the websocket authentication header name; the shape of `media_files` and `marker_details`; the trajectory and battery formats; how ATAK draws the `<sensor>` element. Replace each line here with a `verified` line after a test with a real token.
+- Not verified: a drone on a relay-only network with the real Skydio cloud; the websocket connection cap per token.
 
 ## Customer states: what Update does to a box that is not "the last release, built by us"
 

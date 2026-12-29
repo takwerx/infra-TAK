@@ -1,4 +1,8 @@
 #!/bin/bash
+# ops #2276: maintenance mode. The operator set an end time in the console (epoch seconds in
+# /var/lib/takguard/maintenance). Change nothing until it passes. Same rules as gd_maintenance in the lib.
+_gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
+[ -n "$_gd_mt" ] && [ "${#_gd_mt}" -le 10 ] && [ "$(date +%s)" -lt "$_gd_mt" ] 2>/dev/null && [ "$_gd_mt" -le $(( $(date +%s) + 262800 )) ] && exit 0
 # Guard Dog: Remote Database monitor.
 # Works for two-server mode (SSH-managed DB on Server One) and
 # external/managed DB mode (AWS RDS, Azure, etc. — TCP-only, no SSH).
@@ -77,6 +81,7 @@
 # v10.3.0 W4.e: while the console is upgrading / updating / rebooting the database server,
 # a stopped PostgreSQL is the job working, not an outage — never restart it mid-dpkg.
 source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
+type gd_tak_managed_externally >/dev/null 2>&1 && gd_tak_managed_externally tak-remotedb-watch && exit 0
 type gd_dbserver_standdown >/dev/null 2>&1 && gd_dbserver_standdown tak-remotedb-watch && exit 0
 
 SERVER_IDENTIFIER=$(cat /opt/tak-guarddog/server_identifier 2>/dev/null || echo "$(hostname)")
