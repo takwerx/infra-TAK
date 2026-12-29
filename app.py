@@ -75103,7 +75103,7 @@ def _patch_cloudtak_compose_ports(cloudtak_dir=None):
       media 8888 HLS  Tier 3 → 127.0.0.1:PORT:8888 (via MEDIA_PORT_HLS)
       media RTSP/RTMP/SRT  Tier 1 → public, but listen on + publish the host port 1:1
                        (18554, 11935, 18890/udp) — _cloudtak_media_listen_patch()
-      postgis 5433    Tier 4 → removed
+      postgis 5433    Tier 4 → removed (both `"5433:5432"` and `127.0.0.1:5433:5432`)
       store 9000      Tier 4 → removed
       store 9002      Tier 3 → 127.0.0.1:9002:9002
     """
@@ -75163,9 +75163,15 @@ def _patch_cloudtak_compose_ports(cloudtak_dir=None):
             # stream URLs CloudTAK hands out are reachable (ops #193, GH #256).
             _ct = _cloudtak_media_listen_patch(_ct)
 
-            # Tier 4: postgis 5433 — remove the ports block entirely
+            # Tier 4: postgis 5433 — remove the ports block entirely.
+            # Upstream CloudTAK changed the line from `- "5433:5432"` to the unquoted
+            # `- 127.0.0.1:5433:5432`, which the old pattern missed, so postgis kept its
+            # loopback publish (ops #2872, found in ops #2782). Match both forms: optional
+            # quote, optional host IP (127.0.0.1 / 0.0.0.0), optional /tcp, optional
+            # trailing comment. The end anchor keeps `5433:54320` from matching.
             _ct = _re.sub(
-                r'\n([ \t]+)ports:[ \t]*\n\1[ \t]+- "?5433:5432"?',
+                r'\n([ \t]+)ports:[ \t]*\n\1[ \t]+- ["\']?(?:(?:127\.0\.0\.1|0\.0\.0\.0):)?5433:5432(?:/tcp)?["\']?'
+                r'[ \t]*(?:#[^\n]*)?(?=\n|$)',
                 '', _ct
             )
 
