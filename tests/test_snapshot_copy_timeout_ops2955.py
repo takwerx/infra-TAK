@@ -24,9 +24,12 @@ cp went on, and the half file stayed in the snapshot. Nothing recorded why, so n
 tell the 16 GB case from the 0.8 MB case.
 """
 
+import os
 import pathlib
 import re
 import subprocess
+
+import app_ns
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
@@ -34,29 +37,15 @@ TEMPLATE = (REPO / 'templates' / 'takserver.html').read_text(encoding='utf-8')
 GB = 1 << 30
 
 
-def _cut(name, src=APP):
-    return re.search(rf'^def {name}\(.*?(?=^\S)', src, re.S | re.M).group(0)
-
-
-def _const(name):
-    return eval(re.search(rf'^{name} = (.+)$', APP, re.M).group(1))
-
-
 def _ns(run):
-    """The copy helpers cut out of app.py, with subprocess.run replaced by `run`."""
+    """The copy helpers loaded from app.py by the shared loader (ops #2816), with subprocess.run replaced by `run`."""
     class _SP:
         TimeoutExpired = subprocess.TimeoutExpired
         CompletedProcess = subprocess.CompletedProcess
     _SP.run = staticmethod(run)
-    ns = {'subprocess': _SP, 'os': __import__('os'),
-          '_sudo_wrap': lambda argv: ['brokerctl', 'exec', '--'] + list(argv)}
-    for k in ('_COT_COPY_MIN_S', '_COT_COPY_S_PER_GB', '_COT_COPY_MAX_S',
-              '_COT_DUMP_MIN_S', '_COT_DUMP_S_PER_GB', '_COT_DUMP_MAX_S'):
-        ns[k] = _const(k)
-    body = ''.join(_cut(n) for n in ('_cot_copy_timeout', '_snap_dump_error', '_cot_copy_into_snapshot',
-                                     '_broker_env_for', '_cot_dump_window_text', '_cotdb_fmt_bytes'))
-    exec(compile(body, 'app.py', 'exec'), ns)
-    return ns
+    return app_ns.load('_cot_copy_timeout', '_snap_dump_error', '_cot_copy_into_snapshot',
+                       subprocess=_SP, os=os,
+                       _sudo_wrap=lambda argv: ['brokerctl', 'exec', '--'] + list(argv))
 
 
 def test_copy_limit_follows_the_dump_size():
