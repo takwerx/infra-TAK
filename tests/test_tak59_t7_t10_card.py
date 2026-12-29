@@ -369,7 +369,9 @@ def test_rollback_order_is_java_17_then_stop_then_older_package_then_pin_then_th
              _tak59_systemctl=lambda a: calls.append(a) or types.SimpleNamespace(returncode=0),
              _tak59_install_older_package=lambda p, plog: (calls.append('install') or True),
              _pin_takserver_jvm=lambda plog, version=None: calls.append('pin:' + str(version)),
-             _tak_rollback=lambda label, plog: (calls.append('restore:' + label) or (True, None)))
+             _tak_rollback=lambda label, plog: (calls.append('restore:' + label) or (True, None)),
+             _validate_snapshot_label=lambda l: (True, l), SNAPSHOT_DIR=str(tmp_path),
+             _tak_rollback_external_precheck=lambda path, plog: (None, None))
     ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(join=os.path.join, isfile=os.path.isfile,
                                                                   basename=os.path.basename))
     ns['run_takserver_59_rollback']('snap-1', PKG58)
@@ -387,6 +389,22 @@ def test_rollback_touches_nothing_when_the_older_package_is_missing(tmp_path):
                                                                   basename=os.path.basename))
     ns['run_takserver_59_rollback']('snap-1', PKG58)
     assert calls == [] and ns['_rollback_status']['error'] is True
+
+
+def test_rollback_keeps_the_newer_package_when_the_managed_database_cannot_take_the_snapshot(tmp_path):
+    calls, rl = [], []
+    (tmp_path / PKG58).write_bytes(b'x')
+    ns = _ns(VER + ['run_takserver_59_rollback'], _TAK59=(5, 9), UPLOAD_DIR=str(tmp_path), _rollback_log=rl,
+             _rollback_status={}, datetime=__import__('datetime').datetime, print=lambda *a, **k: None,
+             _tak_ensure_java_major=lambda m, say: (calls.append('java') or True),
+             _tak59_systemctl=lambda a: calls.append(a),
+             _validate_snapshot_label=lambda l: (True, l), SNAPSHOT_DIR=str(tmp_path),
+             _tak_rollback_external_precheck=lambda path, plog: (None, 'The managed database did not answer.'))
+    ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(join=os.path.join, isfile=os.path.isfile,
+                                                                  basename=os.path.basename))
+    ns['run_takserver_59_rollback']('snap-1', PKG58)
+    assert calls == [] and ns['_rollback_status']['error'] is True
+    assert any('Nothing was changed' in line for line in rl)
 
 
 def test_the_older_package_is_installed_with_the_downgrade_flag_on_each_family():
