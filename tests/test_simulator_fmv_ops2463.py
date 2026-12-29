@@ -405,6 +405,43 @@ def test_a_link_out_of_the_folder_is_not_played(tmp_path):
     assert pl.asset_file(str(tmp_path / 'fmv'), '../secret') is None
 
 
+# ── image ─────────────────────────────────────────────────────────────────────
+
+def test_the_image_also_builds_right_without_buildx():
+    """Docker without buildx ignores a heredoc body: the build passed and CesiumJS was missing."""
+    for name in ('Dockerfile', 'fmv/Dockerfile'):
+        text = (REPO / 'simulator' / name).read_text()
+        assert '<<' not in text, name
+    assert 'COPY fmv/get_cesium.py' in text and 'test -s /opt/cesium/Cesium.js' in text
+
+
+def test_cesium_is_checked_before_it_is_unpacked(tmp_path):
+    import base64
+    import hashlib
+    import tarfile
+
+    from fmv import get_cesium
+
+    def tgz(names):
+        b = io.BytesIO()
+        with tarfile.open(fileobj=b, mode='w:gz') as t:
+            for n in names:
+                i = tarfile.TarInfo(n)
+                i.size = 1
+                t.addfile(i, io.BytesIO(b'x'))
+        return b.getvalue(), base64.b64encode(hashlib.sha512(b.getvalue()).digest()).decode()
+    pre = 'package/Build/Cesium/'
+    data, sha = tgz([pre + 'Cesium.js', pre + 'Workers/a.js', pre + '../../../evil.js', 'package/LICENSE.md', 'package/Source/no.js'])
+    with pytest.raises(SystemExit, match='checksum'):
+        get_cesium.unpack(data, str(tmp_path / 'a'))
+    assert not (tmp_path / 'a').exists()
+    get_cesium.unpack(data, str(tmp_path / 'b'), sha)
+    assert sorted(str(f.relative_to(tmp_path)) for f in tmp_path.rglob('*') if f.is_file()) == ['b/Cesium.js', 'b/LICENSE.md', 'b/Workers/a.js']
+    data, sha = tgz([pre + 'Workers/a.js'])
+    with pytest.raises(SystemExit, match='Cesium.js'):
+        get_cesium.unpack(data, str(tmp_path / 'c'), sha)
+
+
 # ── renderer ──────────────────────────────────────────────────────────────────
 
 def test_the_page_loads_nothing_from_outside():
