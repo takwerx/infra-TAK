@@ -3114,7 +3114,10 @@ CLOUDTAK_MAX_MAJOR = 14
 # keeps an existing one. 14.22.1 moves the gdal user to uid 20000 and makes CHILD_RUN_AS a name or uid; we set none.
 # 14.21.13 does not build (see above); the 14.22.x source types that csvCell argument as string | number | null, which
 # is what oxlint wanted. Whether 14.22.2 builds is shown by the box runs on ops #1523, not by the changelog.
-CLOUDTAK_MAX_VERSION = "14.22.2"
+# ops #1523, Dec 29, 2026 (SECURITY): 14.22.2 -> 14.22.3. 14.22.3 swaps `handlebars` for the hardened
+# `@tak-ps/handlebars` 4.8.0 (a Basemap title template could run code on the server). The ceiling is the whole fix.
+# Whether 14.22.3 builds is shown by the box runs on ops #1523, not by the changelog.
+CLOUDTAK_MAX_VERSION = "14.22.3"
 CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
 # _caddy_save_first_copy). Never read by Caddy or by us; it is there for a person to restore from.
