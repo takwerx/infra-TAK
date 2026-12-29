@@ -27,7 +27,6 @@ such function) and pass with the fix. Box proof (Ubuntu 22.04, Caddy + MediaMTX 
 no key = outside request 200; key = 401.
 """
 
-import ast
 import os
 import pathlib
 import re
@@ -35,10 +34,11 @@ import types
 
 import yaml
 
+import app_ns  # noqa: E402  (app.py cannot be imported in a test; the shared loader, ops #2816)
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 TVR = (REPO / 'modules' / 'tvr.py').read_text(encoding='utf-8')
-TREE = ast.parse(APP)
 
 OLD = """logLevel: info
 authMethod: internal
@@ -67,16 +67,10 @@ _NAMES = ('_MTX_HLS_TRUSTED_KEY', '_MTX_HLS_TRUSTED_LINE', '_mediamtx_hls_truste
 
 
 def _load(**extra):
-    src = ''
-    for n in TREE.body:
-        if isinstance(n, ast.FunctionDef) and n.name in _NAMES:
-            src += ast.get_source_segment(APP, n) + '\n\n'
-        elif isinstance(n, ast.Assign) and any(getattr(t, 'id', '') in _NAMES for t in n.targets):
-            src += ast.get_source_segment(APP, n) + '\n\n'
-    ns = {'os': os, 're': re, '_sudo_wrap': lambda c: c}
-    ns.update(extra)
-    exec(compile(src, 'app.py', 'exec'), ns)
-    return ns
+    """The shared loader (ops #2816): the five names come from app.py, any other helper they call is found by name."""
+    stubs = {'os': os, 're': re, '_sudo_wrap': lambda c: c}
+    stubs.update(extra)
+    return app_ns.load(*_NAMES, **stubs)
 
 
 def _patch(text):
