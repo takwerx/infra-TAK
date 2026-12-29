@@ -479,6 +479,22 @@ def test_update_across_v4230_widens_the_gate_and_rollback_narrows_it_again(box, 
     assert box.ak.bound(M.OIDC_SLUG) == []
 
 
+def test_a_failed_update_leaves_the_gate_of_the_running_version(box, monkeypatch):
+    """The box went v4.22.0 -> v4.23.0, then an Update to a newer one fails and is put back. It runs
+    v4.23.0, so the gate stays wide."""
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    D._pin(monkeypatch, OLD, box.web)
+    D._deploy(box)
+    D._pin(monkeypatch, NEW, box.web)
+    assert M.update(box.ctx(), plog=lambda m: None).get('success')
+    assert box.settings['meshrelay']['previous'] == OLD
+    D._pin(monkeypatch, 'v4.24.0', box.web)
+    monkeypatch.setattr(M, 'health', lambda ctx: (False, 'no answer'))
+    assert not M.update(box.ctx(), plog=lambda m: None).get('success')
+    assert box.settings['meshrelay']['tag'] == NEW
+    _gate_is_right(box.ak, NEW)
+
+
 def test_update_changes_no_access_object_where_the_policy_was_made_by_hand(box, monkeypatch):
     D._pin(monkeypatch, 'v4.16.0', box.web)
     D._deploy(box)

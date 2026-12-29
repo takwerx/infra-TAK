@@ -202,22 +202,22 @@ ACCESS_EXPRESSION_GROUPS_HARDENED = (
 # Admins only again, from the next Deploy, Update or console start.
 ACCESS_AUTO_KEY = 'meshrelay_access_auto'
 
-# The pinned release: Ryan's public v4.20.0 (RyanR3/MeshRelayServer, AGPL-3.0, published
-# Thu Dec 17, 2026, 8:48 AM PT; tag commit fbf5719a14b257c0657bca79d9f29837cd9b1916, not signed).
+# The pinned release: Ryan's public v4.23.1 (RyanR3/MeshRelayServer, AGPL-3.0, published
+# Mon Dec 28, 2026, 8:44 PM PT; tag commit 3d1d18bbcf1ee055d016ababe72b979e67374558, not signed).
 # The SHA-256 values below were computed from files downloaded from the public release
-# (ops #2484; v4.16.0 was ops #1864) and match the release's SHA256SUMS and GitHub's own asset
+# (v4.20.0 was ops #2484, v4.16.0 ops #1864) and match the release's SHA256SUMS and GitHub's own asset
 # digests. Raise the pin only in a PR, with every value re-checked the same way. An empty or
 # wrong value makes the install refuse (pin_problem).
 RELEASE = {
-    'tag': 'v4.20.0',
+    'tag': 'v4.23.1',
     'assets': {
         # arch -> (file name in the release, sha256)
         'amd64': ('ptt-server-linux',
-                  'a54fbdfe0e537dcfd0a24c95f566cc618af0b360f3bb0ec153a0536c976018bf'),
+                  'd75a74a7c495c7013ba0ac59c00db8ae74b75d60d63d7a3264e687b1a2a9d726'),
         'arm64': ('ptt-server-linux-arm64',
-                  '30ca5fc155a41f507f55890797065ed25df2efffe6329102af28c1041648dfce'),
+                  'bb19b8068fb6cb9124988f4524908d6bf06030c94b2f25dda5505149b49881f0'),
     },
-    'web': ('web.tar.gz', 'b4128d1f077c143e985d1d3aee69b496bf6371355cdfd1bfa61532936e321eaf'),
+    'web': ('web.tar.gz', '5ae116bd21eeba96286d2b8cac3914ef327b02d91e01967541def333b2c45b0c'),
 }
 
 # Vetted vs Available (ops #1739), the same two words TAK Portal shows. Vetted is RELEASE above: the
@@ -2108,6 +2108,12 @@ def update(ctx, plog=None, release=None):
         stopped = True
         plog("💾 Backing up the current binary and web files")
         _priv(ctx, ['rm', '-rf', BACKUP_DIR])
+        # The backup made next holds the version that runs now, so a `previous` recorded with the
+        # old backup is wrong from here on: when this update fails, rollback() would write it down
+        # as the running version. A successful update records the new one below.
+        s = ctx['load_settings']()
+        if (s.get('meshrelay') or {}).pop('previous', None):
+            ctx['save_settings'](s)
         _priv(ctx, ['mkdir', '-p', BACKUP_DIR])
         _priv(ctx, ['cp', BIN_PATH, BACKUP_DIR + '/ptt-server'])
         _install_tree(ctx, WEB_DIR, BACKUP_DIR + '/web')
@@ -2264,11 +2270,13 @@ def rollback(ctx, plog=None):
     _priv(ctx, ['systemctl', 'start', UNIT])
     s = ctx['load_settings']()
     prev = (s.get('meshrelay') or {}).get('previous')
+    # no `previous`: an Update failed before it recorded the new version, so the record already
+    # names the version the backup holds, and the site and the gate still fit it
     if prev:
         # tag back to the old one; the recorded checksum and `previous` belonged to the version we left
         s['meshrelay'] = {'tag': prev, 'arch': (s.get('meshrelay') or {}).get('arch', '')}
         ctx['save_settings'](s)
-    _audit(ctx, 'meshrelay_rollback', 'tag=%s' % (prev or ''))
+    _audit(ctx, 'meshrelay_rollback', 'tag=%s' % (prev or (s.get('meshrelay') or {}).get('tag', '')))
     plog("↩ Rolled back to the previous version")
     if prev:
         _refresh_caddy(ctx, plog)
