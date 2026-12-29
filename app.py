@@ -18258,12 +18258,55 @@ def _tak_db_ident_error(cfg):
 # It is deliberately the SAME string static/takserver.js has displayed since the Azure
 # instructions shipped: handing someone two different values for one field is how you
 # get a half-applied setting. The ENFORCED requirement is narrower (see the allow-list
-# gate in the provision route) — POSTGIS and PGCRYPTO because TAK's schema needs them
-# and 5.8 stopped creating them, FUZZYSTRMATCH and POSTGIS_TOPOLOGY because
-# SchemaManager.purge() DROPs them and Azure rejects a DROP naming an extension it does
-# not allow. ADDRESS_STANDARDIZER is not needed by anything on the upgrade path; it
-# stays in the recommended string only because boxes in the field already carry it.
+# gate in the provision route) — see _AZURE_EXTENSIONS_REQUIRED below.
+# ADDRESS_STANDARDIZER is not needed by anything on the upgrade path; it stays in the
+# recommended string only because boxes in the field already carry it.
 _AZURE_EXTENSIONS_RECOMMENDED = 'FUZZYSTRMATCH,POSTGIS,POSTGIS_TOPOLOGY,ADDRESS_STANDARDIZER,PGCRYPTO'
+
+# The ONE list of names Azure's `azure.extensions` must allow for TAK, with the reason
+# for each. Provision, Test Connection and the pre-update check (ops #2895) all read it;
+# do not copy it. POSTGIS and PGCRYPTO: TAK's schema needs them and 5.8 stopped creating
+# them. FUZZYSTRMATCH and POSTGIS_TOPOLOGY: SchemaManager.purge() DROPs them, and Azure
+# rejects a DROP naming an extension it does not allow, even with IF EXISTS (measured
+# az-test-rds 2026-09-19, fresh 5.7 install). Bytecode of UpgradeCommand.execute (ops
+# #2895, 2026-12-28): 5.7 R62 calls purge() ONLY when the database holds no TAK data
+# (a new build); 5.8 R116 and 5.9 R43 never call purge(), and no migration SQL in them
+# names an extension. So a short list breaks a NEW 5.7 build, not an update of an
+# existing schema.
+_AZURE_EXTENSIONS_REQUIRED = {
+    'POSTGIS': 'TAK schema (we create it)',
+    'PGCRYPTO': 'TAK schema (we create it)',
+    'FUZZYSTRMATCH': "SchemaManager.purge() DROPs it on a new 5.7 build — Azure blocks the DROP if it isn't allow-listed",
+    'POSTGIS_TOPOLOGY': 'SchemaManager.purge() DROPs it on a new 5.7 build — same'}
+
+
+def _azure_extensions_missing(show_output):
+    """Names from _AZURE_EXTENSIONS_REQUIRED absent from `show azure.extensions` output, in list order."""
+    allowed = set(x.strip().upper()
+                  for x in (show_output or '').replace('\n', ',').split(',') if x.strip())
+    return [e for e in _AZURE_EXTENSIONS_REQUIRED if e not in allowed]
+
+
+def _azure_extensions_portal_hint(db_host):
+    """Where an operator sets the allow-list, with the one value we always tell them to use."""
+    return ('Azure Portal → %s → Settings → Server parameters → azure.extensions '
+            '→ set value to: %s → Save' % (db_host.split('.')[0], _AZURE_EXTENSIONS_RECOMMENDED))
+
+
+def _azure_extensions_probe(db_host, db_port, db_user, db_pass, db_name='postgres'):
+    """Read Azure's allow-list over psql. Returns the missing required names ([] = all allowed),
+    or None when the list could not be read. The caller decides whether that blocks."""
+    try:
+        r = subprocess.run(
+            ['psql', '-h', db_host, '-p', str(db_port), '-U', db_user, '-d', db_name,
+             '-c', 'show azure.extensions;', '--no-password', '-t', '-A'],
+            capture_output=True, text=True, timeout=15,
+            env=dict(os.environ, PGPASSWORD=db_pass or ''))
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    return _azure_extensions_missing(r.stdout)
 
 
 @app.route('/api/takserver/external-db/provision', methods=['POST'])
@@ -18551,41 +18594,35 @@ def takserver_external_db_provision():
 
         # Azure only: the allow-list must also cover the extensions TAK DROPs.
         #
-        # SchemaManager's `upgrade` opens with UpgradeCommand -> SchemaManager.purge(),
-        # which issues DROP EXTENSION IF EXISTS fuzzystrmatch / postgis_topology CASCADE
-        # on both 5.7 and 5.8. Azure refuses a DROP naming a non-allow-listed extension
-        # even when it does not exist, so SchemaManager exits 2 and no schema is ever
-        # built. Creating postgis and pgcrypto is therefore NOT sufficient on Azure, and
-        # provisioning that returns success here while the deploy is guaranteed to fail
-        # ten minutes later is a worse outcome than refusing now. Measured az-test-rds
-        # 2026-09-19. AWS RDS is unaffected — a DROP IF EXISTS of an absent extension
-        # simply succeeds there.
+        # On a NEW 5.7 database, SchemaManager `upgrade` calls SchemaManager.purge(),
+        # which issues DROP EXTENSION IF EXISTS fuzzystrmatch / postgis_topology CASCADE.
+        # Azure refuses a DROP naming a non-allow-listed extension even when it does not
+        # exist, so SchemaManager exits 2 and no schema is ever built (measured
+        # az-test-rds 2026-09-19). Provision prepares a NEW database, so it still blocks
+        # here: success now and a failed deploy ten minutes later is worse. 5.8 and 5.9
+        # never call purge() (see _AZURE_EXTENSIONS_REQUIRED). AWS RDS is unaffected —
+        # a DROP IF EXISTS of an absent extension simply succeeds there.
         if is_azure:
-            _az_need = ['POSTGIS', 'PGCRYPTO', 'FUZZYSTRMATCH', 'POSTGIS_TOPOLOGY']
             ok_al, out_al = run_sql('show azure.extensions;', 'read azure.extensions',
                                     use_db=db_name)
             if ok_al:
-                _allowed = set(x.strip().upper()
-                               for x in (out_al or '').replace('\n', ',').split(',') if x.strip())
-                _az_missing = [e for e in _az_need if e not in _allowed]
+                _az_missing = _azure_extensions_missing(out_al)
                 if _az_missing:
-                    _all = _AZURE_EXTENSIONS_RECOMMENDED
                     msg = (
                         'Azure: %s %s not allow-listed. TAK\'s SchemaManager runs '
-                        'DROP EXTENSION IF EXISTS fuzzystrmatch / postgis_topology before it '
-                        'builds the schema, and Azure rejects a DROP naming an extension that '
+                        'DROP EXTENSION IF EXISTS fuzzystrmatch / postgis_topology when it '
+                        'builds a new schema, and Azure rejects a DROP naming an extension that '
                         'is not allow-listed even when it is not installed — so the deploy '
-                        'would fail with no schema. Azure Portal → %s → Settings → Server '
-                        'parameters → azure.extensions → set value to: %s → Save, then re-run '
-                        'Provision Database.'
+                        'would fail with no schema. %s, then re-run Provision Database.'
                         % (', '.join(_az_missing),
                            'is' if len(_az_missing) == 1 else 'are',
-                           db_host.split('.')[0], _all))
-                    plog('  \u2717 ' + msg)
+                           _azure_extensions_portal_hint(db_host)))
+                    plog('  ✗ ' + msg)
                     return jsonify({'success': False, 'error': msg, 'log': log,
                                     'extensions_not_whitelisted': True,
                                     'missing_extensions': _az_missing}), 400
-                plog('  \u2713 azure.extensions covers all 4 required: ' + ','.join(_az_need))
+                plog('  ✓ azure.extensions covers all 4 required: '
+                     + ','.join(_AZURE_EXTENSIONS_REQUIRED))
             else:
                 plog('  \u25b3 Could not read azure.extensions (%s) \u2014 confirm POSTGIS, '
                      'PGCRYPTO, FUZZYSTRMATCH and POSTGIS_TOPOLOGY are allow-listed in the '
@@ -18717,64 +18754,31 @@ def takserver_external_db_test_connection():
             # What Azure must ALLOW — which is not the same as what we create.
             #
             # We create postgis and pgcrypto (TAK 5.8 stopped creating them itself).
-            # But TAK's SchemaManager, on both 5.7 and 5.8, opens `upgrade` with
-            # UpgradeCommand -> SchemaManager.purge(), which unconditionally issues:
+            # The allow-list is four, not the two we create: see
+            # _AZURE_EXTENSIONS_REQUIRED for why (a new 5.7 build DROPs the other two,
+            # and Azure rejects that DROP by NAME, even with IF EXISTS).
+            # address_standardizer is NOT included: only SetupPostresOnRDS/
+            # SetupPostresGeneric reference it and neither is on the `upgrade` path.
             #
-            #   DROP EXTENSION IF EXISTS fuzzystrmatch CASCADE;
-            #   DROP EXTENSION IF EXISTS postgis_topology CASCADE;
-            #
-            # On AWS RDS that is a no-op when the extension isn't there. **Azure rejects
-            # a DROP of a non-allow-listed extension by NAME, even with IF EXISTS** —
-            # "extension \"fuzzystrmatch\" is not allow-listed for users". SchemaManager
-            # dies at exit 2 and the database never gets a schema. Measured on
-            # az-test-rds, 2026-09-19, on a fresh 5.7 install.
-            #
-            # So the allow-list is four, not the two we create. address_standardizer is
-            # NOT included: only SetupPostresOnRDS/SetupPostresGeneric reference it and
-            # neither is on the `upgrade` path we run.
-            _AZ_EXT_REASON = {
-                'POSTGIS': 'TAK schema (we create it)',
-                'PGCRYPTO': 'TAK schema (we create it)',
-                'FUZZYSTRMATCH': "SchemaManager.purge() DROPs it — Azure blocks the DROP if it isn't allow-listed",
-                'POSTGIS_TOPOLOGY': "SchemaManager.purge() DROPs it — same",
-            }
-            azure_required = list(_AZ_EXT_REASON)
-            try:
-                # Ask for the ALLOW-LIST, not pg_available_extensions. The latter lists
-                # what the engine could install and answers "yes" for extensions Azure
-                # still refuses, so it passed this check green while the deploy failed.
-                env = dict(os.environ, PGPASSWORD=db_pass)
-                r = subprocess.run(
-                    ['psql', '-h', db_host, '-p', str(db_port), '-U', db_user, '-d', 'postgres',
-                     '-c', 'show azure.extensions;', '--no-password', '-t', '-A'],
-                    capture_output=True, text=True, timeout=15, env=env
-                )
-                if r.returncode == 0:
-                    allowed = set(x.strip().upper() for x in (r.stdout or '').replace('\n', ',').split(',') if x.strip())
-                    missing = [e for e in azure_required if e not in allowed]
-                    if missing:
-                        # Suggest the exact string the UI has shown since this feature
-                        # shipped (static/takserver.js) — an operator must never be handed
-                        # two different values for the same field. ADDRESS_STANDARDIZER is
-                        # not required by anything on the upgrade path, but it is already
-                        # set on boxes in the field and is harmless as a superset.
-                        all_upper = _AZURE_EXTENSIONS_RECOMMENDED
-                        detail = (
-                            'Missing: %s (%s). In Azure Portal → %s → Settings → Server parameters → '
-                            'azure.extensions → set value to: %s → Save.'
-                            % (','.join(missing),
-                               '; '.join(f'{m}: {_AZ_EXT_REASON[m]}' for m in missing),
-                               db_host.split('.')[0], all_upper)
-                        )
-                        add_check('Azure extensions allow-listed', False, detail)
-                    else:
-                        add_check('Azure extensions allow-listed', True,
-                                  'All 4 required extensions allow-listed: ' + ','.join(azure_required))
-                else:
-                    add_check('Azure extensions allow-listed', None,
-                              'Could not read azure.extensions — verify manually in Azure Portal')
-            except Exception as e:
-                add_check('Azure extensions allow-listed', None, f'Extension check skipped: {str(e)[:150]}')
+            # Ask for the ALLOW-LIST, not pg_available_extensions. The latter lists
+            # what the engine could install and answers "yes" for extensions Azure
+            # still refuses, so it passed this check green while the deploy failed.
+            missing = _azure_extensions_probe(db_host, db_port, db_user, db_pass)
+            if missing is None:
+                add_check('Azure extensions allow-listed', None,
+                          'Could not read azure.extensions — verify manually in Azure Portal')
+            elif missing:
+                # Suggest the exact string the UI has shown since this feature
+                # shipped (static/takserver.js) — an operator must never be handed
+                # two different values for the same field.
+                add_check('Azure extensions allow-listed', False,
+                          'Missing: %s (%s). In %s.'
+                          % (','.join(missing),
+                             '; '.join(f'{m}: {_AZURE_EXTENSIONS_REQUIRED[m]}' for m in missing),
+                             _azure_extensions_portal_hint(db_host)))
+            else:
+                add_check('Azure extensions allow-listed', True,
+                          'All 4 required extensions allow-listed: ' + ','.join(_AZURE_EXTENSIONS_REQUIRED))
 
     all_ok = all(c['ok'] for c in checks if c.get('ok') is not None)
     return jsonify({'success': all_ok, 'checks': checks, 'host': db_host, 'port': db_port})
@@ -123429,10 +123433,14 @@ def takserver_update():
         _g = _gate(single_pkgs[0])
         if _g:
             return jsonify({'error': _g}), 400
+        # ops #2895: same as the rpm path. On external_db the update reads and updates the MANAGED
+        # database; without this it read a leftover local `cot` and left TAK stopped.
+        _edb = tak_cfg.get('external_db') if tak_cfg.get('mode') == 'external_db' else None
         upgrade_log.clear()
         upgrade_status.update({'running': True, 'complete': False, 'error': False})
         threading.Thread(target=_tak_update_job('upgrade', run_takserver_upgrade, upgrade_log, upgrade_status),
-                         args=(os.path.join(UPLOAD_DIR, single_pkgs[0]),), daemon=True).start()
+                         args=(os.path.join(UPLOAD_DIR, single_pkgs[0]),),
+                         kwargs={'external_db': _edb}, daemon=True).start()
     return jsonify({'success': True})
 
 @app.route('/api/takserver/update/log')
@@ -127275,16 +127283,36 @@ def _verify_takserver_dpkg_ok(ulog):
     return False
 
 
-def run_takserver_upgrade(pkg_path):
+def run_takserver_upgrade(pkg_path, external_db=None):
+    """Native .deb TAK Server update (one server).
+
+    ops #2895: external_db (tak_deployment['external_db'] when the mode is external_db, else None)
+    makes the schema step use the MANAGED database: SchemaManager runs against it before the
+    restart and its schema_version is read from it, never from a leftover local `cot`. Same as
+    run_takserver_upgrade_rhel. None = the local-database path, unchanged."""
     def ulog(msg):
         entry = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
         upgrade_log.append(entry)
         print(entry, flush=True)
+    snap_label = None
+
+    def stop_failed():
+        _tak_update_state_note(ulog, external_db, snap_label)
+        upgrade_status.update({'running': False, 'complete': False, 'error': True})
     try:
         pkg_name = os.path.basename(pkg_path)
         ulog("=" * 50)
         ulog("TAK Server update (upgrade)")
         ulog("=" * 50)
+        # ops #2895: a managed database that does not answer now will not answer after the
+        # package stopped TAK either. Refuse while nothing is changed.
+        if external_db:
+            _pre = _tak_external_schema_precheck(external_db, pkg_name, ulog)
+            if _pre:
+                ulog("✗ " + _pre)
+                ulog("  Nothing was installed; TAK Server is unchanged.")
+                upgrade_status.update({'running': False, 'complete': False, 'error': True})
+                return
         # v10.2.8 W11a (native) — the package ships a stock cert-metadata.sh with placeholders
         # and overwrites ours; keep its values to carry into the new file after the install.
         try:
@@ -127341,7 +127369,7 @@ def run_takserver_upgrade(pkg_path):
         _schema_log_from = len(upgrade_log)          # 10.5.0 T2: what the package prints from here
         dpkg_result = _tak_upgrade_dpkg_configure_a(ulog, upgrade_log, pkg_path=pkg_path)
         if not dpkg_result:
-            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            stop_failed()
             return
         if dpkg_result == 'ALREADY_INSTALLED':
             ulog("Package already installed via re-unpack + configure — skipping redundant apt-get install.")
@@ -127354,41 +127382,51 @@ def run_takserver_upgrade(pkg_path):
                 rc = _tak_upgrade_apt_install(os.path.dirname(pkg_path), pkg_name, upgrade_log, timeout_sec=3600)
             except subprocess.TimeoutExpired as te:
                 ulog("Error: " + str(te))
-                upgrade_status.update({'running': False, 'complete': False, 'error': True})
+                stop_failed()
                 return
             if rc != 0:
                 ulog("Update failed (exit " + str(rc) + ")")
-                upgrade_status.update({'running': False, 'complete': False, 'error': True})
+                stop_failed()
                 return
         # 10.5.0 T2: the package prints "Database updated" and exits 0 even when its schema step
         # could not run on this Java. Read what it printed, and ask the database.
         _pkg_text = '\n'.join(str(x) for x in upgrade_log[_schema_log_from:])
         _why = _tak_schema_output_failure(_pkg_text)
         _need_sv = _tak_min_schema_version(pkg_name)
-        _sv_now = _tak58_schema_version() if _need_sv > 1 else None
-        _catch_failed = False
-        # ops #2423: a box that moved from PostgreSQL 15 to 18 still has the 15 binaries. The 5.9
-        # package sees them, skips its own database setup ("A pg15 install has been detected") and
-        # leaves the schema on 106. Run TAK's setup ourselves, on the 18 cluster only, then read the
-        # schema again. 5.8 and older ask for nothing here (_need_sv <= 100).
-        _pg15_skip = bool(_TAK_PG15_SKIP_RE.search(_pkg_text))
-        if (not _why and _need_sv > 100
-                and (_pg15_skip or _sv_now is None or _sv_now < _need_sv)):
-            if _pg15_skip:
-                ulog("  The package skipped its database setup because PostgreSQL 15 files are still "
-                     "on this box. Finishing the database update here.")
-            _catch_failed = not _tak_local_schema_catchup(pkg_name, ulog)
-            _sv_now = _tak58_schema_version()
-        if _why or _catch_failed or (_sv_now is not None and _sv_now < _need_sv):
-            ulog("✗ " + (_why or (f"The database is on schema_version {_sv_now}; this TAK Server "
-                                  f"needs >= {_need_sv}. The schema update did not apply."
-                                  if _sv_now is not None else
-                                  "The database schema could not be read or updated; this TAK Server "
-                                  f"needs schema_version >= {_need_sv}.")))
-            ulog("  The update is NOT complete. Fix the cause above and run Update again, or roll "
-                 "back from the pre-upgrade snapshot.")
-            upgrade_status.update({'running': False, 'complete': False, 'error': True})
-            return
+        if external_db:
+            # ops #2895: TAK's database is the managed one. The local cluster (often a leftover
+            # `cot` from before a move to the managed database) is not read and not set up here.
+            _why = _why or _tak_external_schema_update(external_db, pkg_name, ulog, upgrade_log)
+            if _why:
+                ulog("✗ " + _why)
+                ulog("  The update is NOT complete. Fix the cause above and run Update again.")
+                stop_failed()
+                return
+        else:
+            _sv_now = _tak58_schema_version() if _need_sv > 1 else None
+            _catch_failed = False
+            # ops #2423: a box that moved from PostgreSQL 15 to 18 still has the 15 binaries. The 5.9
+            # package sees them, skips its own database setup ("A pg15 install has been detected") and
+            # leaves the schema on 106. Run TAK's setup ourselves, on the 18 cluster only, then read the
+            # schema again. 5.8 and older ask for nothing here (_need_sv <= 100).
+            _pg15_skip = bool(_TAK_PG15_SKIP_RE.search(_pkg_text))
+            if (not _why and _need_sv > 100
+                    and (_pg15_skip or _sv_now is None or _sv_now < _need_sv)):
+                if _pg15_skip:
+                    ulog("  The package skipped its database setup because PostgreSQL 15 files are still "
+                         "on this box. Finishing the database update here.")
+                _catch_failed = not _tak_local_schema_catchup(pkg_name, ulog)
+                _sv_now = _tak58_schema_version()
+            if _why or _catch_failed or (_sv_now is not None and _sv_now < _need_sv):
+                ulog("✗ " + (_why or (f"The database is on schema_version {_sv_now}; this TAK Server "
+                                      f"needs >= {_need_sv}. The schema update did not apply."
+                                      if _sv_now is not None else
+                                      "The database schema could not be read or updated; this TAK Server "
+                                      f"needs schema_version >= {_need_sv}.")))
+                ulog("  The update is NOT complete. Fix the cause above and run Update again, or roll "
+                     "back from the pre-upgrade snapshot.")
+                stop_failed()
+                return
         ne_changed, ne_msg = _sanitize_coreconfig_name_entries()
         if ne_changed:
             ulog(f"NameEntry fix: {ne_msg}")
@@ -127427,13 +127465,13 @@ def run_takserver_upgrade(pkg_path):
         generate_caddyfile(settings)
         _caddy_reload()
         if not _verify_takserver_dpkg_ok(ulog):
-            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            stop_failed()
             return
         ulog("TAK Server update complete.")
         upgrade_status.update({'running': False, 'complete': True, 'error': False})
     except Exception as e:
         ulog("Error: " + str(e))
-        upgrade_status.update({'running': False, 'complete': False, 'error': True})
+        stop_failed()
 
 def _tak_rpm_installed_matches(rpm_path, name='takserver'):
     """Does `rpm -q NAME` report the version-release the rpm FILE holds? (ops #1336)
@@ -127529,6 +127567,132 @@ def _tak_local_schema_catchup(pkg_name, say):
     return False
 
 
+def _tak_external_schema_precheck(external_db, pkg_name, say):
+    """ops #2895: before a native update installs anything, the managed database must answer.
+
+    The update reads the managed schema after the package installs; if it cannot, TAK Server is
+    left stopped. So ask once first, while nothing is changed. Returns None when it answered (or
+    the package asks no schema floor), else a plain reason. Never falls back to the local cluster."""
+    need = _tak_min_schema_version(pkg_name)
+    if need <= 1:
+        return None
+    host = (external_db.get('host') or '').strip()
+    if not host:
+        return ("External / Managed Database mode has no database host saved, so the update cannot "
+                "check the managed database.")
+    sv = _tak58_external_schema_version(external_db)
+    if sv is None:
+        return (f"Could not read the schema version of the managed database at {host}. Check that "
+                f"the database is up, Test Connection passes, and the password is saved. The "
+                f"update does not use the local PostgreSQL on this box for this check.")
+    say(f"\u2713 Managed database at {host} answers (schema_version {sv}).")
+    if _is_azure_pg_host(host):
+        _tak_external_azure_extensions_note(external_db, host, say)
+    return None
+
+
+def _is_azure_pg_host(host):
+    """ops #2895: True only when the database host name ENDS in .postgres.database.azure.com.
+    An exact suffix test, not a substring: 'x.postgres.database.azure.com.example.net' is False."""
+    return (host or '').strip().lower().rstrip('.').endswith('.postgres.database.azure.com')
+
+
+def _tak_external_azure_extensions_note(external_db, host, say):
+    """ops #2895, Azure only: report the azure.extensions allow-list before an update. It WARNS and
+    never blocks: SchemaManager `upgrade` on an existing schema never drops or creates an extension
+    (5.8/5.9 never call purge(); 5.7 calls it only for a new, empty database), so a short list
+    cannot break this update. It matters for a new build (Provision blocks there)."""
+    missing = _azure_extensions_probe(host, int(external_db.get('port') or 5432),
+                                      external_db.get('user') or 'martiuser',
+                                      external_db.get('password') or '',
+                                      external_db.get('name') or 'cot')
+    if missing is None:
+        say(f"\u25b3 Could not read azure.extensions on {host}. The update goes on. Confirm in the "
+            f"Azure Portal that it allows {', '.join(_AZURE_EXTENSIONS_REQUIRED)}.")
+    elif missing:
+        say(f"\u25b3 Azure: azure.extensions does not allow {', '.join(missing)}. The update goes on: "
+            f"a TAK update of an existing schema does not use them, but a new database build does. "
+            f"To fix: {_azure_extensions_portal_hint(host)}.")
+    else:
+        say(f"\u2713 azure.extensions allows all {len(_AZURE_EXTENSIONS_REQUIRED)} required "
+            f"extensions.")
+
+
+def _tak_external_schema_update(external_db, pkg_name, say, log_lines):
+    """ops #2895: apply this package's schema to the MANAGED database and read it back.
+
+    TAK's SchemaManager reads the JDBC target from /opt/tak/CoreConfig.xml (the managed database
+    on an external_db box), the same block the external-DB deploy and the 5.8 migration run. The
+    version is read from the managed database only; a leftover local `cot` is never asked.
+    Returns None when the schema is current, else a plain reason (the caller stops before the
+    restart). An unreadable managed schema is a failure, not a pass."""
+    host = (external_db.get('host') or '').strip()
+    if not host:
+        return ("External / Managed Database mode has no database host saved, so the managed "
+                "schema could not be updated or read.")
+    if not os.path.exists('/opt/tak/db-utils/SchemaManager.jar'):
+        return ("The package did not provide /opt/tak/db-utils/SchemaManager.jar, so the managed "
+                "database schema could not be updated.")
+    say(f"External DB: running SchemaManager against the managed database ({host})...")
+    try:
+        sm = subprocess.run('cd /opt/tak && java -jar /opt/tak/db-utils/SchemaManager.jar upgrade 2>&1',
+                            shell=True, capture_output=True, text=True, timeout=3600)
+    except subprocess.TimeoutExpired:
+        return "SchemaManager did not finish against the managed database in 60 minutes."
+    smo = (sm.stdout or '') + (sm.stderr or '')
+    for ln in smo.strip().split('\n')[-12:]:
+        if ln.strip():
+            log_lines.append("  " + ln)
+    why = _tak_schema_output_failure(smo)
+    if why:
+        return why
+    need = _tak_min_schema_version(pkg_name)
+    if need > 1:
+        sv = _tak58_external_schema_version(external_db)
+        if sv is None:
+            return (f"Could not read the schema version of the managed database at {host} after "
+                    f"SchemaManager ran (exit {sm.returncode}). This TAK Server needs "
+                    f"schema_version >= {need}. The local PostgreSQL on this box is not used for "
+                    f"this check.")
+        if sv < need:
+            return (f"The managed database is on schema_version {sv}; this TAK Server needs "
+                    f">= {need}. The schema update did not apply.")
+        say(f"\u2713 Managed database schema is current (schema_version {sv}).")
+        return None
+    if sm.returncode == 0 or 'SchemaManager complete' in smo or 'up to date' in smo.lower():
+        say("\u2713 SchemaManager upgrade complete (managed database schema current)")
+    else:
+        say(f"\u26a0 SchemaManager exited {sm.returncode} \u2014 check output above; TAK may still "
+            f"start if schema was partially applied.")
+    return None
+
+
+def _tak_update_state_note(say, external_db=None, snap_label=None):
+    """ops #2895: after a failed native update, say plainly whether TAK Server runs.
+
+    The .deb preinst stops TAK before it unpacks, and a failed update does not start it again (it
+    must not run on an old schema). The log used to end without saying so; the box stayed down
+    until someone pressed Start. Reads the real state; never changes it. Native .deb/.rpm boxes
+    only (a container box never takes these update paths), so plain systemctl, no shell."""
+    try:
+        st = (subprocess.run(['systemctl', 'is-active', 'takserver'], capture_output=True,
+                             text=True, timeout=20).stdout or '').strip()
+    except Exception:
+        st = ''
+    if st in ('active', 'activating', 'reloading'):
+        say("  TAK Server is running.")
+    elif st:
+        say(f"  \u26a0 TAK Server is STOPPED ({st[:40]}), so users cannot connect. The update does "
+            f"not start it on a failed step. Fix the cause above, then run Update again.")
+    else:
+        say("  \u26a0 Could not read whether TAK Server is running. Check it on the Services page.")
+    if external_db:
+        say("  A snapshot rollback restores this box only. It does not restore the managed "
+            "database.")
+    elif snap_label:
+        say(f"  The pre-upgrade snapshot [{snap_label}] is in Snapshots & Recovery.")
+
+
 def run_takserver_upgrade_rhel(rpm_path, external_db=None):
     """v10.0.1 — RHEL/Rocky native .rpm TAK Server upgrade via dnf. `dnf install` of the new .rpm
     upgrades in place and PRESERVES the existing cot database (TAK config guide §5.2.1 — dnf keeps
@@ -127560,6 +127724,13 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
         if subprocess.run(f'rpm -qp {shlex.quote(rpm_path)} > /dev/null 2>&1', shell=True, capture_output=True, timeout=30).returncode != 0:
             ulog("✗ FATAL: the uploaded .rpm is corrupted or incomplete (rpm -qp failed). Re-upload a fresh takserver-*.noarch.rpm.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+        # ops #2895: the managed database must answer before anything is installed.
+        if external_db:
+            _pre = _tak_external_schema_precheck(external_db, pkg_name, ulog)
+            if _pre:
+                ulog("✗ " + _pre)
+                ulog("  Nothing was installed; TAK Server is unchanged.")
+                upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
 
         # Pre-upgrade snapshot — abort if it fails (protect current data), same as the .deb path.
         snap_label = f"pre-upgrade-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}"
@@ -127606,6 +127777,7 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
             rc(f'dnf reinstall -y {shlex.quote(rpm_path)} 2>&1 || dnf install -y {shlex.quote(rpm_path)} --setopt=clean_requirements_on_remove=false 2>&1')
         if not os.path.exists('/opt/tak'):
             ulog("✗ FATAL: /opt/tak not found after rpm upgrade — check `rpm -q takserver` / `dnf history`.")
+            _tak_update_state_note(ulog, external_db, snap_label)
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
         # ops #1336: /opt/tak exists on EVERY box, so it proves nothing. Ask rpm what is installed.
         # dnf refuses some installs (an older package, a missing dependency) and the old package
@@ -127630,11 +127802,13 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
             ulog("✗ " + _why)
             ulog("  The update is NOT complete and TAK Server was not restarted. Fix the cause and "
                  f"run Update again, or roll back from the pre-upgrade snapshot [{snap_label}].")
+            _tak_update_state_note(ulog, external_db)
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
         # 10.5.0 T5: a local database must be on the schema this package needs before TAK restarts.
         if not external_db and not _tak_local_schema_catchup(pkg_name, ulog):
             ulog("  The update is NOT complete and TAK Server was not restarted. Run Update again, or "
                  f"roll back from the pre-upgrade snapshot [{snap_label}].")
+            _tak_update_state_note(ulog)
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
 
         # SELinux: the rpm ships apply-selinux.sh — re-apply under enforcing (postinst may reset it).
@@ -127657,28 +127831,16 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
         # was schema-compatible). SchemaManager reads the JDBC-preserved CoreConfig.xml from
         # /opt/tak (no CLI flags — same proven block as the external-DB deploy). Idempotent
         # 'upgrade': "already up to date" on a no-op jump.
-        if external_db and (external_db.get('host') or '').strip() and os.path.exists('/opt/tak/db-utils/SchemaManager.jar'):
-            ulog("External DB: running SchemaManager against RDS (applying schema deltas)...")
-            _sm = subprocess.run('cd /opt/tak && java -jar /opt/tak/db-utils/SchemaManager.jar upgrade 2>&1',
-                                 shell=True, capture_output=True, text=True, timeout=300)
-            _smo = (_sm.stdout or '') + (_sm.stderr or '')
-            for _ln in _smo.strip().split('\n')[-12:]:
-                if _ln.strip(): upgrade_log.append("  " + _ln)
-            # 10.5.0 T2: a schema tool that could not run on this Java, or a database below the
-            # schema this package needs, is a failed update whatever SchemaManager printed.
-            _why = _tak_schema_output_failure(_smo)
-            _need_sv = _tak_min_schema_version(pkg_name)
-            _rds_sv = _tak58_external_schema_version(external_db) if _need_sv > 1 else None
-            if _why or (_need_sv > 1 and _rds_sv is not None and _rds_sv < _need_sv):
-                ulog("✗ " + (_why or f"The managed database is on schema_version {_rds_sv}; this TAK "
-                                     f"Server needs >= {_need_sv}. The schema update did not apply."))
-                ulog("  TAK Server was NOT restarted. Fix the cause above and run Update again, or "
-                     "roll back from the pre-upgrade snapshot.")
+        # ops #2895: shared with the .deb path. An unreadable managed schema is a failure now (it
+        # was let through), and an external_db box with no host fails instead of skipping.
+        if external_db:
+            _why = _tak_external_schema_update(external_db, pkg_name, ulog, upgrade_log)
+            if _why:
+                ulog("✗ " + _why)
+                ulog("  The update is NOT complete and TAK Server was NOT restarted. Fix the cause "
+                     "above and run Update again.")
+                _tak_update_state_note(ulog, external_db)
                 upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
-            if _sm.returncode == 0 or 'SchemaManager complete' in _smo or 'up to date' in _smo.lower():
-                ulog("✓ SchemaManager upgrade complete (RDS schema current)")
-            else:
-                ulog(f"⚠ SchemaManager exited {_sm.returncode} — check output above; TAK may still start if schema was partially applied.")
         # 10.5.0 T3: same as the .deb update: a 5.9 package replaces setenv.sh and our JVM pin; pin Java 25 again.
         if _tak_required_java(pkg_name) >= 25:
             _tak_deploy_pin_jvm(rpm_path, ulog)
@@ -127695,6 +127857,7 @@ def run_takserver_upgrade_rhel(rpm_path, external_db=None):
         upgrade_status.update({'running': False, 'complete': True, 'error': False})
     except Exception as e:
         ulog("Error: " + str(e))
+        _tak_update_state_note(ulog, external_db)
         upgrade_status.update({'running': False, 'complete': False, 'error': True})
 
 
@@ -150386,7 +150549,14 @@ def _selfheal_takserver_half_configured(plog=None):
             # read the schema back, so new code never runs on an old schema unnoticed.
             # Local cot database only; a remote one is not read here.
             try:
-                if _tak58_schema_version() is not None:
+                # ops #2895: on external_db / two_server boxes TAK's database is not the local
+                # cluster. A leftover local `cot` answers here, so ask the mode, not the cluster.
+                _sh_mode = _get_tak_deployment_config(load_settings()).get('mode')
+                if _sh_mode in ('external_db', 'two_server'):
+                    _log(f'takserver self-heal: TAK database is not on this box ({_sh_mode}); '
+                         'the local database setup is skipped. Run the TAK Server update again '
+                         'to update the database schema.')
+                elif _tak58_schema_version() is not None:
                     _before = _tak58_schema_version()
                     _rc = _tak58_run_setup_db()
                     _after = _tak58_schema_version()
