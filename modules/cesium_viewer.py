@@ -32,7 +32,7 @@ from .map_packs import MB, Refused
 
 KEY = 'cesium'
 PAGE, API = '/cesium-tiles/viewer', '/api/cesium-tiles/viewer'
-MAX_LIB = 120 * MB                  # the npm file is about 60 MB
+MAX_LIB = 120 * MB                  # the npm file is about 24 MB
 MAX_SETS = 200
 GROUND = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'simulator', 'fmv', 'page', 'ground.js')
 PICTURES = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp'}

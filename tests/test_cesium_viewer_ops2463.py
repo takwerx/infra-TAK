@@ -265,6 +265,11 @@ def test_the_page_runs_no_inline_script():
     assert 'innerHTML' not in JS and 'insertAdjacentHTML' not in JS and 'document.write' not in JS and 'eval(' not in JS
 
 
+def test_cesiumjs_starts_without_eval():
+    """Seen in Chromium: Knockout in Cesium.js runs (0, eval)("this"), the CSP refuses it, and `Cesium` stays undefined."""
+    assert JS.index("window.eval = (s) => { if (s === 'this') return window; throw") < JS.index("await script(lib + 'Cesium.js')")
+
+
 def test_the_page_names_one_outside_host_and_no_ion():
     assert set(re.findall(r'https?://[^/\'" ]+', HTML + JS + CSS)) == {'https://imagery.nationalmap.gov'}
     assert not re.search(r'Ion\.|IonResource|defaultAccessToken|createWorld|fromIonAssetId', JS)
@@ -297,5 +302,8 @@ def test_the_viewer_csp_is_only_on_the_viewer():
     assert all(csp(p) == usual for p in ('/cesium-tiles', '/cesium-tiles/viewers', '/api/cesium-tiles/viewer/state', '/cesium-tiles/other'))
     mine = dict(d.strip().split(' ', 1) for d in csp('/cesium-tiles/viewer').split(';'))
     assert csp('/cesium-tiles/viewer/lib/9.9/Workers/w.js') == csp('/cesium-tiles/viewer') != usual
+    ktx2 = csp('/cesium-tiles/viewer/lib/9.9/Workers/transcodeKTX2.js')         # this one worker makes functions from text
+    assert ktx2.replace(" 'unsafe-eval'", '') == csp('/cesium-tiles/viewer') and ktx2.count("'unsafe-eval'") == 1
+    assert all(csp(p) == csp('/cesium-tiles/viewer') for p in ('/cesium-tiles/viewer/tiles/Workers/transcodeKTX2.js', '/cesium-tiles/viewer/lib/9.9/Cesium.js'))
     assert mine['script-src'] == "'self' 'wasm-unsafe-eval'" and mine['object-src'] == "'none'" and mine['frame-ancestors'] == "'none'"
     assert set(re.findall(r'https?://\S+', ' '.join(mine.values()))) == {'https://imagery.nationalmap.gov'}

@@ -2971,9 +2971,11 @@ def apply_security_headers(response):
     # ops #2463: the 3D viewer and every file it loads. It runs no inline script; CesiumJS needs WebAssembly and
     # workers; the only outside host is the USGS picture server, so a 3D Tiles set cannot call another one.
     if not strict and (request.path == '/cesium-tiles/viewer' or request.path.startswith('/cesium-tiles/viewer/')):
+        # A worker obeys the policy of its own file. The one that unpacks KTX2 pictures makes functions from text (Emscripten).
+        ktx2 = " 'unsafe-eval'" if request.path.startswith('/cesium-tiles/viewer/lib/') and request.path.endswith('/Workers/transcodeKTX2.js') else ''
         csp = (
             "default-src 'self'; "
-            "script-src 'self' 'wasm-unsafe-eval'; "
+            f"script-src 'self' 'wasm-unsafe-eval'{ktx2}; "
             "worker-src 'self' blob:; "
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: blob: https://imagery.nationalmap.gov; "
