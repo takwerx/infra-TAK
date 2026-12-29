@@ -13397,6 +13397,121 @@ def _ensure_access_hardening(plog=None):
         return False
 
 
+# ============================================================================
+# W10 — noexec on /tmp and /var/tmp (ops #1103, STIG fix plan). Hardened posture only.
+# OpenSCAP STIG mount_option_tmp_noexec and mount_option_var_tmp_noexec. The broker already
+# binds both folders nosuid,nodev at boot (ops #645 W2.5), which makes each one a mount point
+# the scan then checks. The broker's fixed-shape op `tmp_noexec` (an action and nothing else)
+# writes a root-owned marker, remounts both folders noexec now, and the boot unit reads the
+# marker. Revert removes the marker and remounts with exec. Standard posture: nothing.
+# ============================================================================
+def _tx_call(action):
+    """Run the tmp_noexec op. Returns (ok, result dict or error text). A broker older than this
+    console answers `unknown op`: not a fault, the next console start tries again."""
+    if not _sys.platform.startswith('linux'):
+        return True, {'ok': True, 'skipped': 'not Linux'}
+    if action not in ('status', 'apply', 'revert'):
+        return False, 'bad action %r' % (action,)
+    if _broker_should_route() and _broker_available():
+        try:
+            r = _broker_request({'op': 'tmp_noexec', 'action': action}, timeout=120)
+        except BrokerError as e:
+            return False, 'broker unreachable: %s' % e
+        except Exception as e:
+            return False, 'broker request failed: %s' % str(e)[:200]
+        if not r.get('ok'):
+            err = (r.get('error') or 'broker refused the request')[:300]
+            if 'unknown op' in err:
+                return False, 'broker too old, restart pending (%s)' % err
+            return False, err
+        return True, r
+    if os.getuid() != 0:
+        return False, 'console is neither root nor broker-routed: cannot remount /tmp'
+    try:
+        m = _broker_module()
+        m._check_tmp_noexec({'action': action})
+        r = m._do_tmp_noexec({'action': action})
+    except Exception as e:
+        return False, str(e)[:300]
+    if not r.get('ok'):
+        return False, (r.get('error') or 'tmp noexec failed')[:300]
+    return True, r
+
+
+def _tx_apply(h, log):
+    """Make /tmp and /var/tmp noexec. Idempotent. False on any error; the caller rolls the other
+    controls back."""
+    ok, r = _tx_call('apply')
+    if not ok:
+        log('W10: failed (%s)' % r)
+        return False
+    pending = (r.get('pending') or '') if isinstance(r, dict) else ''
+    h.setdefault('applied', {})['W10_tmpexec'] = {'pending': pending}
+    log('W10: /tmp and /var/tmp noexec%s' % ((' (waits: %s)' % pending) if pending else ''))
+    return True
+
+
+def _tx_revert(h, log):
+    """Put exec back. Safe on a box that never had W10."""
+    (h.get('applied') or {}).pop('W10_tmpexec', None)
+    ok, r = _tx_call('revert')
+    if not ok:
+        log('W10: revert problem (%s)' % r)
+        return True
+    log('W10: reverted: /tmp and /var/tmp allow exec again')
+    return True
+
+
+def _tx_verify(h):
+    if 'W10_tmpexec' not in (h.get('applied') or {}):
+        return (False, 'noexec on /tmp not applied')
+    ok, r = _tx_call('status')
+    if not ok:
+        return (False, str(r)[:200])
+    if not isinstance(r, dict) or r.get('skipped'):
+        return (True, 'not applicable on this host')
+    if not r.get('marker'):
+        return (False, 'noexec marker missing')
+    if r.get('blocked'):
+        return (True, 'noexec waits for the SELinux module: %s' % str(r['blocked'])[:120])
+    bad = [d for d, v in sorted((r.get('dirs') or {}).items()) if not v.get('noexec')]
+    if bad:
+        return (False, '%s not noexec' % ', '.join(bad))
+    return (True, '/tmp and /var/tmp are noexec')
+
+
+def _hardening_control_w10():
+    """W10 — noexec on /tmp and /var/tmp."""
+    return {'key': 'W10_tmpexec', 'title': 'No programs run from /tmp and /var/tmp',
+            'desc': 'The shared temp folders are mounted noexec (on top of nosuid and nodev), so a file '
+                    'dropped there cannot be run. Installers that start a program straight from /tmp '
+                    'fail while this is on. Turning Hardened off puts exec back at once.',
+            'apply': _tx_apply, 'verify': _tx_verify, 'revert': _tx_revert}
+
+
+def _ensure_tmp_noexec(plog=None):
+    """Update Now: a box that is already Hardened gets W10 at console start. Standard: nothing.
+    Idempotent. Best effort: never raises. An old broker is logged and tried at the next start."""
+    log = plog or (lambda m: print(m, flush=True))
+    try:
+        if not is_hardened():
+            return False
+        h = load_hardening()
+        verdict = _tx_verify(h)
+        if verdict[0]:
+            return False
+        lines = ['was: %s' % verdict[1]]
+        done = _tx_apply(h, lines.append)
+        if done:
+            save_hardening(h)
+        log('Startup migration: noexec on /tmp %s (ops #1103): %s' % (
+            'applied' if done else 'NOT applied', '; '.join(lines)[:300]))
+        return bool(done)
+    except Exception as e:
+        log('Startup migration: noexec on /tmp skipped (non-fatal): %s' % str(e)[:160])
+        return False
+
+
 def _hardening_registry():
     """Ordered control list. Apply runs in order; revert runs in reverse.
     W1 (the risky auth flip) is always LAST so a working revert exists before it."""
@@ -13408,6 +13523,7 @@ def _hardening_registry():
         _hardening_control_w4(),
         _hardening_control_w8(),
         _hardening_control_w9(),
+        _hardening_control_w10(),
         _hardening_control_w1(),
     ]
 
@@ -157327,6 +157443,12 @@ def _startup_migrations():
             _ensure_access_hardening()
         except Exception as _ac_err:
             print(f"Startup migration: access hardening error (non-fatal): {_ac_err}")
+
+        # ops #1103 STIG plan: and noexec on /tmp and /var/tmp.
+        try:
+            _ensure_tmp_noexec()
+        except Exception as _tx_err:
+            print(f"Startup migration: noexec on /tmp error (non-fatal): {_tx_err}")
 
         # v0.9.24 Item 3 + v0.9.26-alpha hotfix #3: Bump PgBouncer pool sizing
         # on existing installs. v0.9.23 shipped 25/5 (30-conn ceiling); v0.9.24

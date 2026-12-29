@@ -13715,6 +13715,8 @@ def _evaluate(req):
             _check_wazuh_server(req)        # ops #1421 phase 2a
         elif op == 'access_harden':
             _check_access_harden(req)       # ops #1103 wave 2
+        elif op == 'tmp_noexec':
+            _check_tmp_noexec(req)          # ops #1103 STIG
         else:
             return ('DENY', f'unknown op: {op}')
         return ('ALLOW', '')
@@ -13828,7 +13830,7 @@ def _dispatch(req, peer):
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
               'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_check_coreconfig', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
               'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
-              'relay_return_routes', 'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls',
+              'relay_return_routes', 'access_harden', 'tmp_noexec', 'wazuh_agent', 'wazuh_server', 'unload_tls',
               'video_port_guard'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
@@ -13883,6 +13885,8 @@ def _dispatch(req, peer):
             _n = len(req.get('addresses') or req.get('allow') or [])
             summary = f"action={str(req.get('action'))[:20]} server={str(req.get('server', '-'))[:80]} addresses={_n}"
         elif op == 'access_harden':
+            summary = f"action={req.get('action')}"
+        elif op == 'tmp_noexec':
             summary = f"action={req.get('action')}"
         else:
             summary = _summary(req)
@@ -13946,6 +13950,8 @@ def _dispatch(req, peer):
             return _do_wazuh_server(req)
         if op == 'access_harden':
             return _do_access_harden(req)
+        if op == 'tmp_noexec':
+            return _do_tmp_noexec(req)
         return _do_pgminer_scan(req)
     if op == 'etl':
         # The console reaches the same verb on the main socket (status, uninstall
@@ -15507,16 +15513,18 @@ def _mountinfo(text=None):
     return out
 
 
-def _nosuid_plan(targets, mounts):
-    """Commands that make each target nosuid,nodev, given the current mounts."""
+def _nosuid_plan(targets, mounts, noexec=()):
+    """Commands that make each target nosuid,nodev (and noexec for the folders in `noexec`),
+    given the current mounts."""
     cmds = []
     for d in targets:
+        flags = NOSUID_FLAGS + (('noexec',) if d in noexec else ())
         opts = mounts.get(d)
-        if opts is not None and all(x in opts for x in NOSUID_FLAGS):
+        if opts is not None and all(x in opts for x in flags):
             continue
         if opts is None:
             cmds.append(['mount', '--rbind', d, d])
-        cmds.append(['mount', '-o', 'remount,bind,' + ','.join(NOSUID_FLAGS), d])
+        cmds.append(['mount', '-o', 'remount,bind,' + ','.join(flags), d])
     return cmds
 
 
@@ -15581,7 +15589,7 @@ def _apply_nosuid_mounts(run=None):
     run = run or subprocess.run
     mount = shutil.which('mount', path=BROKER_TRUSTED_PATH) or '/bin/mount'
     log, ok = [], True
-    for cmd in _nosuid_plan(_nosuid_targets(), _mountinfo()):
+    for cmd in _nosuid_plan(_nosuid_targets(), _mountinfo(), noexec=_tmp_noexec_dirs()):
         r = run([mount] + cmd[1:], capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
             ok = False
@@ -15659,6 +15667,108 @@ def _converge_nosuid_logged():
     except Exception as e:  # noqa: BLE001 — never let this stop the broker
         AUDIT.info(json.dumps({'op': 'startup', 'verdict': 'ERROR',
                                'summary': 'nosuid unit converge failed: %s' % e}))
+
+
+# ---------------------------------------------------------------------------
+# ops #1103: noexec on /tmp and /var/tmp (Hardened posture only). The folders are already
+# bound nosuid,nodev by the unit above; a STIG scan then sees a mount point with no noexec
+# (mount_option_tmp_noexec, mount_option_var_tmp_noexec). The op `tmp_noexec` has fixed
+# actions and takes no path. `apply` writes a root-owned marker (the console cannot: it is
+# under /var/lib/takwerx-broker/, a denied prefix) and remounts now; the boot unit reads the
+# marker, so the setting survives a reboot. `revert` removes the marker and remounts with exec.
+# ---------------------------------------------------------------------------
+TMP_NOEXEC_MARKER = '/var/lib/takwerx-broker/tmp-noexec'
+TMP_NOEXEC_ACTIONS = ('status', 'apply', 'revert')
+_TMP_NOEXEC_DIRS = ('/tmp', '/var/tmp')
+_TMP_NOEXEC_LOCK = threading.Lock()
+
+
+def _tmp_noexec_wanted(marker=None):
+    path = marker or TMP_NOEXEC_MARKER
+    return os.path.isfile(path) and not os.path.islink(path)
+
+
+def _tmp_noexec_dirs(marker=None, targets=None):
+    """The folders that must be noexec now: none until the marker exists."""
+    if not _tmp_noexec_wanted(marker):
+        return ()
+    return tuple(d for d in (targets if targets is not None else _nosuid_targets())
+                 if d in _TMP_NOEXEC_DIRS)
+
+
+def _check_tmp_noexec(req):
+    if set(req) - {'op', 'timeout', 'action'}:
+        raise Denied('tmp_noexec: takes only an action')
+    if req.get('action') not in TMP_NOEXEC_ACTIONS:
+        raise Denied(f'tmp_noexec: action must be one of {TMP_NOEXEC_ACTIONS}')
+
+
+def _tmp_noexec_status(marker=None, mounts=None, targets=None):
+    mounts = _mountinfo() if mounts is None else mounts
+    dirs = {}
+    for d in (targets if targets is not None else _nosuid_targets()):
+        if d in _TMP_NOEXEC_DIRS:
+            dirs[d] = {'mounted': d in mounts, 'noexec': 'noexec' in mounts.get(d, ())}
+    return {'ok': True, 'marker': _tmp_noexec_wanted(marker), 'dirs': dirs,
+            'blocked': _nosuid_selinux_block()}
+
+
+def _tmp_noexec_apply(marker=None, run=None):
+    marker = marker or TMP_NOEXEC_MARKER
+    os.makedirs(os.path.dirname(marker), mode=0o700, exist_ok=True)
+    tmp = marker + '.tmp'
+    with open(tmp, 'w') as f:
+        f.write('noexec /tmp /var/tmp (ops #1103, Hardened posture)\n')
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, marker)
+    block = _nosuid_selinux_block()
+    if block:
+        # The nosuid mounts themselves wait (ops #1229), so noexec waits with them.
+        st = _tmp_noexec_status(marker)
+        st['pending'] = block
+        return st
+    ok, lines = _apply_nosuid_mounts(run=run)
+    st = _tmp_noexec_status(marker)
+    st['log'] = lines[-6:]
+    if not ok or not all(v['noexec'] for v in st['dirs'].values()):
+        st['ok'] = False
+        st['error'] = ('; '.join(lines))[:300] or 'a folder is not noexec'
+    return st
+
+
+def _tmp_noexec_revert(marker=None, run=None):
+    marker = marker or TMP_NOEXEC_MARKER
+    try:
+        os.remove(marker)
+    except FileNotFoundError:
+        pass
+    run = run or subprocess.run
+    mount = shutil.which('mount', path=BROKER_TRUSTED_PATH) or '/bin/mount'
+    mounts = _mountinfo()
+    log, ok = [], True
+    for d in _nosuid_targets():
+        if d in _TMP_NOEXEC_DIRS and 'noexec' in mounts.get(d, ()):
+            r = run([mount, '-o', 'remount,bind,exec,' + ','.join(NOSUID_FLAGS), d],
+                    capture_output=True, text=True, timeout=60)
+            if r.returncode != 0:
+                ok = False
+                log.append('remount %s failed: %s' % (d, (r.stderr or '').strip()[:200]))
+    st = _tmp_noexec_status(marker)
+    st['reverted'] = True
+    if not ok:
+        st['ok'] = False
+        st['error'] = '; '.join(log)[:300]
+    return st
+
+
+def _do_tmp_noexec(req):
+    action = req.get('action')
+    with _TMP_NOEXEC_LOCK:
+        if action == 'status':
+            return _tmp_noexec_status()
+        if action == 'apply':
+            return _tmp_noexec_apply()
+        return _tmp_noexec_revert()
 
 
 def serve():
