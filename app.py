@@ -108,6 +108,8 @@ from modules import mediamtx_login as _ml   # ops #1273: keep the operator's Med
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
+from modules import patch_now_signed as _pns   # ops #2856: signed patch-now list
+from modules import release_sig as _rsig       # ops #2856: release tag signature check
 from modules import takserver_sso as _sso
 from modules import portal_users as _portal   # ops #2556: regular-user portal (hidden until done)
 from modules import logtimes as _logtimes     # ops #1679: times on every module log panel
@@ -17096,6 +17098,56 @@ def update_progress():
     return resp
 
 
+# ops #2856: Update Now on the main channel installs a release tag only when the tag is signed by
+# the takwerx release key (modules/release_sig.py, key in modules/release_signing.pub) and is not
+# older than the version that runs. Both checks only read: a refusal changes nothing on the box.
+_RELEASE_SIG_FAIL_MSG = ('The newest release did not pass our signature check, so it was not installed. '
+                         'Nothing was changed. Try Update Now again later. If this message stays, tell us.')
+_RELEASE_OLDER_MSG = ('The newest release on GitHub ({tag}) is older than the version this console runs '
+                      '({current}), so it was not installed. Nothing was changed. If this message stays, '
+                      'tell us.')
+
+
+def _update_release_tag_check(console_dir, git_cfg, tag_name, current_version=None,
+                              pubkey_path=None, env=None):
+    """(True, '') when refs/tags/<tag_name> may be installed by Update Now, else (False, plain
+    message). It must be: a release version not lower than the running one (an equal one is fine),
+    a signed tag object (a lightweight tag has none) for exactly this name, signed by a pinned
+    release key, and the local tag must resolve to the commit the signature covers."""
+    current = current_version or VERSION
+    offered, running = _rsig.version_key(tag_name), _rsig.version_key(current)
+    if offered is None:
+        print(f"Update Now: {tag_name!r} is not a release version, refused", flush=True)
+        return False, _RELEASE_SIG_FAIL_MSG
+    if running is not None and offered < running:
+        print(f"Update Now: {tag_name} is older than {current}, refused", flush=True)
+        return False, _RELEASE_OLDER_MSG.format(tag=tag_name, current=current)
+    run_env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0', **(env or {})}
+    try:
+        # bytes, not text: the signature covers the exact bytes of the tag object
+        obj = subprocess.run(list(git_cfg) + ['cat-file', 'tag', f'refs/tags/{tag_name}'],
+                             cwd=console_dir, capture_output=True, timeout=15, env=run_env)
+        if obj.returncode != 0:
+            print(f"Update Now: {tag_name} has no signed tag object, refused", flush=True)
+            return False, _RELEASE_SIG_FAIL_MSG
+        signed, why = _rsig.verify_tag_object(obj.stdout, tag_name,
+                                              pubkey_path or _rsig.RELEASE_PUBKEY)
+        if not signed:
+            print(f"Update Now: {tag_name} refused: {why}", flush=True)
+            return False, _RELEASE_SIG_FAIL_MSG
+        rp = subprocess.run(list(git_cfg) + ['rev-parse', '-q', '--verify', f'refs/tags/{tag_name}^{{commit}}'],
+                            cwd=console_dir, capture_output=True, text=True, timeout=15, env=run_env)
+        if rp.returncode != 0 or (rp.stdout or '').strip().lower() != signed:
+            print(f"Update Now: {tag_name} does not resolve to the signed commit {signed[:12]}, refused",
+                  flush=True)
+            return False, _RELEASE_SIG_FAIL_MSG
+    except Exception as e:
+        print(f"Update Now: release signature check failed for {tag_name}: {str(e)[:160]}", flush=True)
+        return False, _RELEASE_SIG_FAIL_MSG
+    print(f"Update Now: {tag_name} is signed by the takwerx release key (commit {signed[:12]})", flush=True)
+    return True, ''
+
+
 def _update_apply_run(_update_lock, _job_id):
     """The update itself (ops #905: it runs in the thread started by update_apply).
 
@@ -17209,6 +17261,11 @@ def _update_apply_run(_update_lock, _job_id):
                     'success': False,
                     'error': ('Could not find the newest release on GitHub. Nothing was changed. '
                               'Click Update Now again in a minute or two.')})
+            # ops #2856: signed by the takwerx release key and not older than this version, checked
+            # before anything reads or runs the new tree. A refusal changes nothing.
+            _sig_ok, _sig_msg = _update_release_tag_check(console_dir, git_cfg, tag_name, env=git_env)
+            if not _sig_ok:
+                return _fail_release_lock({'success': False, 'error': _sig_msg})
             target_label = tag_name
 
         # ops #1329 (items 1-3): with HEAD still where it was, read the new tree, install the
@@ -40259,11 +40316,14 @@ def _os_security_items(seen, unknown, now=None):
 # ── ops #377: patch-now security fixes ─────────────────────────────────────────
 # Some fixes cannot wait for the 36 h grace or the 6 h sweep (actively exploited, critical,
 # "patch now"). Three signals mark a fix patch-now, each from evidence, never a guess:
-#   1. PATCH_NOW_FEED_URL: a takwerx list every box reads hourly (package, fixed version per
-#      OS, what it fixes in plain words). Editing it on GitHub flags a CVE fleet-wide within
-#      the hour, without a release. Each box compares its OWN installed version (dpkg/rpm)
-#      with the fixed one, so "still exposed" and "fixed" come from the package manager.
-#      apt has no offline severity, so on Ubuntu this list is the only patch-now signal.
+#   1. The signed patch-now list: a takwerx list every box reads hourly (package, fixed version
+#      per OS, what it fixes in plain words). It is patch-now.json + .sig in the catalog repo,
+#      signed with the catalog key (modules/patch_now_signed.py has the rules, ops #2856), so
+#      only a list we signed can make a box mail. Publishing a new signed list flags a CVE
+#      fleet-wide within the hour, without a release. Each box compares its OWN installed
+#      version (dpkg/rpm) with the fixed one, so "still exposed" and "fixed" come from the
+#      package manager. apt has no offline severity, so on Ubuntu this list is the only
+#      patch-now signal.
 #   2. A Rocky/RHEL security advisory that dnf rates Critical, for an available update.
 #   3. A critical GitHub advisory that a pending Docker / containerd / Caddy / NetBird update
 #      fixes. Those come from their own repos, which unattended-upgrades skips by design and
@@ -40271,7 +40331,7 @@ def _os_security_items(seen, unknown, now=None):
 #      the ordinary security email (once per version), just not the urgent repeat.
 # A patch-now item mails on the next hourly check, skips the grace, and mails again every
 # 24 h until fixed. Ordinary security patches keep the grace and the one-email rule.
-PATCH_NOW_FEED_URL = 'https://raw.githubusercontent.com/takwerx/infra-TAK/main/security/patch-now.json'
+_PATCH_NOW_CACHE = os.path.join(CONFIG_DIR, 'patch-now')
 PATCH_NOW_CHECK_INTERVAL_S = 3600
 PATCH_NOW_REPEAT_S = 24 * 3600
 PATCH_NOW_FEED_MAX_AGE_S = 7 * 24 * 3600   # last good copy carries a GitHub outage this long
@@ -40418,7 +40478,7 @@ def _pkg_restart_impact(name):
 
 def _patch_now_parse(doc):
     """Validated advisories of a patch-now document. A malformed entry is dropped whole,
-    never half-used. Shape (security/patch-now.json):
+    never half-used. Shape (the "advisories" of the signed patch-now.json, ops #2856):
       {"advisories": [{"id": "CVE-2026-12345",
                        "what": "plain words: what the flaw lets an attacker do",
                        "why": "plain words: why it is urgent (optional)",
@@ -40452,31 +40512,63 @@ def _patch_now_parse(doc):
     return out
 
 
-def _patch_now_advisories(feed, now):
-    """(advisories, feed, ok): PATCH_NOW_BUILTIN plus the fetched list. `feed` is the last
-    good copy ({'at', 'advisories'}, persisted by the caller): a GitHub blip falls back to it
-    for PATCH_NOW_FEED_MAX_AGE_S so reminders do not stop because GitHub did. A 404 is a
-    real "nothing listed". ok=False: no usable list, the caller must treat it as unknown."""
-    import urllib.request
-    import urllib.error
-    feed = feed if isinstance(feed, dict) else {}
+def _patch_now_refresh():
+    """ops #2856: fetch the signed patch-now list at the current commit of the catalog repo's
+    main branch. Returns the verified list (dict) when this fetch proved it current, else None.
+    Never raises. Same rules as _takserver_tested_refresh: both files come from one commit sha,
+    the signature decides, the serial never goes down, and the .sig is written first. A refused
+    or unreadable list (no network, 404, wrong key, older serial, expired, other kind) changes
+    nothing: the verified cache stays as it was."""
     try:
-        req = urllib.request.Request(PATCH_NOW_FEED_URL, headers={'User-Agent': 'infra-TAK'})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            doc = json.loads(resp.read(256 * 1024).decode())
-        feed = {'at': now, 'advisories': _patch_now_parse(doc)}
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            feed = {'at': now, 'advisories': []}
-        else:
-            print(f"[update-notify] patch-now list unreadable: HTTP {e.code}", flush=True)
+        _ref = f'refs/heads/{_pns.PN_BRANCH}'
+        sha = str((_git_ls_remote(_ref, repo=_pns.PN_REPO) or {}).get(_ref) or '')
+        if not _pns.COMMIT_RE.fullmatch(sha):
+            raise ValueError('GitHub returned no commit for the patch-now list')
+        base = f'https://raw.githubusercontent.com/{_pns.PN_REPO}/{sha}/{_pns.PN_FILE}'
+        raw = _takportal_verified_http(base, _pns.PN_MAX_BYTES)
+        sig = _takportal_verified_http(base + '.sig', 4096)
+        have = _pns.cached(_PATCH_NOW_CACHE)
+        try:
+            seen = int((load_settings() or {}).get('patch_now_serial') or 0)
+        except Exception:
+            seen = 0
+        d, why = _pns.accept_fetched(raw, sig, max(_pns.serial_of(have), seen))
+        if d is None:
+            print(f"[update-notify] patch-now list {sha[:12]} refused: {why}", flush=True)
+            return None
+        if have is None or _pns.serial_of(d) != _pns.serial_of(have):
+            # sig first: a cached file with no matching sig is never trusted
+            _etlcat_cache_write(_pns.PN_FILE + '.sig', sig, cache_dir=_PATCH_NOW_CACHE)
+            _etlcat_cache_write(_pns.PN_FILE, raw, cache_dir=_PATCH_NOW_CACHE)
+            s = load_settings()
+            s['patch_now_serial'] = max(seen, _pns.serial_of(d))
+            save_settings(s)
+        return d
     except Exception as e:
-        print(f"[update-notify] patch-now list unreadable: {e}", flush=True)
+        print(f"[update-notify] patch-now list unreadable: {str(e)[:160]}", flush=True)
+        return None
+
+
+def _patch_now_advisories(feed, now):
+    """(advisories, feed, ok): PATCH_NOW_BUILTIN plus the signed list. `feed` is
+    {'at': last time a fetch proved the list current, 'serial': its serial}, persisted by the
+    caller. The advisories always come from the verified cache (_pns.cached, signature checked
+    again on every read), never from `feed`. A GitHub blip, a 404 or a refused list keeps the
+    last verified list for PATCH_NOW_FEED_MAX_AGE_S, so reminders do not stop because GitHub
+    did. "Nothing listed" is a signed list with no advisories. ok=False: no usable list (none
+    verified yet, too old, or a saved state from before the signed list): the caller must treat
+    it as unknown, which carries the reminder state."""
+    feed = feed if isinstance(feed, dict) else {}
+    d = _patch_now_refresh()
+    if d is not None:
+        feed = {'at': now, 'serial': _pns.serial_of(d)}
+    rec = _pns.cached(_PATCH_NOW_CACHE)
     try:
-        ok = now - float(feed.get('at') or 0) <= PATCH_NOW_FEED_MAX_AGE_S
+        ok = (rec is not None and _pns.serial_of(feed) > 0
+              and now - float(feed.get('at') or 0) <= PATCH_NOW_FEED_MAX_AGE_S)
     except (TypeError, ValueError):
         ok = False
-    listed = _patch_now_parse({'advisories': feed.get('advisories')}) if ok else []
+    listed = _patch_now_parse(rec) if ok else []
     return _patch_now_parse({'advisories': list(PATCH_NOW_BUILTIN)}) + listed, feed, ok
 
 

@@ -1,0 +1,12 @@
+object cfdd99d2edf21c2ca1fc14d7b8504e48a65ce075
+type commit
+tag v10.5.1-alpha
+tagger takwerx <takwerx@gmail.com> 1797689320 -0800
+
+The TAK Server 5.9 update now finishes on boxes that moved from PostgreSQL 15 to 18
+-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgPhqM2LN/ys/Xr0HDkZIjYo3TcG
+CdfquyTZpmlgSG3MYAAAADZ2l0AAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5
+AAAAQJYydqrpvI6rNLHuO3E9vFobMXyu5bh+1908Ct2H0moqL8ucI3ZMIO/7dElHHlfNo3
+znmmh5IEYs5fdOpPIcDAQ=
+-----END SSH SIGNATURE-----
