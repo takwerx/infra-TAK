@@ -25,7 +25,6 @@ the page does not offer the choice. A native box (.deb/.rpm) is unchanged.
 These tests run the real routes (taken from app.py) in a Flask test client.
 """
 
-import ast
 import os
 import pathlib
 import re
@@ -33,21 +32,13 @@ import types
 
 import pytest
 
+import app_ns
+
 flask = pytest.importorskip('flask')
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
-TREE = ast.parse(APP)
 HTML = (REPO / 'templates' / 'takserver.html').read_text(encoding='utf-8')
-
-
-def _func(name, required=True):
-    for n in TREE.body:
-        if isinstance(n, ast.FunctionDef) and n.name == name:
-            return ast.get_source_segment(APP, n)
-    if required:
-        raise AssertionError(f'{name} was renamed or removed')
-    return None
 
 
 class Saved:
@@ -70,7 +61,7 @@ SPLIT = {'mode': 'two_server', 'server_one': {'host': 'db.example.invalid'},
 def _ns(saved, method, uploads, cfg=None):
     started = []
     cfg = dict(cfg or SPLIT)
-    ns = {
+    stubs = {
         'os': os, 're': re,
         'threading': types.SimpleNamespace(Thread=lambda **k: types.SimpleNamespace(start=lambda: started.append(k))),
         'jsonify': flask.jsonify, 'request': flask.request, 'login_required': lambda f: f,
@@ -91,10 +82,9 @@ def _ns(saved, method, uploads, cfg=None):
         '_run_tracked': lambda *a, **k: None, 'run_takserver_deploy': lambda *a, **k: None,
         '_tak_staged_unsupported_message': lambda fedhub=False: None,
     }
-    exec(compile(_func('_tak_container_external_db_error'), 'app.py', 'exec'), ns)
-    for name in ('deploy_takserver', 'takserver_save_deployment_config', 'takserver_two_server_preflight',
-                 'takserver_two_server_deploy_server_one', 'takserver_two_server_deploy_server_two'):
-        exec(compile(_func(name), 'app.py', 'exec'), ns)
+    ns = app_ns.load('_tak_container_external_db_error', 'deploy_takserver', 'takserver_save_deployment_config',
+                     'takserver_two_server_preflight', 'takserver_two_server_deploy_server_one',
+                     'takserver_two_server_deploy_server_two', **stubs)
     app = flask.Flask('ops2947')
     app.add_url_rule('/deploy', view_func=ns['deploy_takserver'], methods=['POST'])
     app.add_url_rule('/save', view_func=ns['takserver_save_deployment_config'], methods=['POST'])
@@ -132,9 +122,7 @@ def _refused(resp):
 # ── the helper ──────────────────────────────────────────────────────────────────────────────────
 
 def test_helper_refuses_split_only_on_the_container_path():
-    ns = {}
-    exec(compile(_func('_tak_container_external_db_error'), 'app.py', 'exec'), ns)
-    f = ns['_tak_container_external_db_error']
+    f = app_ns.load('_tak_container_external_db_error')['_tak_container_external_db_error']
     assert 'Split Server' in f('two_server', 'container')
     assert 'Split Server' in f(' Two_Server ', 'container')
     assert f('two_server', 'native') is None
