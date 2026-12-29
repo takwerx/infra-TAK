@@ -145,6 +145,7 @@ def _route(body, mode='single_server'):
         'jsonify': lambda d: d, 'threading': type('T', (), {'Thread': _Now}),
         'datetime': __import__('datetime').datetime,
         '_rollback_status': {'running': False}, '_rollback_log': [],
+        '_cot_cleanup_status': {'running': False, 'preview': None},
         '_validate_snapshot_label': lambda l: (True, l), 'load_settings': lambda: {},
         '_get_tak_deployment_config': lambda s: {'mode': mode},
         'TAK_DB_ONLY_EXTERNAL_MSG': _message(),

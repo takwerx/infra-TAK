@@ -114837,6 +114837,8 @@ def _cotdb_managed_refusal(action):
                           'retention guard stands down there. Set the retention period in TAK '
                           "Server's Web Admin (:8443 > Data Retention Policies)."),
     }.get(action, 'This action is not available on a managed database.')
+    if action == 'cleanup':          # ops #2888
+        why = _COT_CLEANUP_MANAGED_WHY
     return jsonify({'success': False, 'managed_db': True, 'verdict': 'managed_db',
                     'error': 'This server uses a managed database. ' + why}), 400
 
@@ -127337,6 +127339,225 @@ def takserver_snapshot_delete_api(label):
     return jsonify({'ok': True})
 
 
+# ops #2888: cleanup by data type. The type keys are fixed, every statement is
+# console-authored, and the only values put into SQL are integers this process
+# read from the database itself.
+_COT_CLEANUP_TYPES = ('positions', 'chat', 'markers', 'other')
+_COT_CLEANUP_NAMES = {'positions': 'Positions', 'chat': 'Chat',
+                      'markers': 'Markers, routes and drawings', 'other': 'Other'}
+_COT_CLEANUP_TABLES = ('cot_router', 'mission_uid', 'cot_router_chat', 'cot_image',
+                       'cot_link', 'cot_thumbnail', 'data_feed_cot')
+_COT_CLEANUP_BATCH = 10000
+_COT_CLEANUP_PREVIEW_SECONDS = 900
+_COT_CLEANUP_MANAGED_WHY = (
+    'The console cannot take a safety snapshot of this database, so it does not delete there. '
+    "Set data retention in TAK Server's Web Admin (:8443 > Data Retention Policies).")
+_cot_cleanup_lock = threading.Lock()
+_cot_cleanup_log = []
+_cot_cleanup_status = {'running': False, 'complete': False, 'error': False, 'preview': None}
+
+
+def _cot_cleanup_where(kind):
+    """SQL condition on alias cr for one data type. A row matches exactly one type."""
+    cot_type = "COALESCE(cr.cot_type,'')"
+    chat = f"{cot_type} LIKE 'b-t-f%'"
+    # A position is reported by a device: a machine-made fix, or an event naming its TAK client.
+    position = (f"({cot_type} LIKE 'a-%' AND (COALESCE(cr.how,'') LIKE 'm-%' "
+                "OR COALESCE(cr.detail,'') LIKE '%<takv%'))")
+    marker = (f"(({cot_type} LIKE 'a-%' AND NOT {position}) "
+              f"OR {cot_type} LIKE 'b-m-%' OR {cot_type} LIKE 'u-%')")
+    return {'chat': chat, 'positions': position, 'markers': marker,
+            'other': f'NOT ({chat} OR {position} OR {marker})'}[kind]
+
+
+def _cot_cleanup_query(tak_cfg, sql, timeout):
+    """The last output line of one statement; raises when the database refuses it."""
+    ok, out = _cotdb_psql(tak_cfg, sql, timeout=timeout)
+    if not ok:
+        raise RuntimeError((out or 'the database did not answer')[:200])
+    lines = [ln.strip() for ln in (out or '').splitlines() if ln.strip()]
+    return lines[-1] if lines else ''
+
+
+def _cot_cleanup_ints(tak_cfg, sql, count, timeout):
+    parts = _cot_cleanup_query(tak_cfg, sql, timeout).split('|')
+    if len(parts) != count or not all(p.isdigit() for p in parts):
+        raise RuntimeError('unexpected answer from the database')
+    return [int(p) for p in parts]
+
+
+def _cot_cleanup_count(tak_cfg):
+    """What a cleanup would delete now, per type, and the highest row ids it may touch."""
+    names = ', '.join(f"to_regclass('{t}')" for t in _COT_CLEANUP_TABLES)
+    found = _cot_cleanup_query(tak_cfg, f"SELECT concat_ws(',', {names})", 30)
+    tables = {n.strip().split('.')[-1] for n in found.split(',')}
+    if not {'cot_router', 'mission_uid'} <= tables:
+        raise RuntimeError('the CoT tables were not found, so mission items cannot be protected')
+    missions = 'LEFT JOIN (SELECT DISTINCT uid FROM mission_uid) m ON m.uid = cr.uid'
+    cols = ', '.join(f'count(*) FILTER (WHERE m.uid IS NULL AND {_cot_cleanup_where(k)})'
+                     for k in _COT_CLEANUP_TYPES)
+    row = _cot_cleanup_ints(
+        tak_cfg, f'SELECT {cols}, count(m.uid), COALESCE(max(cr.id),0) FROM cot_router cr {missions}',
+        len(_COT_CLEANUP_TYPES) + 2, 120)
+    counts = dict(zip(_COT_CLEANUP_TYPES, row))
+    kept, upto, chat_upto = row[-2], row[-1], 0
+    if 'cot_router_chat' in tables:
+        chat, chat_kept, chat_upto = _cot_cleanup_ints(
+            tak_cfg, 'SELECT count(*) FILTER (WHERE m.uid IS NULL), count(m.uid), '
+                     f'COALESCE(max(cr.id),0) FROM cot_router_chat cr {missions}', 3, 120)
+        counts['chat'] += chat
+        kept += chat_kept
+    return {'counts': counts, 'kept': kept, 'upto': upto, 'chat_upto': chat_upto, 'tables': tables}
+
+
+def _cot_cleanup_batch_sql(table, where, tables, after, upto):
+    """One batch: the next rows of `table`, and the rows that hang from them, in one statement."""
+    ids = '(SELECT id FROM doomed)'
+    parts = [f'doomed AS (SELECT cr.id FROM {table} cr WHERE cr.id > {int(after)} '
+             f'AND cr.id <= {int(upto)} AND ({where}) AND NOT EXISTS '
+             '(SELECT 1 FROM mission_uid mu WHERE mu.uid = cr.uid) '
+             f'ORDER BY cr.id LIMIT {_COT_CLEANUP_BATCH})']
+    if table == 'cot_router':
+        images = f'(SELECT id FROM cot_image WHERE cot_id IN {ids})'
+        if 'cot_thumbnail' in tables:
+            also = f' OR cot_image_id IN {images}' if 'cot_image' in tables else ''
+            parts.append(f'd_thumb AS (DELETE FROM cot_thumbnail WHERE cot_id IN {ids}{also})')
+        if 'cot_image' in tables:
+            parts.append(f'd_image AS (DELETE FROM cot_image WHERE cot_id IN {ids})')
+        if 'cot_link' in tables:
+            parts.append(f'd_link AS (DELETE FROM cot_link WHERE containing_event IN {ids})')
+        if 'data_feed_cot' in tables:
+            parts.append(f'd_feed AS (DELETE FROM data_feed_cot WHERE cot_router_id IN {ids})')
+    parts.append(f'gone AS (DELETE FROM {table} WHERE id IN {ids} RETURNING id)')
+    return (f"WITH {', '.join(parts)} SELECT (SELECT count(*) FROM gone), count(*), "
+            'COALESCE(max(id),0) FROM doomed')
+
+
+def _cot_cleanup_run(types, preview, tak_cfg, plog):
+    """Take a safety snapshot, then delete the previewed rows of `types`. True when done."""
+    label = 'pre-cleanup-' + datetime.utcnow().strftime('%Y%m%d-%H%M%S')
+    plog(f'Saving a safety snapshot first [{label}]...')
+    ok, meta = _tak_snapshot(label, plog)
+    if not ok or not (isinstance(meta, dict) and meta.get('db_dump')):
+        why = '' if ok else f' ({str(meta)[:160]})'
+        plog(f'Nothing was deleted: the safety snapshot has no database in it{why}.')
+        return False
+    try:
+        s = load_settings()
+        for sn in (s.get('tak_snapshots') or []):
+            if sn.get('label') == label:
+                sn['source'] = 'pre-cleanup'
+        save_settings(s)
+        _tak_prune_snapshots('pre-cleanup', 2)
+    except Exception:
+        pass
+    undo = (f'To undo, use "Database only" on snapshot {label}. That also removes data that '
+            'arrived after it.')
+    total = 0
+    try:
+        for kind in types:
+            jobs = [('cot_router', _cot_cleanup_where(kind), preview['upto'])]
+            if kind == 'chat' and 'cot_router_chat' in preview['tables']:
+                jobs.append(('cot_router_chat', 'TRUE', preview['chat_upto']))
+            done = 0
+            for table, where, upto in jobs:
+                after = 0
+                while True:
+                    gone, picked, after_next = _cot_cleanup_ints(
+                        tak_cfg, _cot_cleanup_batch_sql(table, where, preview['tables'], after, upto),
+                        3, 600)
+                    if not picked:
+                        break
+                    after = after_next
+                    done += gone
+                    total += gone
+                    plog(f'  {_COT_CLEANUP_NAMES[kind]}: {done} deleted')
+    except Exception as e:
+        plog(f'Stopped: {str(e)[:200]}')
+        plog(f'{total} items were already deleted. {undo}')
+        return False
+    plog(f'Done: {total} items deleted. The database uses the free space again; its files on '
+         f'disk do not get smaller. {undo}')
+    return True
+
+
+@app.route('/api/takserver/cot-cleanup/preview', methods=['POST'])
+@login_required
+def takserver_cot_cleanup_preview_api():
+    """Count what a cleanup by data type would delete. Changes nothing."""
+    if not os.path.exists('/opt/tak'):
+        return jsonify({'success': False, 'error': 'TAK Server not installed'}), 400
+    if _cot_cleanup_status.get('running'):
+        return jsonify({'success': False, 'error': 'A cleanup is running.'}), 409
+    tak_cfg = _get_tak_deployment_config(load_settings())
+    try:
+        preview = _cot_cleanup_count(tak_cfg)
+    except Exception as e:
+        return jsonify({'success': False, 'error': 'Could not count the data: ' + str(e)[:200]}), 500
+    preview.update(id=secrets.token_hex(8), at=time.time())
+    _cot_cleanup_status['preview'] = preview
+    managed = tak_cfg.get('mode') == 'external_db' or _cotdb_managed(tak_cfg)
+    return jsonify({'success': True, 'preview_id': preview['id'], 'counts': preview['counts'],
+                    'kept_in_missions': preview['kept'], 'can_delete': not managed,
+                    'blocked_reason': _COT_CLEANUP_MANAGED_WHY if managed else ''})
+
+
+@app.route('/api/takserver/cot-cleanup/delete', methods=['POST'])
+@login_required
+def takserver_cot_cleanup_delete_api():
+    """Delete the previewed data of the chosen types. Asks for the console password."""
+    if not os.path.exists('/opt/tak'):
+        return jsonify({'success': False, 'error': 'TAK Server not installed'}), 400
+    data = request.get_json(silent=True) or {}
+    refused = _require_admin_password(data)
+    if refused:
+        return refused
+    asked = data.get('types')
+    if not isinstance(asked, list) or not asked or any(k not in _COT_CLEANUP_TYPES for k in asked):
+        return jsonify({'success': False, 'error': 'Select at least one data type.'}), 400
+    types = [k for k in _COT_CLEANUP_TYPES if k in asked]
+    tak_cfg = _get_tak_deployment_config(load_settings())
+    if tak_cfg.get('mode') == 'external_db' or _cotdb_managed(tak_cfg):
+        return _cotdb_managed_refusal('cleanup')
+    with _cot_cleanup_lock:
+        if _cot_cleanup_status.get('running'):
+            return jsonify({'success': False, 'error': 'A cleanup is running.'}), 409
+        if _rollback_status.get('running') or _snapshot_status.get('running'):
+            return jsonify({'success': False,
+                            'error': 'A snapshot or a restore is running. Try again after it ends.'}), 409
+        preview = _cot_cleanup_status.get('preview')
+        if (not preview or data.get('preview_id') != preview['id']
+                or time.time() - preview['at'] > _COT_CLEANUP_PREVIEW_SECONDS):
+            return jsonify({'success': False, 'error': 'Run Preview again before you delete.'}), 409
+        _cot_cleanup_log.clear()
+        _cot_cleanup_status.update(running=True, complete=False, error=False, preview=None)
+
+    def _run():
+        def plog(m):
+            entry = f"[{datetime.now().strftime('%H:%M:%S')}] {m}"
+            _cot_cleanup_log.append(entry)
+            print(entry, flush=True)
+        ok = False
+        try:
+            ok = _cot_cleanup_run(types, preview, tak_cfg, plog)
+        except Exception as e:
+            plog(f'Cleanup failed: {str(e)[:200]}')
+        finally:
+            _cot_cleanup_status.update(running=False, complete=ok, error=not ok)
+
+    threading.Thread(target=_run, daemon=True).start()
+    return jsonify({'success': True})
+
+
+@app.route('/api/takserver/cot-cleanup/status')
+@login_required
+def takserver_cot_cleanup_status_api():
+    return jsonify({'running': _cot_cleanup_status.get('running', False),
+                    'complete': _cot_cleanup_status.get('complete', False),
+                    'error': _cot_cleanup_status.get('error', False),
+                    'log': _cot_cleanup_log[-100:]})
+
+
 # Rollback log stream
 _rollback_log    = []
 _rollback_status = {'running': False, 'complete': False, 'error': False}
@@ -127357,6 +127578,10 @@ def takserver_rollback_api():
     db_only = bool(data.get('db_only'))     # ops #2888
     if db_only and _get_tak_deployment_config(load_settings()).get('mode') == 'external_db':
         return jsonify({'ok': False, 'error': TAK_DB_ONLY_EXTERNAL_MSG}), 400
+    # ops #2888: a running cleanup would go on deleting from the restored database.
+    if _cot_cleanup_status.get('running'):
+        return jsonify({'ok': False, 'error': 'A data cleanup is running. Restore after it ends.'}), 409
+    _cot_cleanup_status['preview'] = None
 
     _rollback_log    = []
     _rollback_status = {'running': True, 'complete': False, 'error': False}

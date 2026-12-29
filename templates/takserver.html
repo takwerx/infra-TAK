@@ -954,6 +954,25 @@ window.takDbRefreshStart=function(){
 </div>
 {% endif %}
 
+<!-- Data Cleanup (ops #2888) -->
+{% if tak_installed %}
+<div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;margin-bottom:24px">
+<div style="display:flex;align-items:center;justify-content:space-between;padding:16px 24px;cursor:pointer" onclick="takToggleSection('data-cleanup')">
+<span class="section-title" style="margin-bottom:0">Data Cleanup</span>
+<span id="data-cleanup-toggle-icon" style="font-size:18px;color:var(--text-dim);transition:transform 0.2s ease">&#9662;</span>
+</div>
+<div id="data-cleanup-body" style="display:none;padding:0 24px 24px 24px;border-top:1px solid var(--border)">
+<div style="padding-top:16px">
+<div style="font-size:12px;color:var(--text-dim);margin-bottom:12px">Delete saved map data by type. Preview shows the counts first. Items that belong to a mission stay. The console takes a safety snapshot before it deletes.</div>
+<button type="button" class="control-btn" id="cleanup-preview-btn" onclick="previewCleanup()">Preview</button>
+<div id="cleanup-counts" style="margin-top:12px;font-size:12px;color:var(--text-secondary)"></div>
+<button type="button" class="control-btn btn-stop" id="cleanup-delete-btn" style="display:none;margin-top:12px" onclick="askCleanup()">Delete selected</button>
+<div id="cleanup-progress" style="display:none;font-family:JetBrains Mono,monospace;font-size:11px;white-space:pre-wrap;margin-top:12px" aria-live="polite"></div>
+</div>
+</div>
+</div>
+{% endif %}
+
 </div>
 <div class="modal-overlay" id="tak-uninstall-modal">
 <div class="modal">
@@ -995,6 +1014,19 @@ window.takDbRefreshStart=function(){
 <div id="snap-ul-err" style="margin-top:10px;font-size:12px;color:var(--red)"></div>
 </div>
 </div>
+<div class="modal-overlay" id="cleanup-modal">
+<div class="modal">
+<h3>Delete data?</h3>
+<p>This deletes <span id="cleanup-modal-types"></span> from the TAK Server database. Items that belong to a mission stay. Enter the console password to delete.</p>
+<label class="form-label">Admin Password</label>
+<input class="form-input" id="cleanup-password" type="password" placeholder="Confirm your password" autocomplete="current-password" onkeydown="if(event.key==='Enter')doCleanup()">
+<div class="modal-actions">
+<button type="button" class="control-btn" onclick="document.getElementById('cleanup-modal').classList.remove('open')">Cancel</button>
+<button type="button" class="control-btn btn-stop" onclick="doCleanup()">Delete</button>
+</div>
+<div id="cleanup-err" style="margin-top:10px;font-size:12px;color:var(--red)"></div>
+</div>
+</div>
 <footer class="footer"></footer>
 <script src="/log-tools.js?v={{ version }}"></script>
 <script>
@@ -1013,7 +1045,81 @@ window.takToggleSection = function(id) {
     loadSnapshots();
     if (typeof loadSchedule === 'function') loadSchedule();
   }
+  if (show && id === 'data-cleanup' && typeof pollCleanup === 'function') pollCleanup();
 };
+
+// ops #2888: cleanup by data type
+var _cleanupPreviewId='',_cleanupTimer=null;
+var _cleanupTypes=[['positions','Positions'],['chat','Chat'],['markers','Markers, routes and drawings'],['other','Other']];
+function cleanupSay(text,color){
+  var p=document.getElementById('cleanup-progress');
+  if(!p)return;
+  p.style.display=text?'':'none';
+  p.style.color=color||'var(--cyan)';
+  p.textContent=text||'';
+}
+function cleanupPicked(){
+  return Array.prototype.map.call(document.querySelectorAll('.cleanup-type:checked'),function(c){return c.value;});
+}
+function previewCleanup(){
+  var btn=document.getElementById('cleanup-preview-btn'),box=document.getElementById('cleanup-counts'),del=document.getElementById('cleanup-delete-btn');
+  btn.disabled=true;del.style.display='none';_cleanupPreviewId='';box.textContent='Counting…';cleanupSay('');
+  function fail(msg){btn.disabled=false;box.textContent='';cleanupSay(msg||'Preview failed','var(--red)');}
+  fetch('/api/takserver/cot-cleanup/preview',{method:'POST',credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){
+    if(!d.success){fail(d.error);return;}
+    btn.disabled=false;
+    _cleanupPreviewId=d.preview_id;
+    box.innerHTML=_cleanupTypes.map(function(t){
+      var n=Number(d.counts[t[0]]||0);
+      return '<label style="display:flex;align-items:center;gap:8px;padding:3px 0"><input type="checkbox" class="cleanup-type" value="'+t[0]+'"'+(n?'':' disabled')+'> '+escapeHtml(t[1])+': '+escapeHtml(n.toLocaleString())+'</label>';
+    }).join('')+'<div style="color:var(--text-dim);margin-top:6px">Kept because they belong to a mission: '+escapeHtml(Number(d.kept_in_missions||0).toLocaleString())+'</div>';
+    if(d.can_delete)del.style.display='';
+    else cleanupSay(d.blocked_reason,'var(--yellow)');
+  }).catch(function(){fail('Network error');});
+}
+function askCleanup(){
+  var picked=cleanupPicked();
+  if(!picked.length){cleanupSay('Select at least one data type.','var(--yellow)');return;}
+  cleanupSay('');
+  document.getElementById('cleanup-modal-types').textContent=_cleanupTypes.filter(function(t){return picked.indexOf(t[0])>=0;}).map(function(t){return t[1];}).join(', ');
+  document.getElementById('cleanup-err').textContent='';
+  var p=document.getElementById('cleanup-password');
+  p.value='';
+  document.getElementById('cleanup-modal').classList.add('open');
+  p.focus();
+}
+function doCleanup(){
+  var p=document.getElementById('cleanup-password'),e=document.getElementById('cleanup-err');
+  if(!p.value){e.textContent='Enter the console password';p.focus();return;}
+  fetch('/api/takserver/cot-cleanup/delete',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+         body:JSON.stringify({types:cleanupPicked(),preview_id:_cleanupPreviewId,password:p.value})})
+    .then(function(r){return r.json();}).then(function(d){
+      p.value='';
+      if(!d.success){e.textContent=d.error||'Delete failed';return;}
+      document.getElementById('cleanup-modal').classList.remove('open');
+      document.getElementById('cleanup-delete-btn').style.display='none';
+      document.getElementById('cleanup-counts').textContent='';
+      _cleanupPreviewId='';
+      cleanupSay('Starting…');
+      pollCleanup();
+    }).catch(function(){e.textContent='Network error';});
+}
+function pollCleanup(){
+  if(_cleanupTimer){clearTimeout(_cleanupTimer);_cleanupTimer=null;}
+  var btn=document.getElementById('cleanup-preview-btn');
+  if(!btn)return;
+  fetch('/api/takserver/cot-cleanup/status',{credentials:'same-origin',cache:'no-store'}).then(function(r){return r.json();}).then(function(s){
+    var log=s.log||[];
+    btn.disabled=!!s.running;
+    if(s.running){
+      cleanupSay(log.length?log[log.length-1]:'Running…');
+      _cleanupTimer=setTimeout(pollCleanup,1500);
+    }else if(s.complete||s.error){
+      cleanupSay(log.slice(-2).join('\n'),s.error?'var(--red)':'var(--green)');
+      if(typeof loadSnapshots==='function')loadSnapshots();
+    }
+  }).catch(function(){_cleanupTimer=setTimeout(pollCleanup,5000);});
+}
 
 // Snapshots & Recovery
 var _snapPollTimer = null;
