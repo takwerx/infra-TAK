@@ -125093,7 +125093,7 @@ def _tak_rollback(label, plog=None, db_only=False):
         _rb_meta = {}
     _rb_cfg0 = _get_tak_deployment_config(load_settings())
     _rb_local_db = _rb_cfg0.get('mode') not in ('two_server', 'external_db')
-    if db_only and _rb_cfg0.get('mode') == 'external_db':
+    if db_only and (_rb_cfg0.get('mode') == 'external_db' or _cotdb_managed(_rb_cfg0)):
         plog(f"  rollback [{label}]: refused — {TAK_DB_ONLY_EXTERNAL_MSG}")
         return False, TAK_DB_ONLY_EXTERNAL_MSG
     if _rb_local_db and _rb_meta.get('db_pg_major'):
@@ -127392,7 +127392,7 @@ def _cot_cleanup_count(tak_cfg):
     found = _cot_cleanup_query(tak_cfg, f"SELECT concat_ws(',', {names})", 30)
     tables = {n.strip().split('.')[-1] for n in found.split(',')}
     if not {'cot_router', 'mission_uid'} <= tables:
-        raise RuntimeError('the CoT tables were not found, so mission items cannot be protected')
+        return None                     # mission items could not be protected
     missions = 'LEFT JOIN (SELECT DISTINCT uid FROM mission_uid) m ON m.uid = cr.uid'
     cols = ', '.join(f'count(*) FILTER (WHERE m.uid IS NULL AND {_cot_cleanup_where(k)})'
                      for k in _COT_CLEANUP_TYPES)
@@ -127493,7 +127493,12 @@ def takserver_cot_cleanup_preview_api():
     try:
         preview = _cot_cleanup_count(tak_cfg)
     except Exception as e:
-        return jsonify({'success': False, 'error': 'Could not count the data: ' + str(e)[:200]}), 500
+        print(f'cot cleanup preview failed: {str(e)[:200]}', flush=True)
+        return jsonify({'success': False, 'error': 'Could not count the data. Check that the database '
+                        'is running. The console log has the reason.'}), 500
+    if preview is None:
+        return jsonify({'success': False, 'error': 'The CoT tables were not found, so mission items '
+                        'cannot be protected.'}), 500
     preview.update(id=secrets.token_hex(8), at=time.time())
     _cot_cleanup_status['preview'] = preview
     managed = tak_cfg.get('mode') == 'external_db' or _cotdb_managed(tak_cfg)
@@ -127576,8 +127581,10 @@ def takserver_rollback_api():
         return jsonify({'ok': False, 'error': label_or_err}), 400
     label = label_or_err
     db_only = bool(data.get('db_only'))     # ops #2888
-    if db_only and _get_tak_deployment_config(load_settings()).get('mode') == 'external_db':
-        return jsonify({'ok': False, 'error': TAK_DB_ONLY_EXTERNAL_MSG}), 400
+    if db_only:
+        _cfg = _get_tak_deployment_config(load_settings())
+        if _cfg.get('mode') == 'external_db' or _cotdb_managed(_cfg):
+            return jsonify({'ok': False, 'error': TAK_DB_ONLY_EXTERNAL_MSG}), 400
     # ops #2888: a running cleanup would go on deleting from the restored database.
     if _cot_cleanup_status.get('running'):
         return jsonify({'ok': False, 'error': 'A data cleanup is running. Restore after it ends.'}), 409

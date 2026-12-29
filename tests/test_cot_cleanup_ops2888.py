@@ -131,6 +131,14 @@ def test_without_the_mission_table_nothing_is_counted():
     assert out[1] == 500 and 'mission' in out[0]['error']
 
 
+def test_a_database_error_is_not_sent_to_the_browser():
+    def refuse(*a, **kw):
+        return False, 'ERROR: relation secret_layout does not exist'
+
+    out = _preview(_ns(db=refuse))
+    assert out[1] == 500 and 'secret_layout' not in out[0]['error']
+
+
 @pytest.mark.parametrize('kw,over,code', [
     ({'password_ok': False}, {}, 403),
     ({}, {'types': []}, 400),

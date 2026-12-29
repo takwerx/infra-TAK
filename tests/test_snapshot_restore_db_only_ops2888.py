@@ -15,13 +15,14 @@ _FILE_TARGETS = ('CoreConfig.xml', 'UserAuthenticationFile.xml', '/etc/default/t
                  'certs/files', 'snap1/certs')
 
 
-def _ns(tmp_path, mode='single_server', **kw):
+def _ns(tmp_path, mode='single_server', managed=False, **kw):
     kw.setdefault('meta', {'db_schema_version': 105})
     ns, sub, events = _rollback_ns(tmp_path, **kw)
     snap = tmp_path / 'snapshots' / 'snap1'
     (snap / 'UserAuthenticationFile.xml').write_text('<u/>')
     (snap / 'takserver.default').write_text('X=1')
     ns['TAK_DB_ONLY_EXTERNAL_MSG'] = _message()
+    ns['_cotdb_managed'] = lambda cfg=None: managed
     ns['_get_tak_deployment_config'] = lambda s: {
         'mode': mode, 'server_one': {'host': '10.0.0.2', 'ssh_user': 'root'}}
     return ns, sub, events
@@ -65,8 +66,9 @@ def test_without_a_saved_copy_of_the_current_database_nothing_changes(tmp_path, 
     assert 'stop' not in events and not any('pg_restore' in c for c in sub.calls)
 
 
-def test_a_managed_or_external_database_is_refused_before_anything(tmp_path):
-    ns, sub, events = _ns(tmp_path, mode='external_db')
+@pytest.mark.parametrize('kw', [{'mode': 'external_db'}, {'managed': True}])
+def test_a_managed_or_external_database_is_refused_before_anything(tmp_path, kw):
+    ns, sub, events = _ns(tmp_path, **kw)
     (ok, err), lines = _go(ns)
     assert ok is False and 'managed or external database' in err
     assert events == [] and sub.calls == []
@@ -130,7 +132,7 @@ def test_restoring_the_older_saved_state_does_not_prune_it(tmp_path):
 
 # ── the route ─────────────────────────────────────────────────────────────────────────
 
-def _route(body, mode='single_server'):
+def _route(body, mode='single_server', managed=False):
     seen = []
 
     class _Now:
@@ -148,6 +150,7 @@ def _route(body, mode='single_server'):
         '_cot_cleanup_status': {'running': False, 'preview': None},
         '_validate_snapshot_label': lambda l: (True, l), 'load_settings': lambda: {},
         '_get_tak_deployment_config': lambda s: {'mode': mode},
+        '_cotdb_managed': lambda cfg=None: managed,
         'TAK_DB_ONLY_EXTERNAL_MSG': _message(),
         '_tak_rollback': lambda label, plog=None, db_only=False: (seen.append(db_only), (True, None))[1],
     }
@@ -164,6 +167,7 @@ def test_the_route_passes_the_choice_on(body, expect):
     assert out['ok'] is True and seen == [expect]
 
 
-def test_the_route_refuses_database_only_on_an_external_database():
-    out, seen = _route({'label': 'snap1', 'db_only': True}, mode='external_db')
+@pytest.mark.parametrize('kw', [{'mode': 'external_db'}, {'managed': True}])
+def test_the_route_refuses_database_only_on_an_external_database(kw):
+    out, seen = _route({'label': 'snap1', 'db_only': True}, **kw)
     assert out[1] == 400 and 'managed or external' in out[0]['error'] and seen == []
