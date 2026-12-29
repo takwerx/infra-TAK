@@ -3092,7 +3092,7 @@ CLOUDTAK_MAX_MAJOR = 14
 # all 17 Marketplace plugins, Go Live, video, console rollback). 14.10.0 adds database migrations 0234 and 0235.
 # ops #1523, Dec 24-25, 2026 (SECURITY): 14.10.0 -> 14.21.12. NEVER 14.21.3 to 14.21.8: GHSA-h89j-98gw-5vh3 (high, 8.9) is a
 # stored XSS through a Basemap attribution plus a blob route that serves an uploaded file as a same-origin script (it
-# defeats the CSP). It affects v14.18.0 to v14.21.8 and is fixed in 14.21.9 (14.21.12 is the newest tag). 14.10.0 has the
+# defeats the CSP). It affects v14.18.0 to v14.21.8 and is fixed in 14.21.9 (14.21.12 was the pin until Dec 28). 14.10.0 has the
 # innerHTML sink only, so 14.21.3 would be worse than the old pin. Fallback: 14.21.2 only if 14.21.9 or later breaks
 # something we can show. 14.21.3 also closes the Docker Compose
 # hole where a signed-in user could make the server fetch internal addresses (SSRF; StackName=test turned the
@@ -3107,7 +3107,12 @@ CLOUDTAK_MAX_MAJOR = 14
 # 14.21.13 (Dec 25, 2026) is NOT usable: its own lint step fails (oxlint no-base-to-string in
 # api/stateless/routes/marti-mission-logs.ts:15), so the CloudTAK image never builds. Seen on Ubuntu and
 # ARM64 (fresh-install run fi-20261225-221533). Move past 14.21.12 only to a release that builds.
-CLOUDTAK_MAX_VERSION = "14.21.12"
+# ops #1523, Dec 28, 2026 (SECURITY): 14.21.12 -> 14.22.2, a security hardening release (the reason is in the private
+# ops issue). 14.22.0 and later refuse to start without a SigningSecret: infra-TAK writes one into every CloudTAK .env and
+# keeps an existing one. 14.22.1 moves the gdal user to uid 20000 and makes CHILD_RUN_AS a name or uid; we set none.
+# 14.21.13 does not build (see above); the 14.22.x source types that csvCell argument as string | number | null, which
+# is what oxlint wanted. Whether 14.22.2 builds is shown by the box runs on ops #1523, not by the changelog.
+CLOUDTAK_MAX_VERSION = "14.22.2"
 CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
 # _caddy_save_first_copy). Never read by Caddy or by us; it is there for a person to restore from.
@@ -71866,6 +71871,30 @@ const older = (a, b) => { for (let i = 0; i < 3; i++) { if ((a[i] || 0) !== b[i]
 _cloudtak_media_allow_lock = threading.Lock()
 
 
+def _cloudtak_stream_allow_name(settings):
+    """The console's own stream name (stream.<fqdn>) for a REMOTE CloudTAK's `media::proxy::allow`.
+
+    ops #1523 (run fi-20261228-201510, `--extra remote --remote-cloudtak`, media-infra v9.19.0):
+    the remote media container pulls rtsp://stream.<fqdn>:8554/... from the console's MediaMTX.
+    When that name resolves to an internal address (a home or office network, split DNS, the
+    test lab), the media server's source guard refused it ("source address ... resolves to a
+    private address") because the list held only the console's address and loopback: the guard
+    compares the host a source NAMES with the list before it resolves it. A local CloudTAK has
+    the pin (_cloudtak_stream_host_pin) and gets the name from it; a remote one has no pin, so
+    the name comes from here. '' on a local CloudTAK, with no local MediaMTX, or with no domain."""
+    try:
+        if _get_cloudtak_deployment_config(settings).get('target_mode') != 'remote':
+            return ''
+    except Exception:
+        return ''
+    if not os.path.exists('/usr/local/bin/mediamtx'):
+        return ''
+    stream = (_get_service_domain(settings, 'mediamtx') or '').strip()
+    if not stream or not (settings.get('fqdn') or '').strip():
+        return ''
+    return stream.split()[0].strip().lower()
+
+
 def _cloudtak_media_allow_hosts(settings=None):
     """The hosts a private-address video source can name: this box's own address (the one Caddy's
     :9997 listener and MediaMTX use), the loopback address, and this box's own stream name
@@ -71895,6 +71924,13 @@ def _cloudtak_media_allow_hosts(settings=None):
     except Exception:
         pin = ''
     name = pin.rsplit(':', 1)[0].strip().lower() if pin else ''
+    if not name:
+        # ops #1523: a remote CloudTAK has no pin, but its media container still names the console's
+        # stream host. A caller without the helper counts as no name.
+        try:
+            name = _cloudtak_stream_allow_name(s)
+        except Exception:
+            name = ''
     if name and name not in hosts and re.fullmatch(
             r'[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+', name):
         hosts.append(name)
@@ -145204,6 +145240,17 @@ def _mediamtx_converge_cloudtak_read(log=None, cfg=None, probe=True):
             _cloudtak_media_allow_heal(plog=_log, wait=_ov_changed)
         except Exception as e:
             _log(f"  ⚠ CloudTAK video allow-list skipped (non-fatal): {e}")
+    elif (remote_mode and probe and cfg.get('deployed') and cfg.get('remote')
+          and os.path.exists('/usr/local/bin/mediamtx')
+          and not _hands_off_skip('cloudtak', 'the remote CloudTAK video allow-list')):
+        # ops #1523: a remote CloudTAK has no pin, but its media container still pulls
+        # rtsp://stream.<fqdn>:8554 from this MediaMTX, and the allow list needs that name
+        # (_cloudtak_stream_allow_name). A fresh install deploys the remote CloudTAK before
+        # MediaMTX, so the list is written again here. One ssh; nothing changes when current.
+        try:
+            _cloudtak_media_allow_heal(plog=_log, remote_cfg=cfg.get('remote'), wait=False)
+        except Exception as e:
+            _log(f"  ⚠ Remote CloudTAK video allow-list skipped (non-fatal): {e}")
     cfg_path = '/usr/local/etc/mediamtx.yml'
     if not os.path.exists('/usr/local/bin/mediamtx') or not os.path.exists(cfg_path):
         return False
