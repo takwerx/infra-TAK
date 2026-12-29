@@ -324,7 +324,7 @@ def test_pg_restore_refusal_text(text, expect):
 
 # ── 5. the half-configured heal ────────────────────────────────────────────────────────────
 
-def _heal_ns(started_before):
+def _heal_ns(started_before, mode='single_server'):
     sub = _Sub()
     state = {'s': 'install ok half-configured'}
 
@@ -349,6 +349,9 @@ def _heal_ns(started_before):
         '_takserver_started_before_package': lambda: started_before,
         '_tak58_schema_version': lambda: next(schema, 105),
         '_tak58_run_setup_db': lambda timeout_sec=3600: setup.append(1) or 0,
+        # ops #2895: the heal asks the deployment mode before it touches the local database.
+        'load_settings': lambda: {},
+        '_get_tak_deployment_config': lambda s: {'mode': mode},
     }
     _load(ns, ['_selfheal_takserver_half_configured'])
     return ns, sub, setup
@@ -370,6 +373,17 @@ def test_heal_clears_the_state_and_runs_the_database_setup_when_tak_started_afte
     assert any('dpkg --configure' in c for c in sub.calls)
     assert setup == [1], 'the postinst database setup was skipped and never replaced'
     assert any('schema_version 100 -> 105' in l for l in log), log
+
+
+def test_heal_never_runs_local_database_setup_when_tak_uses_a_managed_or_split_database():
+    # ops #2895: a leftover local `cot` answers on these boxes; the heal must not set it up.
+    for mode in ('external_db', 'two_server'):
+        ns, sub, setup = _heal_ns(started_before=False, mode=mode)
+        log = []
+        ns['_selfheal_takserver_half_configured'](log.append)
+        assert any('dpkg --configure' in c for c in sub.calls), mode
+        assert setup == [], f'{mode}: local database setup ran on a box whose TAK database is elsewhere'
+        assert any('not on this box' in l for l in log), log
 
 
 def test_the_start_age_check_compares_the_units_active_time_with_the_unpack_time():
