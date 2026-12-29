@@ -127570,9 +127570,15 @@ def _tak_external_schema_precheck(external_db, pkg_name, say):
                 f"the database is up, Test Connection passes, and the password is saved. The "
                 f"update does not use the local PostgreSQL on this box for this check.")
     say(f"\u2713 Managed database at {host} answers (schema_version {sv}).")
-    if '.postgres.database.azure.com' in host.lower():
+    if _is_azure_pg_host(host):
         _tak_external_azure_extensions_note(external_db, host, say)
     return None
+
+
+def _is_azure_pg_host(host):
+    """ops #2895: True only when the database host name ENDS in .postgres.database.azure.com.
+    An exact suffix test, not a substring: 'x.postgres.database.azure.com.example.net' is False."""
+    return (host or '').strip().lower().rstrip('.').endswith('.postgres.database.azure.com')
 
 
 def _tak_external_azure_extensions_note(external_db, host, say):

@@ -128,7 +128,7 @@ def _ns(box, log, status, names):
     return n
 
 
-_HELPERS = ['_tak_external_schema_precheck', '_tak_external_schema_update', '_tak_update_state_note']
+_HELPERS = ['_is_azure_pg_host', '_tak_external_schema_precheck','_tak_external_schema_update', '_tak_update_state_note']
 
 
 def _deb(box, external_db=EDB, pkg=DEB):
@@ -359,7 +359,7 @@ def _precheck(edb, allow_list):
     exec(_const('_AZURE_EXTENSIONS_REQUIRED'), n)
     for fn in ('_azure_extensions_missing', '_azure_extensions_portal_hint',
                '_azure_extensions_probe', '_tak_external_azure_extensions_note',
-               '_tak_external_schema_precheck'):
+               '_is_azure_pg_host', '_tak_external_schema_precheck'):
         exec(compile(_cut(fn), 'app.py:' + fn, 'exec'), n)
     res = n['_tak_external_schema_precheck'](edb, DEB, said.append)
     return res, '\n'.join(said), psql
@@ -384,6 +384,28 @@ def test_azure_complete_allow_list_says_so():
     res, text, _ = _precheck(AZ_EDB, 'FUZZYSTRMATCH,POSTGIS,POSTGIS_TOPOLOGY,ADDRESS_STANDARDIZER,PGCRYPTO')
     assert res is None
     assert 'allows all 4 required' in text and '△' not in text, text
+
+
+@pytest.mark.parametrize('host,want', [
+    ('tak-db.postgres.database.azure.com', True),
+    ('TAK-DB.Postgres.Database.Azure.com.', True),
+    (' tak-db.postgres.database.azure.com ', True),
+    ('tak-db.postgres.database.azure.com.example.net', False),
+    ('postgres.database.azure.com', False),
+    ('evil-postgres.database.azure.com', False),
+    ('tak.abc123.us-west-2.rds.amazonaws.com', False),
+    ('', False),
+    (None, False),
+])
+def test_azure_host_is_an_exact_suffix_match_not_a_substring(host, want):
+    # CodeQL py/incomplete-url-substring-sanitization (Lead, Mon Dec 28): suffix on the host name.
+    n = {}
+    exec(compile(_cut('_is_azure_pg_host'), 'app.py:_is_azure_pg_host', 'exec'), n)
+    assert n['_is_azure_pg_host'](host) is want
+
+
+def test_update_precheck_has_no_azure_substring_test():
+    assert "'.postgres.database.azure.com' in" not in _cut('_tak_external_schema_precheck')
 
 
 @pytest.mark.parametrize('edb', [RDS_EDB, EDB], ids=['aws-rds', 'self-hosted'])
