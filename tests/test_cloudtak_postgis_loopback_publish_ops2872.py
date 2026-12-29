@@ -23,18 +23,17 @@ the Security lead in ops #2782). Both forms must be removed, and the patch must 
 idempotent and leave the neighbouring services alone.
 """
 
-import ast
 import os
 import pathlib
 import re
-import shlex
-import subprocess
+import sys
 
 import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-APP = (REPO / 'app.py').read_text(encoding='utf-8')
-TREE = ast.parse(APP)
+sys.path.insert(0, str(REPO / 'tests'))
+
+import app_ns  # noqa: E402  (app.py cannot be imported in a test; the shared loader, ops #2816)
 
 TEMPLATE = """services:
     api:
@@ -60,20 +59,13 @@ TEMPLATE = """services:
 """
 
 
-def _load(*names):
-    src = ''
-    for n in TREE.body:
-        if isinstance(n, ast.FunctionDef) and n.name in names:
-            src += ast.get_source_segment(APP, n) + '\n\n'
-        elif isinstance(n, ast.Assign) and any(getattr(t, 'id', '') in names for t in n.targets):
-            src += ast.get_source_segment(APP, n) + '\n\n'
-    ns = {'os': os, 're': re, 'shlex': shlex, 'subprocess': subprocess, '_host_arch': lambda: 'amd64'}
-    exec(compile(src, 'app.py', 'exec'), ns)
+def _load():
+    ns = app_ns.load('_patch_cloudtak_compose_ports', os=os, _host_arch=lambda: 'amd64')
     return ns['_patch_cloudtak_compose_ports']
 
 
 def _run(tmp_path, text, fname='docker-compose.yml'):
-    patch = _load('_CT_MEDIA_STREAM_PORTS', '_cloudtak_media_listen_patch', '_patch_cloudtak_compose_ports')
+    patch = _load()
     (tmp_path / fname).write_text(text)
     first = patch(str(tmp_path))
     out = (tmp_path / fname).read_text()
