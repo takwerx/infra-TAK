@@ -24,7 +24,6 @@ The preview must name every installed module the older release does not know (it
 entry in that release's SERVICE_DOMAIN_DEFAULTS), in plain words. The functions run for real, against
 real git commits that hold an older and a newer app.py.
 """
-import ast
 import os
 import pathlib
 import re
@@ -32,9 +31,10 @@ import subprocess
 
 import pytest
 
+import app_ns
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
-TREE = ast.parse(APP)
 
 OLD_TABLE = """SERVICE_DOMAIN_DEFAULTS = {
     'infratak': 'infratak',
@@ -50,21 +50,9 @@ def _get_service_domain(settings, service_key):
 NEW_TABLE = OLD_TABLE.replace("    'meshrelay': 'meshrelay',\n", "    'meshrelay': 'meshrelay',\n    'uaslog': 'uaslog',\n")
 
 
-def _src(name):
-    for node in TREE.body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return ast.get_source_segment(APP, node)
-        if (isinstance(node, ast.Assign) and len(node.targets) == 1
-                and getattr(node.targets[0], 'id', None) == name):
-            return ast.get_source_segment(APP, node)
-    raise AssertionError(f'{name} not found in app.py (ops #2868 not applied)')
-
-
 def _ns(*names, **extra):
-    g = {'re': re, 'os': os, 'subprocess': subprocess}
-    g.update(extra)
-    exec('\n\n'.join(_src(n) for n in names), g)
-    return g
+    """The named pieces of app.py, loaded by the shared loader (ops #2816). Stubs in `extra` win."""
+    return app_ns.load(*names, re=re, os=os, subprocess=subprocess, **extra)
 
 
 _CORE = ('_ROLLBACK_REF_RE', '_rollback_git', '_console_release_service_keys',
@@ -164,7 +152,10 @@ def test_the_box_check_never_raises():
         raise RuntimeError('docker is down')
     g = _ns(*_CORE, '_rollback_unknown_module_hazard_here', SERVICE_DOMAIN_DEFAULTS={}, detect_modules=boom)
     assert g['_rollback_unknown_module_hazard_here']('/x', 'old', LABEL) == ''
-    g2 = _ns(*_CORE, '_rollback_unknown_module_hazard_here')       # names missing altogether
+    def no_such_name():
+        raise NameError('detect_modules')                              # a name that is missing altogether
+    g2 = _ns(*_CORE, '_rollback_unknown_module_hazard_here', SERVICE_DOMAIN_DEFAULTS={},
+             detect_modules=no_such_name)
     assert g2['_rollback_unknown_module_hazard_here']('/x', 'old', LABEL) == ''
 
 
