@@ -40946,6 +40946,39 @@ def _module_update_candidates(key, label, info, how):
                 plain=key in ('tak_video_restreamer', 'takserver', 'fedhub'))]
 
 
+MEDIAMTX_EDITOR_RELEASES_REPO = 'takwerx/mediamtx-installer'
+
+
+def _editor_release_info(raw_installed, raw_target):
+    """ops #2953: what the MediaMTX web editor update holds, for the Guard Dog mail.
+    Reads the mediamtx-installer releases with `installed < tag <= target` (no drafts, no
+    prereleases) and returns (notes, security): one plain line per release and one line per
+    security release, both newest first. Same shape as the console item. Raises when the
+    release list is unreadable, so the caller says "unknown" and not "no security fix"."""
+    lo, hi = _semver_tuple(raw_installed), _semver_tuple(raw_target)
+    if lo is None or hi is None:
+        raise ValueError('editor versions do not parse')
+    rels = _gh_json_cached(f'https://api.github.com/repos/{MEDIAMTX_EDITOR_RELEASES_REPO}/releases?per_page=50')
+    if not isinstance(rels, list):
+        raise ValueError('release list unreadable')
+    notes, sec = [], []
+    for rel in rels:
+        if not isinstance(rel, dict):
+            continue
+        rtag = (rel.get('tag_name') or '').strip()
+        rver = _semver_tuple(rtag)
+        if rel.get('draft') or rel.get('prerelease') or rver is None or not (lo < rver <= hi):
+            continue
+        what = _release_security_summary(rel.get('body'))
+        if what:
+            sec.append((rver, f'{rtag} is a security release: {what}'))
+        line = _release_notes_line(rel.get('body'))
+        if line:
+            notes.append((rver, f'{rtag}: {line}'))
+    return ([n for _, n in sorted(notes, reverse=True)],
+            [s for _, s in sorted(sec, reverse=True)])
+
+
 def _module_update_items(unknown):
     """ops #608: pending updates for the components in _MODULE_UPDATE_ROWS, as
     _collect_pending_updates items. Each module is read on its own, so one that fails never
@@ -40983,6 +41016,19 @@ def _module_update_items(unknown):
                 if key == 'tak_video_restreamer' and info.get('security_update'):
                     sec.append('Fixes the restreamer’s publish login and its pinned MediaMTX and '
                                'Python components')
+                if c['key'] == 'mediamtx-editor':
+                    # ops #2953: the mail said only old and new version. Always give the
+                    # release link; add one line per release and the security flag when the
+                    # release list is readable (same as the console item, ops #168/#547).
+                    if raw_t:
+                        c['release_url'] = f'https://github.com/{MEDIAMTX_EDITOR_RELEASES_REPO}/releases/tag/v{raw_t}'
+                    try:
+                        notes, esec = _editor_release_info(raw_i, raw_t)
+                        c['release_notes'] = notes
+                        sec = esec + sec
+                    except Exception as e:
+                        c['security_unknown'] = True
+                        print(f"[update-notify] {label} editor release notes unreadable: {e}", flush=True)
                 if sec:
                     c['security'] = sec
                 items.append(_apply_security_identity(c))
