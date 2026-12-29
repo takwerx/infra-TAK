@@ -18,7 +18,7 @@
 
 This file holds the parts that need no box: which boxes may have it, what the Authentik provider looks like,
 which settings CloudTAK gets, and `converge()`, which takes the Authentik calls as a function. app.py (_ct_sso_*)
-does the rest. CLOUDTAK_MAX_VERSION is 14.10.0 today, so no box has a CloudTAK that can use it and the page hides it.
+does the rest. A CloudTAK older than MIN_VERSION hides the card.
 
 Facts this file relies on (read in the code of CloudTAK v14.20.0 and @tak-ps/node-tak 12.44.0, Dec 22, 2026;
 none of it was seen on a box yet):
