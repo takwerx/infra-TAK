@@ -1024,7 +1024,7 @@ function loadSnapshots(fromBtn){
         +'<td style="padding:6px 8px;font-size:11px;color:var(--text-dim)">'+escapeHtml(( s.taken_at||'' ).replace('T',' ').replace('Z',''))+'</td>'
         +'<td style="padding:6px 8px;font-size:11px;color:'+srcColor+'">'+escapeHtml(src)+'</td>'
         +'<td style="padding:6px 8px;font-size:11px;color:var(--text-dim)">'+escapeHtml(s.tak_version||'?')+'</td>'
-        +'<td style="padding:6px 8px;font-size:11px;color:var(--text-dim)">'+escapeHtml(s.size_mb||0)+' MB</td>'
+        +'<td style="padding:6px 8px;font-size:11px;color:var(--text-dim)">'+escapeHtml(s.size_mb||0)+' MB'+(s.db_dump===false?'<div style="color:var(--yellow);margin-top:2px" title="'+escapeHtml(s.db_dump_error||'The database dump was not captured.')+'">no database in this snapshot</div>':'')+'</td>'
         +'<td style="padding:6px 8px;white-space:nowrap">'
 +'<button onclick="restoreSnapshot('+jsArg(s.label)+')" style="padding:4px 10px;background:rgba(16,185,129,0.1);color:var(--green);border:1px solid rgba(16,185,129,0.4);border-radius:5px;font-size:11px;cursor:pointer;margin-right:4px">↩ Restore</button>'
 +'<button onclick="downloadSnapshot('+jsArg(s.label)+')" style="padding:4px 10px;background:rgba(6,182,212,0.08);color:var(--cyan);border:1px solid rgba(6,182,212,0.3);border-radius:5px;font-size:11px;cursor:pointer;margin-right:4px">⬇ Download</button>'
