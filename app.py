@@ -62193,6 +62193,7 @@ def run_takportal_deploy():
 
         # Configure Authentik forward auth for TAK Portal (main: if fqdn and ak_token, single try block)
         fqdn = settings.get('fqdn', '')
+        forward_auth_ok = False
         if fqdn and ak_token:
             plog("")
             plog("\u2501\u2501\u2501 Configuring Authentik Forward Auth \u2501\u2501\u2501")
@@ -62268,61 +62269,23 @@ def run_takportal_deploy():
                     plog(f"  ⚠ No invalidation flow found after 15 min — proxy provider skipped")
 
                 # Create proxy provider
+                # ops #2924: a timed-out POST can still finish on the server, so the helper looks the
+                # provider up by name, retries with a longer timeout, and the deploy fails below
+                # when no application exists at the end (it used to say "deployed successfully").
                 provider_pk = None
                 if flow_pk and inv_flow_pk:
-                    try:
-                        _tp_host = f'https://{_pub_hostport(_get_service_domain(settings, "takportal") or f"takportal.{fqdn}")}'
-                        _tp_cookie = f'.{fqdn.split(":")[0]}'
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/',
-                            data=json_mod.dumps({'name': 'TAK Portal Proxy', 'authorization_flow': flow_pk,
-                                'invalidation_flow': inv_flow_pk,
-                                'external_host': _tp_host, 'mode': 'forward_single',
-                                'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _tp_cookie}).encode(),
-                            headers=_ak_headers, method='POST')
-                        resp = _urlreq.urlopen(req, timeout=10)
-                        provider_pk = json_mod.loads(resp.read().decode())['pk']
-                        plog(f"  \u2713 Proxy provider created")
-                    except Exception as e:
-                        if hasattr(e, 'code') and e.code == 400:
-                            req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/?search=TAK+Portal', headers=_ak_headers)
-                            resp = _urlreq.urlopen(req, timeout=10)
-                            results = json_mod.loads(resp.read().decode())['results']
-                            if results:
-                                provider_pk = results[0]['pk']
-                                try:
-                                    req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/{provider_pk}/',
-                                        data=json_mod.dumps({'external_host': _tp_host, 'cookie_domain': _tp_cookie}).encode(),
-                                        headers=_ak_headers, method='PATCH')
-                                    _urlreq.urlopen(req, timeout=10)
-                                except Exception:
-                                    pass
-                            plog(f"  \u2713 Proxy provider already exists (external_host updated)")
-                        else:
-                            plog(f"  \u26a0 Proxy provider error: {str(e)[:100]}")
+                    _tp_host = f'https://{_pub_hostport(_get_service_domain(settings, "takportal") or f"takportal.{fqdn}")}'
+                    _tp_cookie = f'.{fqdn.split(":")[0]}'
+                    provider_pk = _ak_ensure_proxy_provider(_ak_url, _ak_headers,
+                        {'name': 'TAK Portal Proxy', 'authorization_flow': flow_pk,
+                         'invalidation_flow': inv_flow_pk,
+                         'external_host': _tp_host, 'mode': 'forward_single',
+                         'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _tp_cookie}, plog)
 
                 # Create application (retry — Authentik API can be slow on fresh deploys)
                 if provider_pk:
-                    app_created = False
-                    for app_attempt in range(1, 4):
-                        try:
-                            req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/',
-                                data=json_mod.dumps({'name': 'TAK Portal', 'slug': 'tak-portal',
-                                    'provider': provider_pk, 'open_in_new_tab': True}).encode(),
-                                headers=_ak_headers, method='POST')
-                            _urlreq.urlopen(req, timeout=30)
-                            plog(f"  \u2713 Application 'TAK Portal' created")
-                            app_created = True
-                            break
-                        except Exception as e:
-                            if hasattr(e, 'code') and e.code == 400:
-                                plog(f"  \u2713 Application 'TAK Portal' already exists")
-                                app_created = True
-                                break
-                            elif app_attempt < 3:
-                                plog(f"  \u26a0 Application create: {str(e)[:60]} (retry {app_attempt}/2)")
-                                time.sleep(5)
-                            else:
-                                plog(f"  \u26a0 Application error: {str(e)[:80]}")
+                    app_created = _ak_ensure_takportal_app(_ak_url, _ak_headers, provider_pk, plog, repoint=True)
+                    forward_auth_ok = bool(app_created)
 
                     # Add to embedded outpost (retry-safe; API can still be warming up)
                     outpost_ok = False
@@ -62366,6 +62329,16 @@ def run_takportal_deploy():
                         plog("  \u26a0 Continuing -- outpost attach can self-heal on Authentik reconfigure")
             except Exception as e:
                 plog(f"  \u26a0 Forward auth setup error: {str(e)[:100]}")
+            if not forward_auth_ok:
+                # ops #2924: no Authentik application means takportal.<fqdn> answers 404. Do not say success.
+                plog("")
+                plog("=" * 50)
+                plog("\u2717 TAK Portal containers run, but the Authentik application 'TAK Portal' was not made.")
+                plog("  takportal.<domain> answers 404 until it exists. Restart the console: it makes the application.")
+                plog("=" * 50)
+                _update_boot_stagger_service()
+                takportal_deploy_status.update({'running': False, 'error': True})
+                return
 
         plog("")
         plog("=" * 50)
@@ -86151,6 +86124,128 @@ def _repair_embedded_outpost_all_apps(ak_url, ak_headers, settings, plog=None):
         _log(f"  ⚠ Repair outpost: {str(e)[:80]}")
 
 
+def _ak_find_proxy_provider(ak_url, ak_headers, name):
+    """ops #2924: the proxy provider with this exact name, or None. None also when Authentik does not answer."""
+    import urllib.request as _req
+    try:
+        r = _req.Request(f'{ak_url}/api/v3/providers/proxy/?page_size=200', headers=ak_headers)
+        for prov in json.loads(_req.urlopen(r, timeout=20).read().decode()).get('results', []):
+            if (prov.get('name') or '').strip() == name and prov.get('pk'):
+                return prov
+    except Exception:
+        pass
+    return None
+
+
+def _ak_ensure_proxy_provider(ak_url, ak_headers, body, plog=None):
+    """ops #2924: make the proxy provider and return its pk, or None. Never gives up on one timeout.
+
+    A POST that times out on the client can still finish on the Authentik server. So before and
+    after each try we look the provider up by its exact name. A HTTP 400 means the name is taken:
+    we use that provider and set its host (the PATCH needs the provider's own `mode`, ops #708).
+    Any other error (timeout, 5xx) waits a little and tries again with a longer timeout."""
+    import urllib.request as _req
+    log = plog or (lambda m: None)
+    name = body['name']
+
+    def _use(prov):
+        pk = prov['pk']
+        patch = {'external_host': body['external_host'], 'cookie_domain': body['cookie_domain'],
+                 'mode': prov.get('mode') or body['mode']}
+        try:
+            _req.urlopen(_req.Request(f'{ak_url}/api/v3/providers/proxy/{pk}/',
+                data=json.dumps(patch).encode(), headers=ak_headers, method='PATCH'), timeout=30)
+        except Exception as e:
+            log(f"  ⚠ Proxy provider host update: {str(e)[:80]}")
+        return pk
+
+    for attempt, timeout in enumerate((30, 60), start=1):
+        found = _ak_find_proxy_provider(ak_url, ak_headers, name)
+        if found:
+            log("  ✓ Proxy provider already exists (external_host updated)")
+            return _use(found)
+        try:
+            resp = _req.urlopen(_req.Request(f'{ak_url}/api/v3/providers/proxy/',
+                data=json.dumps(body).encode(), headers=ak_headers, method='POST'), timeout=timeout)
+            pk = json.loads(resp.read().decode())['pk']
+            log("  ✓ Proxy provider created")
+            return pk
+        except Exception as e:
+            if getattr(e, 'code', None) == 400:
+                found = _ak_find_proxy_provider(ak_url, ak_headers, name)
+                if found:
+                    log("  ✓ Proxy provider already exists (external_host updated)")
+                    return _use(found)
+                log(f"  ⚠ Proxy provider refused (HTTP 400): {str(e)[:100]}")
+                return None
+            log(f"  ⚠ Proxy provider error: {str(e)[:100]} (try {attempt}/2)")
+            time.sleep(5)
+    # Last look: the server may have finished the second POST after we gave up.
+    found = _ak_find_proxy_provider(ak_url, ak_headers, name)
+    if found:
+        log("  ✓ Proxy provider found after the timeout")
+        return _use(found)
+    return None
+
+
+def _ak_get_application(ak_url, ak_headers, slug):
+    """ops #2924: the application with this slug, or None (missing, or Authentik does not answer)."""
+    import urllib.request as _req
+    try:
+        r = _req.Request(f'{ak_url}/api/v3/core/applications/{slug}/', headers=ak_headers)
+        return json.loads(_req.urlopen(r, timeout=20).read().decode())
+    except Exception:
+        return None
+
+
+def _ak_ensure_takportal_app(ak_url, ak_headers, provider_pk, plog=None, repoint=False):
+    """ops #2924: make the `tak-portal` application and check Authentik lists it. True only when it exists.
+
+    After a timeout we look the application up before we try again, because the server may have
+    made it. An application with no provider is set to ours. An application on another provider is
+    set to ours only when repoint is True (the deploy); the console-start heal leaves it alone."""
+    import urllib.request as _req
+    log = plog or (lambda m: None)
+    slug = 'tak-portal'
+
+    def _have(app):
+        cur = app.get('provider')
+        if cur != provider_pk and (cur is None or repoint):
+            try:
+                _req.urlopen(_req.Request(f'{ak_url}/api/v3/core/applications/{slug}/',
+                    data=json.dumps({'provider': provider_pk}).encode(), headers=ak_headers, method='PATCH'), timeout=30)
+                log("  ✓ Application 'TAK Portal' set to the TAK Portal provider")
+            except Exception as e:
+                log(f"  ⚠ Application provider update: {str(e)[:80]}")
+        return True
+
+    for attempt in range(1, 4):
+        app = _ak_get_application(ak_url, ak_headers, slug)
+        if app:
+            log("  ✓ Application 'TAK Portal' already exists")
+            return _have(app)
+        try:
+            _req.urlopen(_req.Request(f'{ak_url}/api/v3/core/applications/',
+                data=json.dumps({'name': 'TAK Portal', 'slug': slug,
+                    'provider': provider_pk, 'open_in_new_tab': True}).encode(),
+                headers=ak_headers, method='POST'), timeout=30)
+            log("  ✓ Application 'TAK Portal' created")
+            return True
+        except Exception as e:
+            if getattr(e, 'code', None) == 400:
+                app = _ak_get_application(ak_url, ak_headers, slug)
+                if app:
+                    log("  ✓ Application 'TAK Portal' already exists")
+                    return _have(app)
+                log(f"  ⚠ Application refused (HTTP 400): {str(e)[:80]}")
+                return False
+            log(f"  ⚠ Application create: {str(e)[:60]} (try {attempt}/3)")
+            if attempt < 3:
+                time.sleep(5)
+    # Last look: the server may have finished the last POST after we gave up.
+    return bool(_ak_get_application(ak_url, ak_headers, slug))
+
+
 def _sync_authentik_takportal_provider_url(settings, plog=None):
     """Set TAK Portal Proxy external_host/cookie_domain, ensure provider+app exist and are on embedded outpost (fixes 404 on takportal.fqdn)."""
     import urllib.request as _req
@@ -86206,29 +86301,17 @@ def _sync_authentik_takportal_provider_url(settings, plog=None):
             except Exception:
                 pass
             if flow_pk and inv_flow_pk:
-                try:
-                    body = json.dumps({'name': 'TAK Portal Proxy', 'authorization_flow': flow_pk, 'invalidation_flow': inv_flow_pk,
-                        'external_host': desired_host, 'mode': 'forward_single', 'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': desired_cookie})
-                    pr = _req.Request(f'{ak_url}/api/v3/providers/proxy/', data=body.encode(), headers=ak_headers, method='POST')
-                    provider_pk = json.loads(_req.urlopen(pr, timeout=10).read().decode()).get('pk')
-                except urllib.error.HTTPError as e:
-                    if e.code == 400:
-                        sr = _req.Request(f'{ak_url}/api/v3/providers/proxy/?search=TAK+Portal', headers=ak_headers)
-                        results = json.loads(_req.urlopen(sr, timeout=10).read().decode()).get('results', [])
-                        if results:
-                            provider_pk = results[0].get('pk')
-                except Exception:
-                    pass
-            if provider_pk:
-                try:
-                    _req.urlopen(_req.Request(f'{ak_url}/api/v3/core/applications/',
-                        data=json.dumps({'name': 'TAK Portal', 'slug': 'tak-portal', 'provider': provider_pk, 'open_in_new_tab': True}).encode(),
-                        headers=ak_headers, method='POST'), timeout=10)
-                except urllib.error.HTTPError as e:
-                    if e.code != 400:
-                        pass
-        # open_in_new_tab is only set when the app is created above: it is the
+                # ops #2924: longer timeout, a look-up by name after a timeout (the server may have made it).
+                provider_pk = _ak_ensure_proxy_provider(ak_url, ak_headers,
+                    {'name': 'TAK Portal Proxy', 'authorization_flow': flow_pk, 'invalidation_flow': inv_flow_pk,
+                     'external_host': desired_host, 'mode': 'forward_single',
+                     'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': desired_cookie}, plog)
+        # ops #2924: a provider with no application is the state a timed-out deploy leaves (404 on
+        # takportal.<fqdn>). Make the application for it, also when the provider was already there.
+        # open_in_new_tab is only set when the app is created: it is the
         # operator's launch preference, and this runs on every console update (#151).
+        if provider_pk is not None:
+            _ak_ensure_takportal_app(ak_url, ak_headers, provider_pk, plog)
         if provider_pk is not None:
             _outpost_add_providers_safe(ak_url, ak_headers, [provider_pk])
         # Ensure all deployed apps (infra-TAK, MediaMTX, Node-RED, TAK Portal) are on the outpost
