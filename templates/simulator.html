@@ -322,18 +322,18 @@ function fetchLogs(){ api('/api/simulator/logs').then(r=>{ const box=document.ge
 // Uploads never overwrite on the server. A file whose title matches an existing upload offers
 // to replace it: the new one is saved first and the old one deleted only after that worked,
 // so a rejected file never costs the scenario it was meant to replace.
-async function uploadScenario(inp){ const f=inp.files[0]; if(!f) return; const msg=document.getElementById('uploadMsg'); if(f.size>1000000){ msg.textContent='✗ larger than 1 MB'; inp.value=''; return; }
+function uploadScenario(inp){ const f=inp.files[0]; if(!f) return; const msg=document.getElementById('uploadMsg'); if(f.size>1000000){ msg.textContent='✗ larger than 1 MB'; inp.value=''; return; }
+  uploadScenarioFile(inp,f,msg).catch(()=>{ msg.textContent='✗ '+NET_ERR; inp.value=''; }); }
+async function uploadScenarioFile(inp,f,msg){
   let title=''; try{ title=(JSON.parse(await f.text()).title||'').trim(); }catch(e){}
   const old=title?scenarios.find(x=>x.upload&&(x.title||'').trim()===title):null;
   const replace=!!old&&confirm('"'+title+'" is already uploaded. Replace it?\n\nOK replaces it, Cancel keeps both.');
   const fd=new FormData(); fd.append('file',f); msg.textContent='Validating…';
-  try{
-    const r=await api('/api/simulator/scenarios/upload',{method:'POST',body:fd}); inp.value='';
-    if(!r.ok){ msg.textContent='✗ '+(r.d.error||'rejected')+(r.d.errors?': '+r.d.errors.slice(0,3).join('; '):''); return; }
-    if(replace){ const d=await api('/api/simulator/scenarios/'+encodeURIComponent(old.name),{method:'DELETE'}); msg.textContent=d.ok?('✓ replaced '+old.name+' with '+r.d.saved):('✓ saved as '+r.d.saved+' — could not delete the old '+old.name+': '+(d.d.error||'failed')); }
-    else msg.textContent='✓ saved as '+r.d.saved;
-    await loadScenarios(); selectScen(r.d.saved);
-  }catch(e){ msg.textContent='✗ '+NET_ERR; inp.value=''; } }
+  const r=await api('/api/simulator/scenarios/upload',{method:'POST',body:fd}); inp.value='';
+  if(!r.ok){ msg.textContent='✗ '+(r.d.error||'rejected')+(r.d.errors?': '+r.d.errors.slice(0,3).join('; '):''); return; }
+  if(replace){ const d=await api('/api/simulator/scenarios/'+encodeURIComponent(old.name),{method:'DELETE'}); msg.textContent=d.ok?('✓ replaced '+old.name+' with '+r.d.saved):('✓ saved as '+r.d.saved+' — could not delete the old '+old.name+': '+(d.d.error||'failed')); }
+  else msg.textContent='✓ saved as '+r.d.saved;
+  await loadScenarios(); selectScen(r.d.saved); }
 function deleteScenario(name){ if(!confirm('Delete uploaded scenario '+name+'?')) return; api('/api/simulator/scenarios/'+encodeURIComponent(name),{method:'DELETE'}).then(()=>{ if(selected===name) selected=null; loadScenarios(); })
   .catch(()=>{ document.getElementById('uploadMsg').textContent='✗ '+NET_ERR; }); }
 function control(action){ api('/api/simulator/control',{method:'POST',body:JSON.stringify({action:action})}).then(r=>{ if(r.d.success) setTimeout(()=>location.reload(),1500); else alert(r.d.error||'Failed'); })
