@@ -14,7 +14,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""MeshRelay v4.20.0 pin and the /setup Caddy exception (ops #2484).
+"""The MeshRelay pin and the /setup Caddy exception (ops #2484).
 
 MeshRelay v4.19.0 added setup invites: an admin makes a one-use phone setup link, and the phone
 user opens /setup on the dashboard host with no session. This file tests the text the module
@@ -91,8 +91,8 @@ def _defs(text):
 
 # ── the pin ─────────────────────────────────────────────────────────────────────────────────────
 
-def test_the_pin_is_v4_20_0_with_all_three_hashes_filled():
-    assert M.RELEASE['tag'] == 'v4.20.0'
+def test_the_pin_is_v4_23_1_with_all_three_hashes_filled():
+    assert M.RELEASE['tag'] == 'v4.23.1'
     assert M.pin_problem(arch='amd64') == '' and M.pin_problem(arch='arm64') == ''
 
 
@@ -189,6 +189,36 @@ def test_no_wildcard_catches_more_than_setup():
     # the only path patterns written for the exception are the two; /setupx has no match
     paths = re.findall(r'^\s+path (.*)$', text, re.M)
     assert paths == ['/setup /setup/*']
+
+
+# ── what v4.21.0 to v4.23.1 added: nothing of it skips the sign-on, nothing is lost on the way ─────
+
+@pytest.mark.parametrize('path', [
+    '/bodycam', '/bodycam.js', '/bodycam-player.js',                     # the pop-out viewer (v4.21.0)
+    '/api/dispatch/bodycam', '/api/dispatch/bodycam/stream',             # its data and its WebSocket
+    '/api/my-agency/handsets', '/api/my-agency/handset-profile', '/api/my-agency/handset-profile/clear',
+    '/api/session/agency', '/api/users/someone/sso-dispatch', '/login.html',
+])
+def test_the_newer_pages_stay_behind_the_sign_on(path):
+    """Every path pattern written before forward_auth is read the way Caddy reads it: exact, or a
+    prefix when it ends in *. None may match, so the request goes through forward_auth and then the
+    one upstream line, which carries WebSockets as it does for /ws/dispatch."""
+    text = '\n'.join(_site(enroll=True, setup=True))
+    before, after = text.split(f'forward_auth {AK} {{')
+    patterns = [p for ln in re.findall(r'^\s+path (.*)$', before, re.M) for p in ln.split()]
+    assert '/setup/*' in patterns and '/enroll' in patterns
+    for p in patterns:
+        assert not (path.startswith(p[:-1]) if p.endswith('*') else path == p), p
+    assert after.count(WEB) == 1
+
+
+def test_the_agency_a_browser_tab_works_in_reaches_the_server():
+    """The dashboard names it in the X-MeshRelay-Agency header, and in ?session_agency= on a
+    WebSocket (v4.22.0). The site removes X-Authentik-* headers only, and rewrites no address."""
+    text = '\n'.join(_site(enroll=True, setup=True))
+    removed = re.findall(r'^\s+(?:request_header|header_up) -(\S+)', text, re.M)
+    assert removed and all(h.startswith('X-Authentik-') for h in removed)
+    assert not re.search(r'^\s+(?:rewrite|uri strip|uri replace|uri query|redir)\b', text, re.M)
 
 
 # ── the caller ──────────────────────────────────────────────────────────────────────────────────

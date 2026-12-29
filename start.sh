@@ -1380,10 +1380,11 @@ if [ "$PKG_MGR" = "dnf" ]; then
         # own ports, and the permanent rules already hold them.
         # Public-by-design TCP: Caddy 80/443, TAK 8089/8443/8446, MediaMTX RTSP/RTSPS
         # 8554/8322, Video Restreamer 1935/8555, CoTURN 3478/3479, Remote Assist 8448,
-        # ATLAS 8449, CloudTAK video/stream 9997/18554/11935, Fed Hub federation 9101-9103.
+        # ATLAS 8449, CloudTAK video/stream 9997/18554/11935.
+        # Fed Hub 9101-9103 is NOT seeded here (ops #2844): the console opens it per peer address.
         if [ "$_fwd_was_active" = "0" ]; then
             _public_listen=$(ss -ltnH 2>/dev/null | awk '{print $4}' | grep -vE '^127\.|^\[::1\]:' | sed -E 's/.*:([0-9]+)$/\1/' | sort -un)
-            for _p in 80 443 8089 8443 8446 8554 8322 1935 8555 3478 3479 8448 8449 9997 18554 11935 9101 9102 9103; do
+            for _p in 80 443 8089 8443 8446 8554 8322 1935 8555 3478 3479 8448 8449 9997 18554 11935; do
                 printf '%s\n' "$_public_listen" | grep -qx "$_p" || continue
                 firewall-cmd --permanent --add-port=${_p}/tcp >/dev/null 2>&1 || true
             done
