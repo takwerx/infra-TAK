@@ -124656,6 +124656,35 @@ def _tak_already_on_58():
         return False
 
 
+def _tak_s1_db_package(s1_cfg, files):
+    """ops #2940: the database package must match Server One's OS, which can differ from this
+    host's. Returns (file name, None) or ('', refusal), before anything is changed. `files` is
+    newest first; ('', None) means no database package is uploaded at all."""
+    dbs = [f for f in files if 'database' in f.lower() and f.endswith(('.deb', '.rpm'))]
+    if not dbs:
+        return '', None
+    host = (s1_cfg.get('host') or '').strip()
+    try:
+        ok, out = _ssh_probe(s1_cfg, '. /etc/os-release 2>/dev/null; echo "${ID} ${ID_LIKE}"', timeout=12)
+    except Exception:
+        ok, out = False, ''
+    ids = ((out or '').strip().splitlines() or [''])[-1].lower() if ok else ''
+    if any(t in ids for t in ('rhel', 'rocky', 'almalinux', 'centos', 'fedora')):
+        ext, os_name = '.rpm', 'Rocky/RHEL'
+    elif any(t in ids for t in ('debian', 'ubuntu')):
+        ext, os_name = '.deb', 'Ubuntu/Debian'
+    else:
+        return '', (f'Could not read the operating system of Server One ({host}) over SSH, so the '
+                    'database package type is not known. Check that Server One is on and that SSH '
+                    'works, then try again. Nothing has been changed.')
+    pick = next((f for f in dbs if f.endswith(ext)), '')
+    if not pick:
+        return '', (f'Server One ({host}) runs {os_name}, so it needs the takserver-database {ext} '
+                    f'package. The upload has only {dbs[0]}. Upload the {ext} of the same release, '
+                    'then try again. Nothing has been changed.')
+    return pick, None
+
+
 @app.route('/api/takserver/update', methods=['POST'])
 @login_required
 def takserver_update():
@@ -124789,11 +124818,13 @@ def takserver_update():
             _all = [f for f in os.listdir(UPLOAD_DIR) if f.endswith(_exts)]
             _core = next((f for f in _all if 'core' in f.lower()
                           and (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM), '')
-            # The database package belongs to SERVER ONE's family, which may differ from
-            # this host's (see the upload gate — that is why it is accepted either way).
-            _dbp = next((f for f in os.listdir(UPLOAD_DIR)
-                         if 'database' in f.lower() and f.endswith(('.deb', '.rpm'))
-                         and (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM), '')
+            # ops #2940: the database package belongs to SERVER ONE's family.
+            _dbp, _db_refusal = _tak_s1_db_package(_s1, sorted(
+                [f for f in os.listdir(UPLOAD_DIR)
+                 if (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM],
+                key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True))
+            if _db_refusal:
+                return jsonify({'error': _db_refusal}), 400
             if not _core or not _dbp:
                 return jsonify({'error': _tak_msg_for_release(
                     'Two-server 5.8 upgrade needs BOTH the 5.8 '
@@ -124868,20 +124899,24 @@ def takserver_update():
         # single-server path below, so a split update never touched the DB box.
         if _tak_cfg.get('mode') == 'two_server':
             _core_rpm = next((f for f in _all_rpms if 'core' in f.lower()), '')
-            _db_rpm = next((f for f in _all_rpms if 'database' in f.lower()), '')
-            if not _core_rpm or not _db_rpm:
-                return jsonify({'error': 'Two-server update requires both takserver-core and takserver-database .noarch.rpm packages. Upload both.'}), 400
-            _g = _gate(_core_rpm, _db_rpm) or _tak_core_db_mismatch_message(_core_rpm, _db_rpm)
-            if _g:
-                return jsonify({'error': _g}), 400
             _s1 = _tak_cfg.get('server_one', {})
             if not _s1.get('host'):
                 return jsonify({'error': 'Server One host not configured in deployment settings.'}), 400
+            _db_pkg, _db_refusal = _tak_s1_db_package(_s1, sorted(
+                os.listdir(UPLOAD_DIR),
+                key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True))
+            if _db_refusal:
+                return jsonify({'error': _db_refusal}), 400
+            if not _core_rpm or not _db_pkg:
+                return jsonify({'error': 'Two-server update requires both packages: takserver-core .noarch.rpm for this server, and takserver-database for Server One (.rpm or .deb, to match its OS). Upload both.'}), 400
+            _g = _gate(_core_rpm, _db_pkg) or _tak_core_db_mismatch_message(_core_rpm, _db_pkg)
+            if _g:
+                return jsonify({'error': _g}), 400
             upgrade_log.clear()
             upgrade_status.update({'running': True, 'complete': False, 'error': False})
             threading.Thread(target=_tak_update_job('upgrade (two-server, rpm)', run_takserver_upgrade_two_server_rhel,
                                                     upgrade_log, upgrade_status), args=(
-                os.path.join(UPLOAD_DIR, _core_rpm), os.path.join(UPLOAD_DIR, _db_rpm), _s1, _tak_cfg,
+                os.path.join(UPLOAD_DIR, _core_rpm), os.path.join(UPLOAD_DIR, _db_pkg), _s1, _tak_cfg,
             ), daemon=True).start()
             return jsonify({'success': True})
         _rpms = sorted([f for f in os.listdir(UPLOAD_DIR)
@@ -124910,15 +124945,19 @@ def takserver_update():
         return jsonify({'error': 'No .deb package found. Upload the new TAK Server .deb from tak.gov first.'}), 400
     if is_two_server:
         core_pkg = next((f for f in pkg_files if 'core' in f.lower()), '')
-        db_pkg = next((f for f in pkg_files if 'database' in f.lower()), '')
-        if not core_pkg or not db_pkg:
-            return jsonify({'error': 'Two-server update requires both takserver-core and takserver-database .deb packages. Upload both.'}), 400
-        _g = _gate(core_pkg, db_pkg) or _tak_core_db_mismatch_message(core_pkg, db_pkg)
-        if _g:
-            return jsonify({'error': _g}), 400
         s1 = tak_cfg.get('server_one', {})
         if not s1.get('host'):
             return jsonify({'error': 'Server One host not configured in deployment settings.'}), 400
+        db_pkg, _db_refusal = _tak_s1_db_package(s1, sorted(
+            os.listdir(UPLOAD_DIR),
+            key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True))
+        if _db_refusal:
+            return jsonify({'error': _db_refusal}), 400
+        if not core_pkg or not db_pkg:
+            return jsonify({'error': 'Two-server update requires both packages: takserver-core .deb for this server, and takserver-database for Server One (.deb or .rpm, to match its OS). Upload both.'}), 400
+        _g = _gate(core_pkg, db_pkg) or _tak_core_db_mismatch_message(core_pkg, db_pkg)
+        if _g:
+            return jsonify({'error': _g}), 400
         upgrade_log.clear()
         upgrade_status.update({'running': True, 'complete': False, 'error': False})
         threading.Thread(target=_tak_update_job('upgrade (two-server)', run_takserver_upgrade_two_server,
@@ -130785,6 +130824,70 @@ def _tak_start_for_update(start_cmd, ulog, shell=False, timeout=240):
         ulog(f"\u26a0 The start command failed ({type(_e_start).__name__}). Checking TAK Server next.")
 
 
+def _tak_s1_db_install(s1_cfg, db_name, db_port, ulog):
+    """Two-server update: install the takserver-database package on Server One. The package type
+    says which package manager Server One has (ops #2940). False when the database is not there
+    and running after it."""
+    rpm = db_name.endswith('.rpm')
+    if rpm:
+        install_cmd = (f'cd /tmp && sudo dnf -y install ./{shlex.quote(db_name)} '
+                       '--setopt=clean_requirements_on_remove=false 2>&1; echo RC=$?')
+    else:
+        install_cmd = _s1_db_apt_install_cmd(db_name)   # GH #1639: past an apt hold, hold put back
+    ulog(f"Installing {db_name} on Server One{' (dnf)' if rpm else ''}...")
+    ok, install_out = _ssh_probe(s1_cfg, install_cmd, timeout=600)
+    lines = [l for l in (install_out or '').strip().split('\n') if l.strip() and 'NEEDRESTART' not in l]
+    for line in (lines[-12:] if rpm else lines):
+        upgrade_log.append("  " + line)
+    if rpm:
+        # dnf can exit non-zero on a re-install though the package is fine: ask PostgreSQL.
+        # ops #1685: join with '; '. The constant ends in "done; true", so a space made the shell run
+        # `true sudo -u postgres psql ...`: no output, no PG_OK, and a good upgrade was reported as failed.
+        verify_cmd = (_PG_REMOTE_PGSVC_SH + '; '
+                      'sudo -u postgres psql -lqt 2>/dev/null | grep -qw cot && systemctl is-active "$PGSVC" >/dev/null 2>&1 && echo PG_OK')
+        _, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=15)
+        good = 'PG_OK' in (vout or '')
+    elif ok:
+        return True
+    else:
+        # Verify PG is still running (SchemaManager may exit non-zero with warnings)
+        _ssh_probe(s1_cfg, _pg_ctl_cmd('start', db_port) + ' >/dev/null 2>&1; true', timeout=20)
+        verify_cmd = 'sudo -u postgres psql -lqt 2>/dev/null | grep -q cot && ' + _pg_isready_cmd(db_port) + ' && echo PG_OK'
+        vok, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=10)
+        good = bool(vok and 'PG_OK' in (vout or ''))
+        if good:
+            ulog("⚠ Install had warnings but PostgreSQL is running and cot database exists")
+    if not good:
+        ulog("✗ Database upgrade failed on Server One (PostgreSQL/cot check did not pass).")
+    return good
+
+
+def _tak_s1_schema_step(s1_cfg, db_port, db_password, ulog):
+    """The database .rpm does NOT build or upgrade the schema (rhel-split-schema-build), so run
+    SchemaManager on Server One after it. Without this the new core answers 500 on /oauth/token.
+    False means: leave TAK Server stopped."""
+    if not db_password:
+        ulog("⚠ No DB password available — cannot run SchemaManager on Server One. Schema NOT upgraded.")
+        return True
+    schema_cmd, schema_stdin = _schema_manager_upgrade_sh(db_port, db_password, tail=12)
+    _, scout = _ssh_probe(s1_cfg, schema_cmd, timeout=300, stdin_data=schema_stdin)
+    for line in (scout or '').strip().split('\n')[-12:]:
+        if line.strip(): upgrade_log.append("  " + line)
+    _why = _tak_schema_output_failure(scout)                        # 10.5.0 T2
+    if _why:
+        ulog("✗ Server One: " + _why)
+        ulog("  TAK Server is left STOPPED rather than starting a new core on an old schema. "
+             "Fix Java on Server One and run the update again, or roll back from the backup.")
+        return False
+    if 'up to date' in (scout or '') or 'Successfully applied' in (scout or ''):
+        ulog("✓ TAK schema applied on Server One (SchemaManager upgrade)")
+    elif 'NO_SCHEMA_MANAGER' in (scout or ''):
+        ulog("⚠ SchemaManager.jar not found on Server One — schema NOT upgraded; 8446 login may 500 on a breaking jump.")
+    else:
+        ulog("⚠ SchemaManager did not confirm — verify Server One cot tables; 8446 login may 500 on a breaking jump.")
+    return True
+
+
 def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg):
     """Two-server upgrade: core first (local), then database (SSH to Server One)."""
     def ulog(msg):
@@ -130905,36 +131008,21 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
         ok, scp_out = _scp_to_host(s1_cfg, db_pkg_path, '/tmp/', timeout=300)
         if not ok:
             ulog(f"✗ SCP failed: {(scp_out or '')[:300]}")
-            ulog("Core was upgraded but database was NOT. You can manually install the database .deb on Server One.")
+            ulog("Core was upgraded but database was NOT. You can manually install the database package on Server One.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True})
             return
         ulog("✓ Package copied to Server One")
 
-        install_cmd = _s1_db_apt_install_cmd(db_name)   # GH #1639: past an apt hold, hold put back
-        ulog(f"Installing {db_name} on Server One...")
-        ok, install_out = _ssh_probe(s1_cfg, install_cmd, timeout=600)
-        if install_out:
-            for line in (install_out or '').strip().split('\n'):
-                if line.strip() and 'NEEDRESTART' not in line:
-                    upgrade_log.append("  " + line)
-        if not ok:
-            # Verify PG is still running (SchemaManager may exit non-zero with warnings)
-            _ssh_probe(s1_cfg, _pg_ctl_cmd('start', db_port) + ' >/dev/null 2>&1; true', timeout=20)
-            verify_cmd = 'sudo -u postgres psql -lqt 2>/dev/null | grep -q cot && ' + _pg_isready_cmd(db_port) + ' && echo PG_OK'
-            vok, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=10)
-            if vok and 'PG_OK' in (vout or ''):
-                ulog("⚠ Install had warnings but PostgreSQL is running and cot database exists")
-            else:
-                ulog(f"✗ Database upgrade failed on Server One")
-                ulog("Core was upgraded but database upgrade had issues. Check Server One manually.")
-                upgrade_status.update({'running': False, 'complete': False, 'error': True})
-                return
+        if not _tak_s1_db_install(s1_cfg, db_name, db_port, ulog):
+            ulog("Core was upgraded but database upgrade had issues. Check Server One manually.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
         _dm, _dw, _dh = _tak_remote_db_pkg_matches(s1_cfg, db_pkg_path)
         if _dm is False:
             ulog(f"✗ Server One still reports takserver-database {_tak_fmt_release(_dh)}, not "
                  f"{_tak_fmt_release(_dw)}. The core here is already upgraded, so TAK Server is "
                  "left STOPPED instead of starting a new core on an old database.")
-            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the apt lines "
+            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the install lines "
                  "above), then run the update again with the same two packages.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True})
             return
@@ -130967,6 +131055,13 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
                 ulog("✓ DB credential verified after upgrade")
             else:
                 ulog(f"⚠ DB credential check failed after upgrade: {pw_msg}")
+
+        if db_name.endswith('.rpm'):   # ops #2940: Server One is Rocky/RHEL
+            ulog("")
+            ulog("Applying TAK schema on Server One (SchemaManager)...")
+            if not _tak_s1_schema_step(s1_cfg, db_port, db_password, ulog):
+                upgrade_status.update({'running': False, 'complete': False, 'error': True})
+                return
 
         # ops #1570: the database package rewrote postgresql.conf and pg_hba.conf on Server One
         # (TLS, keepalives, the hostssl rule). Put them back before TAK starts.
@@ -131195,33 +131290,21 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         ok, scp_out = _scp_to_host(s1_cfg, db_rpm_path, '/tmp/', timeout=300)
         if not ok:
             ulog(f"✗ SCP failed: {(scp_out or '')[:300]}")
-            ulog("Core was upgraded but database was NOT. You can manually `dnf install` the database .rpm on Server One.")
+            ulog("Core was upgraded but database was NOT. You can manually install the database package on Server One.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
         ulog("✓ Package copied to Server One")
-        install_cmd = f'cd /tmp && sudo dnf -y install ./{db_name} --setopt=clean_requirements_on_remove=false 2>&1; echo RC=$?'
-        ulog(f"Installing {db_name} on Server One (dnf)...")
-        ok, install_out = _ssh_probe(s1_cfg, install_cmd, timeout=600)
-        for line in (install_out or '').strip().split('\n')[-12:]:
-            if line.strip(): upgrade_log.append("  " + line)
-        # dnf can exit non-zero on a re-install though the pkg is fine — verify PG + cot on Server One.
-        # ops #1685: join with '; '. The constant ends in "done; true", so a space made the shell run
-        # `true sudo -u postgres psql ...`: no output, no PG_OK, and a good upgrade was reported as failed.
-        verify_cmd = (_PG_REMOTE_PGSVC_SH + '; '
-                      'sudo -u postgres psql -lqt 2>/dev/null | grep -qw cot && systemctl is-active "$PGSVC" >/dev/null 2>&1 && echo PG_OK')
-        vok, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=15)
+        if not _tak_s1_db_install(s1_cfg, db_name, db_port, ulog):
+            ulog("Core was upgraded but database upgrade had issues. Check Server One manually.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
         _dm, _dw, _dh = _tak_remote_db_pkg_matches(s1_cfg, db_rpm_path)
         if _dm is False:
             ulog(f"✗ Server One still reports takserver-database {_tak_fmt_release(_dh)}, not "
                  f"{_tak_fmt_release(_dw)}. The core here is already upgraded, so TAK Server is "
                  "left STOPPED instead of starting a new core on an old database.")
-            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the dnf lines "
+            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the install lines "
                  "above), then run the update again with the same two packages.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
-        if 'PG_OK' in (vout or ''):
-            ulog("✓ Database package upgraded on Server One (PostgreSQL running, cot present)")
-        else:
-            ulog("✗ Database upgrade failed on Server One (PostgreSQL/cot check did not pass). Check Server One manually.")
-            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+        ulog("✓ Database package upgraded on Server One (PostgreSQL running, cot present)")
 
         # Re-fetch password from Server One — the DB rpm upgrade may have regenerated it.
         fresh_pw, _pw_err = _fetch_db_password_from_server_one(s1_cfg)
@@ -131246,29 +131329,12 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
             ulog("✓ DB credential verified after upgrade" if pw_ok else f"⚠ DB credential check failed after upgrade: {pw_msg}")
 
         # ━━━ Step 4/5: Build schema on Server One (SchemaManager) ━━━
-        # The .noarch.rpm does NOT build/upgrade the schema (rhel-split-schema-build). Run it
-        # explicitly against the split DB so the new version's deltas land, else the upgraded
-        # core 500s on /oauth/token. Idempotent 'upgrade' (mirrors _setup_server_one_rhel Step 7).
+        # Idempotent 'upgrade' (mirrors _setup_server_one_rhel Step 7). A .deb builds it itself.
         ulog(""); ulog("━━━ Step 4/5: Applying TAK schema on Server One (SchemaManager) ━━━")
-        if db_password:
-            schema_cmd, schema_stdin = _schema_manager_upgrade_sh(db_port, db_password, tail=12)
-            _, scout = _ssh_probe(s1_cfg, schema_cmd, timeout=300, stdin_data=schema_stdin)
-            for line in (scout or '').strip().split('\n')[-12:]:
-                if line.strip(): upgrade_log.append("  " + line)
-            _why = _tak_schema_output_failure(scout)                        # 10.5.0 T2
-            if _why:
-                ulog("✗ Server One: " + _why)
-                ulog("  TAK Server is left STOPPED rather than starting a new core on an old schema. "
-                     "Fix Java on Server One and run the update again, or roll back from the backup.")
-                upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
-            if 'up to date' in (scout or '') or 'Successfully applied' in (scout or ''):
-                ulog("✓ TAK schema applied on Server One (SchemaManager upgrade)")
-            elif 'NO_SCHEMA_MANAGER' in (scout or ''):
-                ulog("⚠ SchemaManager.jar not found on Server One — schema NOT upgraded; 8446 login may 500 on a breaking jump.")
-            else:
-                ulog("⚠ SchemaManager did not confirm — verify Server One cot tables; 8446 login may 500 on a breaking jump.")
-        else:
-            ulog("⚠ No DB password available — cannot run SchemaManager on Server One. Schema NOT upgraded.")
+        if db_name.endswith('.deb'):   # ops #2940: Server One is Ubuntu/Debian
+            ulog("✓ The .deb database package applied the schema")
+        elif not _tak_s1_schema_step(s1_cfg, db_port, db_password, ulog):
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
 
         # ops #1570: the database package rewrote postgresql.conf and pg_hba.conf on Server One
         # (TLS, keepalives, the hostssl rule). Put them back before TAK starts.

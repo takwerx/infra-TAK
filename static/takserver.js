@@ -2248,6 +2248,12 @@ function isUpgradeTwoServerMode(){
   var input=document.getElementById('upgrade-file-input');
   return input&&input.hasAttribute('multiple');
 }
+// Split pair: the database package follows the OS of Server One, which can differ from this server.
+function isUpgradeFileTypeOk(name,ext){
+  var n=(name||'').toLowerCase();
+  if(n.endsWith(ext))return true;
+  return ext!=='.zip'&&isUpgradeTwoServerMode()&&n.indexOf('database')!==-1&&(n.endsWith('.deb')||n.endsWith('.rpm'));
+}
 function updateUpgradeFileReady(){
   var twoServer=isUpgradeTwoServerMode();
   if(twoServer){
@@ -2288,7 +2294,7 @@ function uploadUpgradeDeb(file){
   var _isCtr=document.body&&document.body.getAttribute('data-tak-container')==='true';
   var _nativeExt=(document.body&&document.body.getAttribute('data-tak-native-ext'))||'.deb';
   var _ext=_isCtr?'.zip':_nativeExt;
-  if(!file||!file.name.toLowerCase().endsWith(_ext)){var m=document.getElementById('tak-update-msg');if(m){m.textContent=_isCtr?'Select the takserver-docker-*.zip bundle.':('Select a '+_ext+' file.');m.style.color='var(--red)';}return;}
+  if(!file||!isUpgradeFileTypeOk(file.name,_ext)){var m=document.getElementById('tak-update-msg');if(m){m.textContent=_isCtr?'Select the takserver-docker-*.zip bundle.':('Select a '+_ext+' file.');m.style.color='var(--red)';}return;}
   var n=file.name.toLowerCase();
   if(_isCtr){
     if(n.indexOf('docker')===-1){var m=document.getElementById('tak-update-msg');if(m){m.textContent='Upload the official takserver-docker-*.zip bundle (container upgrade).';m.style.color='var(--red)';}return;}
@@ -2366,7 +2372,7 @@ function loadExistingUpgradeFiles(){
     var twoServer=isUpgradeTwoServerMode();
     var _rIsCtr=document.body&&document.body.getAttribute('data-tak-container')==='true';
     var _rExt=_rIsCtr?'.zip':((document.body&&document.body.getAttribute('data-tak-native-ext'))||'.deb');
-    var pkgs=(d.packages||[]).filter(function(p){var n=(p.filename||'').toLowerCase();if(!n.endsWith(_rExt))return false;if(twoServer)return n.indexOf('core')!==-1||n.indexOf('database')!==-1;return n.indexOf('core')===-1&&n.indexOf('database')===-1;});
+    var pkgs=(d.packages||[]).filter(function(p){var n=(p.filename||'').toLowerCase();if(!isUpgradeFileTypeOk(n,_rExt))return false;if(twoServer)return n.indexOf('core')!==-1||n.indexOf('database')!==-1;return n.indexOf('core')===-1&&n.indexOf('database')===-1;});
     if(pkgs.length===0)return;
     upgradeUploadedPackages=pkgs.slice();
     var ua=document.getElementById('upgrade-upload-area');if(ua){ua.style.maxHeight='80px';ua.style.padding='16px';}
