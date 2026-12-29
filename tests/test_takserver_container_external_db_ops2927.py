@@ -22,10 +22,9 @@ and ended "deployment complete". Now the deploy call and the save call refuse `e
 on a container box, with one clear message, and the page does not offer the choice.
 A native box (including a native arm64 box that predates container support) is unchanged.
 
-These tests run the real routes (taken from app.py) in a Flask test client.
+These tests run the real routes (loaded from app.py by the shared loader, ops #2816) in a Flask test client.
 """
 
-import ast
 import os
 import pathlib
 import re
@@ -33,21 +32,12 @@ import types
 
 import pytest
 
+import app_ns
+
 flask = pytest.importorskip('flask')
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-APP = (REPO / 'app.py').read_text(encoding='utf-8')
-TREE = ast.parse(APP)
 HTML = (REPO / 'templates' / 'takserver.html').read_text(encoding='utf-8')
-
-
-def _func(name, required=True):
-    for n in TREE.body:
-        if isinstance(n, ast.FunctionDef) and n.name == name:
-            return ast.get_source_segment(APP, n)
-    if required:
-        raise AssertionError(f'{name} was renamed or removed')
-    return None
 
 
 class Saved:
@@ -68,10 +58,10 @@ EDB = {'host': 'mydb.example.invalid', 'port': 5432, 'password': 'pw-from-provis
 
 def _ns(saved, method, uploads, cfg_mode='external_db'):
     started = []
-    ns = {
+    stubs = {
         'os': os, 're': re,
         'threading': types.SimpleNamespace(Thread=lambda **k: types.SimpleNamespace(start=lambda: started.append(k))),
-        'jsonify': flask.jsonify, 'request': flask.request, 'login_required': lambda f: f,
+        'jsonify': flask.jsonify, 'request': flask.request,
         'UPLOAD_DIR': str(uploads),
         'deploy_status': {'running': False, 'complete': False, 'error': False},
         'deploy_log': [], 'deploy_warnings': [],
@@ -88,11 +78,8 @@ def _ns(saved, method, uploads, cfg_mode='external_db'):
         '_run_tracked': lambda *a, **k: None, 'run_takserver_deploy': lambda *a, **k: None,
         '_tak_staged_unsupported_message': lambda fedhub=False: None,
     }
-    helper = _func('_tak_container_external_db_error', required=False)
-    if helper:
-        exec(compile(helper, 'app.py', 'exec'), ns)
-    exec(compile(_func('deploy_takserver'), 'app.py', 'exec'), ns)
-    exec(compile(_func('takserver_save_deployment_config'), 'app.py', 'exec'), ns)
+    ns = app_ns.load('_tak_container_external_db_error', 'deploy_takserver', 'takserver_save_deployment_config',
+                     **stubs)
     app = flask.Flask('ops2927')
     app.add_url_rule('/deploy', view_func=ns['deploy_takserver'], methods=['POST'])
     app.add_url_rule('/save', view_func=ns['takserver_save_deployment_config'], methods=['POST'])
