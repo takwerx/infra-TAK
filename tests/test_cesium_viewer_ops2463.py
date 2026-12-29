@@ -277,6 +277,12 @@ def test_a_plain_layer_lies_below_the_picture():
     assert sorted(adds) == ['new Cesium.GridImageryProvider', 'provider'] and 'imageryLayers.removeAll' not in JS and 'baseLayer: false' in JS
 
 
+def test_the_loading_text_counts_the_3d_tiles_too():
+    """Seen in Chromium: the text went empty while a 3D Tiles set was still on its way, because it followed only the ground."""
+    assert "tileLoadProgressEvent.addEventListener((n) => loading('', n))" in JS and 't.loadProgress.addEventListener(' in JS
+    assert JS.count("$('loading').textContent") == 1 and 'if (!on) loading(name, 0)' in JS
+
+
 def test_the_page_names_one_outside_host_and_no_ion():
     assert set(re.findall(r'https?://[^/\'" ]+', HTML + JS + CSS)) == {'https://imagery.nationalmap.gov'}
     assert not re.search(r'Ion\.|IonResource|defaultAccessToken|createWorld|fromIonAssetId', JS)

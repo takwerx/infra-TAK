@@ -30,6 +30,8 @@
   const guard = (fn) => async (e) => { e?.preventDefault?.(); try { await fn(e); } catch (err) { note(err.message || String(err), true); } };
   const file = (name, which) => `${FILES}/packs/${encodeURIComponent(name)}/${which}`;
   const draw = () => scene?.requestRender();
+  const waits = new Map();          // what still loads: '' is the ground, a name is that 3D Tiles set
+  const loading = (what, n) => { waits.set(what, n); const all = [...waits.values()].reduce((a, b) => a + b, 0); $('loading').textContent = all ? `Loading ${all} ...` : ''; };
   const credit = (text) => new Cesium.Credit(el('span', text).outerHTML, true);      // outerHTML: the text of an imported map stays text
 
   // ── picture and heights ───────────────────────────────────────────────
@@ -128,13 +130,14 @@
 
   // ── 3D Tiles ──────────────────────────────────────────────────────────
   async function showSet(name, on, box) {
-    if (sets.has(name)) { sets.get(name).show = on; draw(); return; }
+    if (sets.has(name)) { sets.get(name).show = on; if (!on) loading(name, 0); draw(); return; }
     if (!on) return;
     box.disabled = true;
     try {
       const t = await Cesium.Cesium3DTileset.fromUrl(`${FILES}/tiles/${encodeURIComponent(name)}/tileset.json`);
       let bad = 0;
       t.tileFailed.addEventListener((e) => { if (++bad === 1) note(`A part of ${name} cannot be shown: ${e.message}`, true); });
+      t.loadProgress.addEventListener((asked, working) => loading(name, t.show ? asked + working : 0));
       sets.set(name, scene.primitives.add(t));
       flyToSet(t);
     } catch (e) {
@@ -244,7 +247,7 @@
     const plain = Cesium.Color.fromCssColorString('#334155');
     scene.imageryLayers.addImageryProvider(new Cesium.GridImageryProvider({ cells: 1, color: plain, glowColor: plain, backgroundColor: plain, canvasSize: 16 }));
     scene.renderError.addEventListener((_s, e) => note('The 3D view stopped: ' + (e?.message || e), true));
-    scene.globe.tileLoadProgressEvent.addEventListener((n) => { $('loading').textContent = n ? `Loading ${n} ...` : ''; });
+    scene.globe.tileLoadProgressEvent.addEventListener((n) => loading('', n));
     home = () => globe.camera.flyTo({ destination: Cesium.Rectangle.fromDegrees(-125, 24, -66, 50), duration: 1, complete: draw });
     new Cesium.ScreenSpaceEventHandler(scene.canvas).setInputAction((m) => readout(m.endPosition), Cesium.ScreenSpaceEventType.MOUSE_MOVE);
 
