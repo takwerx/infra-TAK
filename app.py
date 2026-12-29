@@ -86477,6 +86477,21 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
             reported as 'already restricted' — this is an access control, and a silent
             failure here is what let unbound admin-only apps stay world-visible."""
             bindings = _api_get(f'policies/bindings/?target={app_pk}&page_size=100')['results']
+            # TAK UAS Log carries its own access policy (modules/uaslog_access.py). An
+            # "Allow authentik Admins" binding an earlier build left beside it is one more
+            # requirement under policy_engine_mode=all (Hardened posture), which turns the
+            # instance's non-admin group members away (ops #2876). So this comes BEFORE the
+            # "already" test below, which an old admins binding would satisfy. The binding goes
+            # only while the access binding is in force in the same list.
+            for _stale in _uaslog_access.stale_admins_bindings(bindings):
+                try:
+                    _api_delete(f'policies/bindings/{_stale["pk"]}/')
+                    _log(f"  ✓ {app_name}: removed {pol_name!r}, the instance's own access policy admits the administrators")
+                except Exception as _e:
+                    _log(f"  ⚠ {app_name}: could not remove {pol_name!r} ({str(_e)[:60]}) — "
+                         f"the instance's group members stay locked out under the Hardened posture until it is removed")
+            if any(_uaslog_access.is_access_binding(b) for b in bindings):
+                return 'already'
             already = any(
                 str(b.get('policy')) == str(pol_pk) or
                 (b.get('policy_obj', {}) or {}).get('name') == pol_name
@@ -86489,9 +86504,6 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
             # one more requirement under policy_engine_mode=all (Hardened posture),
             # which turns the agency's administrators away (ops #979).
             if any(_atlas_access.is_access_binding(b) for b in bindings):
-                return 'already'
-            # The same for TAK UAS Log, with its own policy (modules/uaslog_access.py).
-            if any(_uaslog_access.is_access_binding(b) for b in bindings):
                 return 'already'
             try:
                 _api_post('policies/bindings/', {

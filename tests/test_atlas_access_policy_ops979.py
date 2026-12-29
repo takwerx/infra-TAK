@@ -480,7 +480,8 @@ def _converge():
                if isinstance(n, ast.FunctionDef)
                and n.name == '_ensure_app_access_policies')
     from modules import atlas_access
-    ns = {'json': json, '_atlas_access': atlas_access,
+    from modules import uaslog_access
+    ns = {'json': json, '_atlas_access': atlas_access, '_uaslog_access': uaslog_access,
           'REMOTE_ASSIST_OIDC_SLUG': 'eud-remote-assist',
           'W1_MFA_POLICY_NAME': MFA}
     exec(src, ns)
