@@ -1330,8 +1330,9 @@ function _sendSnapshot(input,file,pw){
       +'<span style="display:inline-block;width:120px;height:6px;background:rgba(255,255,255,0.08);border-radius:3px;overflow:hidden;vertical-align:middle">'
       +'<span id="snap-ul-bar" style="display:block;height:100%;width:0%;background:var(--cyan);border-radius:3px;transition:width .1s linear"></span>'
       +'</span>'
-      +'<span id="snap-ul-bytes" style="color:var(--text-dim)">0 B / '+_fmtBytes(totalSize)+'</span>'
+      +'<span id="snap-ul-bytes" style="color:var(--text-dim)"></span>'
       +'</span>';
+    document.getElementById('snap-ul-bytes').textContent='0 B / '+_fmtBytes(totalSize);
   }
   if(lbl)lbl.style.opacity='0.5';
   var fd=new FormData();
