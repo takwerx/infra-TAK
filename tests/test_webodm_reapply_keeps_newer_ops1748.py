@@ -99,7 +99,8 @@ def test_reapply_keeps_a_newer_postgres_major(reapply):
 
 
 @pytest.mark.parametrize('webapp', [
-    'webodm/webodm_webapp:4.1.1',     # on the pin (4.1.1 today): a no-op, as before
+    'webodm/webodm_webapp:4.1.2',     # on the pin (4.1.2 today): a no-op, as before
+    'webodm/webodm_webapp:4.1.1',     # older
     'webodm/webodm_webapp:4.1.0',     # older
     'webodm/webodm_webapp:4.0.1',     # older: moves up to the pin, as before
     'webodm/webodm_webapp:4.0.0',

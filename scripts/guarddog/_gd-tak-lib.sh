@@ -491,6 +491,44 @@ gd_tak_pgrep() {
   fi
 }
 
+# gd_tak_owner_run CMD...  -> run CMD as the account that owns the TAK folder, never as root.
+# That account can put a link at any name below its folder at any moment. A step that runs as
+# the owner reaches only what the owner reaches already, so a link there gains nothing.
+# The owner is read as numbers from the folder itself (Docker TAK has no `tak` account on the
+# host). The folder's own name is safe to resolve: only root can change a name in /opt.
+# The plain command runs when root owns the folder and when the caller is not root. With a
+# root-owned folder (Docker TAK with a root console) the group can still change names in it,
+# so pass only a command that does not follow a link at its last name (`rm -rf` of one name). Returns the command's exit code, or 1 when the owner is not
+# known (the step is then not done; it is never done as root instead).
+# tak-8089-watch.sh does not source this file and holds the same function, word for word.
+GD_TAK_DIR="${GD_TAK_DIR:-/opt/tak}"
+gd_tak_owner_run() {
+  local ug uid gid
+  if [ "$(id -u)" != "0" ]; then
+    "$@"
+    return
+  fi
+  ug=$(stat -L -c '%u:%g' "$GD_TAK_DIR" 2>/dev/null) || return 1
+  case "$ug" in *:*:*) return 1 ;; *:*) ;; *) return 1 ;; esac
+  uid=${ug%%:*}
+  gid=${ug##*:}
+  case "$uid" in ''|*[!0-9]*) return 1 ;; esac
+  case "$gid" in ''|*[!0-9]*) return 1 ;; esac
+  if [ "$uid" = "0" ]; then
+    "$@"
+    return
+  fi
+  if command -v setpriv >/dev/null 2>&1; then
+    ( cd / && exec setpriv --reuid "$uid" --regid "$gid" --clear-groups -- "$@" )
+  else
+    ( cd / && exec python3 -I -c 'import os, sys
+os.setgroups([])
+os.setgid(int(sys.argv[2]))
+os.setuid(int(sys.argv[1]))
+os.execvp(sys.argv[3], sys.argv[3:])' "$uid" "$gid" "$@" )
+  fi
+}
+
 # gd_tak_restart   -> clean restart of TAK Server.
 #   native    : stop -> kill orphan java (tak user) -> clear Ignite -> start
 #   container : docker restart (entrypoint re-launches the JVMs; the work/
@@ -503,7 +541,8 @@ gd_tak_restart() {
     sleep 2
     pkill -9 -u tak 2>/dev/null || true
     sleep 1
-    rm -rf /opt/tak/work
+    gd_tak_owner_run rm -rf "$GD_TAK_DIR/work" \
+      || logger -t takguard "could not clear $GD_TAK_DIR/work as the owner of $GD_TAK_DIR"
     systemctl start takserver
   fi
 }
@@ -709,6 +748,35 @@ gd_stack_restore_standdown() {
     echo "$until" > "$seen" 2>/dev/null
   fi
   return 0
+}
+
+# TAK Server run by another tool (the console's TAK_MANAGED_EXTERNALLY_FILE, app.py): while the file
+# is there, something other than infra-TAK starts, stops and restarts TAK Server on this host, and the
+# watches that restart it or alert on it stand down. Trust rule, as the console's: a regular file owned
+# by root that nobody else can write, in a folder owned by root that nobody else can write, neither a
+# symlink, the folder searchable by everyone (gd_root_file_trusted); anything else counts as no file.
+# Returns 0 when managed. $1 = the caller: one line in restarts.log when its stand-down starts, one
+# when it ends, and one if an untrusted file sits at the path, never one per run.
+GD_TAK_MANAGED_FILE="${TAK_MANAGED_EXTERNALLY_FILE:-/etc/infratak/tak-managed-externally}"
+gd_root_file_trusted() {   # find does not follow a symlink it is given, so -type covers that too
+  [ -n "$(find "$1" -maxdepth 0 -type f -uid "$GD_ROOT_UID" ! -perm -0002 ! -perm -0020 -print 2>/dev/null)" ] \
+    && [ -n "$(find "$(dirname "$1")" -maxdepth 0 -type d -uid "$GD_ROOT_UID" ! -perm -0002 ! -perm -0020 -perm -0001 -print 2>/dev/null)" ]
+}
+gd_tak_managed_externally() {
+  local name="${1:-guarddog}" f="$GD_TAK_MANAGED_FILE" log=/var/log/takguard/restarts.log seen
+  seen="/var/lib/takguard/tak-managed.${name//[^a-z0-9-]/}"
+  if gd_root_file_trusted "$f"; then
+    [ -f "$seen.ignored" ] && rm -f "$seen.ignored"
+    [ -f "$seen.logged" ] || { : > "$seen.logged" && echo "$(date): ${name}: stand-down - TAK Server on this host is managed by another tool ($f)" >> "$log"; } 2>/dev/null
+    return 0
+  fi
+  [ -f "$seen.logged" ] && { rm -f "$seen.logged"; echo "$(date): ${name}: TAK Server is no longer managed by another tool - watching it again" >> "$log"; } 2>/dev/null
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then
+    [ -f "$seen.ignored" ] && rm -f "$seen.ignored"
+  elif [ ! -f "$seen.ignored" ]; then
+    { : > "$seen.ignored" && echo "$(date): ${name}: $f ignored - it and its folder must be owned by root, writable by nobody else, not symlinks, the folder searchable by everyone" >> "$log"; } 2>/dev/null
+  fi
+  return 1
 }
 
 # ops #1273 (public #739): the operator's "hands off" switch for a module (authentik, takportal,

@@ -7,6 +7,11 @@ _gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
 # gd_stack_restore_standdown in _gd-tak-lib.sh — this script does not source it).
 _sr="$(head -c 32 /var/lib/takguard/stack-restore 2>/dev/null | tr -cd '0-9')"
 [ -n "$_sr" ] && [ "$(date +%s)" -lt "$_sr" ] 2>/dev/null && exit 0
+# TAK Server run by another tool: not this watch's to restart. The same test as gd_root_file_trusted in
+# _gd-tak-lib.sh (this script does not source it). Exits without a restarts.log line, like the check above.
+_tm="${TAK_MANAGED_EXTERNALLY_FILE:-/etc/infratak/tak-managed-externally}"
+[ -n "$(find "$_tm" -maxdepth 0 -type f -uid "${GD_ROOT_UID:-0}" ! -perm -0002 ! -perm -0020 -print 2>/dev/null)" ] \
+  && [ -n "$(find "$(dirname "$_tm")" -maxdepth 0 -type d -uid "${GD_ROOT_UID:-0}" ! -perm -0002 ! -perm -0020 -perm -0001 -print 2>/dev/null)" ] && exit 0
 
 SERVER_IDENTIFIER=$(cat /opt/tak-guarddog/server_identifier 2>/dev/null || echo "$(hostname)")
 STATE_DIR="/var/lib/takguard"
@@ -170,12 +175,43 @@ date +%s > "$LAST_RESTART_FILE"
 # Increment daily restart counter
 echo $((_daily + 1)) > "$DAILY_COUNT_FILE"
 
+# gd_tak_owner_run CMD...  -> run CMD as the account that owns the TAK folder, never as root
+# (ops #2612). Same function as in _gd-tak-lib.sh, word for word; see the notes there.
+GD_TAK_DIR="${GD_TAK_DIR:-/opt/tak}"
+gd_tak_owner_run() {
+  local ug uid gid
+  if [ "$(id -u)" != "0" ]; then
+    "$@"
+    return
+  fi
+  ug=$(stat -L -c '%u:%g' "$GD_TAK_DIR" 2>/dev/null) || return 1
+  case "$ug" in *:*:*) return 1 ;; *:*) ;; *) return 1 ;; esac
+  uid=${ug%%:*}
+  gid=${ug##*:}
+  case "$uid" in ''|*[!0-9]*) return 1 ;; esac
+  case "$gid" in ''|*[!0-9]*) return 1 ;; esac
+  if [ "$uid" = "0" ]; then
+    "$@"
+    return
+  fi
+  if command -v setpriv >/dev/null 2>&1; then
+    ( cd / && exec setpriv --reuid "$uid" --regid "$gid" --clear-groups -- "$@" )
+  else
+    ( cd / && exec python3 -I -c 'import os, sys
+os.setgroups([])
+os.setgid(int(sys.argv[2]))
+os.setuid(int(sys.argv[1]))
+os.execvp(sys.argv[3], sys.argv[3:])' "$uid" "$gid" "$@" )
+  fi
+}
+
 # Clean restart: stop → kill orphan Java processes → clear Ignite cache → start
 systemctl stop takserver
 sleep 2
 pkill -9 -u tak 2>/dev/null || true
 sleep 1
-rm -rf /opt/tak/work
+gd_tak_owner_run rm -rf "$GD_TAK_DIR/work" \
+  || logger -t takguard "could not clear $GD_TAK_DIR/work as the owner of $GD_TAK_DIR"
 systemctl start takserver
 
 # Wait 30 seconds then remove lock
