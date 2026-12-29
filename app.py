@@ -14563,7 +14563,8 @@ def _diag_section_tak_database(settings):
         out.append(f"  {lbl}  taken {sn.get('taken_at', '?')}  TAK {sn.get('tak_version') or '?'}  "
                    f"{sn.get('size_mb', '?')} MB  db_dump={sn.get('db_dump')}"
                    f"{' (' + str(sn.get('db_dump_bytes') // 1024) + ' KB)' if isinstance(sn.get('db_dump_bytes'), int) else ''}"
-                   f"  on disk: {'yes' if on_disk else 'NO'}")
+                   f"  on disk: {'yes' if on_disk else 'NO'}"
+                   f"{'  no database because: ' + str(sn.get('db_dump_error'))[:300] if sn.get('db_dump') is False and sn.get('db_dump_error') else ''}")
     return out
 
 
@@ -123916,6 +123917,59 @@ def _cot_db_size_for_dump(tak_cfg, edb=None):
     except Exception:
         return None
 
+# ops #2955: the last step of a split-server or external-DB snapshot copies the dump from
+# the console's temp file into the root-owned snapshot folder through the broker. That
+# copy had a fixed 120 s limit and no broker limit, so a multi-GB dump (NCTAK: 16 GB)
+# timed out in the console, db_dump stayed False, and the broker's own `cp` (600 s
+# default) went on writing a half file nobody removed. The limit now follows the file
+# size, the broker gets the same limit, and a failed copy removes what it wrote.
+_COT_COPY_MIN_S = 120
+_COT_COPY_S_PER_GB = 60
+_COT_COPY_MAX_S = 7200   # the broker's MAX_TIMEOUT: it clamps anything higher
+
+
+def _cot_copy_timeout(size_bytes):
+    """Seconds the copy of a size_bytes dump into the snapshot folder may take."""
+    size = max(int(size_bytes or 0), 0)
+    return min(_COT_COPY_MIN_S + size * _COT_COPY_S_PER_GB // (1 << 30), _COT_COPY_MAX_S)
+
+
+def _snap_dump_error(meta, why):
+    """Keep the FIRST reason a snapshot has no database dump (meta['db_dump_error']), so the
+    snapshot list and the diagnostics report can say why. One line, at most 300 characters."""
+    if not meta.get('db_dump_error'):
+        meta['db_dump_error'] = ' '.join(str(why).split())[:300]
+
+
+def _cot_copy_into_snapshot(src, dst):
+    """Copy the dump src into the snapshot folder as dst, through the broker when the
+    console is not root. Returns (ok, reason). On a failure or a time-out it removes the
+    partial dst, so a failed copy does not leave a huge half file in the snapshot."""
+    try:
+        size = os.path.getsize(src)
+    except OSError:
+        size = 0
+    limit = _cot_copy_timeout(size)
+    reason = ''
+    try:
+        cp = subprocess.run(_sudo_wrap(['cp', src, dst]), capture_output=True,
+                            timeout=limit, env=_broker_env_for(limit))
+        if cp.returncode == 0:
+            return True, ''
+        reason = ('the copy into the snapshot folder failed: '
+                  + (cp.stderr or b'').decode(errors='replace').strip()[:160])
+    except subprocess.TimeoutExpired:
+        reason = ('the copy of the %s dump into the snapshot folder did not finish within %s'
+                  % (_cotdb_fmt_bytes(size), _cot_dump_window_text(limit)))
+    except Exception as e:
+        reason = 'the copy into the snapshot folder failed: %s' % str(e)[:160]
+    try:
+        subprocess.run(_sudo_wrap(['rm', '-f', dst]), capture_output=True, timeout=60)
+    except Exception:
+        pass
+    return False, reason
+
+
 # The cot sessions that can stall a dump: everything waiting on a lock and whatever it is
 # waiting behind, anything holding an exclusive table lock, transactions left idle for over
 # 30 s, and statements running for over a minute. A pg_dump shows up only when it is one of
@@ -124728,6 +124782,8 @@ def _tak_snapshot(label, plog=None):
                      "on this box — DB dump skipped (managed-DB automated backups still apply; "
                      "install the postgresql client tools to capture dumps in snapshots)"
                      % (_emaj if _emaj else '?'))
+                _snap_dump_error(meta, "no pg_dump client able to read PostgreSQL %s is installed on this box"
+                                 % (_emaj if _emaj else '?'))
             else:
                 plog(f"  snapshot: external-DB mode — pg_dump over TCP from {_eh}:{_ep}"
                      + (f" (client {_pgdump})" if _emaj else ""))
@@ -124772,17 +124828,23 @@ def _tak_snapshot(label, plog=None):
                         else:
                             plog("  snapshot: no pg_restore able to read PostgreSQL %s — cannot verify the dump"
                                  % (_emaj if _emaj else '?'))
-                        _cp = subprocess.run(_sudo_wrap(['cp', _tmp_dump, pg_dump_path]), capture_output=True, timeout=120) if _toc_n else None
-                        if _toc_n and _cp is not None and _cp.returncode == 0:
+                        _cp_ok, _cp_why = _cot_copy_into_snapshot(_tmp_dump, pg_dump_path) if _toc_n else (False, '')
+                        if _toc_n and _cp_ok:
                             meta['db_dump'] = True
                             meta['db_dump_toc'] = _toc_n
                             meta['db_dump_bytes'] = os.path.getsize(_tmp_dump)
                             plog(f"  snapshot: cot pg_dump (external DB {_eh}) written and verified "
                                  f"({os.path.getsize(_tmp_dump) // 1024} KB, {_toc_n} objects)")
                         elif _toc_n:
-                            plog(f"  snapshot: pg_dump copy into snapshot FAILED: {(_cp.stderr or b'').decode()[:160]}")
+                            plog(f"  snapshot: pg_dump copy into snapshot FAILED: {_cp_why}")
+                            _snap_dump_error(meta, _cp_why)
+                        else:
+                            _snap_dump_error(meta, "the external-database dump did not verify with pg_restore --list")
                     else:
-                        plog(f"  snapshot: external-DB pg_dump FAILED (check network path + client-vs-server version): {(r2.stderr or b'').decode()[:200]}")
+                        _e_err = (r2.stderr or b'').decode(errors='replace')
+                        plog(f"  snapshot: external-DB pg_dump FAILED (check network path + client-vs-server version): {_e_err[:200]}")
+                        _snap_dump_error(meta, "pg_dump from the external database failed (exit %s): %s"
+                                         % (r2.returncode, _e_err.strip()[:200] or 'the dump was empty'))
                 finally:
                     try: os.remove(_tmp_dump)
                     except Exception: pass
@@ -124815,14 +124877,18 @@ def _tak_snapshot(label, plog=None):
                 with open(_tmp_dump, 'wb') as _f:
                     r2 = subprocess.run(_ssh_parts, stdout=_f, stderr=subprocess.PIPE, timeout=_dump_to)
                 if r2.returncode == 0 and os.path.getsize(_tmp_dump) > 0:
-                    _cp = subprocess.run(_sudo_wrap(['cp', _tmp_dump, pg_dump_path]), capture_output=True, timeout=120)
-                    if _cp.returncode == 0:
+                    _cp_ok, _cp_why = _cot_copy_into_snapshot(_tmp_dump, pg_dump_path)
+                    if _cp_ok:
                         meta['db_dump'] = True
                         plog(f"  snapshot: cot pg_dump (remote) written ({os.path.getsize(_tmp_dump) // 1024} KB)")
                     else:
-                        plog(f"  snapshot: pg_dump copy into snapshot FAILED: {(_cp.stderr or b'').decode()[:160]}")
+                        plog(f"  snapshot: pg_dump copy into snapshot FAILED: {_cp_why}")
+                        _snap_dump_error(meta, _cp_why)
                 else:
-                    plog(f"  snapshot: remote pg_dump FAILED: {(r2.stderr or b'').decode()[:200]}")
+                    _r_err = (r2.stderr or b'').decode(errors='replace')
+                    plog(f"  snapshot: remote pg_dump FAILED: {_r_err[:200]}")
+                    _snap_dump_error(meta, "pg_dump on Server One failed (exit %s): %s"
+                                     % (r2.returncode, _r_err.strip()[:200] or 'the dump was empty'))
             finally:
                 try: os.remove(_tmp_dump)
                 except Exception: pass
@@ -124839,8 +124905,10 @@ def _tak_snapshot(label, plog=None):
                     plog(f"  snapshot: cot pg_dump written via broker ({_sz // 1024} KB)")
                 else:
                     plog("  snapshot: broker pg_dump produced an EMPTY dump — db_dump=False (config+certs captured)")
+                    _snap_dump_error(meta, "the broker pg_dump produced an empty dump")
             except Exception as _pg_e:
                 plog(f"  snapshot: broker pg_dump FAILED: {str(_pg_e)[:300]} — db_dump=False (config+certs captured)")
+                _snap_dump_error(meta, "the broker pg_dump failed: %s" % str(_pg_e)[:200])
                 if _cot_dump_lock_gave_up(str(_pg_e)):
                     plog(f"  snapshot: pg_dump waited {_COT_DUMP_LOCK_WAIT} for its table locks and gave "
                          f"up — another session is holding one.")
@@ -124873,6 +124941,7 @@ def _tak_snapshot(label, plog=None):
                     except OSError: _wrote = 0
                     plog(f"  snapshot: pg_dump did not finish within {_dump_win} — it had written "
                          f"{_wrote // 1024} KB. db_dump=False.")
+                    _snap_dump_error(meta, f"pg_dump did not finish within {_dump_win}")
                     for _l in _cot_stall_report():   # before the kill: shows what pg_dump was doing
                         plog('  ' + _l)
                     try: os.killpg(_p.pid, _signal.SIGKILL)
@@ -124899,6 +124968,7 @@ def _tak_snapshot(label, plog=None):
                 if r2 is not None:
                     _stderr = (r2.stderr or b'').decode(errors='replace').strip()
                     plog(f"  snapshot: pg_dump FAILED (exit {r2.returncode}): {_stderr[:300]}")
+                    _snap_dump_error(meta, f"pg_dump failed (exit {r2.returncode}): {_stderr[:200] or 'the dump was empty'}")
                     if _cot_dump_lock_gave_up(_stderr):
                         plog(f"  snapshot: pg_dump waited {_COT_DUMP_LOCK_WAIT} for its table locks and "
                              f"gave up — another session is holding one.")
@@ -124908,6 +124978,11 @@ def _tak_snapshot(label, plog=None):
                 except Exception: pass
     except Exception as e:
         plog(f"  snapshot: pg_dump exception: {e}")
+        if isinstance(e, subprocess.TimeoutExpired):
+            # str(e) holds the whole command line (ssh host and key path): keep it out of the record.
+            _snap_dump_error(meta, "the database dump did not finish within %s seconds" % int(e.timeout or 0))
+        else:
+            _snap_dump_error(meta, f"{type(e).__name__}: {e}")
 
     # ops #1337: what the dump holds, so a rollback can refuse a dump from a newer PostgreSQL
     # and prove afterwards that the restore really changed the database. Local database only
