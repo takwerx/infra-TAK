@@ -18127,6 +18127,69 @@ def _rollback_relay_slot_hazard_here(label):
         return ''
 
 
+def _console_release_service_keys(console_dir, ref):
+    """The keys of SERVICE_DOMAIN_DEFAULTS as release `ref` holds them (the services that get a web
+    address), as a set. None when git cannot read it or the table is not found: no answer, no warning.
+    Read from git's copy, never from the checkout."""
+    if not _ROLLBACK_REF_RE.fullmatch(str(ref or '')):
+        return None
+    try:
+        r = _rollback_git(console_dir, ['grep', '-h', '-A', '80', '-E', r'^SERVICE_DOMAIN_DEFAULTS[[:space:]]*=', ref, '--', 'app.py'])
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    keys, opened = set(), False
+    for line in (r.stdout or '').splitlines():
+        if not opened:
+            opened = line.startswith('SERVICE_DOMAIN_DEFAULTS')
+            continue
+        if line.startswith('}'):
+            return keys or None
+        m = re.match(r'''\s*['"]([A-Za-z0-9_]+)['"]\s*:''', line)
+        if m:
+            keys.add(m.group(1))
+    return None                    # the closing brace is not there: do not guess
+
+
+def _rollback_unknown_module_hazard(console_dir, ref, label, installed):
+    """Plain words for the modules whose web address stops after a rollback, else ''. ops #2868 (found in
+    the 10.5.2 T&E, ops #2727): the older console builds the Caddyfile from the modules it knows. A
+    module added after it (TAK UAS Log, for 10.5.1) gets no site, so its address stops serving the app
+    until Update Now. Containers and data stay. The older code cannot be changed, so say it first.
+    `installed`: [(service key, name shown to the operator)] for each installed module that has a web
+    address on this box. A module counts as unknown when the older release's SERVICE_DOMAIN_DEFAULTS
+    has no key for it."""
+    if not installed:
+        return ''
+    known = _console_release_service_keys(console_dir, ref)
+    if not known:
+        return ''                  # git cannot say: no answer, no warning
+    names = [str(name or key) for key, name in installed if key not in known]
+    if not names:
+        return ''
+    if len(names) == 1:
+        who, what = names[0], 'its web address'
+        verb = 'does not know this module'
+    else:
+        who, what = ', '.join(names[:-1]) + ' and ' + names[-1], 'their web addresses'
+        verb = 'does not know these modules'
+    return (f'{label} {verb}: {who}. After the rollback, {what} will stop serving the app, because that '
+            'version leaves the module out of the Caddy file. The containers and the data stay. '
+            'Press Update Now again to bring the address back.')
+
+
+def _rollback_unknown_module_hazard_here(console_dir, ref, label):
+    """_rollback_unknown_module_hazard with this box's own modules. Never raises: no answer, no warning."""
+    try:
+        mods = detect_modules()
+        installed = [(k, (mods.get(k) or {}).get('name') or k) for k in SERVICE_DOMAIN_DEFAULTS
+                     if (mods.get(k) or {}).get('installed')]
+        return _rollback_unknown_module_hazard(console_dir, ref, label, installed)
+    except Exception:
+        return ''
+
+
 def _rollback_pin_message(label, changes, hazards=()):
     """Plain words for the operator: what the older release puts back by itself, and what it
     would break on this server."""
@@ -18160,7 +18223,8 @@ def console_rollback_preview_api():
         changes = []
     hazards = [h for h in (_rollback_redis_hazard_here(console_dir, ref, label),
                            _rollback_print_hazard_here(console_dir, ref, label),
-                           _rollback_relay_slot_hazard_here(label)) if h]
+                           _rollback_relay_slot_hazard_here(label),
+                           _rollback_unknown_module_hazard_here(console_dir, ref, label)) if h]
     return jsonify({'ok': True, 'available': True, 'label': label,
                     'changes': [{'name': n, 'now': a, 'then': b} for n, a, b in changes],
                     'hazards': hazards,
@@ -18205,6 +18269,7 @@ def console_rollback_api():
         redis_hazard = _rollback_redis_hazard_here(console_dir, target, f'Version {label}')
         print_hazard = _rollback_print_hazard_here(console_dir, target, f'Version {label}')   # ops #1468
         relay_hazard = _rollback_relay_slot_hazard_here(f'Version {label}')   # ops #1495
+        module_hazard = _rollback_unknown_module_hazard_here(console_dir, target, f'Version {label}')   # ops #2868
         try:
             _start_boot_deferred_containers()      # ops #1877: older scripts do not read the boot list
         except Exception:
@@ -18291,7 +18356,7 @@ def console_rollback_api():
                 f'Version {label}',
                 _rollback_pin_changes(console_dir, target,
                                       (s.get('update_channel') or 'main').strip().lower(), globals()),
-                [redis_hazard, print_hazard, relay_hazard])
+                [redis_hazard, print_hazard, relay_hazard, module_hazard])
         except Exception:
             pin_note = ''
         _detached_console_restart()

@@ -51,6 +51,8 @@ _FUNCS = {'verify_password', 'hash_password', '_hash_method_error', 'stored_hash
           # ops #1468: the route asks for the Print warning too (a failed check gives no warning)
           '_rollback_print_hazard', '_rollback_print_hazard_here',
                 '_rollback_relay_slot_hazard', '_rollback_relay_slot_hazard_here',
+                # ops #2868: the modules whose web address stops (a failed check gives no warning)
+                '_console_release_service_keys', '_rollback_unknown_module_hazard', '_rollback_unknown_module_hazard_here',
           '_console_release_app_has'}
 _ASSIGNS = {'PASSWORD_HASH_METHOD', '_HASH_METHOD_ERRORS', 'check_password_hash',
             'generate_password_hash', '_MEDIAMTX_EDITOR_HASHING_SINCE',
