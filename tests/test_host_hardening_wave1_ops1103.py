@@ -552,10 +552,11 @@ def test_a_new_block_carries_the_two_lines_and_a_stock_banner_is_overridden_by_l
 
 
 def test_an_operator_banner_or_vrfy_setting_is_left_alone():
-    assert er.harden_lines('smtpd_banner = $myhostname ESMTP Mail Server\n') == ['disable_vrfy_command = yes']
-    assert er.harden_lines('smtpd_banner = hello\ndisable_vrfy_command = no\n') == []
-    assert er.harden_lines('#smtpd_banner = x\n') == ['smtpd_banner = $myhostname ESMTP', 'disable_vrfy_command = yes']
-    assert er.harden_lines('') == ['smtpd_banner = $myhostname ESMTP', 'disable_vrfy_command = yes']
+    CL = 'smtpd_client_restrictions = permit_mynetworks,reject'
+    assert er.harden_lines('smtpd_banner = $myhostname ESMTP Mail Server\n') == ['disable_vrfy_command = yes', CL]
+    assert er.harden_lines('smtpd_banner = hello\ndisable_vrfy_command = no\n') == [CL]
+    assert er.harden_lines('#smtpd_banner = x\n') == ['smtpd_banner = $myhostname ESMTP', 'disable_vrfy_command = yes', CL]
+    assert er.harden_lines('') == ['smtpd_banner = $myhostname ESMTP', 'disable_vrfy_command = yes', CL]
     assert er.harden_lines('smtpd_banner = $myhostname ESMTP $mail_name\n')[0].startswith('smtpd_banner')   # package default (Rocky)
 
 
