@@ -5,7 +5,6 @@
 
 With CLOUDTAK_SRC=<a CloudTAK v14.20.0 checkout> and Node 22, CloudTAK's own code reads the claims our Authentik
 scope gives (skipped without them)."""
-import ast
 import json
 import os
 import pathlib
@@ -21,6 +20,7 @@ import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
+import app_ns  # noqa: E402
 from modules import cloudtak_sso as cs, takserver_sso as tak  # noqa: E402
 
 HOSTS = dict(map_host='map.example.org', authentik_host='authentik.example.org')
@@ -170,17 +170,6 @@ def test_settings_on_and_off_name_the_same_keys():
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
-REAL = {'_ct_sso_setting', '_ct_sso_save', '_ct_sso_page_state', '_ct_sso_apply', '_ct_sso_converge', '_ct_sso_turn_off', '_ct_sso_check_link'}
-
-
-_NODES = {n.name: n for n in ast.parse(APP).body if isinstance(n, ast.FunctionDef)}
-
-
-def _func(name):
-    n = _NODES[name]
-    return '\n'.join(APP.splitlines()[n.lineno - 1:n.end_lineno])
-
-
 class Box:
     def __init__(self, home, version='14.20.0', tak_on=True, mode='local', up_rc=0):
         self.ct = home / 'CloudTAK'
@@ -197,14 +186,10 @@ class Box:
               '_tak_sso_setting': lambda s=None: self.settings.get('tak_sso') or {}, '_tak_sso_why': lambda e: type(e).__name__ + ': ' + str(e),
               '_tak_sso_ak': lambda s: ('http://ak', {}), '_tak_sso_api': lambda u, h, m, p, b=None: self.ak(m, p, b),
               '_ensure_app_access_policies': lambda *a: setattr(self, 'policies', self.policies + 1), '_ct_sso_lock': threading.Lock(),
-              '_open_secret_w': lambda p: open(p, 'w'), 're': re, '_CT_ENV_LINE_RE': None,
+              '_open_secret_w': lambda p: open(p, 'w'), '_ct_sso_check_link': lambda plog, h, **k: True,
               '_cloudtak_refresh_override': lambda plog=None: self.refresh,
               '_broker_compose': lambda d, a, timeout=0: self.ups.append(a) or types.SimpleNamespace(returncode=self.up_rc, stdout='', stderr='')}
-        exec(next(ln for ln in APP.splitlines() if ln.startswith('_CT_ENV_LINE_RE =')), ns)
-        for f in ('_cloudtak_env_read', '_cloudtak_env_set', *sorted(REAL)):
-            exec(_func(f), ns)
-        ns['_ct_sso_check_link'] = lambda plog, h, **k: True
-        self.ns = ns
+        self.ns = app_ns.load('_cloudtak_env_read', '_ct_sso_converge', '_ct_sso_turn_off', **ns)
 
     def on(self, **kw):
         return self.ns['_ct_sso_converge'](self.log.append, **{'turn_on': True, **kw})
@@ -279,10 +264,8 @@ def test_cloudtak_uninstalled_cleans_authentik(home):
     assert b.off(cloudtak_gone=True)['ok'] and not b.ups and not b.ak.t['providers/oauth2'] and b.settings['cloudtak_sso']['managed'] is False
 
 
-def test_the_link_check(home):
-    b = Box(home)
-    exec(_func('_ct_sso_check_link'), b.ns)
-    chk = b.ns['_ct_sso_check_link']
+def test_the_link_check():
+    chk = app_ns.load('_ct_sso_check_link', subprocess=subprocess, time=types.SimpleNamespace(sleep=lambda s: None))['_ct_sso_check_link']
     say, no = (lambda m: None), (lambda s: None)
     assert chk(say, 'ak.example.org', sleep=no, run=lambda: '302 https://ak.example.org/application/o/authorize/?x=1')
     assert not chk(say, 'ak.example.org', sleep=no, run=lambda: '302 https://ak.example.org.evil.example/')
@@ -298,8 +281,7 @@ def _override(settings, mode='local'):
           '_cloudtak_stream_host_pin': lambda s: '', '_cloudtak_webrtc_wanted': lambda s, d=None: False, '_get_authentik_host': lambda s: HOSTS['authentik_host'],
           '_get_cloudtak_deployment_config': lambda s: {'target_mode': mode}, '_cloudtak_caddy_bind_ip': lambda s: '10.0.0.9', '_host_arch': lambda: 'amd64',
           '_container_ca_trust': lambda node=False: ('', '')}
-    exec(_func('_cloudtak_build_override_yml'), ns)
-    text = ns['_cloudtak_build_override_yml'](settings)
+    text = app_ns.load('_cloudtak_build_override_yml', **ns)['_cloudtak_build_override_yml'](settings)
     return text, yaml.safe_load(text)['services']['api']
 
 
@@ -322,7 +304,7 @@ def test_every_user_may_open_it_and_the_routes_need_a_login():
 
 
 def test_tak_server_sign_in_off_takes_cloudtak_with_it():
-    src = _func('_tak_sso_turn_off')
+    src = APP[APP.index('\ndef _tak_sso_turn_off('):]
     assert src.index('_ct_sso_turn_off(') < src.index('_read_coreconfig()') < src.index("crypto/certificatekeypairs/{k['pk']}")
 
 
