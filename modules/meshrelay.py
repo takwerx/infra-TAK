@@ -174,8 +174,10 @@ _OIDC_CLIENT_ID_RE = re.compile(r'[A-Za-z0-9._~-]{1,255}')
 # ATLAS and TAK UAS Log. It names them for the wide rule too, so that an administrator whose account
 # is not `internal` keeps the access the admins policy gave. The engine mode is never written here:
 # `any` on a Hardened box would switch MFA off.
-# An operator who made the policy by hand under this name keeps it: it is adopted, not made twice,
-# and its expression follows the installed version.
+# A policy an operator made by hand under this name is taken over, not made twice: the policy object
+# and its bindings stay, but its expression is REWRITTEN to one of the four below whenever it is not
+# the right one for the installed version, also when an operator edits it later. An operator's own
+# rule belongs in a policy with another name, with ACCESS_AUTO_KEY off to keep this one away.
 ACCESS_APP_SLUG = 'meshrelay'
 ACCESS_POLICY = 'Allow MeshRelay roles'
 ACCESS_ADMINS_POLICY = 'Allow authentik Admins'  # the console's own (app.py _ensure_app_access_policies)
@@ -1420,8 +1422,9 @@ def access_for_everyone(tag):
 def ensure_dashboard_access(req, app_pk, admins_policy_pk, engine_mode, tag, plog):
     """Put ACCESS_POLICY on the forward-auth application (idempotent): beside "Allow authentik
     Admins" under engine mode `any`, in its place under `all`. `tag` is the installed MeshRelay,
-    which decides who the policy admits. An existing policy and binding are kept. The application is never without a binding and ACCESS_POLICY is never its only one unless
-    it names the administrators. Other bindings (MFA, an operator's own) stay. False when our
+    which decides who the policy admits. An existing policy of that name is reused with its binding,
+    and its expression is rewritten when it is not ours for that version. The application is never
+    without a binding and ACCESS_POLICY is never its only one unless it names the administrators. Other bindings (MFA, an operator's own) stay. False when our
     binding was switched off by hand in Authentik: the caller then keeps the application admins
     only. Raises when Authentik refuses a step."""
     hardened = engine_mode == 'all'
