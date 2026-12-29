@@ -42,6 +42,8 @@ import tempfile
 
 import pytest
 
+import app_ns
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
@@ -594,8 +596,8 @@ def test_the_local_runs_use_the_checked_runner():
         src = _func(fn)
         assert f"_tak_checked_run_argv('{job}'" in src, fn
         assert "_sudo_wrap(['sh'" not in src, fn
-    ns = {'_sys': sys, '_TAK_CHECKED_RUN': '/x/broker/tak_checked_run.py', '_sudo_wrap': lambda a: ['sudo', '-n'] + a}
-    exec(_func('_tak_checked_run_argv'), ns)
+    ns = app_ns.load('_tak_checked_run_argv', _sys=sys, _TAK_CHECKED_RUN='/x/broker/tak_checked_run.py',
+                     _sudo_wrap=lambda a: ['sudo', '-n'] + a)
     assert ns['_tak_checked_run_argv']('tak-setup-db', 480.0) == [
         'sudo', '-n', sys.executable, '-I', '/x/broker/tak_checked_run.py', 'tak-setup-db', '--timeout', '480']
 
@@ -627,8 +629,7 @@ def stub_host(tmp_path):
 
 def test_the_remote_command_hands_the_runner_on_stdin_and_reports_its_code(stub_host, tmp_path):
     b, env = stub_host
-    ns = {'shlex': shlex}
-    exec(_func('_tak_checked_run_remote_cmd'), ns)
+    ns = app_ns.load('_tak_checked_run_remote_cmd', shlex=shlex)
     script = tmp_path / 'upgrade-db.sh'
     script.write_text('echo never run here\n')
     cmd = ns['_tak_checked_run_remote_cmd']('tak-upgrade-db', str(script), 600, 'NO_UPGRADE_DB_SH', tail=5)
@@ -643,9 +644,7 @@ def test_the_remote_command_hands_the_runner_on_stdin_and_reports_its_code(stub_
 
 
 def _checked_run_fn(path):
-    ns = {'_TAK_CHECKED_RUN': path}
-    exec(_assign('_OS_UPGRADE_TCR_EOF'), ns)
-    exec(_func('_os_upgrade_sh_checked_run'), ns)
+    ns = app_ns.load('_OS_UPGRADE_TCR_EOF', '_os_upgrade_sh_checked_run', _TAK_CHECKED_RUN=path)
     return ns['_os_upgrade_sh_checked_run']()
 
 

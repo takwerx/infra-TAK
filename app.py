@@ -98,16 +98,18 @@ from collections import defaultdict, deque
 import modules as mod_registry
 from modules import atlas_access as _atlas_access
 from modules import atlas_remote_assist as _ara   # GH #1025 / ops #2036: ATLAS <-> Remote Assist link
+from modules import uaslog_access as _uaslog_access
 from modules import cloudtak_source as _cts   # ops #1273: CloudTAK fork + branch
 from modules import cloudtak_username_files as _ctuf   # ops #2569: uploads of users with capital letters in the name
 from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
 from modules import ddns as _ddns   # ops #2555: Dynamic DNS (hidden until every phase is done)
 from modules import guarddog_maintenance as _gdm   # ops #2276: Guard Dog maintenance switch with an end time
 from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
-from modules import custom_modules as _cm   # Marketplace: custom modules from private GitHub repos
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
+from modules import patch_now_signed as _pns   # ops #2856: signed patch-now list
+from modules import release_sig as _rsig       # ops #2856: release tag signature check
 from modules import takserver_sso as _sso
 from modules import portal_users as _portal   # ops #2556: regular-user portal (hidden until done)
 from modules import logtimes as _logtimes     # ops #1679: times on every module log panel
@@ -2865,6 +2867,60 @@ def ensure_sso_session_current():
     the person is a console administrator. See _sso_session_still_current()."""
     if session.get('authenticated') and not _sso_session_still_current():
         session.clear()
+
+# --------------------------------------------------------------------------
+# TAK Server managed outside this console
+# --------------------------------------------------------------------------
+# Some installs have their TAK Server run by something other than this console (an Ansible
+# deployment, Kubernetes, another tool) that changes every host it manages together. Such a
+# tool writes TAK_MANAGED_EXTERNALLY_FILE; its first line names the tool. While the file is
+# there a notice bar names the tool and Guard Dog stands down its TAK Server watches (its
+# scripts read the same file). The console's buttons and background work are not changed: a
+# tool that must be sure nothing changes TAK Server behind its back does not run this console
+# on that host. No file: no change at all.
+#
+# Trust rule, the same in Guard Dog (gd_root_file_trusted) and /health: a regular file owned by
+# root that nobody else can write, in a folder owned by root that nobody else can write and
+# everyone can search, neither a symlink. Anything else counts as no file and says so once.
+TAK_MANAGED_EXTERNALLY_FILE = '/etc/infratak/tak-managed-externally'
+_TAK_MANAGED_OWNER_UID = 0
+_tak_managed_ignored = {'said': False}
+
+
+def _tak_managed_trusted(path, kind, need=0):
+    st = os.lstat(path)
+    return (kind(st.st_mode) and st.st_uid == _TAK_MANAGED_OWNER_UID and not st.st_mode & 0o022
+            and st.st_mode & need == need)
+
+
+def _tak_managed_externally():
+    """The tool named in TAK_MANAGED_EXTERNALLY_FILE ('' when it names none or the console may not
+    read it), or None when there is no trusted file. Never blocks, never raises."""
+    path = TAK_MANAGED_EXTERNALLY_FILE
+    try:   # in a trusted folder only root can change what is at the path
+        trusted = (_tak_managed_trusted(path, _stat.S_ISREG)
+                   and _tak_managed_trusted(os.path.dirname(path), _stat.S_ISDIR, 0o001))
+    except FileNotFoundError:
+        _tak_managed_ignored['said'] = False
+        return None
+    except OSError:
+        trusted = False
+    if not trusted:
+        if not _tak_managed_ignored['said']:   # one line, not one per page
+            _tak_managed_ignored['said'] = True
+            print(f'{path} ignored: it and its folder must be owned by root, writable by nobody '
+                  'else, not symlinks, the folder searchable by everyone', flush=True)
+        return None
+    _tak_managed_ignored['said'] = False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            first = os.read(fd, 4096).split(b'\n', 1)[0].decode('utf-8', 'replace')
+        finally:
+            os.close(fd)
+    except OSError:
+        return ''
+    return ''.join(ch for ch in first if ch.isprintable()).strip()[:200]
 
 
 # ops #897 (4b): pages whose script-src drops 'unsafe-inline'. A response gets the
@@ -8126,6 +8182,19 @@ def _detect_modules_uncached():
             'route': _mr_desc['route'], 'priority': _mr_desc['priority'], 'conflicts': [],
             'requires_modules': list(_mr_desc.get('requires_modules') or [])}
 
+    # TAK UAS Log — registry-resident (modules/uaslog.py).
+    _ul_desc = mod_registry.MODULES.get('uaslog')
+    if _ul_desc:
+        try:
+            _ul_state = _ul_desc['detect'](mod_registry.get_ctx())
+        except Exception:
+            _ul_state = {}
+        modules['uaslog'] = {'name': _ul_desc['name'],
+            'installed': bool(_ul_state.get('installed')), 'running': bool(_ul_state.get('running')),
+            'description': _ul_desc['description'], 'icon': _ul_desc['icon'],
+            'icon_url': _ul_desc.get('icon_url'),
+            'route': _ul_desc['route'], 'priority': _ul_desc['priority'], 'conflicts': []}
+
     # Wazuh agent — registry-resident (modules/wazuh.py), ops #1421. Installed means the real
     # package is installed (dpkg/rpm), never that a folder exists.
     _wz_desc = mod_registry.MODULES.get('wazuh')
@@ -8678,6 +8747,23 @@ def _no_retention_bar(settings):
             'bg': '#2b1414', 'border': 'rgba(239,68,68,.45)', 'html': body}
 
 
+def _tak_managed_bar(settings):
+    """Spec for the "TAK Server on this host is managed by ..." bar (TAK_MANAGED_EXTERNALLY_FILE),
+    or None. Closing it hides it until the next sign-in, like _root_console_bar."""
+    try:
+        manager = _tak_managed_externally()
+        login_id = str(session.get('notice_login') or '')
+    except Exception:
+        return None
+    if manager is None:
+        return None
+    by = f'managed by {manager}' if manager else 'managed outside this console'
+    body = html.escape(f'TAK Server on this host is {by}. Make changes to it with '
+                       f'{manager or "that tool"}: a change made here applies to this host alone.')
+    return {'cls': 'takmanaged-banner', 'key': 'takmanaged:' + login_id, 'fg': '#93c5fd',
+            'bg': '#14213b', 'border': 'rgba(147,197,253,.45)', 'html': body}
+
+
 def _root_console_bar(settings):
     """Spec for the "this console runs as root" bar, or None.
 
@@ -8782,7 +8868,7 @@ def render_notice_bars(settings):
 def _render_notice_bars_inner(settings):
     specs = [b for b in (_gd_delivery_bar(settings), _gd_alert_bar(settings), _no_retention_bar(settings),
                          _tak_cert_names_bar(settings), _root_console_bar(settings),
-                         _legacy_remote_assist_bar(settings)) if b]
+                         _legacy_remote_assist_bar(settings), _tak_managed_bar(settings)) if b]
     if not specs:
         return ''
     base = _custom_banner_height(settings or {})
@@ -9077,6 +9163,9 @@ def render_sidebar(modules, active_path, takwerx_logo_url=None):
     mrm = modules.get('meshrelay', {})
     if mrm.get('installed'):
         parts.append(link('/meshrelay', '<img src="/static/logos/meshrelay-logo.png" alt="" class="nav-icon" style="height:24px;width:24px;object-fit:contain;display:block"><span>MeshRelay</span>', 'MeshRelay'))
+    ulm = modules.get('uaslog', {})
+    if ulm.get('installed'):
+        parts.append(link('/uaslog', '<img src="/static/logos/uaslog-logo.png" alt="" class="nav-icon" style="height:24px;width:24px;object-fit:contain;display:block"><span>TAK UAS Log</span>', 'TAK UAS Log'))
     wzm = modules.get('wazuh', {})
     if wzm.get('installed'):
         parts.append(link('/wazuh', '<img src="/static/logos/wazuh-threat-intelligence.svg" alt="" class="nav-icon" style="height:22px;width:22px;object-fit:contain;display:block"><span>Wazuh agent</span>', 'Wazuh agent'))
@@ -12226,6 +12315,9 @@ def _w1_apply_mfa(h, log):
             log('W1: VERIFY FAILED — MFA binding missing on app %s' % slug); return False
         if _w1_ak_get(ak_url, f'core/applications/{slug}/', ak_headers).get('policy_engine_mode') != 'all':
             log('W1: VERIFY FAILED — %s policy_engine_mode is not "all"' % slug); return False
+        if slug == 'meshrelay':
+            # its two access bindings meant "either"; under `all` they mean "both" (modules/meshrelay.py)
+            _ensure_app_access_policies(ak_url, ak_headers, plog=log)
     w1['ak_app_slug'] = 'infratak'  # console marker for W4 assertion compatibility
 
     # 3) WS3: kill the recovery-flow session bypass — without this, anyone holding a
@@ -12486,6 +12578,8 @@ def _w1_reassert_app_mfa(log=None):
             entry['binding_pk'] = bind_pk
             changed += 1
             _log('W1 re-assert: MFA gate bound to late-created app %s' % slug)
+            if slug == 'meshrelay':     # as in _w1_apply_mfa
+                _ensure_app_access_policies(ak_url, ak_headers, plog=_log)
         if changed:
             save_hardening(h)
         _w1_unbind_recovery_login(h, _log)
@@ -13549,578 +13643,6 @@ def marketplace_page():
     r = make_response(resp)
     r.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
     return r
-
-# ── Marketplace → Custom modules (private GitHub repository + token) ─────────────────
-# modules/custom_modules.py holds the rules (URL, token, manifest v1, the Caddy block); the
-# broker op `custom_module` does the root steps as small jobs (create_user, install as the
-# module user, write_unit, service, remove). Root never runs the module's code.
-# The token stays in this process: it goes to GitHub in an HTTP header and to git through
-# GIT_CONFIG_* env, never to the module (it gets `git archive` output, no .git). It is saved
-# (.config/custom_module_tokens.json, 0600) only when the operator ticks "Remember the token",
-# which is off by default. It is never returned by an API, never logged.
-# Every install and update installs ONE commit, the one the operator was shown and confirmed.
-_CM_LOCK = threading.Lock()
-_CM_JOB = {}           # the current/last job: in memory, shown on the page
-
-
-def _cm_paths():
-    return (os.path.join(CONFIG_DIR, _cm.REGISTRY_NAME), os.path.join(CONFIG_DIR, _cm.TOKENS_NAME),
-            os.path.join(CONFIG_DIR, _cm.LOGINS_NAME), os.path.join(CONFIG_DIR, _cm.STATE_DIR_NAME))
-
-
-def _cm_load():
-    reg, tok, _l, _s = _cm_paths()
-    return _cm.load_json(reg, {}), _cm.load_json(tok, {})
-
-
-def _cm_logins():
-    return _cm.load_json(_cm_paths()[2], {})
-
-
-def _cm_save_registry(registry):
-    _cm.save_json_private(_cm_paths()[0], registry)
-
-
-def _cm_save_tokens(tokens):
-    _cm.save_json_private(_cm_paths()[1], tokens)
-
-
-def _cm_save_logins(logins):
-    _cm.save_json_private(_cm_paths()[2], logins)
-
-
-def _cm_git():
-    """The real git, never a broker shim: the download runs as the console user, by design."""
-    return shutil.which('git', path='/usr/bin:/bin:/usr/local/bin')
-
-
-def _cm_broker(action, mod_id, timeout=180, **fields):
-    """One custom_module job. Returns the broker's answer; raises CustomModuleError on a refusal."""
-    req = {'op': 'custom_module', 'action': action, 'id': mod_id}
-    req.update(fields)
-    try:
-        resp = _broker_request(req, timeout=timeout)
-    except Exception as e:
-        raise _cm.CustomModuleError(f'The privileged broker did not answer ({type(e).__name__}).')
-    if not isinstance(resp, dict) or not resp.get('ok'):
-        raise _cm.CustomModuleError(str((resp or {}).get('error') or f'{action} failed')[:400])
-    return resp
-
-
-def _cm_listening_ports():
-    """{port: 'another program'} for every TCP port something listens on now."""
-    out = {}
-    for name in ('tcp', 'tcp6'):
-        try:
-            with open(f'/proc/net/{name}') as f:
-                rows = f.read().splitlines()[1:]
-        except OSError:
-            continue
-        for row in rows:
-            cols = row.split()
-            if len(cols) > 3 and cols[3] == '0A':
-                try:
-                    out[int(cols[1].rsplit(':', 1)[1], 16)] = 'another program on this server'
-                except ValueError:
-                    pass
-    return out
-
-
-def _cm_placement(manifest, registry, settings):
-    """Check port and subdomain against this box; returns the public host ('' without an FQDN)."""
-    own = registry.get(manifest['id']) or {}
-    taken_ports = dict(_cm_listening_ports())
-    try:
-        taken_ports.update({p: who for p, who in _caddy_reserved_ports(settings).items()})
-    except Exception:
-        pass
-    taken_hosts = {}
-    try:
-        taken_hosts = {h: k for k, h in _get_all_service_domains(settings).items() if h}
-    except Exception:
-        pass
-    for k, e in registry.items():
-        if k == manifest['id']:
-            continue
-        if isinstance(e.get('port'), int):
-            taken_ports[e['port']] = f'custom module {k}'
-        h = _cm.host_for(e.get('subdomain') or '', settings.get('fqdn'))
-        if h:
-            taken_hosts[h] = f'custom module {k}'
-    labels = {v.split('.')[0] for v in SERVICE_DOMAIN_DEFAULTS.values()} | set(SERVICE_DOMAIN_DEFAULTS)
-    return _cm.check_placement(manifest, taken_ports, taken_hosts, labels, settings.get('fqdn'),
-                               own_id=own.get('id'), own_port=own.get('port'),
-                               own_host=_cm.host_for(own.get('subdomain') or '', settings.get('fqdn')))
-
-
-def _cm_summary(manifest, host):
-    """What will be set up, as the page shows it before install and before every update."""
-    return {'id': manifest['id'], 'name': manifest['name'], 'description': manifest['description'],
-            'user': _cm.user_for(manifest['id']), 'folder': _cm.module_dir(manifest['id']),
-            'install': manifest['install'], 'install_args': manifest['install_args'],
-            'service': ' '.join([f"{_cm.module_dir(manifest['id'])}/src/{manifest['exec'][0]}"]
-                                + manifest['exec'][1:]),
-            'env': sorted(manifest['env']), 'port': manifest['port'],
-            'address': f'127.0.0.1:{manifest["port"]}',
-            'url': _pub_url(host) if host else '', 'subdomain': manifest['subdomain'],
-            'private_lan': manifest['private_lan']}
-
-
-def _cm_preview(owner, repo, ref, token):
-    """Ask GitHub which commit `ref` is now, and read that commit's manifest. Nothing is
-    downloaded or installed here."""
-    info = _cm.github_repo_info(owner, repo, token)
-    ref = ref or info['default_branch']
-    if not ref:
-        raise _cm.CustomModuleError('GitHub did not say which branch is the default. Enter one.')
-    commit = _cm.github_commit(owner, repo, ref, token)
-    manifest = _cm.parse_manifest_text(_cm.github_manifest(owner, repo, commit['sha'], token))
-    return info, ref, commit, manifest
-
-
-def _cm_busy():
-    return 'A custom module job is already running. Wait for it to finish.' if _CM_JOB.get('running') else ''
-
-
-def _cm_job_start(action, mod_id):
-    _CM_JOB.clear()
-    _CM_JOB.update({'id': secrets.token_hex(6), 'action': action, 'mod': mod_id, 'running': True,
-                    'ok': False, 'error': '', 'steps': [], 'started': time.time()})
-
-
-def _cm_step(text):
-    _CM_JOB.setdefault('steps', []).append(text)
-    print(f"[custom-module] {_CM_JOB.get('mod')}: {text}", flush=True)
-
-
-def _cm_job_end(ok, error=''):
-    _CM_JOB.update({'running': False, 'ok': bool(ok), 'error': error, 'ended': time.time()})
-
-
-def _cm_has_login(mod_id):
-    return bool(_cm.LOGIN_HASH_RE.fullmatch((_cm_logins().get(mod_id) or {}).get('hash') or ''))
-
-
-def _cm_new_login(mod_id):
-    """A new Caddy login in front of a module. Only its hash is kept; the password is in the
-    return value, for the ONE response that made it (install or New login), and nowhere else.
-    Returns {'user', 'password'} or {} when caddy hash-password failed."""
-    password = secrets.token_urlsafe(18)
-    hashed = _caddy_hash_password(password)
-    if not _cm.LOGIN_HASH_RE.fullmatch(hashed or ''):
-        return {}
-    with _CM_LOCK:
-        logins = _cm_logins()
-        logins[mod_id] = {'user': _cm.LOGIN_USER, 'hash': hashed, 'created': int(time.time())}
-        _cm_save_logins(logins)
-    return {'user': _cm.LOGIN_USER, 'password': password}
-
-
-def _cm_caddy_site_lines(settings):
-    """Site blocks for the installed custom modules (generate_caddyfile). Never raises."""
-    try:
-        registry, _t = _cm_load()
-        logins = _cm_logins()
-        out = []
-        for k, e in sorted(registry.items()):
-            if e.get('installed') and _cm.ID_RE.fullmatch(k) \
-                    and _cm.SUBDOMAIN_RE.fullmatch(e.get('subdomain') or ''):
-                host = _cm.host_for(e.get('subdomain') or '', settings.get('fqdn'))
-                out += _cm.caddy_lines(e, host, logins.get(k))
-        return out
-    except Exception as ex:
-        print(f'[custom-module] Caddy lines skipped: {ex}', flush=True)
-        return []
-
-
-def _cm_publish():
-    """Rewrite the Caddyfile (the module routes are part of it) and reload Caddy."""
-    settings = load_settings()
-    if not (settings.get('fqdn') or '').strip():
-        return False, 'no domain is set on the Caddy page, so the module is not published yet'
-    generate_caddyfile(settings)
-    ok, detail = _caddy_reload_checked(restart_on_error=False)
-    return ok, detail
-
-
-def _cm_install_job(entry, token, sha, remember):
-    """Download one commit, then the root jobs, then the route. Runs in a thread."""
-    mod_id = entry['id']
-    _r, _t, _l, state = _cm_paths()
-    job_dir = os.path.join(state, mod_id)
-    bare = os.path.join(job_dir, 'repo.git')
-    tar = os.path.join(job_dir, _cm.TAR_NAME)
-    try:
-        os.makedirs(job_dir, mode=0o700, exist_ok=True)
-        os.chmod(job_dir, 0o700)
-        shutil.rmtree(bare, ignore_errors=True)
-        git = _cm_git()
-        if not git:
-            raise _cm.CustomModuleError('git is not installed on this server.')
-        _cm_step(f"Downloading {entry['owner']}/{entry['repo']} at commit {sha[:12]}")
-        for argv in _cm.fetch_argvs(git, entry['repo_url'], bare, sha):
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=900,
-                               env=_cm.git_env(token), cwd=job_dir)
-            if r.returncode != 0:
-                raise _cm.CustomModuleError('The download failed (git): ' + _cm.redact(
-                    (r.stderr or r.stdout or '').strip(), [token])[-400:])
-        got = subprocess.run([git, '-C', bare, 'rev-parse', '--verify', '-q', sha + '^{commit}'],
-                             capture_output=True, text=True, timeout=30, env=_cm.git_env('')).stdout.strip()
-        if got != sha:
-            raise _cm.CustomModuleError(f'GitHub did not send commit {sha[:12]}.')
-        r = subprocess.run(_cm.show_argv(git, bare, sha, _cm.MANIFEST_NAME), capture_output=True,
-                           text=True, timeout=30, env=_cm.git_env(''))
-        manifest = _cm.parse_manifest_text(r.stdout if r.returncode == 0 else None)
-        if manifest['id'] != mod_id:
-            raise _cm.CustomModuleError(f'This commit says it is module "{manifest["id"]}", not "{mod_id}".')
-        with _CM_LOCK:
-            registry, _tok = _cm_load()
-        host = _cm_placement(manifest, registry, load_settings())
-        try:
-            os.unlink(tar)
-        except FileNotFoundError:
-            pass
-        r = subprocess.run(_cm.archive_argv(git, bare, sha, tar), capture_output=True, text=True,
-                           timeout=600, env=_cm.git_env(''))
-        shutil.rmtree(bare, ignore_errors=True)
-        if r.returncode != 0:
-            raise _cm.CustomModuleError('Could not pack the download: ' + (r.stderr or '').strip()[-300:])
-        os.chmod(tar, 0o600)
-        if remember:
-            with _CM_LOCK:
-                _reg, tokens = _cm_load()
-                tokens[mod_id] = token
-                _cm_save_tokens(tokens)
-        user = _cm.user_for(mod_id)
-        _cm_step(f'Creating the module user {user} and {_cm.module_dir(mod_id)}')
-        _cm_broker('create_user', mod_id)
-        _cm_step(f"Running {manifest['install']} as {user} (not root)")
-        _cm_broker('install', mod_id, timeout=_cm_install_timeout(),
-                   install=manifest['install'], install_args=manifest['install_args'],
-                   private_lan=manifest['private_lan'])
-        _cm_step(f"Writing and starting {_cm.unit_for(mod_id)} on 127.0.0.1:{manifest['port']}")
-        res = _cm_broker('write_unit', mod_id, timeout=300, exec=manifest['exec'],
-                         env=manifest['env'], port=manifest['port'],
-                         private_lan=manifest['private_lan'])
-        if not res.get('listening'):
-            _cm_step(f"Note: nothing listens on 127.0.0.1:{manifest['port']} yet; check the log below")
-        if not _cm_has_login(mod_id):
-            _cm_step('Note: there is no login (caddy hash-password failed); the route answers 503 '
-                     'until you press New login')
-        with _CM_LOCK:
-            registry, _tok = _cm_load()
-            e = dict(registry.get(mod_id) or {})
-            e.update({k: entry[k] for k in ('repo_url', 'owner', 'repo', 'ref')})
-            e.update({'id': mod_id, 'name': manifest['name'], 'description': manifest['description'],
-                      'install': manifest['install'], 'install_args': manifest['install_args'],
-                      'exec': manifest['exec'], 'env': manifest['env'], 'port': manifest['port'],
-                      'subdomain': manifest['subdomain'], 'private_lan': manifest['private_lan'],
-                      'commit': sha, 'installed': True,
-                      'installed_at': int(time.time()), 'last_result': 'ok'})
-            registry[mod_id] = e
-            _cm_save_registry(registry)
-        _cm_step(f"Adding the Caddy route {host or '(no domain set)'} behind a login")
-        ok, detail = _cm_publish()
-        if not ok:
-            _cm_step(f'Note: the route is not live yet: {detail}')
-        try:
-            os.unlink(tar)
-        except FileNotFoundError:
-            pass
-        try:
-            audit('custom-module:install', f'{mod_id} {sha}')
-        except Exception:
-            pass
-        _cm_step('Done')
-        _cm_job_end(True)
-    except Exception as ex:
-        shutil.rmtree(bare, ignore_errors=True)
-        msg = str(ex) if isinstance(ex, _cm.CustomModuleError) else f'{type(ex).__name__}: {ex}'
-        msg = _cm.redact(msg, [token])[:500]
-        print(f'[custom-module] install of {mod_id} failed: {msg}', flush=True)
-        with _CM_LOCK:
-            registry, _tok = _cm_load()
-            if mod_id in registry:
-                registry[mod_id]['last_result'] = 'install failed'
-                _cm_save_registry(registry)
-        _cm_job_end(False, msg)
-
-
-def _cm_install_timeout():
-    return 1800 + 300
-
-
-def _cm_remove_job(mod_id):
-    try:
-        _cm_step(f'Stopping and deleting {_cm.unit_for(mod_id)}, {_cm.module_dir(mod_id)} '
-                 f'and the user {_cm.user_for(mod_id)}')
-        _cm_broker('remove', mod_id, timeout=900)
-        with _CM_LOCK:
-            registry, tokens = _cm_load()
-            registry.pop(mod_id, None)
-            _cm_save_registry(registry)
-            if tokens.pop(mod_id, None) is not None:
-                _cm_save_tokens(tokens)
-            logins = _cm_logins()
-            if logins.pop(mod_id, None) is not None:
-                _cm_save_logins(logins)
-            shutil.rmtree(os.path.join(_cm_paths()[3], mod_id), ignore_errors=True)
-        _cm_step('Removing the Caddy route')
-        ok, detail = _cm_publish()
-        if not ok:
-            _cm_step(f'Note: {detail}')
-        try:
-            audit('custom-module:remove', mod_id)
-        except Exception:
-            pass
-        _cm_step('Done')
-        _cm_job_end(True)
-    except Exception as ex:
-        msg = str(ex) if isinstance(ex, _cm.CustomModuleError) else f'{type(ex).__name__}: {ex}'
-        _cm_job_end(False, msg[:500])
-
-
-def _cm_job_view():
-    if not _CM_JOB:
-        return None
-    mod_id = _CM_JOB.get('mod') or ''
-    log = ''
-    if _cm.ID_RE.fullmatch(mod_id):
-        try:
-            text = _read_priv(_cm.log_for(mod_id))
-        except Exception:
-            text = ''
-        log = _cm.redact(_cm.log_tail(text, f"==> [infra-TAK] {_CM_JOB.get('action')} {mod_id}"))
-    return {k: _CM_JOB.get(k) for k in ('mod', 'action', 'running', 'ok', 'error', 'steps')} | {'log': log}
-
-
-def _cm_public_entry(e, tokens, logins, settings):
-    """A module as the list shows it. Never a token and never a login password."""
-    login = logins.get(e.get('id')) or {}
-    host = _cm.host_for(e.get('subdomain') or '', settings.get('fqdn'))
-    return {k: e.get(k) for k in ('id', 'name', 'description', 'repo_url', 'ref', 'commit', 'port',
-                                  'installed', 'last_result', 'installed_at', 'private_lan')} | {
-        'token_saved': bool(tokens.get(e.get('id'))), 'url': _pub_url(host) if host else '',
-        'user': _cm.user_for(e.get('id') or ''), 'folder': _cm.module_dir(e.get('id') or ''),
-        'login_user': login.get('user') or '',
-        'has_login': bool(_cm.LOGIN_HASH_RE.fullmatch(login.get('hash') or ''))}
-
-
-def _cm_entry_for(owner, repo, url, ref):
-    return {'repo_url': url, 'owner': owner, 'repo': repo, 'ref': ref}
-
-
-@app.route('/api/marketplace/custom-modules', methods=['GET'])
-@login_required
-def custom_modules_list_api():
-    registry, tokens = _cm_load()
-    logins, settings = _cm_logins(), load_settings()
-    return jsonify({'success': True,
-                    'modules': [_cm_public_entry(e, tokens, logins, settings)
-                                for _k, e in sorted(registry.items())],
-                    'job': _cm_job_view()})
-
-
-@app.route('/api/marketplace/custom-modules/check', methods=['POST'])
-@login_required
-def custom_modules_check_api():
-    """Step 1: which commit would be installed, and what it would set up. Changes nothing."""
-    data = request.get_json(silent=True) or {}
-    try:
-        owner, repo, url = _cm.parse_repo_url(data.get('repo_url'))
-        ref = _cm.check_ref(data.get('ref'))
-        token = _cm.check_token(data.get('token'))
-        _info, ref, commit, manifest = _cm_preview(owner, repo, ref, token)
-        registry, _tok = _cm_load()
-        have = registry.get(manifest['id'])
-        if have and have.get('repo_url') != url:
-            raise _cm.CustomModuleError(f'A custom module "{manifest["id"]}" from {have.get("repo_url")} '
-                                        'is already installed. Remove it first.')
-        if have:
-            raise _cm.CustomModuleError(f'"{manifest["id"]}" is already installed: use its Check for update.')
-        host = _cm_placement(manifest, registry, load_settings())
-    except _cm.CustomModuleError as e:
-        return jsonify({'success': False, 'error': _cm.redact(str(e))}), 400
-    return jsonify({'success': True, 'repo_url': url, 'ref': ref, 'commit': commit,
-                    'module': _cm_summary(manifest, host)})
-
-
-@app.route('/api/marketplace/custom-modules', methods=['POST'])
-@login_required
-def custom_modules_add_api():
-    """Step 2: install exactly the commit the operator was shown."""
-    data = request.get_json(silent=True) or {}
-    _denied = _require_admin_password(data)
-    if _denied:
-        return _denied
-    try:
-        owner, repo, url = _cm.parse_repo_url(data.get('repo_url'))
-        ref = _cm.check_ref(data.get('ref'))
-        token = _cm.check_token(data.get('token'))
-        sha = _cm.check_commit(data.get('commit'))
-        mod_id = _cm.check_id(data.get('id'))
-    except _cm.CustomModuleError as e:
-        return jsonify({'success': False, 'error': _cm.redact(str(e))}), 400
-    with _CM_LOCK:
-        busy = _cm_busy()
-        if busy:
-            return jsonify({'success': False, 'error': busy}), 409
-        registry, _tok = _cm_load()
-        if mod_id in registry:
-            return jsonify({'success': False, 'error': f'"{mod_id}" is already installed.'}), 409
-        _cm_job_start('install', mod_id)
-    # The login is made here, so its password goes out in THIS response only (never in a list).
-    login = _cm_new_login(mod_id)
-    entry = dict(_cm_entry_for(owner, repo, url, ref), id=mod_id)
-    threading.Thread(target=_cm_install_job, args=(entry, token, sha, data.get('remember_token') is True),
-                     daemon=True, name=f'custom-module-{mod_id}').start()
-    resp = jsonify({'success': True, 'message': f'Installing {owner}/{repo} at {sha[:12]}.',
-                    'login': login})
-    resp.headers['Cache-Control'] = 'no-store'
-    return resp
-
-
-def _cm_installed(mod_id):
-    if not isinstance(mod_id, str) or not _cm.ID_RE.fullmatch(mod_id):
-        return None
-    return _cm_load()[0].get(mod_id)
-
-
-@app.route('/api/marketplace/custom-modules/<mod_id>/check-update', methods=['POST'])
-@login_required
-def custom_modules_check_update_api(mod_id):
-    """Which commit the module's branch points at now, beside the installed one. Changes nothing."""
-    data = request.get_json(silent=True) or {}
-    entry = _cm_installed(mod_id)
-    if not entry:
-        return jsonify({'success': False, 'error': 'No such custom module.'}), 404
-    try:
-        token = _cm.check_token(data.get('token') or _cm_load()[1].get(mod_id))
-    except _cm.CustomModuleError:
-        return jsonify({'success': False, 'error': 'No token is saved for this module: enter one.',
-                        'need_token': True}), 400
-    try:
-        _info, ref, commit, manifest = _cm_preview(entry['owner'], entry['repo'], entry.get('ref') or '', token)
-        if manifest['id'] != mod_id:
-            raise _cm.CustomModuleError(f'The repository now says it is module "{manifest["id"]}".')
-        host = _cm_placement(manifest, _cm_load()[0], load_settings())
-    except _cm.CustomModuleError as e:
-        return jsonify({'success': False, 'error': _cm.redact(str(e), [token])}), 400
-    return jsonify({'success': True, 'repo_url': entry['repo_url'], 'ref': ref, 'commit': commit,
-                    'installed_commit': entry.get('commit') or '', 'same': commit['sha'] == entry.get('commit'),
-                    'module': _cm_summary(manifest, host)})
-
-
-@app.route('/api/marketplace/custom-modules/<mod_id>/update', methods=['POST'])
-@login_required
-def custom_modules_update_api(mod_id):
-    """Install the commit the operator was shown by Check for update."""
-    data = request.get_json(silent=True) or {}
-    _denied = _require_admin_password(data)
-    if _denied:
-        return _denied
-    entry = _cm_installed(mod_id)
-    if not entry:
-        return jsonify({'success': False, 'error': 'No such custom module.'}), 404
-    try:
-        sha = _cm.check_commit(data.get('commit'))
-        token = _cm.check_token(data.get('token') or _cm_load()[1].get(mod_id))
-    except _cm.CustomModuleError as e:
-        return jsonify({'success': False, 'error': str(e)}), 400
-    with _CM_LOCK:
-        busy = _cm_busy()
-        if busy:
-            return jsonify({'success': False, 'error': busy}), 409
-        _cm_job_start('install', mod_id)
-    remember = data.get('remember_token') is True or bool(_cm_load()[1].get(mod_id))
-    threading.Thread(target=_cm_install_job, args=(dict(entry), token, sha, remember),
-                     daemon=True, name=f'custom-module-{mod_id}').start()
-    return jsonify({'success': True, 'message': f'Updating {mod_id} to {sha[:12]}.'})
-
-
-@app.route('/api/marketplace/custom-modules/<mod_id>/remove', methods=['POST'])
-@login_required
-def custom_modules_remove_api(mod_id):
-    """Stop and delete the service, the route, the folder and the module user."""
-    data = request.get_json(silent=True) or {}
-    _denied = _require_admin_password(data)
-    if _denied:
-        return _denied
-    if not _cm_installed(mod_id):
-        return jsonify({'success': False, 'error': 'No such custom module.'}), 404
-    with _CM_LOCK:
-        busy = _cm_busy()
-        if busy:
-            return jsonify({'success': False, 'error': busy}), 409
-        _cm_job_start('remove', mod_id)
-    threading.Thread(target=_cm_remove_job, args=(mod_id,), daemon=True,
-                     name=f'custom-module-rm-{mod_id}').start()
-    return jsonify({'success': True, 'message': f'Removing {mod_id}.'})
-
-
-@app.route('/api/marketplace/custom-modules/<mod_id>/service', methods=['POST'])
-@login_required
-def custom_modules_service_api(mod_id):
-    """Start, stop or restart the module's service."""
-    data = request.get_json(silent=True) or {}
-    _denied = _require_admin_password(data)
-    if _denied:
-        return _denied
-    if not _cm_installed(mod_id):
-        return jsonify({'success': False, 'error': 'No such custom module.'}), 404
-    verb = data.get('verb')
-    if verb not in ('start', 'stop', 'restart'):
-        return jsonify({'success': False, 'error': 'verb must be start, stop or restart'}), 400
-    try:
-        res = _cm_broker('service', mod_id, verb=verb)
-    except _cm.CustomModuleError as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-    return jsonify({'success': True, 'active': bool(res.get('active'))})
-
-
-@app.route('/api/marketplace/custom-modules/<mod_id>/login', methods=['POST'])
-@login_required
-def custom_modules_login_api(mod_id):
-    """A new password for the login in front of the module (shown once on the page)."""
-    data = request.get_json(silent=True) or {}
-    _denied = _require_admin_password(data)
-    if _denied:
-        return _denied
-    if not _cm_installed(mod_id):
-        return jsonify({'success': False, 'error': 'No such custom module.'}), 404
-    login = _cm_new_login(mod_id)
-    if not login:
-        return jsonify({'success': False, 'error': 'caddy hash-password failed; the login is unchanged.'}), 500
-    ok, detail = _cm_publish()
-    resp = jsonify({'success': True, 'message': 'New login made.' + ('' if ok else f' {detail}'),
-                    'login': login})
-    resp.headers['Cache-Control'] = 'no-store'
-    return resp
-
-
-@app.route('/api/marketplace/custom-modules/<mod_id>/forget-token', methods=['POST'])
-@login_required
-def custom_modules_forget_token_api(mod_id):
-    """Delete the saved token (updates will then ask for one)."""
-    data = request.get_json(silent=True) or {}
-    _denied = _require_admin_password(data)
-    if _denied:
-        return _denied
-    with _CM_LOCK:
-        _registry, tokens = _cm_load()
-        if tokens.pop(mod_id, None) is not None:
-            _cm_save_tokens(tokens)
-    return jsonify({'success': True})
-
-
-@app.route('/marketplace/custom-module-guide.md')
-@login_required
-def custom_module_guide_download():
-    """The packaging guide a module author hands to their coding agent (docs/INFRATAK-MODULE-AGENT-GUIDE.md)."""
-    return send_from_directory(os.path.join(BASE_DIR, 'docs'), 'INFRATAK-MODULE-AGENT-GUIDE.md',
-                               as_attachment=True, mimetype='text/markdown',
-                               download_name='INFRATAK-MODULE-AGENT-GUIDE.md')
-
 
 @app.route('/customization')
 @login_required
@@ -17576,6 +17098,56 @@ def update_progress():
     return resp
 
 
+# ops #2856: Update Now on the main channel installs a release tag only when the tag is signed by
+# the takwerx release key (modules/release_sig.py, key in modules/release_signing.pub) and is not
+# older than the version that runs. Both checks only read: a refusal changes nothing on the box.
+_RELEASE_SIG_FAIL_MSG = ('The newest release did not pass our signature check, so it was not installed. '
+                         'Nothing was changed. Try Update Now again later. If this message stays, tell us.')
+_RELEASE_OLDER_MSG = ('The newest release on GitHub ({tag}) is older than the version this console runs '
+                      '({current}), so it was not installed. Nothing was changed. If this message stays, '
+                      'tell us.')
+
+
+def _update_release_tag_check(console_dir, git_cfg, tag_name, current_version=None,
+                              pubkey_path=None, env=None):
+    """(True, '') when refs/tags/<tag_name> may be installed by Update Now, else (False, plain
+    message). It must be: a release version not lower than the running one (an equal one is fine),
+    a signed tag object (a lightweight tag has none) for exactly this name, signed by a pinned
+    release key, and the local tag must resolve to the commit the signature covers."""
+    current = current_version or VERSION
+    offered, running = _rsig.version_key(tag_name), _rsig.version_key(current)
+    if offered is None:
+        print(f"Update Now: {tag_name!r} is not a release version, refused", flush=True)
+        return False, _RELEASE_SIG_FAIL_MSG
+    if running is not None and offered < running:
+        print(f"Update Now: {tag_name} is older than {current}, refused", flush=True)
+        return False, _RELEASE_OLDER_MSG.format(tag=tag_name, current=current)
+    run_env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0', **(env or {})}
+    try:
+        # bytes, not text: the signature covers the exact bytes of the tag object
+        obj = subprocess.run(list(git_cfg) + ['cat-file', 'tag', f'refs/tags/{tag_name}'],
+                             cwd=console_dir, capture_output=True, timeout=15, env=run_env)
+        if obj.returncode != 0:
+            print(f"Update Now: {tag_name} has no signed tag object, refused", flush=True)
+            return False, _RELEASE_SIG_FAIL_MSG
+        signed, why = _rsig.verify_tag_object(obj.stdout, tag_name,
+                                              pubkey_path or _rsig.RELEASE_PUBKEY)
+        if not signed:
+            print(f"Update Now: {tag_name} refused: {why}", flush=True)
+            return False, _RELEASE_SIG_FAIL_MSG
+        rp = subprocess.run(list(git_cfg) + ['rev-parse', '-q', '--verify', f'refs/tags/{tag_name}^{{commit}}'],
+                            cwd=console_dir, capture_output=True, text=True, timeout=15, env=run_env)
+        if rp.returncode != 0 or (rp.stdout or '').strip().lower() != signed:
+            print(f"Update Now: {tag_name} does not resolve to the signed commit {signed[:12]}, refused",
+                  flush=True)
+            return False, _RELEASE_SIG_FAIL_MSG
+    except Exception as e:
+        print(f"Update Now: release signature check failed for {tag_name}: {str(e)[:160]}", flush=True)
+        return False, _RELEASE_SIG_FAIL_MSG
+    print(f"Update Now: {tag_name} is signed by the takwerx release key (commit {signed[:12]})", flush=True)
+    return True, ''
+
+
 def _update_apply_run(_update_lock, _job_id):
     """The update itself (ops #905: it runs in the thread started by update_apply).
 
@@ -17689,6 +17261,11 @@ def _update_apply_run(_update_lock, _job_id):
                     'success': False,
                     'error': ('Could not find the newest release on GitHub. Nothing was changed. '
                               'Click Update Now again in a minute or two.')})
+            # ops #2856: signed by the takwerx release key and not older than this version, checked
+            # before anything reads or runs the new tree. A refusal changes nothing.
+            _sig_ok, _sig_msg = _update_release_tag_check(console_dir, git_cfg, tag_name, env=git_env)
+            if not _sig_ok:
+                return _fail_release_lock({'success': False, 'error': _sig_msg})
             target_label = tag_name
 
         # ops #1329 (items 1-3): with HEAD still where it was, read the new tree, install the
@@ -18550,6 +18127,69 @@ def _rollback_relay_slot_hazard_here(label):
         return ''
 
 
+def _console_release_service_keys(console_dir, ref):
+    """The keys of SERVICE_DOMAIN_DEFAULTS as release `ref` holds them (the services that get a web
+    address), as a set. None when git cannot read it or the table is not found: no answer, no warning.
+    Read from git's copy, never from the checkout."""
+    if not _ROLLBACK_REF_RE.fullmatch(str(ref or '')):
+        return None
+    try:
+        r = _rollback_git(console_dir, ['grep', '-h', '-A', '80', '-E', r'^SERVICE_DOMAIN_DEFAULTS[[:space:]]*=', ref, '--', 'app.py'])
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    keys, opened = set(), False
+    for line in (r.stdout or '').splitlines():
+        if not opened:
+            opened = line.startswith('SERVICE_DOMAIN_DEFAULTS')
+            continue
+        if line.startswith('}'):
+            return keys or None
+        m = re.match(r'''\s*['"]([A-Za-z0-9_]+)['"]\s*:''', line)
+        if m:
+            keys.add(m.group(1))
+    return None                    # the closing brace is not there: do not guess
+
+
+def _rollback_unknown_module_hazard(console_dir, ref, label, installed):
+    """Plain words for the modules whose web address stops after a rollback, else ''. ops #2868 (found in
+    the 10.5.2 T&E, ops #2727): the older console builds the Caddyfile from the modules it knows. A
+    module added after it (TAK UAS Log, for 10.5.1) gets no site, so its address stops serving the app
+    until Update Now. Containers and data stay. The older code cannot be changed, so say it first.
+    `installed`: [(service key, name shown to the operator)] for each installed module that has a web
+    address on this box. A module counts as unknown when the older release's SERVICE_DOMAIN_DEFAULTS
+    has no key for it."""
+    if not installed:
+        return ''
+    known = _console_release_service_keys(console_dir, ref)
+    if not known:
+        return ''                  # git cannot say: no answer, no warning
+    names = [str(name or key) for key, name in installed if key not in known]
+    if not names:
+        return ''
+    if len(names) == 1:
+        who, what = names[0], 'its web address'
+        verb = 'does not know this module'
+    else:
+        who, what = ', '.join(names[:-1]) + ' and ' + names[-1], 'their web addresses'
+        verb = 'does not know these modules'
+    return (f'{label} {verb}: {who}. After the rollback, {what} will stop serving the app, because that '
+            'version leaves the module out of the Caddy file. The containers and the data stay. '
+            'Press Update Now again to bring the address back.')
+
+
+def _rollback_unknown_module_hazard_here(console_dir, ref, label):
+    """_rollback_unknown_module_hazard with this box's own modules. Never raises: no answer, no warning."""
+    try:
+        mods = detect_modules()
+        installed = [(k, (mods.get(k) or {}).get('name') or k) for k in SERVICE_DOMAIN_DEFAULTS
+                     if (mods.get(k) or {}).get('installed')]
+        return _rollback_unknown_module_hazard(console_dir, ref, label, installed)
+    except Exception:
+        return ''
+
+
 def _rollback_pin_message(label, changes, hazards=()):
     """Plain words for the operator: what the older release puts back by itself, and what it
     would break on this server."""
@@ -18583,7 +18223,8 @@ def console_rollback_preview_api():
         changes = []
     hazards = [h for h in (_rollback_redis_hazard_here(console_dir, ref, label),
                            _rollback_print_hazard_here(console_dir, ref, label),
-                           _rollback_relay_slot_hazard_here(label)) if h]
+                           _rollback_relay_slot_hazard_here(label),
+                           _rollback_unknown_module_hazard_here(console_dir, ref, label)) if h]
     return jsonify({'ok': True, 'available': True, 'label': label,
                     'changes': [{'name': n, 'now': a, 'then': b} for n, a, b in changes],
                     'hazards': hazards,
@@ -18628,6 +18269,7 @@ def console_rollback_api():
         redis_hazard = _rollback_redis_hazard_here(console_dir, target, f'Version {label}')
         print_hazard = _rollback_print_hazard_here(console_dir, target, f'Version {label}')   # ops #1468
         relay_hazard = _rollback_relay_slot_hazard_here(f'Version {label}')   # ops #1495
+        module_hazard = _rollback_unknown_module_hazard_here(console_dir, target, f'Version {label}')   # ops #2868
         try:
             _start_boot_deferred_containers()      # ops #1877: older scripts do not read the boot list
         except Exception:
@@ -18714,7 +18356,7 @@ def console_rollback_api():
                 f'Version {label}',
                 _rollback_pin_changes(console_dir, target,
                                       (s.get('update_channel') or 'main').strip().lower(), globals()),
-                [redis_hazard, print_hazard, relay_hazard])
+                [redis_hazard, print_hazard, relay_hazard, module_hazard])
         except Exception:
             pin_note = ''
         _detached_console_restart()
@@ -27266,7 +26908,7 @@ def _takserver_tested_card_state(installed_version):
             threading.Thread(target=_takserver_tested_refresh, daemon=True).start()
         return _tst.page_state(installed_version, _tst.cached(_TAKSERVER_TESTED_CACHE))
     except Exception:
-        return {'tested': '', 'tested_date': '', 'state': 'unknown'}
+        return {'tested': '', 'tested_date': '', 'state': 'unknown', 'security': False}
 
 
 def _takserver_tested_items(unknown):
@@ -28745,6 +28387,7 @@ def guarddog_page():
         {'id': 'mediamtx', 'name': 'MediaMTX', 'monitored': modules.get('mediamtx', {}).get('installed'), 'monitors': [{'name': 'Service', 'id': 'mediamtx_svc', 'interval': '1 min', 'desc': 'Checks systemd mediamtx. Alert and restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops.'}]},
         {'id': 'tak_video_restreamer', 'name': 'TAK Video Restreamer', 'monitored': modules.get('tak_video_restreamer', {}).get('installed'), 'monitors': [{'name': 'Container / HTTP', 'id': 'tvr_http', 'interval': '1 min', 'desc': 'Checks tak-video-restreamer container health (GET /login on port 3100). Alert and restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops.'}]},
         {'id': 'meshrelay', 'name': 'MeshRelay', 'monitored': modules.get('meshrelay', {}).get('installed'), 'monitors': [{'name': 'Service / login / dashboard', 'id': 'meshrelay_http', 'interval': '1 min', 'desc': 'Checks the ptt-server service is running, the dashboard answers on its loopback port, and config.json still requires a login (auth_enabled true) and keeps the dashboard on 127.0.0.1 (web_bind). Fails if anyone turns the login off or opens the dashboard port to the outside.'}]},
+        {'id': 'uaslog', 'name': 'TAK UAS Log', 'monitored': modules.get('uaslog', {}).get('installed'), 'monitors': [{'name': 'Web app', 'id': 'uaslog_http', 'interval': '1 min', 'desc': 'Checks that every TAK UAS Log deployment answers on its loopback port, including its database.'}]},
         {'id': 'simulator', 'name': 'TAK Simulator', 'monitored': modules.get('simulator', {}).get('installed'), 'monitors': [{'name': 'Container', 'id': 'simulator_ctr', 'interval': '1 min', 'desc': 'Checks the tak-simulator container is running (liveness only). A scenario that is not running is normal and never alerts.'}]},
         {'id': 'nodered', 'name': 'Node-RED', 'monitored': modules.get('nodered', {}).get('installed'), 'monitors': [{'name': 'Container / HTTP', 'id': 'nodered_http', 'interval': '1 min', 'desc': 'Checks Node-RED HTTP (1880). Alert and restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops.'}]},
         {'id': 'cloudtak', 'name': 'CloudTAK', 'monitored': modules.get('cloudtak', {}).get('installed'), 'monitors': [{'name': 'Container', 'id': 'cloudtak_ctr', 'interval': '1 min', 'desc': "Checks CloudTAK container. Alert and restart after 3 failures. 15 min boot skip + cooldown to avoid restart loops. Also repairs CloudTAK by itself when it was recreated without the infra-TAK settings (e.g. by a TAK Portal marketplace install), at most 3 times an hour; emails only if that repair does not work."}]},
@@ -36873,6 +36516,7 @@ def _guarddog_service_monitor_ids(settings):
         'mediamtx': ['mediamtx_svc'],
         'tak_video_restreamer': ['tvr_http'],
         'meshrelay': ['meshrelay_http'],
+        'uaslog': ['uaslog_http'],
         'simulator': ['simulator_ctr'],
         'nodered': ['nodered_http'],
         'cloudtak': ['cloudtak_ctr'],
@@ -36907,6 +36551,8 @@ def _guarddog_monitored_service_ids(settings):
         ids.append('simulator')
     if modules.get('meshrelay', {}).get('installed'):
         ids.append('meshrelay')
+    if modules.get('uaslog', {}).get('installed'):
+        ids.append('uaslog')
     if modules.get('nodered', {}).get('installed'):
         ids.append('nodered')
     if modules.get('cloudtak', {}).get('installed'):
@@ -37605,6 +37251,11 @@ def _monitor_health_check(monitor_id):
                 except Exception:
                     pass
                 return bool(mod_registry.meshrelay.health(mod_registry.get_ctx())[0])
+            except Exception:
+                return False
+        if monitor_id == 'uaslog_http':
+            try:
+                return bool(mod_registry.uaslog.health(mod_registry.get_ctx()))
             except Exception:
                 return False
         if monitor_id == 'simulator_ctr':
@@ -39113,20 +38764,41 @@ def _semver_tuple(v):
 
 def _version_in_range(version, spec):
     """True/False for a GitHub advisory range (`<= 13.49.0`, `>= 1.0, < 1.2.3`),
-    None when either side cannot be parsed — the caller must then claim nothing."""
+    None when either side cannot be parsed — the caller must then claim nothing.
+
+    ops #2814: one advisory can list a range per release branch, all joined by commas
+    (containerd: `>= 2.0.0, < 2.0.15, >= 2.3.0, < 2.3.9, >= 2.4.0, < 2.4.4`), and GitHub
+    sometimes leaves the comma out (`>= 2.1.0 < 2.2.7`). The bounds are read as branches:
+    a lower bound at or above the upper bound before it starts the next branch. The
+    version is in range when it is inside ANY branch. Read as one AND of every bound, such
+    a range matched nothing, so no containerd update was ever marked as a security fix."""
     ver = _semver_tuple(version)
     if ver is None or not (spec or '').strip():
         return None
     ops = {'<': lambda a, b: a < b, '<=': lambda a, b: a <= b, '>': lambda a, b: a > b,
            '>=': lambda a, b: a >= b, '=': lambda a, b: a == b}
+    tok = re.compile(r'(<=|>=|<|>|=)?\s*([^\s,<>=]+)')
+    branches, cur, hi = [], [], None
     for part in spec.split(','):
-        m = re.match(r'^\s*(<=|>=|<|>|=)?\s*(\S+)\s*$', part)
-        bound = _semver_tuple(m.group(2)) if m else None
-        if bound is None:
+        if re.sub(tok, '', part).strip():
             return None
-        if not ops[m.group(1) or '='](ver, bound):
-            return False
-    return True
+        for op, raw in tok.findall(part):
+            bound = _semver_tuple(raw)
+            if bound is None:
+                return None
+            op = op or '='
+            if cur and ((op in ('>', '>=') and hi is not None and bound >= hi) or op == '='):
+                branches.append(cur)
+                cur, hi = [], None
+            cur.append((op, bound))
+            if op in ('<', '<='):
+                hi = bound
+            if op == '=':
+                branches.append(cur)
+                cur, hi = [], None
+    if cur:
+        branches.append(cur)
+    return any(all(ops[o](ver, b) for o, b in br) for br in branches)
 
 
 def _gh_advisories_fixed_by(repo, installed, target):
@@ -39164,8 +38836,22 @@ def _gh_advisories(repo, installed, target, packages=None):
             # as an exact match it hid every advisory whose target was any later version.
             if patched and ',' not in patched and not re.match(r'^[<>=]', patched):
                 patched = '>= ' + patched
-            if patched and _version_in_range(target, patched) is not True:
-                continue
+            if patched:
+                # ops #2814: several release branches list one first-fixed version each
+                # ("2.4.4, 2.3.9, 2.0.15" or ">= 2.2.7, >= 2.3.4"). The target is fixed when
+                # it reaches the first-fixed version of ITS branch (same major.minor); on a
+                # branch not listed it must reach the newest one. Any other shape (an upper
+                # bound) is read as a range, as before.
+                firsts = [_semver_tuple(x) for x in re.split(r'[\s,]+', re.sub(r'>=', ' ', patched)) if x]
+                tgt_t = _semver_tuple(target)
+                if firsts and not re.search(r'[<>=]', re.sub(r'>=', ' ', patched)):
+                    if None in firsts or tgt_t is None:
+                        continue
+                    same = [f for f in firsts if f[:2] == tgt_t[:2]]
+                    if not (tgt_t >= min(same) if same else tgt_t >= max(firsts)):
+                        continue
+                elif _version_in_range(target, patched) is not True:
+                    continue
             out.append({'id': a.get('cve_id') or a.get('ghsa_id') or 'advisory',
                         'severity': (a.get('severity') or '').lower(),
                         'summary': (a.get('summary') or '').strip()[:160]})
@@ -40695,11 +40381,14 @@ def _os_security_items(seen, unknown, now=None):
 # ── ops #377: patch-now security fixes ─────────────────────────────────────────
 # Some fixes cannot wait for the 36 h grace or the 6 h sweep (actively exploited, critical,
 # "patch now"). Three signals mark a fix patch-now, each from evidence, never a guess:
-#   1. PATCH_NOW_FEED_URL: a takwerx list every box reads hourly (package, fixed version per
-#      OS, what it fixes in plain words). Editing it on GitHub flags a CVE fleet-wide within
-#      the hour, without a release. Each box compares its OWN installed version (dpkg/rpm)
-#      with the fixed one, so "still exposed" and "fixed" come from the package manager.
-#      apt has no offline severity, so on Ubuntu this list is the only patch-now signal.
+#   1. The signed patch-now list: a takwerx list every box reads hourly (package, fixed version
+#      per OS, what it fixes in plain words). It is patch-now.json + .sig in the catalog repo,
+#      signed with the catalog key (modules/patch_now_signed.py has the rules, ops #2856), so
+#      only a list we signed can make a box mail. Publishing a new signed list flags a CVE
+#      fleet-wide within the hour, without a release. Each box compares its OWN installed
+#      version (dpkg/rpm) with the fixed one, so "still exposed" and "fixed" come from the
+#      package manager. apt has no offline severity, so on Ubuntu this list is the only
+#      patch-now signal.
 #   2. A Rocky/RHEL security advisory that dnf rates Critical, for an available update.
 #   3. A critical GitHub advisory that a pending Docker / containerd / Caddy / NetBird update
 #      fixes. Those come from their own repos, which unattended-upgrades skips by design and
@@ -40707,7 +40396,7 @@ def _os_security_items(seen, unknown, now=None):
 #      the ordinary security email (once per version), just not the urgent repeat.
 # A patch-now item mails on the next hourly check, skips the grace, and mails again every
 # 24 h until fixed. Ordinary security patches keep the grace and the one-email rule.
-PATCH_NOW_FEED_URL = 'https://raw.githubusercontent.com/takwerx/infra-TAK/main/security/patch-now.json'
+_PATCH_NOW_CACHE = os.path.join(CONFIG_DIR, 'patch-now')
 PATCH_NOW_CHECK_INTERVAL_S = 3600
 PATCH_NOW_REPEAT_S = 24 * 3600
 PATCH_NOW_FEED_MAX_AGE_S = 7 * 24 * 3600   # last good copy carries a GitHub outage this long
@@ -40854,7 +40543,7 @@ def _pkg_restart_impact(name):
 
 def _patch_now_parse(doc):
     """Validated advisories of a patch-now document. A malformed entry is dropped whole,
-    never half-used. Shape (security/patch-now.json):
+    never half-used. Shape (the "advisories" of the signed patch-now.json, ops #2856):
       {"advisories": [{"id": "CVE-2026-12345",
                        "what": "plain words: what the flaw lets an attacker do",
                        "why": "plain words: why it is urgent (optional)",
@@ -40888,31 +40577,63 @@ def _patch_now_parse(doc):
     return out
 
 
-def _patch_now_advisories(feed, now):
-    """(advisories, feed, ok): PATCH_NOW_BUILTIN plus the fetched list. `feed` is the last
-    good copy ({'at', 'advisories'}, persisted by the caller): a GitHub blip falls back to it
-    for PATCH_NOW_FEED_MAX_AGE_S so reminders do not stop because GitHub did. A 404 is a
-    real "nothing listed". ok=False: no usable list, the caller must treat it as unknown."""
-    import urllib.request
-    import urllib.error
-    feed = feed if isinstance(feed, dict) else {}
+def _patch_now_refresh():
+    """ops #2856: fetch the signed patch-now list at the current commit of the catalog repo's
+    main branch. Returns the verified list (dict) when this fetch proved it current, else None.
+    Never raises. Same rules as _takserver_tested_refresh: both files come from one commit sha,
+    the signature decides, the serial never goes down, and the .sig is written first. A refused
+    or unreadable list (no network, 404, wrong key, older serial, expired, other kind) changes
+    nothing: the verified cache stays as it was."""
     try:
-        req = urllib.request.Request(PATCH_NOW_FEED_URL, headers={'User-Agent': 'infra-TAK'})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            doc = json.loads(resp.read(256 * 1024).decode())
-        feed = {'at': now, 'advisories': _patch_now_parse(doc)}
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            feed = {'at': now, 'advisories': []}
-        else:
-            print(f"[update-notify] patch-now list unreadable: HTTP {e.code}", flush=True)
+        _ref = f'refs/heads/{_pns.PN_BRANCH}'
+        sha = str((_git_ls_remote(_ref, repo=_pns.PN_REPO) or {}).get(_ref) or '')
+        if not _pns.COMMIT_RE.fullmatch(sha):
+            raise ValueError('GitHub returned no commit for the patch-now list')
+        base = f'https://raw.githubusercontent.com/{_pns.PN_REPO}/{sha}/{_pns.PN_FILE}'
+        raw = _takportal_verified_http(base, _pns.PN_MAX_BYTES)
+        sig = _takportal_verified_http(base + '.sig', 4096)
+        have = _pns.cached(_PATCH_NOW_CACHE)
+        try:
+            seen = int((load_settings() or {}).get('patch_now_serial') or 0)
+        except Exception:
+            seen = 0
+        d, why = _pns.accept_fetched(raw, sig, max(_pns.serial_of(have), seen))
+        if d is None:
+            print(f"[update-notify] patch-now list {sha[:12]} refused: {why}", flush=True)
+            return None
+        if have is None or _pns.serial_of(d) != _pns.serial_of(have):
+            # sig first: a cached file with no matching sig is never trusted
+            _etlcat_cache_write(_pns.PN_FILE + '.sig', sig, cache_dir=_PATCH_NOW_CACHE)
+            _etlcat_cache_write(_pns.PN_FILE, raw, cache_dir=_PATCH_NOW_CACHE)
+            s = load_settings()
+            s['patch_now_serial'] = max(seen, _pns.serial_of(d))
+            save_settings(s)
+        return d
     except Exception as e:
-        print(f"[update-notify] patch-now list unreadable: {e}", flush=True)
+        print(f"[update-notify] patch-now list unreadable: {str(e)[:160]}", flush=True)
+        return None
+
+
+def _patch_now_advisories(feed, now):
+    """(advisories, feed, ok): PATCH_NOW_BUILTIN plus the signed list. `feed` is
+    {'at': last time a fetch proved the list current, 'serial': its serial}, persisted by the
+    caller. The advisories always come from the verified cache (_pns.cached, signature checked
+    again on every read), never from `feed`. A GitHub blip, a 404 or a refused list keeps the
+    last verified list for PATCH_NOW_FEED_MAX_AGE_S, so reminders do not stop because GitHub
+    did. "Nothing listed" is a signed list with no advisories. ok=False: no usable list (none
+    verified yet, too old, or a saved state from before the signed list): the caller must treat
+    it as unknown, which carries the reminder state."""
+    feed = feed if isinstance(feed, dict) else {}
+    d = _patch_now_refresh()
+    if d is not None:
+        feed = {'at': now, 'serial': _pns.serial_of(d)}
+    rec = _pns.cached(_PATCH_NOW_CACHE)
     try:
-        ok = now - float(feed.get('at') or 0) <= PATCH_NOW_FEED_MAX_AGE_S
+        ok = (rec is not None and _pns.serial_of(feed) > 0
+              and now - float(feed.get('at') or 0) <= PATCH_NOW_FEED_MAX_AGE_S)
     except (TypeError, ValueError):
         ok = False
-    listed = _patch_now_parse({'advisories': feed.get('advisories')}) if ok else []
+    listed = _patch_now_parse(rec) if ok else []
     return _patch_now_parse({'advisories': list(PATCH_NOW_BUILTIN)}) + listed, feed, ok
 
 
@@ -41137,6 +40858,7 @@ _MODULE_UPDATE_ROWS = (
      'TAK Video Restreamer page → Update Now.'),
     ('simulator', 'TAK Simulator', None, False, 'TAK Simulator page → Rebuild Now.'),
     ('meshrelay', 'MeshRelay', None, False, 'MeshRelay page → Update.'),
+    ('uaslog', 'TAK UAS Log', None, False, 'TAK UAS Log page → Update all.'),
     # ops #1421 (Security #1422 C10): gated, so it is mailed only for the version infra-TAK pins
     ('wazuh', 'Wazuh agent', None, True, 'Wazuh agent page → Update.'),
     ('wazuh_server', 'Wazuh server', None, True, 'Wazuh server page → Update.'),
@@ -41167,6 +40889,8 @@ def _module_update_info(key):
         return mod_registry.simulator.get_version_info(mod_registry.get_ctx())
     if key == 'meshrelay':
         return mod_registry.meshrelay.get_version_info(mod_registry.get_ctx())
+    if key == 'uaslog':
+        return mod_registry.uaslog.get_version_info(mod_registry.get_ctx())
     if key == 'wazuh':
         return mod_registry.wazuh.get_version_info(mod_registry.get_ctx())
     if key == 'wazuh_server':
@@ -41637,7 +41361,8 @@ def _update_notify_check_once(fast=False):
         elif sec_items:
             subj = f"🔒 Security update pending on {server_id} — update this machine"
         elif all(p.get('tested_new') for p in new_items):
-            subj = f"✅ TAK Server {new_items[0]['target']} tested: ready to update on {server_id}"
+            subj = (f"🆕 New TAK Server release for {new_items[0].get('line') or 'your version'}: "
+                    f"{new_items[0]['target']} ({server_id})")
         elif all(p.get('etl_new') for p in new_items):
             subj = (f"🆕 New ETL available on {server_id}" if len(new_items) == 1
                     else f"🆕 {len(new_items)} new ETLs available on {server_id}")
@@ -43262,6 +42987,96 @@ def fedhub_status_api():
     })
 
 
+def _fedhub_peers_cfg(settings):
+    """(cfg, registered): the hub's deployment config and whether the console has a hub to change."""
+    cfg = _get_fedhub_deployment_config(settings)
+    registered = bool(cfg.get('deployed'))
+    if registered and cfg.get('target_mode') == 'remote' and not (cfg.get('remote', {}).get('host') or '').strip():
+        registered = False
+    return cfg, registered
+
+
+@app.route('/api/fedhub/peers', methods=['GET'])
+@login_required
+def fedhub_peers_get_api():
+    """ops #2844: the federation peer list, which mode the firewall is in, and what the hub host's firewall
+    really does for 9101-9103 right now."""
+    settings = load_settings()
+    cfg, registered = _fedhub_peers_cfg(settings)
+    peers, _e = _fedhub_normalize_peers(settings.get('fedhub_peers'))
+    out = {
+        'registered': registered,
+        'peers': peers,
+        'mode': _fedhub_peers_mode(settings, registered),
+        'legacy': registered and settings.get('fedhub_peers_mode') not in ('locked', 'open'),
+    }
+    if registered:
+        probe, err = _fedhub_federation_probe(cfg)
+        if probe is None:
+            out['probe_error'] = err
+        else:
+            out['probe'] = probe
+            out['exposed'] = (not probe['filtering']) or bool(probe['broad'])
+    return jsonify(out)
+
+
+@app.route('/api/fedhub/peers', methods=['POST'])
+@login_required
+def fedhub_peers_set_api():
+    """ops #2844. Body: {action: 'save'|'lock'|'open_all', peers: [...], allow_empty: bool}.
+    save: store the list and open the ports for those addresses. lock: the same, and remove the
+    "all addresses" rule (last, and only if every peer rule worked). open_all: the old rule."""
+    data = request.get_json(silent=True) or {}
+    action = str(data.get('action') or 'save').strip().lower()
+    if action not in ('save', 'lock', 'open_all'):
+        return jsonify({'success': False, 'error': 'Unknown action'}), 400
+    settings = load_settings()
+    cfg, registered = _fedhub_peers_cfg(settings)
+    old_peers, _e = _fedhub_normalize_peers(settings.get('fedhub_peers'))
+    if 'peers' in data:
+        peers, errs = _fedhub_normalize_peers(data.get('peers'))
+        if errs:
+            return jsonify({'success': False, 'error': ' '.join(errs)}), 400
+    else:
+        peers = old_peers
+    if action == 'open_all':
+        # "Open to all" never edits the peer list: the per-peer rules stay in the firewall, so the saved
+        # list must keep naming them. An emptied text box would leave orphan rules that a later Lock
+        # never removes (box test, ops #2844).
+        peers = old_peers
+    if action == 'lock' and not peers and not data.get('allow_empty'):
+        return jsonify({'success': False, 'needs_confirm': True,
+                        'error': 'No peers are listed. Locking now closes 9101-9103 for everyone and every '
+                                 'federation connection drops. Confirm to continue.'}), 400
+    if not _fedhub_peers_lock.acquire(blocking=False):
+        return jsonify({'success': False, 'error': 'A firewall change is already running.'}), 409
+    try:
+        problems = []
+        if registered:
+            if action == 'open_all':
+                ok, problems = _fedhub_open_all_ports(cfg)
+            else:
+                ok, problems = _fedhub_apply_peer_rules(cfg, peers, old_peers=old_peers,
+                                                        close_broad=(action == 'lock'))
+            if not ok:
+                if action != 'open_all':
+                    s2 = load_settings()
+                    s2['fedhub_peers'] = peers
+                    save_settings(s2)
+                return jsonify({'success': False, 'error': 'Firewall change failed: ' + '; '.join(problems)}), 502
+        s2 = load_settings()
+        s2['fedhub_peers'] = peers
+        if action == 'lock':
+            s2['fedhub_peers_mode'] = 'locked'
+        elif action == 'open_all':
+            s2['fedhub_peers_mode'] = 'open'
+        save_settings(s2)
+        return jsonify({'success': True, 'peers': peers,
+                        'mode': _fedhub_peers_mode(s2, registered), 'applied': registered})
+    finally:
+        _fedhub_peers_lock.release()
+
+
 @app.route('/api/fedhub/control', methods=['POST'])
 @login_required
 def fedhub_control_api():
@@ -44784,7 +44599,9 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
         # --- Firewall ---
         # Web UI (8080 HTTP / 9100 HTTPS): for remote hosts, scope to console IP.
         # For local installs, Caddy proxies via 127.0.0.1 — no external access needed.
-        # Federation protocol (9101-9103): remain open for peer TAK servers on the internet.
+        # Federation protocol (9101-9103): ops #2844: closed until the operator lists a peer address, then open
+        # only for those addresses. A hub the console already knew keeps the old "all addresses" rule until
+        # the operator locks it (see _fedhub_federation_ports_step).
         plog('━━━ Firewall (UFW) ━━━')
         if is_remote:
             _module_run(cfg, 'sudo ufw allow 22/tcp > /dev/null 2>&1; true', timeout=15)
@@ -44793,26 +44610,24 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             # Shared with _startup_harden_fedhub_ports() so the same hardening converges on
             # every config-cycle restart without needing a .deb update (see that fn).
             _fedhub_harden_ui_ports(cfg, settings)
-            for p in ('9101/tcp', '9102/tcp', '9103/tcp'):
-                _module_run(cfg, f'sudo ufw allow {p} > /dev/null 2>&1; true', timeout=15)
+            _fedhub_federation_ports_step(cfg, settings, hub_was_registered, plog)
             _module_run(cfg, 'sudo ufw --force enable > /dev/null 2>&1; true', timeout=15)
-            plog('✓ Firewall: SSH; 8080/9100 scoped to console (broad allow removed); 9101-9103 public (federation peers)')
+            plog('✓ Firewall: SSH; 8080/9100 scoped to console (broad allow removed)')
         else:
             # Local: open federation protocol ports; Caddy handles 8080/9100 via localhost
             # ops #2648: allow SSH BEFORE `ufw --force enable` (the old step did not: a box whose ufw
             # was off dropped every new SSH connection once the deploy turned ufw on). If the SSH
             # allow fails, ufw is NOT enabled.
             _ssh_done, _ssh_ok = _fedhub_local_ssh_before_enable(cfg, _module_run, _fw_allow)
-            for p in ('9101/tcp', '9102/tcp', '9103/tcp'):
-                _module_run(cfg, f'sudo ufw allow {p} > /dev/null 2>&1; true', timeout=15)
+            _fedhub_federation_ports_step(cfg, settings, hub_was_registered, plog)
             if _ssh_ok:
                 _module_run(cfg, 'sudo ufw --force enable > /dev/null 2>&1; true', timeout=15)
-                plog('✓ Firewall: 9101-9103 open for federation peers (8080/9100 not exposed — Caddy proxies locally)')
+                plog('✓ Firewall: enabled (8080/9100 not exposed — Caddy proxies locally)')
                 if _ssh_done:
                     plog(f'✓ Firewall: SSH ({", ".join(str(s) for s in _ssh_done)}/tcp) allowed before ufw was enabled')
             else:
                 plog('⚠ Firewall: could not allow SSH, so ufw was NOT enabled (it would lock SSH out). '
-                     '9101-9103 are allowed. Allow SSH in the firewall, then turn the firewall on.')
+                     'The 9101-9103 rules are set. Allow SSH in the firewall, then turn the firewall on.')
 
         plog('━━━ Verify ━━━')
         ok_9100, out_9100 = _module_run(cfg, 'ss -tlnp | grep :9100 || true', timeout=15)
@@ -48657,6 +48472,7 @@ SERVICE_DOMAIN_DEFAULTS = {
     'remote_assist': 'remote',
     'atlas': 'atlas',
     'meshrelay': 'meshrelay',
+    'uaslog': 'uaslog',
 }
 
 def _get_service_domain(settings, service_key):
@@ -49123,6 +48939,252 @@ def _fedhub_caddy_source_ip(settings):
     except ValueError:
         pass
     return None
+
+
+# ops #2844: Federation Hub federation ports 9101-9103 are opened per peer address, not to everyone.
+# The hub itself knows a peer by its CA chain, not by IP (PLATFORM_REFERENCE.md, Federation Hub), so the
+# console keeps the list of peer addresses in settings (`fedhub_peers`) and writes the firewall rules.
+# `fedhub_peers_mode`: 'locked' = only the listed peers; 'open' = the old "all addresses" rule. A hub that
+# was set up before this change has no mode: it stays 'open' until the operator locks it (an update must
+# never cut a live federation, the console cannot know who the peers are).
+_FEDHUB_FED_PORTS = (9101, 9102, 9103)
+_FEDHUB_PEERS_MAX = 64
+_fedhub_peers_lock = threading.Lock()
+
+
+def _fedhub_normalize_peers(raw):
+    """(peers, errors) from a list, or a comma/space/newline separated string, of IP addresses or
+    networks. A host becomes a plain address, a network keeps its prefix. A network wider than /8
+    (IPv4) or /16 (IPv6) is refused: that is "all addresses" in disguise, and the page has a button for
+    that. Order is kept, duplicates are dropped. Everything returned is safe to put in a shell command."""
+    if raw is None:
+        raw = []
+    if isinstance(raw, str):
+        items = [x for x in re.split(r'[\s,;]+', raw) if x]
+    elif isinstance(raw, (list, tuple)):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        return [], ['Peers must be a list of IP addresses.']
+    peers, errors = [], []
+    for item in items:
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            errors.append('Not an IP address or network: %s' % item[:64])
+            continue
+        if net.prefixlen < (8 if net.version == 4 else 16):
+            errors.append('Too wide (%s): list single addresses, or use "Open to all addresses".' % item[:64])
+            continue
+        txt = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+        if txt not in peers:
+            peers.append(txt)
+    if len(peers) > _FEDHUB_PEERS_MAX:
+        errors.append('At most %d peers.' % _FEDHUB_PEERS_MAX)
+    return peers, errors
+
+
+def _fedhub_peers_mode(settings, was_registered):
+    """'locked' or 'open'. Unset: 'open' for a hub the console already knows (legacy), else 'locked'."""
+    mode = settings.get('fedhub_peers_mode')
+    if mode in ('locked', 'open'):
+        return mode
+    return 'open' if was_registered else 'locked'
+
+
+def _module_fw_from(deploy_cfg, verb, source, port, proto='tcp', log_fn=None):
+    """Open (verb 'allow') or close (verb 'remove') one port for ONE source address or network on the
+    box a module is deployed to. (ok, msg). Local target: the console shims (`_fw_allow_from`,
+    `_fw_remove_from`). Remote target: the same rule written for the target's own firewall (ufw or
+    firewalld), after making sure that firewall is on (ops #630). ops #2844."""
+    proto = 'udp' if str(proto).lower() == 'udp' else 'tcp'
+    try:
+        port = int(port)
+        net = ipaddress.ip_network(str(source), strict=False)
+    except (TypeError, ValueError):
+        return False, 'not an IP address: %s' % str(source)[:64]
+    src = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+    if deploy_cfg.get('target_mode') != 'remote':
+        if verb == 'allow':
+            return _fw_allow_from(src, port, proto)
+        return _fw_remove_from(src, port, proto)
+    if verb == 'allow':
+        act_ok, be, act_msg = _module_fw_ensure_active(deploy_cfg, log_fn=log_fn)
+        if not act_ok:
+            return False, 'firewall not active on target, rule would do nothing (%s)' % act_msg
+    else:
+        be = _module_fw_backend(deploy_cfg, log_fn=log_fn)
+    if be is None:
+        return True, 'no firewall present on target'
+    if be == 'firewalld':
+        fam = 'ipv6' if net.version == 6 else 'ipv4'
+        rule = shlex.quote('rule family="%s" source address="%s" port port="%d" protocol="%s" accept'
+                           % (fam, src, port, proto))
+        if verb == 'allow':
+            cmd = ("$S firewall-cmd --zone=public --permanent --add-rich-rule=%s "
+                   "&& $S firewall-cmd --reload" % rule)
+        else:
+            cmd = ("$S firewall-cmd --zone=public --permanent --remove-rich-rule=%s; "
+                   "$S firewall-cmd --reload" % rule)
+    elif verb == 'allow':
+        cmd = "$S ufw allow from %s to any port %d proto %s" % (src, port, proto)
+    else:
+        cmd = "$S ufw --force delete allow from %s to any port %d proto %s" % (src, port, proto)
+    ok, out = _module_run(deploy_cfg, _REMOTE_SUDO_SH + cmd, timeout=30)
+    return ok, (out or '').strip()[:300]
+
+
+def _fedhub_apply_peer_rules(cfg, peers, old_peers=(), close_broad=False, log_fn=None):
+    """Make 9101-9103 open for exactly `peers` (on top of whatever else is there). Rules for an address in
+    `old_peers` that is not in `peers` are removed. With close_broad, the "all addresses" rule goes LAST
+    and only when every peer rule worked, so a peer that is connected now never sees a gap. (ok, problems)."""
+    problems = []
+    for src in old_peers:
+        if src in peers:
+            continue
+        for port in _FEDHUB_FED_PORTS:
+            _module_fw_from(cfg, 'remove', src, port, log_fn=log_fn)
+    for src in peers:
+        for port in _FEDHUB_FED_PORTS:
+            ok, msg = _module_fw_from(cfg, 'allow', src, port, log_fn=log_fn)
+            if not ok:
+                problems.append('%s port %d: %s' % (src, port, (msg or 'failed')[:120]))
+    if close_broad and not problems:
+        for port in _FEDHUB_FED_PORTS:
+            ok, msg = _module_fw(cfg, 'remove', port, log_fn=log_fn)
+            if not ok:
+                problems.append('close port %d for all addresses: %s' % (port, (msg or 'failed')[:120]))
+    return not problems, problems
+
+
+def _fedhub_open_all_ports(cfg, log_fn=None):
+    """The old rule: 9101-9103 open to every address. (ok, problems)."""
+    problems = []
+    for port in _FEDHUB_FED_PORTS:
+        ok, msg = _module_fw(cfg, 'allow', port, log_fn=log_fn)
+        if not ok:
+            problems.append('port %d: %s' % (port, (msg or 'failed')[:120]))
+    return not problems, problems
+
+
+def _fedhub_federation_ports_step(cfg, settings, was_registered, plog):
+    """The federation-ports part of the hub deploy's Firewall step (ops #2844). Returns the mode used.
+    A new hub starts 'locked': the ports stay closed until a peer is listed. A hub the console already
+    knew keeps the old "all addresses" rule until the operator locks it."""
+    peers, _errs = _fedhub_normalize_peers(settings.get('fedhub_peers'))
+    mode = _fedhub_peers_mode(settings, was_registered)
+    if mode == 'open':
+        ok, problems = _fedhub_open_all_ports(cfg)
+        plog('⚠ Firewall: 9101-9103 are open to ALL addresses (this hub was set up before peer rules). '
+             'On the Federation Hub page list your peers and press "Lock to these peers".')
+        for p in problems:
+            plog('⚠ Firewall: %s' % p)
+        return mode
+    ok, problems = _fedhub_apply_peer_rules(cfg, peers, close_broad=True)
+    if peers:
+        plog('✓ Firewall: 9101-9103 open only to %d peer address(es), closed to everyone else' % len(peers))
+    else:
+        plog('✓ Firewall: 9101-9103 are closed. Add a federation peer on the Federation Hub page to open them for that address.')
+    for p in problems:
+        plog('⚠ Firewall: %s' % p)
+    if settings.get('fedhub_peers_mode') != 'locked':
+        try:
+            s2 = load_settings()
+            s2['fedhub_peers_mode'] = 'locked'
+            save_settings(s2)
+        except Exception as e:
+            plog('⚠ Could not save the Fed Hub peer mode: %s' % str(e)[:120])
+    return mode
+
+
+def _fedhub_federation_probe_cmd(remote):
+    """Shell that prints the firewall rules and the live connections on 9101-9103 of the hub host."""
+    s = '$S ' if remote else 'sudo '
+    body = (
+        "echo '##UFW'; %sufw status 2>/dev/null; "
+        "echo '##FWDSTATE'; %sfirewall-cmd --state 2>/dev/null; "
+        "echo '##FWDPORTS'; %sfirewall-cmd --zone=public --list-ports 2>/dev/null; "
+        "echo '##FWDRICH'; %sfirewall-cmd --zone=public --list-rich-rules 2>/dev/null; "
+        "echo '##EST'; ss -Htn state established '( sport = :9101 or sport = :9102 or sport = :9103 )' 2>/dev/null; "
+        "echo '##END'; true"
+    ) % (s, s, s, s)
+    return (_REMOTE_SUDO_SH + body) if remote else body
+
+
+def _fedhub_parse_federation_probe(text):
+    """Parse the `_fedhub_federation_probe_cmd` output. Returns
+    {'filtering': bool, 'backend': 'ufw'|'firewalld'|None, 'broad': [ports open to every address],
+     'scoped': {port: [sources]}, 'connected': [peer addresses with a live connection]}."""
+    secs, cur = {}, None
+    for line in (text or '').splitlines():
+        if line.startswith('##'):
+            cur = line[2:].strip()
+            secs[cur] = []
+        elif cur is not None:
+            secs[cur].append(line)
+    fed = set(_FEDHUB_FED_PORTS)
+    broad, scoped = set(), {}
+    ufw_active = any(l.strip().lower() == 'status: active' for l in secs.get('UFW', []))
+    fwd_active = any(l.strip() == 'running' for l in secs.get('FWDSTATE', []))
+    rule_re = re.compile(r'^(\d+)(?::(\d+))?(?:/(tcp|udp))?(?:\s+\(v6\))?\s+ALLOW(?:\s+IN)?\s+(.+?)\s*$')
+    if ufw_active:
+        for line in secs.get('UFW', []):
+            m = rule_re.match(line.strip())
+            if not m or (m.group(3) or 'tcp') != 'tcp':
+                continue
+            lo = int(m.group(1))
+            hi = int(m.group(2) or lo)
+            src = m.group(4)
+            for p in fed:
+                if lo <= p <= hi:
+                    if src.startswith('Anywhere'):
+                        broad.add(p)
+                    else:
+                        src = re.sub(r'\s*\(v6\)\s*$', '', src)
+                        if src not in scoped.setdefault(p, []):
+                            scoped[p].append(src)
+    if fwd_active:
+        for tok in ' '.join(secs.get('FWDPORTS', [])).split():
+            m = re.match(r'^(\d+)(?:-(\d+))?/tcp$', tok)
+            if m:
+                lo = int(m.group(1))
+                hi = int(m.group(2) or lo)
+                broad.update(p for p in fed if lo <= p <= hi)
+        for line in secs.get('FWDRICH', []):
+            m = re.search(r'source address="([^"]+)"\s+port port="(\d+)" protocol="tcp" accept', line)
+            if m and int(m.group(2)) in fed:
+                if m.group(1) not in scoped.setdefault(int(m.group(2)), []):
+                    scoped[int(m.group(2))].append(m.group(1))
+    connected = []
+    for line in secs.get('EST', []):
+        cols = line.split()
+        if len(cols) < 4:
+            continue
+        peer = cols[-1].rsplit(':', 1)[0].strip('[]')
+        if peer.startswith('::ffff:'):
+            peer = peer[7:]
+        try:
+            addr = ipaddress.ip_address(peer.split('%')[0])
+        except ValueError:
+            continue
+        if addr.is_loopback or str(addr) in connected:
+            continue
+        connected.append(str(addr))
+    return {
+        'filtering': bool(ufw_active or fwd_active),
+        'backend': 'ufw' if ufw_active else ('firewalld' if fwd_active else None),
+        'broad': sorted(broad),
+        'scoped': {str(k): v for k, v in sorted(scoped.items())},
+        'connected': connected,
+    }
+
+
+def _fedhub_federation_probe(cfg):
+    """Ask the hub host what its firewall does for 9101-9103. (probe dict or None, error text)."""
+    remote = cfg.get('target_mode') == 'remote'
+    ok, out = _module_run(cfg, _fedhub_federation_probe_cmd(remote), timeout=30)
+    if '##END' not in (out or ''):
+        return None, ('could not read the firewall on the hub host: %s' % (out or '')[-160:]).strip()
+    return _fedhub_parse_federation_probe(out), ''
 
 
 def _module_deployment_settings_key(module_name):
@@ -55302,9 +55364,6 @@ def generate_caddyfile(settings=None):
         lines.append("")
         _emit_alias_redirect(_get_service_alias(settings, 'nodered'), nodered_host)
 
-    # Marketplace custom modules: one site each, built from validated fields, behind a login.
-    lines += _cm_caddy_site_lines(settings)
-
     tak = modules.get('takserver', {})
     if tak.get('installed'):
         tak_host = sd['takserver']
@@ -55695,6 +55754,23 @@ def generate_caddyfile(settings=None):
             setup=mod_registry.meshrelay.setup_page_ok(
                 settings, (settings.get('meshrelay') or {}).get('tag', '')))
         _emit_alias_redirect(_get_service_alias(settings, 'meshrelay'), mr_host)
+
+    if modules.get('uaslog', {}).get('installed'):
+        # One site per deployment. A site the operator wrote for the same name in the blocks
+        # below the marker wins: Caddy refuses a file that names one site twice.
+        _ul = mod_registry.uaslog
+        _ul_ctx = mod_registry.get_ctx()
+        _ul_by_hand = _ul.operator_blocks(_ul_ctx)
+        for _ul_inst in _ul.ready_instances(settings):
+            ul_host = _ul.host_of(_ul_ctx, settings, _ul_inst)
+            if not ul_host or _ul.served_by_hand(ul_host, _ul_by_hand):
+                continue
+            _ul.append_caddy_site(
+                lines, ul_host, _ul_inst['port'], bool(ak.get('installed')), ak_up,
+                _CADDY_STRIP_AUTHENTIK_HEADERS, _emit_outpost_callback_rescue,
+                f"{_pub_url(ul_host, settings)}/",
+                _caddy_forward_auth_lines(ak_up, "        ", app=_fa_app(ul_host)))
+        _emit_alias_redirect(_get_service_alias(settings, 'uaslog'), _ul.main_host(_ul_ctx, settings))
 
     nb_mod = modules.get('netbird', {})
     if nb_mod.get('installed'):
@@ -59828,6 +59904,8 @@ def get_all_module_versions():
         _set('simulator', lambda: mod_registry.simulator.get_version_info(mod_registry.get_ctx()))
     if modules.get('meshrelay', {}).get('installed'):
         _set('meshrelay', lambda: mod_registry.meshrelay.get_version_info(mod_registry.get_ctx()))
+    if modules.get('uaslog', {}).get('installed'):
+        _set('uaslog', lambda: mod_registry.uaslog.get_version_info(mod_registry.get_ctx()))
     if modules.get('wazuh', {}).get('installed'):
         _set('wazuh', lambda: mod_registry.wazuh.get_version_info(mod_registry.get_ctx()))
     if modules.get('wazuh_server', {}).get('installed'):
@@ -75198,7 +75276,7 @@ def _patch_cloudtak_compose_ports(cloudtak_dir=None):
       media 8888 HLS  Tier 3 → 127.0.0.1:PORT:8888 (via MEDIA_PORT_HLS)
       media RTSP/RTMP/SRT  Tier 1 → public, but listen on + publish the host port 1:1
                        (18554, 11935, 18890/udp) — _cloudtak_media_listen_patch()
-      postgis 5433    Tier 4 → removed
+      postgis 5433    Tier 4 → removed (both `"5433:5432"` and `127.0.0.1:5433:5432`)
       store 9000      Tier 4 → removed
       store 9002      Tier 3 → 127.0.0.1:9002:9002
     """
@@ -75258,9 +75336,15 @@ def _patch_cloudtak_compose_ports(cloudtak_dir=None):
             # stream URLs CloudTAK hands out are reachable (ops #193, GH #256).
             _ct = _cloudtak_media_listen_patch(_ct)
 
-            # Tier 4: postgis 5433 — remove the ports block entirely
+            # Tier 4: postgis 5433 — remove the ports block entirely.
+            # Upstream CloudTAK changed the line from `- "5433:5432"` to the unquoted
+            # `- 127.0.0.1:5433:5432`, which the old pattern missed, so postgis kept its
+            # loopback publish (ops #2872, found in ops #2782). Match both forms: optional
+            # quote, optional host IP (127.0.0.1 / 0.0.0.0), optional /tcp, optional
+            # trailing comment. The end anchor keeps `5433:54320` from matching.
             _ct = _re.sub(
-                r'\n([ \t]+)ports:[ \t]*\n\1[ \t]+- "?5433:5432"?',
+                r'\n([ \t]+)ports:[ \t]*\n\1[ \t]+- ["\']?(?:(?:127\.0\.0\.1|0\.0\.0\.0):)?5433:5432(?:/tcp)?["\']?'
+                r'[ \t]*(?:#[^\n]*)?(?=\n|$)',
                 '', _ct
             )
 
@@ -80976,7 +81060,7 @@ def _webodm_odm_limits(detected_cores, cfg):
 #                db/18. A 4.x database cannot be opened by 3.x, so Update dumps the 9.5 database
 #                first and puts 3.x back by itself if the upgrade fails (_run_webodm_update).
 #                https://github.com/OpenDroneMap/WebODM/blob/v4.0.0/db/db-upgrade-9-to-18
-WEBODM_VERSION = '4.1.1'   # 4.1.1 (ops #1526): streaming meshes (NXT) in the 3D viewer, cache headers, undo/redo fix; no DB migration, no compose change. 4.1.0 (ops #1526): new 3D viewer, plugin settings and admin menu, NodeMicMac removed; no DB migration, no compose change. 4.0.1 (ops #820): project permission checks hardened
+WEBODM_VERSION = '4.1.2'   # 4.1.2 (ops #2813): cubic orthophoto tiling, Plant Health fix for RN-only orthos, progress bar ratio; no DB migration, no compose change, no security fix named. 4.1.1 (ops #1526): streaming meshes (NXT) in the 3D viewer, cache headers, undo/redo fix; no DB migration, no compose change. 4.1.0 (ops #1526): new 3D viewer, plugin settings and admin menu, NodeMicMac removed; no DB migration, no compose change. 4.0.1 (ops #820): project permission checks hardened
 # TAK overlay plugin (a personal GitHub account's repo, loaded INTO the WebODM container). ops #637:
 # pinned to a release tag and its commit. The clone is refused unless HEAD is exactly
 # WEBODM_OVERLAY_SHA. Reviewed whole-tree at this ref (module-scan). Bump both together after a
@@ -86947,12 +87031,13 @@ _AUTHENTIK_DEFAULT_ACCESS_TOKEN_VALIDITY = 'hours=1'
 _INFRATAK_PROXY_PROVIDER_NAMES = frozenset({
     'infra-TAK', 'TAK Portal Proxy', 'Node-RED Proxy', 'MediaMTX', 'Federation Hub Proxy',
     'WebODM Proxy', 'TAK Video Restreamer Proxy', 'ATLAS MDM Proxy', 'MeshRelay Proxy',
+    'TAK UAS Log Proxy',
 })
 
 
 def _is_infratak_proxy_provider_name(name):
     name = (name or '').strip()
-    return name in _INFRATAK_PROXY_PROVIDER_NAMES or name.startswith('ATLAS MDM Proxy (')
+    return name in _INFRATAK_PROXY_PROVIDER_NAMES or name.startswith(('ATLAS MDM Proxy (', 'TAK UAS Log Proxy ('))
 
 
 def _proxy_session_validity_to_write(current):
@@ -87635,7 +87720,7 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
         # "Allow authentik Admins" to it after any console restart and locked regular users out (P0, Nov 29).
         # Only this one slug is added; no wildcard, never "all apps".
         user_visible_slugs = ['tak-portal', 'stream', 'mediamtx', 'ldap', 'tak-server-sso']   # = takserver_sso.SLUG (tests/test_takserver_sso_ops1550.py pins that)
-        # MeshRelay's OIDC client (modules/meshrelay.py OIDC_SLUG; not 'meshrelay', the admins-only
+        # MeshRelay's OIDC client (modules/meshrelay.py OIDC_SLUG; not 'meshrelay', the
         # forward-auth application, which stays restricted). MeshRelay v4.16.0's self-service phone
         # setup page signs ordinary users in through this client, so they must be allowed to
         # authorize it. It gives no dashboard: MeshRelay refuses a dashboard sign-in from anyone in
@@ -87676,6 +87761,21 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
             reported as 'already restricted' — this is an access control, and a silent
             failure here is what let unbound admin-only apps stay world-visible."""
             bindings = _api_get(f'policies/bindings/?target={app_pk}&page_size=100')['results']
+            # TAK UAS Log carries its own access policy (modules/uaslog_access.py). An
+            # "Allow authentik Admins" binding an earlier build left beside it is one more
+            # requirement under policy_engine_mode=all (Hardened posture), which turns the
+            # instance's non-admin group members away (ops #2876). So this comes BEFORE the
+            # "already" test below, which an old admins binding would satisfy. The binding goes
+            # only while the access binding is in force in the same list.
+            for _stale in _uaslog_access.stale_admins_bindings(bindings):
+                try:
+                    _api_delete(f'policies/bindings/{_stale["pk"]}/')
+                    _log(f"  ✓ {app_name}: removed {pol_name!r}, the instance's own access policy admits the administrators")
+                except Exception as _e:
+                    _log(f"  ⚠ {app_name}: could not remove {pol_name!r} ({str(_e)[:60]}) — "
+                         f"the instance's group members stay locked out under the Hardened posture until it is removed")
+            if any(_uaslog_access.is_access_binding(b) for b in bindings):
+                return 'already'
             already = any(
                 str(b.get('policy')) == str(pol_pk) or
                 (b.get('policy_obj', {}) or {}).get('name') == pol_name
@@ -87812,6 +87912,33 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
                     _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
                          f"regular users may not reach the user portal")
                 continue
+
+            # MeshRelay's dashboard gate: every active person from MeshRelay v4.23.0 on; before it,
+            # administrators, TAK Portal agency admins and MeshRelay's own role groups
+            # (modules/meshrelay.py ACCESS_POLICY, which gives no role: MeshRelay decides that). When
+            # it is switched off or cannot be set, default-deny below keeps the app restricted.
+            if app_slug == 'meshrelay':
+                try:
+                    _mr = mod_registry.meshrelay
+
+                    def _mr_req(path, method='GET', data=None):
+                        return _mr._ak_http(f'{ak_url}/api/v3', ak_headers, path, method, data)
+
+                    _mr_s = load_settings()
+                    _mr_tag = (_mr_s.get('meshrelay') or {}).get('tag', '')
+                    if _mr_s.get(_mr.ACCESS_AUTO_KEY) is False:
+                        _mr.close_dashboard_access(_mr_req, app_pk, policy_pk, _log)
+                    elif _mr.ensure_dashboard_access(_mr_req, app_pk, policy_pk,
+                                                      app.get('policy_engine_mode'), _mr_tag, _log):
+                        _log(f"  ✓ {app_name}: "
+                             + ('open to every active user, MeshRelay decides the role'
+                                if _mr.access_for_everyone(_mr_tag) else
+                                'restricted to authentik Admins, agency admins and meshrelay-* groups'))
+                        continue
+                except Exception as _e:
+                    ok = False
+                    _log(f"  ✗ {app_name}: could NOT set 'Allow MeshRelay roles' ({str(_e)[:80]}) — "
+                         f"agency admins and dispatchers may not reach the MeshRelay dashboard")
 
             # LDAP apps are matched by provider (above), so keep them out of default-deny
             # even when the slug is not the literal 'ldap'.
@@ -119794,6 +119921,22 @@ def takserver_rotate_rootca():
                 except Exception as e:
                     log(f"  ⚠ 8446 Let's Encrypt check failed: {e}")
 
+            # ops #2825: the root rotation drops every old CA from the truststore, so the client
+            # certs that Node-RED and CloudTAK cached (admin.pem; cloudtak-svc-bootstrap in
+            # CloudTAK's database) are refused until each is swapped. Only the intermediate
+            # rotation did this, so CloudTAK stayed disconnected after a root rotation.
+            log("")
+            log("Refreshing integrations that hold a client certificate...")
+            _rotate_refresh_integrations(log)
+            # CloudTAK's per-user certs came from the dropped CA too (same state as Revoke Old CA).
+            try:
+                if _cloudtak_local_with_local_tak():
+                    _ct_reset = _cloudtak_reset_foreign_profile_certs(lambda m: log(f"  CloudTAK:{m}"))
+                    if _ct_reset:
+                        _cloudtak_signout_users(_ct_reset, lambda m: log(f"  CloudTAK:{m}"))
+            except Exception as e:
+                log(f"  ⚠ CloudTAK user cert check skipped: {str(e)[:160]}")
+
             log("")
             log("━━━ ROOT CA ROTATION COMPLETE ━━━")
             log(f"  New Root CA: {new_root_name}")
@@ -141988,6 +142131,14 @@ def run_full_uninstall():
             plog(f"⚠ MeshRelay removal error (non-fatal): {e}")
         plog("✓ MeshRelay removed")
 
+        # 1b2. TAK UAS Log — registry uninstall path (modules/uaslog.py). The flight data volumes stay.
+        plog("━━━ TAK UAS Log ━━━")
+        try:
+            mod_registry.uninstall_module('uaslog', log_fn=plog)
+        except Exception as e:
+            plog(f"⚠ TAK UAS Log removal error (non-fatal): {e}")
+        plog("✓ TAK UAS Log removed")
+
         # 1b2. Wazuh server — ops #1421 phase 2a: containers, port guard and sysctl file removed. The alert
         # history goes too, because the whole box is being wiped (typed words come from this very action).
         if mod_registry.MODULES.get('wazuh_server') and modules.get('wazuh_server', {}).get('installed'):
@@ -149053,6 +149204,40 @@ def _startup_harden_fedhub_ports():
         print(f"Startup migration: Fed Hub port harden error (non-fatal): {_e}")
 
 threading.Thread(target=_startup_harden_fedhub_ports, daemon=True).start()
+
+
+def _startup_converge_fedhub_peer_rules():
+    """ops #2844: a hub in 'locked' mode keeps 9101-9103 open for the listed peers only. If the hub host's
+    firewall was reset or rebuilt, or an old broad rule came back, write the rules again. Does nothing for a
+    hub that is not 'locked' (an old hub keeps its rules until the operator locks it). Daemon thread: an
+    unreachable hub host never blocks console boot. Idempotent."""
+    try:
+        settings = load_settings()
+        cfg, registered = _fedhub_peers_cfg(settings)
+        if not registered or settings.get('fedhub_peers_mode') != 'locked':
+            return
+        peers, _e = _fedhub_normalize_peers(settings.get('fedhub_peers'))
+        probe, err = _fedhub_federation_probe(cfg)
+        if probe is None:
+            print(f"Startup migration: Fed Hub peer rules not checked ({err})")
+            return
+        have = set()
+        for srcs in probe['scoped'].values():
+            have.update(srcs)
+        if probe['filtering'] and not probe['broad'] and set(peers) <= have:
+            return
+        if not _fedhub_peers_lock.acquire(blocking=False):
+            return
+        try:
+            ok, problems = _fedhub_apply_peer_rules(cfg, peers, close_broad=True)
+        finally:
+            _fedhub_peers_lock.release()
+        print("Startup migration: Fed Hub 9101-9103 rules set for %d peer(s)%s"
+              % (len(peers), '' if ok else ' with problems: ' + '; '.join(problems)))
+    except Exception as _e:
+        print(f"Startup migration: Fed Hub peer rules error (non-fatal): {_e}")
+
+threading.Thread(target=_startup_converge_fedhub_peer_rules, daemon=True).start()
 
 
 def _startup_guard_remote_nodered_port():
@@ -159101,7 +159286,11 @@ _MODULE_CTX = {
     '_wazuh_agent_op': _wazuh_agent_op,     # ops #1421
     '_wazuh_server_op': _wazuh_server_op,   # ops #1421 phase 2a
     '_ensure_authentik_meshrelay_app': _ensure_authentik_meshrelay_app,
+    '_ensure_app_access_policies': _ensure_app_access_policies,
     '_fw_deny': _fw_deny,
+    # TAK UAS Log: its newest release, and where the operator's own Caddy blocks start
+    '_gh_latest_release_tag': _gh_latest_release_tag,
+    'CADDYFILE_USER_BLOCKS_MARKER': CADDYFILE_USER_BLOCKS_MARKER,
     '_emailrelay_port25_close': _emailrelay_port25_close,   # ops #2206
     '_deregister_authentik_proxy_app': _deregister_authentik_proxy_app,
     '_w1_reassert_app_mfa': _w1_reassert_app_mfa,   # ATLAS (ops #985): a new app gets the MFA gate on a Hardened box
@@ -159453,6 +159642,24 @@ def clientfeed_page():
         feed_host = f'{_ip}:5001' if _ip else ''
     return render_template('clientfeed.html', settings=settings, modules=modules,
                            clientfeed=state, feed_host=feed_host, version=VERSION)
+
+@app.route('/uaslog')
+@login_required
+def uaslog_page():
+    """TAK UAS Log page (modules/uaslog.py)."""
+    from flask import abort
+    if not mod_registry.MODULES.get('uaslog'):
+        abort(404)
+    settings = load_settings()
+    modules = detect_modules()
+    return render_template('uaslog.html', settings=settings, modules=modules,
+                           uaslog=modules.get('uaslog', {}),
+                           ul_host=mod_registry.uaslog.main_host(mod_registry.get_ctx(), settings),
+                           ul_authentik=bool(modules.get('authentik', {}).get('installed')),
+                           deploying=mod_registry.job_state('uaslog').get('running', False),
+                           ops_running=mod_registry.job_state('uaslog_ops').get('running', False),
+                           version=VERSION)
+
 
 @app.route('/meshrelay')
 @login_required

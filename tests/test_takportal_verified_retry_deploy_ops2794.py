@@ -20,7 +20,7 @@ An ARM64 fresh install got HTTP 503 "Backend.max_conn reached" while it read the
 verified-version file. The ops #2723 retry waits 1 s and 3 s, so the deploy gave up after about
 4 s, fell to the pinned floor (2.0.39) and every Marketplace plugin build then failed on CloudTAK
 14.21.x. Deploy and the Update button now wait about 65 s for GitHub. Page renders keep the short
-retry. The functions are cut out of app.py and run with fakes: no network, no real sleep.
+retry. The functions are loaded from app.py by name (tests/app_ns.py, ops #2816) and run with fakes: no network, no real sleep.
 """
 
 import io
@@ -34,16 +34,12 @@ import urllib.request
 
 import pytest
 
+import app_ns
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
-APP = (REPO / 'app.py').read_text(encoding='utf-8')
-
-
-def _cut(name):
-    return re.search(rf'^def {name}\(.*?(?=^\S)', APP, re.S | re.M).group(0)
-
-
-def _const(name):
-    return re.search(rf'^{name} = .*?(?=^\S)', APP, re.S | re.M).group(0)
+APP = (REPO / 'app.py').read_text(encoding='utf-8')   # only for the call-site reads below
+_RETRY_CONSTS = ('_TAKPORTAL_VERIFIED_RETRY_CODES', '_TAKPORTAL_VERIFIED_RETRY_PAUSE',
+                 '_TAKPORTAL_VERIFIED_RETRY_PAUSE_PATIENT')
 
 
 class _Resp(io.BytesIO):
@@ -69,11 +65,10 @@ def _load_http(answers, monkeypatch):
         return _Resp(a)
 
     monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
-    ns = {'time': types.SimpleNamespace(sleep=naps.append, time=time.time)}
-    src = '\n'.join(_const(n) for n in ('_TAKPORTAL_VERIFIED_RETRY_CODES', '_TAKPORTAL_VERIFIED_RETRY_PAUSE',
-                                        '_TAKPORTAL_VERIFIED_RETRY_PAUSE_PATIENT')
-                    if re.search(rf'^{n} = ', APP, re.M)) + '\n' + _cut('_takportal_verified_http')
-    exec(src, ns)
+    # a constant the code under test does not have yet (the base code) is simply not loaded
+    have = app_ns.default_index().names
+    ns = app_ns.load('_takportal_verified_http', *(n for n in _RETRY_CONSTS if n in have),
+                     time=types.SimpleNamespace(sleep=naps.append, time=time.time))
     return ns, calls, naps
 
 
@@ -132,17 +127,17 @@ def _load_flow(rec=None):
         cached=lambda d: rec,
         resolve=lambda r, floor: ((r['tag'], r.get('commit', ''), 'signed') if r else (floor, '', 'floor')),
     )
-    ns = {
-        'time': time, 'threading': threading, '_tpv': tpv,
-        '_TAKPORTAL_VERIFIED_LOCK': threading.Lock(),
-        '_takportal_verified_attempt': {'ts': 0.0},
-        '_TAKPORTAL_VERIFIED_CACHE': '/nonexistent',
-        '_TAKPORTAL_VERIFIED_RETRY_PAUSE_PATIENT': patient,
-        'TAKPORTAL_REF_FALLBACK': '2.0.39',
-        '_git_ls_remote': lambda *a, **k: {'refs/heads/main': 'a' * 40},
-        '_takportal_verified_http': fake_http,
-    }
-    exec(_cut('_takportal_verified_refresh') + '\n' + _cut('_takportal_verified_release'), ns)
+    stubs = dict(
+        time=time, threading=threading, _tpv=tpv,
+        _TAKPORTAL_VERIFIED_LOCK=threading.Lock(),
+        _takportal_verified_attempt={'ts': 0.0},
+        _TAKPORTAL_VERIFIED_CACHE='/nonexistent',
+        _TAKPORTAL_VERIFIED_RETRY_PAUSE_PATIENT=patient,
+        TAKPORTAL_REF_FALLBACK='2.0.39',
+        _git_ls_remote=lambda *a, **k: {'refs/heads/main': 'a' * 40},
+        _takportal_verified_http=fake_http,
+    )
+    ns = app_ns.load('_takportal_verified_refresh', '_takportal_verified_release', **stubs)
     return ns, seen, patient
 
 

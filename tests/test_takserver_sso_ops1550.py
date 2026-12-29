@@ -655,7 +655,8 @@ def test_allowlist_adds_only_the_new_slug_and_takes_the_wrong_binding_off(monkey
     api = FakePolicyApi()
     monkeypatch.setattr('urllib.request.urlopen', api.urlopen)
     ns = _ns(W1_MFA_POLICY_NAME='infratak-require-mfa', REMOTE_ASSIST_OIDC_SLUG='remote-assist-oidc',
-             _atlas_access=types.SimpleNamespace(is_access_binding=lambda b: False))
+             _atlas_access=types.SimpleNamespace(is_access_binding=lambda b: False),
+             _uaslog_access=__import__('modules.uaslog_access', fromlist=['x']))
     exec(src, ns)
     logs = []
     assert ns['_ensure_app_access_policies']('http://ak', {}, logs.append) is True
