@@ -26489,7 +26489,7 @@ def _takserver_tested_card_state(installed_version):
             threading.Thread(target=_takserver_tested_refresh, daemon=True).start()
         return _tst.page_state(installed_version, _tst.cached(_TAKSERVER_TESTED_CACHE))
     except Exception:
-        return {'tested': '', 'tested_date': '', 'state': 'unknown'}
+        return {'tested': '', 'tested_date': '', 'state': 'unknown', 'security': False}
 
 
 def _takserver_tested_items(unknown):
@@ -40682,7 +40682,8 @@ def _update_notify_check_once(fast=False):
         elif sec_items:
             subj = f"🔒 Security update pending on {server_id} — update this machine"
         elif all(p.get('tested_new') for p in new_items):
-            subj = f"✅ TAK Server {new_items[0]['target']} tested: ready to update on {server_id}"
+            subj = (f"🆕 New TAK Server release for {new_items[0].get('line') or 'your version'}: "
+                    f"{new_items[0]['target']} ({server_id})")
         elif all(p.get('etl_new') for p in new_items):
             subj = (f"🆕 New ETL available on {server_id}" if len(new_items) == 1
                     else f"🆕 {len(new_items)} new ETLs available on {server_id}")
