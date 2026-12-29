@@ -99,6 +99,22 @@ def is_access_binding(binding):
     return name.startswith(POLICY_PREFIX) and _in_force(binding)
 
 
+def stale_admins_bindings(bindings):
+    """The in-force "Allow authentik Admins" bindings of an application that has its own
+    access binding in force; none for any other application.
+
+    That binding was bound by an earlier build or console start. Beside our policy it is
+    one more requirement under the Hardened posture's `all` mode, and it turns every
+    member of the instance's group away who is not an administrator (ops #2876). Our
+    policy already admits the administrators, so nothing is lost by removing it.
+    Nothing is returned unless our binding is in force in the same list: an application
+    without one keeps the binding."""
+    if not any(is_access_binding(b) for b in bindings):
+        return []
+    return [b for b in bindings
+            if _in_force(b) and (b.get('policy_obj') or {}).get('name') == ALLOW_ADMINS_POLICY]
+
+
 def admin_group(api):
     """Authentik's administrators, also when an operator renamed the group."""
     people = [g['name'] for g in api.results('core/groups/?page_size=200&include_users=false')
@@ -160,9 +176,8 @@ def ensure(api, app_slug, iid, group, plog):
         rows = _bindings(api, app_pk)
         if not any(_in_force(b) for b in ours(rows)):
             raise AccessError('the policy "%s" did not stay on the application' % name)
-    for b in rows:
-        if _in_force(b) and (b.get('policy_obj') or {}).get('name') == ALLOW_ADMINS_POLICY:
-            api.call('policies/bindings/%s/' % b['pk'], method='DELETE')
+    for b in stale_admins_bindings(rows):
+        api.call('policies/bindings/%s/' % b['pk'], method='DELETE')
     plog('  ✓ Sign-in is limited to: ' + ', '.join(groups))
     return groups
 
