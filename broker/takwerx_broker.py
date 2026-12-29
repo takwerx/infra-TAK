@@ -2749,11 +2749,13 @@ def _bind_spec_realpath(spec, mount_flag):
     return os.path.realpath(src) + ':' + rest
 
 
-def check_exec(argv, cwd=None):
+def check_exec(argv, cwd=None, has_stdin=False):
     """Validate an exec request against the rulebook. Returns the argv to run or
     raises Denied. argv must be a non-empty list of strings. `cwd` is the
     request's working directory — path-checked coreutils resolve their path
-    args against it so a relative arg + cwd=/etc cannot escape the allowlist."""
+    args against it so a relative arg + cwd=/etc cannot escape the allowlist.
+    `has_stdin` says the request carries standard input for the process
+    (`input_b64`): a rule that reads the argv text for content can refuse it."""
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
         raise Denied('argv must be a non-empty list of strings')
     base = os.path.basename(argv[0])
@@ -2762,7 +2764,7 @@ def check_exec(argv, cwd=None):
     # 0500; the non-root console has no su/sudo). Carve a TIGHT exception BEFORE the
     # deny check: only `runuser -u tak -- <TAK cert script | keytool>`.
     if base == 'runuser':
-        _check_runuser(argv)
+        _check_runuser(argv, has_stdin=has_stdin)
         return argv
     # `bash` is denied (arbitrary shell) — but TAK ships ONE fixed root setup
     # script, apply-selinux.sh (compiles + `semodule -i` of TAK's own policy). It
@@ -3834,8 +3836,11 @@ def _psql_value_ok(flag, v):
 
 def _check_psql_flags(args):
     """Walk psql's argv like getopt does, allowing only the console's flags.
-    Positionals (DB name, user name) must be plain names."""
+    Positionals (DB name, user name) must be plain names. A `-c` is required
+    (ops #2959): without one, psql takes its commands from standard input, which
+    no rule here reads."""
     i = 0
+    has_c = False
     while i < len(args):
         a = args[i]
         if a.startswith('--') or a == '-':
@@ -3856,6 +3861,8 @@ def _check_psql_flags(args):
                     else:
                         raise Denied(f'runuser: psql -{ch} needs a value')
                     _psql_value_ok(ch, v)
+                    if ch == 'c':
+                        has_c = True
                     break
                 raise Denied(f'runuser: psql option not allowed as postgres: -{ch} in {a!r}')
             i += 1
@@ -3863,6 +3870,8 @@ def _check_psql_flags(args):
         if not _PSQL_NAME_RE.fullmatch(a):
             raise Denied(f'runuser: psql argument not allowed as postgres: {a[:60]!r}')
         i += 1
+    if not has_c:
+        raise Denied('runuser: psql as postgres needs -c (inline SQL only)')
 
 
 # ops #2541: `runuser -u tak -- keytool ...` takes the `keytool` of the box's PATH (or that
@@ -3912,7 +3921,7 @@ def _check_tak_keytool(args):
         raise Denied(f'runuser: keytool option not allowed as tak: {a[:40]!r}')
 
 
-def _check_runuser(argv):
+def _check_runuser(argv, has_stdin=False):
     # form: runuser -u <tak|postgres> -- CMD [args...]
     if len(argv) < 5 or argv[1] != '-u' or argv[3] != '--':
         raise Denied('runuser: only `runuser -u <tak|postgres> -- <cmd>` allowed')
@@ -3959,6 +3968,13 @@ def _check_runuser(argv):
             # caller-supplied env.
             # ops #645 W0 add-on (Security review): an exact flag allow-list, not a
             # deny-list of `-f` spellings (`-f/tmp/x.sql`, `--fil=…`, `-qAtf x` passed).
+            # ops #2959: "never from stdin" is now a rule, not only a habit of the
+            # console. _check_psql_flags requires a `-c` (with one, psql does not read
+            # commands from standard input), and a request that carries standard input
+            # is refused: with `-c` it could only be COPY ... FROM STDIN data, which no
+            # console call sends.
+            if has_stdin:
+                raise Denied('runuser: psql as postgres takes no standard input')
             _check_psql_flags(argv[5:])
             blob = ' '.join(' '.join(str(a) for a in argv[4:]).lower().split())
             for tok in _PSQL_FORBIDDEN:
@@ -12572,7 +12588,8 @@ def _evaluate(req):
     op = req.get('op')
     try:
         if op == 'exec':
-            check_exec(req.get('argv') or [], req.get('cwd'))
+            # has_stdin uses the same test as _do_exec (`if inp`): keep the two the same.
+            check_exec(req.get('argv') or [], req.get('cwd'), has_stdin=bool(req.get('input_b64')))
         elif op == 'write' and _abs(req.get('path')) == _OPENSSL_CNF:
             _check_openssl_cnf_write(req)      # exact-patch gate, not a blanket allow
         elif op in ('write', 'read'):
