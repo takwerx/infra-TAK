@@ -32,6 +32,8 @@ Good to know
   `track` in the `.json`, at the video's own time. So they stay together when the video loops, and when the scenario
   restarts, pauses or runs at another tempo. The marker moves by itself for the first 5 seconds, when the `.json` has
   no `track` (an older video), when the run has another center or unit, and after a director command that moves the unit.
+- A render uses the CPU for a long time, so it goes last: `make.py` asks Linux for the idle CPU policy, and the console
+  starts the container with the smallest CPU share and as the first process to end when memory runs out.
 - A looped video repeats its times.
 - A camera with a fixed place (`static`) looks in a random direction. The marker shows the direction of the video.
 

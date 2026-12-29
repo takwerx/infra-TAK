@@ -117,6 +117,14 @@ def make(doc, unit, pack, out_dir, name, center=None, seconds=None, width=1280, 
                 os.unlink(p)
 
 
+def step_back():
+    """Runs this job, and the browser and encoder it starts, only when the CPU (and the disk) has nothing else to do."""
+    try:
+        os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+    except (AttributeError, OSError):       # not Linux, or not allowed here
+        os.nice(19)
+
+
 def status_writer(path):
     """The console page reads this file while the job runs. state: running, done or failed."""
     def write(state, message=''):
@@ -145,6 +153,7 @@ def main(argv=None):
                     help='ground: hae_m counts from the ground at the center (the presets fit any place); hae: as written')
     ap.add_argument('--status', help='a file that says how far the job is')
     a = ap.parse_args(argv)
+    step_back()
     tell = status_writer(a.status)
     try:
         if a.fictional:

@@ -66,6 +66,9 @@ services:
     pids_limit: 512
     mem_limit: 3g
     cpus: 2
+    # TAK Server goes first: the smallest CPU share there is, and the first thing the kernel ends when memory runs out
+    cpu_shares: 2
+    oom_score_adj: 1000
     restart: "no"
 '''
 

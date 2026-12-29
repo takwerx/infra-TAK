@@ -7,7 +7,8 @@
 # build or start it yet.
 #   docker build -f fmv/Dockerfile -t infratak/tak-simulator-fmv:dev .
 #   docker run --rm --network none --read-only --tmpfs /tmp:size=1g --shm-size 512m --cap-drop ALL \
-#     --security-opt no-new-privileges --memory 3g --cpus 2 --user "$(id -u):$(id -g)" \
+#     --security-opt no-new-privileges --memory 3g --cpus 2 --cpu-shares 2 \
+#     --oom-score-adj 1000 --user "$(id -u):$(id -g)" \
 #     -v ~/tak-simulator/scenarios:/scenarios infratak/tak-simulator-fmv:dev \
 #     --scenario /scenarios/drone-patrol.json --unit uas1 --pack /scenarios/fmv/PACK --out /scenarios/fmv
 # Base: the same digest as the engine (simulator/Dockerfile). Re-pin both together.

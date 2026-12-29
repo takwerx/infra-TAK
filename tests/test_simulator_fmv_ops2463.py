@@ -583,6 +583,26 @@ def test_a_wrong_flight_file_is_not_used(tmp_path):
 
 # ── image ─────────────────────────────────────────────────────────────────────
 
+@pytest.mark.parametrize('kernel', ('allows', 'refuses', 'not Linux'))
+def test_the_render_steps_back_before_it_starts(monkeypatch, tmp_path, kernel):
+    did = []
+
+    def policy(pid, kind, param):
+        if kernel == 'refuses':
+            raise PermissionError(1, 'no')
+        did.append(('policy', pid, kind))
+    monkeypatch.setattr(os, 'SCHED_IDLE', 5, raising=False)
+    monkeypatch.setattr(os, 'sched_param', lambda n: n, raising=False)
+    monkeypatch.setattr(os, 'sched_setscheduler', policy, raising=False)
+    if kernel == 'not Linux':
+        monkeypatch.delattr(os, 'sched_setscheduler')
+    monkeypatch.setattr(os, 'nice', lambda n: did.append(('nice', n)))
+    monkeypatch.setattr(ao, 'fictional', lambda d: did.append('work') or ao.Pack)
+    monkeypatch.setattr(ao.Pack, 'folder', 'x', raising=False)
+    assert make.main(['--fictional', str(tmp_path)]) == 0
+    assert did == [('policy', 0, 5) if kernel == 'allows' else ('nice', 19), 'work']
+
+
 def test_the_image_also_builds_right_without_buildx():
     """Docker without buildx ignores a heredoc body: the build passed and CesiumJS was missing."""
     for name in ('Dockerfile', 'fmv/Dockerfile'):

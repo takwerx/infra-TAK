@@ -94,6 +94,7 @@ def test_setup_builds_the_shipped_source_in_a_closed_container(box):
     s = c['services']['fmv']
     assert c['name'] == 'tak-simulator-fmv' and s['image'] == 'infratak/tak-simulator-fmv:9.9.9'
     assert s['network_mode'] == 'none' and s['read_only'] is True and s['cap_drop'] == ['ALL'] and s['restart'] == 'no' and 'ports' not in s
+    assert (s['cpu_shares'], s['oom_score_adj']) == (2, 1000)      # TAK Server goes first
     assert (s['mem_limit'], s['cpus']) == ('3g', 2) and s['volumes'] == ['../scenarios:/scenarios']
     assert (box.home / 'fmv/build/fmv/Dockerfile').is_file() and (box.home / 'fmv/build/engine/sim.py').is_file()
     box.f.version = '9.9.10'                 # a console update: the old image does not know the new code
