@@ -116,6 +116,21 @@ def test_the_same_version_again_is_allowed(signed_box):
     assert out.get('success'), out
 
 
+@pytest.mark.parametrize('running', ['dev', '10.5', 'unknown'])
+def test_an_unreadable_running_version_still_needs_a_signed_tag(signed_box, running):
+    """Security read low note 2: when the running VERSION is not a release version, the
+    older-release guard cannot compare, but the signature check still decides. An unsigned
+    tag is refused and changes nothing; a signed one installs (the box is not stranded)."""
+    before = _state(signed_box)
+    out, _, n = signed_box.click(VERSION=running)
+    assert out['success'] is False and out['error'] == n['_RELEASE_SIG_FAIL_MSG']
+    assert _state(signed_box) == before
+    _sign_new(signed_box, signed_box.keys['key'], signed_box.keys['pub'])
+    out, _, _ = signed_box.click(VERSION=running)
+    assert out.get('success'), out
+    assert signed_box.head_tag() == h.NEW
+
+
 def test_the_check_runs_before_the_new_tree_is_read():
     """Order in _update_apply_run: the signature check comes before the pre-check of the tree."""
     src = h._lift(['_update_apply_run'], [])[0]
