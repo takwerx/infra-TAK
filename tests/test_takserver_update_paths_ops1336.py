@@ -113,7 +113,7 @@ def _load(names, extra=None, consts=()):
 # ── 1. one refusal for every branch ─────────────────────────────────────────────────────────
 
 def _route(tmp_path, files, installed, family='debian', container=False, deployment=None,
-           s1_major=None, preflight=None, resume=None, s1_os=None):
+           s1_major=None, preflight=None, resume=None, s1_os=None, on_probe=None):
     for f in files:
         (tmp_path / f).write_bytes(b'x')
     started = []
@@ -153,7 +153,8 @@ def _route(tmp_path, files, installed, family='debian', container=False, deploym
             'TAK_DOCKER_ROOT': str(tmp_path),
             # ops #2940: the route asks Server One for its OS; same family as this host unless said
             '_ssh_probe': lambda s1, cmd, timeout=15: (
-                True, s1_os or ('rocky rhel centos fedora' if family == 'rhel' else 'ubuntu debian')),
+                (on_probe and on_probe(n['upgrade_status']),
+                 (True, s1_os or ('rocky rhel centos fedora' if family == 'rhel' else 'ubuntu debian')))[1]),
         })
     for w in ('run_takserver_upgrade', 'run_takserver_upgrade_rhel', 'run_takserver_upgrade_container',
               'run_takserver_upgrade_two_server', 'run_takserver_upgrade_two_server_rhel',

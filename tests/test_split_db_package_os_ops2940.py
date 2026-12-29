@@ -88,6 +88,20 @@ def test_the_58_migration_of_a_mixed_pair_starts_too(tmp_path, family, s1_os, fi
     assert resp['migration'] is True and started == ['run_takserver_58_two_server_migration']
 
 
+@pytest.mark.parametrize('family,files,installed,s1_major', [
+    ('debian', [CORE_DEB, DB_DEB], '5.8-RELEASE92', 18),
+    ('rhel', [CORE_RPM, DB_RPM], '5.8-RELEASE92', 18),
+    ('debian', [CORE_DEB, DB_DEB], '5.7-RELEASE43', 15),
+])
+def test_an_update_that_started_while_server_one_answered_is_not_started_twice(tmp_path, family, files,
+                                                                              installed, s1_major):
+    resp, started = _route(tmp_path, files, installed, family=family, deployment=SPLIT, s1_major=s1_major,
+                           on_probe=lambda status: status.update(running=True))
+    assert started == []
+    body, code = resp
+    assert code == 409 and body['error'] == 'Update already in progress'
+
+
 def test_a_newer_leftover_of_the_other_type_is_not_picked(tmp_path):
     # An earlier try left a .deb in the upload folder; Server One is Rocky.
     for name, age in ((CORE_DEB, 100), (DB_RPM, 100), (DB_DEB, 0)):

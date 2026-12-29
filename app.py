@@ -124834,6 +124834,8 @@ def takserver_update():
             _mm = _tak_core_db_mismatch_message(_core, _dbp) or _tak_cross_minor_downgrade_message(_core, _dbp)
             if _mm:
                 return jsonify({'error': _mm}), 400
+            if upgrade_status['running']:  # asking Server One for its OS takes seconds
+                return jsonify({'error': 'Update already in progress'}), 409
             upgrade_log.clear()
             upgrade_status.update({'running': True, 'complete': False, 'error': False})
             threading.Thread(target=_tak_update_job('5.8 migration (two-server)', run_takserver_58_two_server_migration,
@@ -124912,6 +124914,8 @@ def takserver_update():
             _g = _gate(_core_rpm, _db_pkg) or _tak_core_db_mismatch_message(_core_rpm, _db_pkg)
             if _g:
                 return jsonify({'error': _g}), 400
+            if upgrade_status['running']:  # asking Server One for its OS takes seconds
+                return jsonify({'error': 'Update already in progress'}), 409
             upgrade_log.clear()
             upgrade_status.update({'running': True, 'complete': False, 'error': False})
             threading.Thread(target=_tak_update_job('upgrade (two-server, rpm)', run_takserver_upgrade_two_server_rhel,
@@ -124958,6 +124962,8 @@ def takserver_update():
         _g = _gate(core_pkg, db_pkg) or _tak_core_db_mismatch_message(core_pkg, db_pkg)
         if _g:
             return jsonify({'error': _g}), 400
+        if upgrade_status['running']:  # asking Server One for its OS takes seconds
+            return jsonify({'error': 'Update already in progress'}), 409
         upgrade_log.clear()
         upgrade_status.update({'running': True, 'complete': False, 'error': False})
         threading.Thread(target=_tak_update_job('upgrade (two-server)', run_takserver_upgrade_two_server,
