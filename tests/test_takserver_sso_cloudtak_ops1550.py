@@ -46,6 +46,7 @@ import pytest
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / 'tests'))
+import app_ns  # noqa: E402
 from modules import takserver_sso as sso  # noqa: E402
 from test_takserver_sso_ops1550 import FakePolicyApi, _ns  # noqa: E402
 
@@ -170,8 +171,8 @@ def _env_block_ns(tmp_path, remote):
     d = tmp_path / 'CloudTAK'
     d.mkdir(exist_ok=True)
     src = _slice('def _ct_sso_env_path(', 'def _cloudtak_build_override_yml(')
-    ns = _ns(_get_cloudtak_deployment_config=lambda s: {'target_mode': 'remote' if remote else 'local'})
-    ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(
+    ns = app_ns.load(ns=_ns(_get_cloudtak_deployment_config=lambda s: {'target_mode': 'remote' if remote else 'local'}))
+    ns['os'] =types.SimpleNamespace(path=types.SimpleNamespace(
         join=os.path.join, isfile=os.path.isfile, expanduser=lambda p: p.replace('~', str(tmp_path))))
     exec(src, ns)
     return ns, d
@@ -200,10 +201,7 @@ def test_override_builder_without_the_helper_gives_the_old_override():
 
 
 def test_the_secret_file_is_written_with_mode_600():
-    src = _slice('def _open_secret_w(', '\ndef ', ) if False else APP[APP.index('def _open_secret_w('):]
-    src = src[:src.index('\ndef ', 10)]
-    ns = _ns()
-    exec(src, ns)
+    ns = app_ns.load('_open_secret_w')
     import tempfile
     with tempfile.TemporaryDirectory() as t:
         p = os.path.join(t, 'cloudtak-oidc.env')
@@ -226,8 +224,8 @@ def test_allowlist_adds_only_the_cloudtak_slug_and_takes_its_wrong_binding_off(m
     src = src[:src.index('\n\n\ndef ', 10)] if '\n\n\ndef ' in src[10:] else src
     api = CtPolicyApi()
     monkeypatch.setattr('urllib.request.urlopen', api.urlopen)
-    ns = _ns(W1_MFA_POLICY_NAME='infratak-require-mfa', REMOTE_ASSIST_OIDC_SLUG='remote-assist-oidc',
-             _atlas_access=types.SimpleNamespace(is_access_binding=lambda b: False))
+    ns = app_ns.load(ns=_ns(W1_MFA_POLICY_NAME='infratak-require-mfa', REMOTE_ASSIST_OIDC_SLUG='remote-assist-oidc',
+                            _atlas_access=types.SimpleNamespace(is_access_binding=lambda b: False)))
     exec(src, ns)
     assert ns['_ensure_app_access_policies']('http://ak', {}, lambda m: None) is True
     assert 'policies/bindings/bct/' in ' '.join(api.deleted)
@@ -333,7 +331,8 @@ class CtBox:
                  _cloudtak_build_override_yml=build, _tak_sso_ak=lambda s: ('http://ak', {}), _tak_sso_api=api,
                  _selfheal_cloudtak_corrupt_icons=lambda **k: None, _ensure_app_access_policies=lambda *a, **k: True,
                  _w1_reassert_app_mfa=lambda *a, **k: False, save=save)
-        ns['os'] = types.SimpleNamespace(
+        app_ns.install(ns)
+        ns['os'] =types.SimpleNamespace(
             path=types.SimpleNamespace(join=os.path.join, isfile=os.path.isfile, isdir=os.path.isdir, exists=os.path.exists,
                                        expanduser=lambda p: p.replace('~', str(box.tmp))),
             remove=os.remove, chmod=os.chmod)
