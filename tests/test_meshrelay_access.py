@@ -170,7 +170,7 @@ def _converge(ak, tag=NEW, settings=None):
     """app.py's _ensure_app_access_policies, cut out of app.py, against the fake."""
     if settings is None:
         settings = {'meshrelay': {'tag': tag}}
-    none = types.SimpleNamespace(is_access_binding=lambda b: False)
+    none = types.SimpleNamespace(is_access_binding=lambda b: False, stale_admins_bindings=lambda b: [])
     ns = app_ns.load('_ensure_app_access_policies', json=json, W1_MFA_POLICY_NAME=MFA,
                      REMOTE_ASSIST_OIDC_SLUG='remote-assist-oidc', _atlas_access=none, _uaslog_access=none,
                      _portal_enabled=lambda: False, mod_registry=types.SimpleNamespace(meshrelay=M),
