@@ -22,7 +22,7 @@ tool. While a trusted file is there, a notice bar names the tool (Guard Dog's si
 test_guarddog_managed_externally.py). Without the file nothing changes. The file is a signal,
 not a lock: the console's buttons and background work are not changed by it.
 
-Proofs, against the shipped code of app.py (cut out by name and run against fakes):
+Proofs, against the shipped code of app.py (loaded by name with tests/app_ns.py and run against fakes):
   1. managed or not, and by what: the first line, cleaned and capped; the trust rule (a regular
      file owned by root that nobody else can write, in such a folder that everyone can search,
      neither a symlink), never blocking on the file;
@@ -30,36 +30,14 @@ Proofs, against the shipped code of app.py (cut out by name and run against fake
 The trust rule itself is compared with Guard Dog's three copies in the other file.
 """
 
-import ast
 import html
 import os
-import pathlib
 import stat
 import threading
 
 import pytest
 
-REPO = pathlib.Path(__file__).resolve().parent.parent
-APP = REPO / 'app.py'
-SRC = APP.read_text()
-TREE = ast.parse(SRC)
-
-
-def _segment(name):
-    for node in TREE.body:
-        if isinstance(node, (ast.FunctionDef, ast.Assign)):
-            names = [node.name] if isinstance(node, ast.FunctionDef) else [
-                t.id for t in node.targets if isinstance(t, ast.Name)]
-            if name in names:
-                return node
-    raise AssertionError(f'{name} not found in app.py')
-
-
-def _exec(names, ns):
-    for name in names:
-        exec(compile(ast.Module(body=[_segment(name)], type_ignores=[]), str(APP), 'exec'), ns)
-    return ns
-
+import app_ns
 
 NAMES = ('TAK_MANAGED_EXTERNALLY_FILE', '_TAK_MANAGED_OWNER_UID', '_tak_managed_ignored',
          '_tak_managed_trusted', '_tak_managed_externally', '_tak_managed_bar')
@@ -73,8 +51,7 @@ def _load(tmp_path, content=None, mode=0o644, folder=None):
     if content is not None:
         marker.write_bytes(content.encode() if isinstance(content, str) else content)
         marker.chmod(mode)
-    ns = {'os': os, '_stat': stat, 'html': html, 'session': {'notice_login': 'login-1'}}
-    _exec(NAMES, ns)
+    ns = app_ns.load(*NAMES, os=os, _stat=stat, html=html, session={'notice_login': 'login-1'})
     ns['TAK_MANAGED_EXTERNALLY_FILE'] = str(marker)
     ns['_TAK_MANAGED_OWNER_UID'] = os.getuid()
     ns['marker'] = marker
@@ -218,7 +195,7 @@ def test_bar_is_rendered_with_the_other_notice_bars(tmp_path, content, shown):
                   '_root_console_bar', '_legacy_remote_assist_bar'):
         ns[other] = lambda settings: None
     ns.update(_custom_banner_height=lambda settings: 0, _NOTICE_BAR_H=34)
-    out = _exec(['_render_notice_bars_inner'], ns)['_render_notice_bars_inner']({})
+    out = app_ns.load('_render_notice_bars_inner', ns=ns)['_render_notice_bars_inner']({})
     assert ('managed by cluster-TAK' in out) is shown
 
 
