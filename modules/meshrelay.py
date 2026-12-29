@@ -2108,6 +2108,12 @@ def update(ctx, plog=None, release=None):
         stopped = True
         plog("💾 Backing up the current binary and web files")
         _priv(ctx, ['rm', '-rf', BACKUP_DIR])
+        # The backup made next holds the version that runs now, so a `previous` recorded with the
+        # old backup is wrong from here on: when this update fails, rollback() would write it down
+        # as the running version. A successful update records the new one below.
+        s = ctx['load_settings']()
+        if (s.get('meshrelay') or {}).pop('previous', None):
+            ctx['save_settings'](s)
         _priv(ctx, ['mkdir', '-p', BACKUP_DIR])
         _priv(ctx, ['cp', BIN_PATH, BACKUP_DIR + '/ptt-server'])
         _install_tree(ctx, WEB_DIR, BACKUP_DIR + '/web')
@@ -2264,11 +2270,13 @@ def rollback(ctx, plog=None):
     _priv(ctx, ['systemctl', 'start', UNIT])
     s = ctx['load_settings']()
     prev = (s.get('meshrelay') or {}).get('previous')
+    # no `previous`: an Update failed before it recorded the new version, so the record already
+    # names the version the backup holds, and the site and the gate still fit it
     if prev:
         # tag back to the old one; the recorded checksum and `previous` belonged to the version we left
         s['meshrelay'] = {'tag': prev, 'arch': (s.get('meshrelay') or {}).get('arch', '')}
         ctx['save_settings'](s)
-    _audit(ctx, 'meshrelay_rollback', 'tag=%s' % (prev or ''))
+    _audit(ctx, 'meshrelay_rollback', 'tag=%s' % (prev or (s.get('meshrelay') or {}).get('tag', '')))
     plog("↩ Rolled back to the previous version")
     if prev:
         _refresh_caddy(ctx, plog)
