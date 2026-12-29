@@ -113,7 +113,7 @@ def _load(names, extra=None, consts=()):
 # ── 1. one refusal for every branch ─────────────────────────────────────────────────────────
 
 def _route(tmp_path, files, installed, family='debian', container=False, deployment=None,
-           s1_major=None, preflight=None, resume=None):
+           s1_major=None, preflight=None, resume=None, s1_os=None):
     for f in files:
         (tmp_path / f).write_bytes(b'x')
     started = []
@@ -130,7 +130,7 @@ def _route(tmp_path, files, installed, family='debian', container=False, deploym
          '_tak_release_key', '_tak_package_downgrade', '_tak_fmt_release',
          '_tak_cross_minor_downgrade_message', '_tak_core_db_mismatch_message',
          '_tak_split_db_already_on_target', '_tak_installed_core_release',
-         'takserver_update'],
+         '_tak_s1_db_package', 'takserver_update'],
         consts=('_TAK_VER_RE', '_TAK_RELEASE_RE', 'TAK_GATE_BLOCK_FROM'),
         extra={
             'threading': types.SimpleNamespace(Thread=FakeThread),
@@ -151,6 +151,9 @@ def _route(tmp_path, files, installed, family='debian', container=False, deploym
             '_tak58_container_resume_find': lambda: resume,
             '_tak_update_job': lambda label, fn, log, status: fn,
             'TAK_DOCKER_ROOT': str(tmp_path),
+            # ops #2940: the route asks Server One for its OS; same family as this host unless said
+            '_ssh_probe': lambda s1, cmd, timeout=15: (
+                True, s1_os or ('rocky rhel centos fedora' if family == 'rhel' else 'ubuntu debian')),
         })
     for w in ('run_takserver_upgrade', 'run_takserver_upgrade_rhel', 'run_takserver_upgrade_container',
               'run_takserver_upgrade_two_server', 'run_takserver_upgrade_two_server_rhel',
@@ -336,7 +339,8 @@ def test_rhel_update_tolerates_a_non_zero_dnf_exit_when_rpm_confirms_the_package
 
 # ── 3. two-server update: backup first, database version checked ──────────────────────────────
 
-def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None):
+def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None, s1_ext=None,
+               sent=None, schema_out=''):
     events, log = [], []
     status = {'running': True, 'complete': False, 'error': False}
     real = os.path.exists
@@ -353,7 +357,11 @@ def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None):
             return '5.8-RELEASE105'
         return ''
 
-    def ssh(cfg, cmd, timeout=15):
+    def ssh(cfg, cmd, timeout=15, stdin_data=None):
+        if sent is not None:
+            sent.append(cmd)
+        if 'SchemaManager.jar' in cmd:
+            return True, schema_out
         if 'takserver-database' in cmd and ('dpkg-query' in cmd or 'rpm -q' in cmd):
             events.append('db-version-read')
             return True, db_installed
@@ -367,7 +375,8 @@ def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None):
 
     n = _load(
         ['_tak_release_key', '_tak_fmt_release', '_tak_remote_db_pkg_matches', '_tak_rpm_installed_matches',
-         '_s1_db_apt_install_cmd', '_tak_stop_and_wait', '_tak_start_for_update', fn],
+         '_s1_db_apt_install_cmd', '_tak_stop_and_wait', '_tak_start_for_update',
+         '_tak_s1_db_install', '_tak_s1_schema_step', '_schema_manager_upgrade_sh', fn],
         consts=('_TAK_RELEASE_RE',),
         extra={
             'subprocess': types.SimpleNamespace(run=_Run(handler), TimeoutExpired=TimeoutError),
@@ -404,12 +413,13 @@ def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None):
     n['time'].sleep = lambda s: None
     cfg = tak_cfg or {'database': {'port': 5432, 'password': ''}}
     getattr_fn = n[fn]
-    if fn.endswith('_rhel'):
-        getattr_fn('/tmp/takserver-core-5.8-RELEASE105.noarch.rpm',
-                   '/tmp/takserver-database-5.8-RELEASE105.noarch.rpm', {'host': 'db1'}, cfg)
-    else:
-        getattr_fn('/tmp/takserver-core_5.8-RELEASE105_all.deb',
-                   '/tmp/takserver-database_5.8-RELEASE105_all.deb', {'host': 'db1'}, cfg)
+    rhel = fn.endswith('_rhel')
+    core = ('/tmp/takserver-core-5.8-RELEASE105.noarch.rpm' if rhel
+            else '/tmp/takserver-core_5.8-RELEASE105_all.deb')
+    # ops #2940: Server One's package type can differ from this host's
+    db = ('/tmp/takserver-database-5.8-RELEASE105.noarch.rpm' if (s1_ext or ('.rpm' if rhel else '.deb')) == '.rpm'
+          else '/tmp/takserver-database_5.8-RELEASE105_all.deb')
+    getattr_fn(core, db, {'host': 'db1'}, cfg)
     return events, status, '\n'.join(log)
 
 
