@@ -117,7 +117,7 @@ body{display:flex;flex-direction:row;min-height:100vh}
 <div id="tak-tested-row" data-state="{{ tak_tested.state }}" style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:12px 20px;margin:-12px 0 24px;font-family:'JetBrains Mono',monospace;font-size:12px;line-height:1.6;color:var(--text-secondary)">
 <div><strong style="color:var(--text-primary)">Latest we tested:</strong> {{ tak_tested.tested }}{% if tak_tested.tested_date %} <span style="color:var(--text-dim)">(tested {{ tak_tested.tested_date }}: fresh install and update both passed)</span>{% endif %}</div>
 {% if tak_tested.state == 'behind' %}
-<div style="color:var(--yellow,#eab308)">This server runs {{ tak_version }}, which is older. Download {{ tak_tested.tested }} from tak.gov, upload it in the update section below, then click Update TAK Server.</div>
+<div style="color:var(--yellow,#eab308)">This server runs {{ tak_version }}, which is older. {% if tak_tested.security %}The newer build fixes security problems. {% endif %}Download {{ tak_tested.tested }} from tak.gov, upload it in the update section below, then click Update TAK Server.</div>
 {% elif tak_tested.state == 'current' %}
 <div style="color:var(--green)">This server runs the version we tested.</div>
 {% elif tak_tested.state == 'newer' %}

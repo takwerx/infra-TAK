@@ -108,6 +108,8 @@ from modules import mediamtx_login as _ml   # ops #1273: keep the operator's Med
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
+from modules import patch_now_signed as _pns   # ops #2856: signed patch-now list
+from modules import release_sig as _rsig       # ops #2856: release tag signature check
 from modules import takserver_sso as _sso
 from modules import portal_users as _portal   # ops #2556: regular-user portal (hidden until done)
 from modules import logtimes as _logtimes     # ops #1679: times on every module log panel
@@ -17096,6 +17098,56 @@ def update_progress():
     return resp
 
 
+# ops #2856: Update Now on the main channel installs a release tag only when the tag is signed by
+# the takwerx release key (modules/release_sig.py, key in modules/release_signing.pub) and is not
+# older than the version that runs. Both checks only read: a refusal changes nothing on the box.
+_RELEASE_SIG_FAIL_MSG = ('The newest release did not pass our signature check, so it was not installed. '
+                         'Nothing was changed. Try Update Now again later. If this message stays, tell us.')
+_RELEASE_OLDER_MSG = ('The newest release on GitHub ({tag}) is older than the version this console runs '
+                      '({current}), so it was not installed. Nothing was changed. If this message stays, '
+                      'tell us.')
+
+
+def _update_release_tag_check(console_dir, git_cfg, tag_name, current_version=None,
+                              pubkey_path=None, env=None):
+    """(True, '') when refs/tags/<tag_name> may be installed by Update Now, else (False, plain
+    message). It must be: a release version not lower than the running one (an equal one is fine),
+    a signed tag object (a lightweight tag has none) for exactly this name, signed by a pinned
+    release key, and the local tag must resolve to the commit the signature covers."""
+    current = current_version or VERSION
+    offered, running = _rsig.version_key(tag_name), _rsig.version_key(current)
+    if offered is None:
+        print(f"Update Now: {tag_name!r} is not a release version, refused", flush=True)
+        return False, _RELEASE_SIG_FAIL_MSG
+    if running is not None and offered < running:
+        print(f"Update Now: {tag_name} is older than {current}, refused", flush=True)
+        return False, _RELEASE_OLDER_MSG.format(tag=tag_name, current=current)
+    run_env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0', **(env or {})}
+    try:
+        # bytes, not text: the signature covers the exact bytes of the tag object
+        obj = subprocess.run(list(git_cfg) + ['cat-file', 'tag', f'refs/tags/{tag_name}'],
+                             cwd=console_dir, capture_output=True, timeout=15, env=run_env)
+        if obj.returncode != 0:
+            print(f"Update Now: {tag_name} has no signed tag object, refused", flush=True)
+            return False, _RELEASE_SIG_FAIL_MSG
+        signed, why = _rsig.verify_tag_object(obj.stdout, tag_name,
+                                              pubkey_path or _rsig.RELEASE_PUBKEY)
+        if not signed:
+            print(f"Update Now: {tag_name} refused: {why}", flush=True)
+            return False, _RELEASE_SIG_FAIL_MSG
+        rp = subprocess.run(list(git_cfg) + ['rev-parse', '-q', '--verify', f'refs/tags/{tag_name}^{{commit}}'],
+                            cwd=console_dir, capture_output=True, text=True, timeout=15, env=run_env)
+        if rp.returncode != 0 or (rp.stdout or '').strip().lower() != signed:
+            print(f"Update Now: {tag_name} does not resolve to the signed commit {signed[:12]}, refused",
+                  flush=True)
+            return False, _RELEASE_SIG_FAIL_MSG
+    except Exception as e:
+        print(f"Update Now: release signature check failed for {tag_name}: {str(e)[:160]}", flush=True)
+        return False, _RELEASE_SIG_FAIL_MSG
+    print(f"Update Now: {tag_name} is signed by the takwerx release key (commit {signed[:12]})", flush=True)
+    return True, ''
+
+
 def _update_apply_run(_update_lock, _job_id):
     """The update itself (ops #905: it runs in the thread started by update_apply).
 
@@ -17209,6 +17261,11 @@ def _update_apply_run(_update_lock, _job_id):
                     'success': False,
                     'error': ('Could not find the newest release on GitHub. Nothing was changed. '
                               'Click Update Now again in a minute or two.')})
+            # ops #2856: signed by the takwerx release key and not older than this version, checked
+            # before anything reads or runs the new tree. A refusal changes nothing.
+            _sig_ok, _sig_msg = _update_release_tag_check(console_dir, git_cfg, tag_name, env=git_env)
+            if not _sig_ok:
+                return _fail_release_lock({'success': False, 'error': _sig_msg})
             target_label = tag_name
 
         # ops #1329 (items 1-3): with HEAD still where it was, read the new tree, install the
@@ -18070,6 +18127,69 @@ def _rollback_relay_slot_hazard_here(label):
         return ''
 
 
+def _console_release_service_keys(console_dir, ref):
+    """The keys of SERVICE_DOMAIN_DEFAULTS as release `ref` holds them (the services that get a web
+    address), as a set. None when git cannot read it or the table is not found: no answer, no warning.
+    Read from git's copy, never from the checkout."""
+    if not _ROLLBACK_REF_RE.fullmatch(str(ref or '')):
+        return None
+    try:
+        r = _rollback_git(console_dir, ['grep', '-h', '-A', '80', '-E', r'^SERVICE_DOMAIN_DEFAULTS[[:space:]]*=', ref, '--', 'app.py'])
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    keys, opened = set(), False
+    for line in (r.stdout or '').splitlines():
+        if not opened:
+            opened = line.startswith('SERVICE_DOMAIN_DEFAULTS')
+            continue
+        if line.startswith('}'):
+            return keys or None
+        m = re.match(r'''\s*['"]([A-Za-z0-9_]+)['"]\s*:''', line)
+        if m:
+            keys.add(m.group(1))
+    return None                    # the closing brace is not there: do not guess
+
+
+def _rollback_unknown_module_hazard(console_dir, ref, label, installed):
+    """Plain words for the modules whose web address stops after a rollback, else ''. ops #2868 (found in
+    the 10.5.2 T&E, ops #2727): the older console builds the Caddyfile from the modules it knows. A
+    module added after it (TAK UAS Log, for 10.5.1) gets no site, so its address stops serving the app
+    until Update Now. Containers and data stay. The older code cannot be changed, so say it first.
+    `installed`: [(service key, name shown to the operator)] for each installed module that has a web
+    address on this box. A module counts as unknown when the older release's SERVICE_DOMAIN_DEFAULTS
+    has no key for it."""
+    if not installed:
+        return ''
+    known = _console_release_service_keys(console_dir, ref)
+    if not known:
+        return ''                  # git cannot say: no answer, no warning
+    names = [str(name or key) for key, name in installed if key not in known]
+    if not names:
+        return ''
+    if len(names) == 1:
+        who, what = names[0], 'its web address'
+        verb = 'does not know this module'
+    else:
+        who, what = ', '.join(names[:-1]) + ' and ' + names[-1], 'their web addresses'
+        verb = 'does not know these modules'
+    return (f'{label} {verb}: {who}. After the rollback, {what} will stop serving the app, because that '
+            'version leaves the module out of the Caddy file. The containers and the data stay. '
+            'Press Update Now again to bring the address back.')
+
+
+def _rollback_unknown_module_hazard_here(console_dir, ref, label):
+    """_rollback_unknown_module_hazard with this box's own modules. Never raises: no answer, no warning."""
+    try:
+        mods = detect_modules()
+        installed = [(k, (mods.get(k) or {}).get('name') or k) for k in SERVICE_DOMAIN_DEFAULTS
+                     if (mods.get(k) or {}).get('installed')]
+        return _rollback_unknown_module_hazard(console_dir, ref, label, installed)
+    except Exception:
+        return ''
+
+
 def _rollback_pin_message(label, changes, hazards=()):
     """Plain words for the operator: what the older release puts back by itself, and what it
     would break on this server."""
@@ -18103,7 +18223,8 @@ def console_rollback_preview_api():
         changes = []
     hazards = [h for h in (_rollback_redis_hazard_here(console_dir, ref, label),
                            _rollback_print_hazard_here(console_dir, ref, label),
-                           _rollback_relay_slot_hazard_here(label)) if h]
+                           _rollback_relay_slot_hazard_here(label),
+                           _rollback_unknown_module_hazard_here(console_dir, ref, label)) if h]
     return jsonify({'ok': True, 'available': True, 'label': label,
                     'changes': [{'name': n, 'now': a, 'then': b} for n, a, b in changes],
                     'hazards': hazards,
@@ -18148,6 +18269,7 @@ def console_rollback_api():
         redis_hazard = _rollback_redis_hazard_here(console_dir, target, f'Version {label}')
         print_hazard = _rollback_print_hazard_here(console_dir, target, f'Version {label}')   # ops #1468
         relay_hazard = _rollback_relay_slot_hazard_here(f'Version {label}')   # ops #1495
+        module_hazard = _rollback_unknown_module_hazard_here(console_dir, target, f'Version {label}')   # ops #2868
         try:
             _start_boot_deferred_containers()      # ops #1877: older scripts do not read the boot list
         except Exception:
@@ -18234,7 +18356,7 @@ def console_rollback_api():
                 f'Version {label}',
                 _rollback_pin_changes(console_dir, target,
                                       (s.get('update_channel') or 'main').strip().lower(), globals()),
-                [redis_hazard, print_hazard, relay_hazard])
+                [redis_hazard, print_hazard, relay_hazard, module_hazard])
         except Exception:
             pin_note = ''
         _detached_console_restart()
@@ -26786,7 +26908,7 @@ def _takserver_tested_card_state(installed_version):
             threading.Thread(target=_takserver_tested_refresh, daemon=True).start()
         return _tst.page_state(installed_version, _tst.cached(_TAKSERVER_TESTED_CACHE))
     except Exception:
-        return {'tested': '', 'tested_date': '', 'state': 'unknown'}
+        return {'tested': '', 'tested_date': '', 'state': 'unknown', 'security': False}
 
 
 def _takserver_tested_items(unknown):
@@ -40259,11 +40381,14 @@ def _os_security_items(seen, unknown, now=None):
 # ── ops #377: patch-now security fixes ─────────────────────────────────────────
 # Some fixes cannot wait for the 36 h grace or the 6 h sweep (actively exploited, critical,
 # "patch now"). Three signals mark a fix patch-now, each from evidence, never a guess:
-#   1. PATCH_NOW_FEED_URL: a takwerx list every box reads hourly (package, fixed version per
-#      OS, what it fixes in plain words). Editing it on GitHub flags a CVE fleet-wide within
-#      the hour, without a release. Each box compares its OWN installed version (dpkg/rpm)
-#      with the fixed one, so "still exposed" and "fixed" come from the package manager.
-#      apt has no offline severity, so on Ubuntu this list is the only patch-now signal.
+#   1. The signed patch-now list: a takwerx list every box reads hourly (package, fixed version
+#      per OS, what it fixes in plain words). It is patch-now.json + .sig in the catalog repo,
+#      signed with the catalog key (modules/patch_now_signed.py has the rules, ops #2856), so
+#      only a list we signed can make a box mail. Publishing a new signed list flags a CVE
+#      fleet-wide within the hour, without a release. Each box compares its OWN installed
+#      version (dpkg/rpm) with the fixed one, so "still exposed" and "fixed" come from the
+#      package manager. apt has no offline severity, so on Ubuntu this list is the only
+#      patch-now signal.
 #   2. A Rocky/RHEL security advisory that dnf rates Critical, for an available update.
 #   3. A critical GitHub advisory that a pending Docker / containerd / Caddy / NetBird update
 #      fixes. Those come from their own repos, which unattended-upgrades skips by design and
@@ -40271,7 +40396,7 @@ def _os_security_items(seen, unknown, now=None):
 #      the ordinary security email (once per version), just not the urgent repeat.
 # A patch-now item mails on the next hourly check, skips the grace, and mails again every
 # 24 h until fixed. Ordinary security patches keep the grace and the one-email rule.
-PATCH_NOW_FEED_URL = 'https://raw.githubusercontent.com/takwerx/infra-TAK/main/security/patch-now.json'
+_PATCH_NOW_CACHE = os.path.join(CONFIG_DIR, 'patch-now')
 PATCH_NOW_CHECK_INTERVAL_S = 3600
 PATCH_NOW_REPEAT_S = 24 * 3600
 PATCH_NOW_FEED_MAX_AGE_S = 7 * 24 * 3600   # last good copy carries a GitHub outage this long
@@ -40418,7 +40543,7 @@ def _pkg_restart_impact(name):
 
 def _patch_now_parse(doc):
     """Validated advisories of a patch-now document. A malformed entry is dropped whole,
-    never half-used. Shape (security/patch-now.json):
+    never half-used. Shape (the "advisories" of the signed patch-now.json, ops #2856):
       {"advisories": [{"id": "CVE-2026-12345",
                        "what": "plain words: what the flaw lets an attacker do",
                        "why": "plain words: why it is urgent (optional)",
@@ -40452,31 +40577,63 @@ def _patch_now_parse(doc):
     return out
 
 
-def _patch_now_advisories(feed, now):
-    """(advisories, feed, ok): PATCH_NOW_BUILTIN plus the fetched list. `feed` is the last
-    good copy ({'at', 'advisories'}, persisted by the caller): a GitHub blip falls back to it
-    for PATCH_NOW_FEED_MAX_AGE_S so reminders do not stop because GitHub did. A 404 is a
-    real "nothing listed". ok=False: no usable list, the caller must treat it as unknown."""
-    import urllib.request
-    import urllib.error
-    feed = feed if isinstance(feed, dict) else {}
+def _patch_now_refresh():
+    """ops #2856: fetch the signed patch-now list at the current commit of the catalog repo's
+    main branch. Returns the verified list (dict) when this fetch proved it current, else None.
+    Never raises. Same rules as _takserver_tested_refresh: both files come from one commit sha,
+    the signature decides, the serial never goes down, and the .sig is written first. A refused
+    or unreadable list (no network, 404, wrong key, older serial, expired, other kind) changes
+    nothing: the verified cache stays as it was."""
     try:
-        req = urllib.request.Request(PATCH_NOW_FEED_URL, headers={'User-Agent': 'infra-TAK'})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            doc = json.loads(resp.read(256 * 1024).decode())
-        feed = {'at': now, 'advisories': _patch_now_parse(doc)}
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            feed = {'at': now, 'advisories': []}
-        else:
-            print(f"[update-notify] patch-now list unreadable: HTTP {e.code}", flush=True)
+        _ref = f'refs/heads/{_pns.PN_BRANCH}'
+        sha = str((_git_ls_remote(_ref, repo=_pns.PN_REPO) or {}).get(_ref) or '')
+        if not _pns.COMMIT_RE.fullmatch(sha):
+            raise ValueError('GitHub returned no commit for the patch-now list')
+        base = f'https://raw.githubusercontent.com/{_pns.PN_REPO}/{sha}/{_pns.PN_FILE}'
+        raw = _takportal_verified_http(base, _pns.PN_MAX_BYTES)
+        sig = _takportal_verified_http(base + '.sig', 4096)
+        have = _pns.cached(_PATCH_NOW_CACHE)
+        try:
+            seen = int((load_settings() or {}).get('patch_now_serial') or 0)
+        except Exception:
+            seen = 0
+        d, why = _pns.accept_fetched(raw, sig, max(_pns.serial_of(have), seen))
+        if d is None:
+            print(f"[update-notify] patch-now list {sha[:12]} refused: {why}", flush=True)
+            return None
+        if have is None or _pns.serial_of(d) != _pns.serial_of(have):
+            # sig first: a cached file with no matching sig is never trusted
+            _etlcat_cache_write(_pns.PN_FILE + '.sig', sig, cache_dir=_PATCH_NOW_CACHE)
+            _etlcat_cache_write(_pns.PN_FILE, raw, cache_dir=_PATCH_NOW_CACHE)
+            s = load_settings()
+            s['patch_now_serial'] = max(seen, _pns.serial_of(d))
+            save_settings(s)
+        return d
     except Exception as e:
-        print(f"[update-notify] patch-now list unreadable: {e}", flush=True)
+        print(f"[update-notify] patch-now list unreadable: {str(e)[:160]}", flush=True)
+        return None
+
+
+def _patch_now_advisories(feed, now):
+    """(advisories, feed, ok): PATCH_NOW_BUILTIN plus the signed list. `feed` is
+    {'at': last time a fetch proved the list current, 'serial': its serial}, persisted by the
+    caller. The advisories always come from the verified cache (_pns.cached, signature checked
+    again on every read), never from `feed`. A GitHub blip, a 404 or a refused list keeps the
+    last verified list for PATCH_NOW_FEED_MAX_AGE_S, so reminders do not stop because GitHub
+    did. "Nothing listed" is a signed list with no advisories. ok=False: no usable list (none
+    verified yet, too old, or a saved state from before the signed list): the caller must treat
+    it as unknown, which carries the reminder state."""
+    feed = feed if isinstance(feed, dict) else {}
+    d = _patch_now_refresh()
+    if d is not None:
+        feed = {'at': now, 'serial': _pns.serial_of(d)}
+    rec = _pns.cached(_PATCH_NOW_CACHE)
     try:
-        ok = now - float(feed.get('at') or 0) <= PATCH_NOW_FEED_MAX_AGE_S
+        ok = (rec is not None and _pns.serial_of(feed) > 0
+              and now - float(feed.get('at') or 0) <= PATCH_NOW_FEED_MAX_AGE_S)
     except (TypeError, ValueError):
         ok = False
-    listed = _patch_now_parse({'advisories': feed.get('advisories')}) if ok else []
+    listed = _patch_now_parse(rec) if ok else []
     return _patch_now_parse({'advisories': list(PATCH_NOW_BUILTIN)}) + listed, feed, ok
 
 
@@ -41204,7 +41361,8 @@ def _update_notify_check_once(fast=False):
         elif sec_items:
             subj = f"🔒 Security update pending on {server_id} — update this machine"
         elif all(p.get('tested_new') for p in new_items):
-            subj = f"✅ TAK Server {new_items[0]['target']} tested: ready to update on {server_id}"
+            subj = (f"🆕 New TAK Server release for {new_items[0].get('line') or 'your version'}: "
+                    f"{new_items[0]['target']} ({server_id})")
         elif all(p.get('etl_new') for p in new_items):
             subj = (f"🆕 New ETL available on {server_id}" if len(new_items) == 1
                     else f"🆕 {len(new_items)} new ETLs available on {server_id}")
@@ -87593,6 +87751,21 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
             reported as 'already restricted' — this is an access control, and a silent
             failure here is what let unbound admin-only apps stay world-visible."""
             bindings = _api_get(f'policies/bindings/?target={app_pk}&page_size=100')['results']
+            # TAK UAS Log carries its own access policy (modules/uaslog_access.py). An
+            # "Allow authentik Admins" binding an earlier build left beside it is one more
+            # requirement under policy_engine_mode=all (Hardened posture), which turns the
+            # instance's non-admin group members away (ops #2876). So this comes BEFORE the
+            # "already" test below, which an old admins binding would satisfy. The binding goes
+            # only while the access binding is in force in the same list.
+            for _stale in _uaslog_access.stale_admins_bindings(bindings):
+                try:
+                    _api_delete(f'policies/bindings/{_stale["pk"]}/')
+                    _log(f"  ✓ {app_name}: removed {pol_name!r}, the instance's own access policy admits the administrators")
+                except Exception as _e:
+                    _log(f"  ⚠ {app_name}: could not remove {pol_name!r} ({str(_e)[:60]}) — "
+                         f"the instance's group members stay locked out under the Hardened posture until it is removed")
+            if any(_uaslog_access.is_access_binding(b) for b in bindings):
+                return 'already'
             already = any(
                 str(b.get('policy')) == str(pol_pk) or
                 (b.get('policy_obj', {}) or {}).get('name') == pol_name
@@ -87605,9 +87778,6 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
             # one more requirement under policy_engine_mode=all (Hardened posture),
             # which turns the agency's administrators away (ops #979).
             if any(_atlas_access.is_access_binding(b) for b in bindings):
-                return 'already'
-            # The same for TAK UAS Log, with its own policy (modules/uaslog_access.py).
-            if any(_uaslog_access.is_access_binding(b) for b in bindings):
                 return 'already'
             try:
                 _api_post('policies/bindings/', {
