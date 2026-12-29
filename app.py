@@ -68840,8 +68840,8 @@ def _cloudtak_deploy_domain_problem(settings):
 
     With no domain the env points the browser at http://<ip>:5000, and TAK Server's certificate on 8446 is
     self-signed. CloudTAK (Node) refuses it (SELF_SIGNED_CERT_IN_CHAIN), so its first-run setup and every
-    sign-in fail while the console says "CloudTAK is running and ready". A domain is the same test the remote
-    port guard uses (_remote_cloudtak_guard_ports): the main name, or all three CloudTAK names set by hand.
+    sign-in fail while the console says "CloudTAK is running and ready". A domain is: the main name, or all
+    three CloudTAK names set by hand (what _cloudtak_build_env_content needs to write https addresses).
     """
     if (settings.get('fqdn') or '').strip():
         return ''
@@ -76487,7 +76487,8 @@ def run_cloudtak_deploy(cfg=None):
                 else:
                     plog(f"⚠ Caddy reload issue: {_d.strip()[:140]}")
             else:
-                plog("⚠ No FQDN configured. Use remote direct URL on port 5000.")
+                # ops #2842: no "use port 5000" advice. The port lock keeps 5000 for the console.
+                plog("⚠ No domain configured: Caddy was not changed. CloudTAK has no web address until a domain is set.")
             # v0.9.48 (Part B+C/D): self-heal cloudtak-media (HLS config + ephemeral-aware reaper) on the remote.
             _cloudtak_etl_layer_heal(plog=plog, remote_cfg=remote_cfg, wait=True)   # ops #969
             _cloudtak_upload_limit_heal(plog=plog, remote_cfg=remote_cfg, wait=True)   # ops #470
@@ -77466,10 +77467,10 @@ def run_cloudtak_redeploy(cfg=None):
             finally:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
             _cloudtak_remote_media_bufs(remote_cfg, plog)
-            # ops #631 follow-up: the domain may have been added or removed since the last
-            # Deploy, which changes whether 5000/5002 are locked (_remote_cloudtak_guard_ports).
-            # Re-apply the port lock so it matches the .env written here; it also removes the
-            # lock on ports that are no longer on the list.
+            # ops #631 follow-up: re-apply the port lock, so a host an older version left with a
+            # shorter list gets the whole list (_remote_cloudtak_guard_ports; ops #2842: the list
+            # no longer depends on the domain). It also removes the lock on ports that are no
+            # longer on the list (Go Live's port when Go Live is turned off).
             if not _remote_cloudtak_port_guard(cfg, settings, log_fn=plog)[0]:
                 plog("  ⚠ Could not re-apply the CloudTAK port lock (the rules from the last Deploy stay in place)")
                 if settings.get(CLOUDTAK_REMOTE_GOLIVE_KEY):
@@ -80087,8 +80088,8 @@ def run_cloudtak_update():
             # The loopback move above is for a local CloudTAK only: on a remote host Caddy
             # (on the console) proxies video to <remote>:9997, so media:9997 stays published
             # there and the DOCKER-USER port guard limits it, and the other published ports,
-            # to the console (ops #631 follow-up). The guard is re-applied here so it matches
-            # the current domain settings before the containers are recreated.
+            # to the console (ops #631 follow-up). The guard is re-applied here so it is in
+            # place, with the current port list, before the containers are recreated.
             ok_sed, _ = _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_MEDIA_PERL, timeout=30)
             plog("  Video port 9997 published for Caddy on the console"
                  if ok_sed else "  ⚠ Could not check the video port 9997 publish (non-fatal)")
@@ -88576,8 +88577,8 @@ set -f'''.splitlines()
     for p in _ports:
         m = f'-p tcp -m conntrack --ctorigdstport {p} --ctdir ORIGINAL -j "$C"'
         lines.append(f'iptables -w -C DOCKER-USER {m} 2>/dev/null || iptables -w -I DOCKER-USER {m} || exit 1')
-    # ops #631 follow-up: this guard's port list can shrink (a remote CloudTAK whose domain is
-    # removed opens 5000/5002 to browsers again; a WebODM port can change). Remove the jumps
+    # ops #631 follow-up: this guard's port list can shrink (a remote CloudTAK whose Go Live is
+    # turned off no longer publishes its signalling port; a WebODM port can change). Remove the jumps
     # to this chain for ports no longer on the list, so a port left out answers again instead
     # of staying locked until someone clears the rule by hand. Only this guard's own chain.
     keep = ' ' + ' '.join(str(p) for p in _ports) + ' '
@@ -89022,15 +89023,13 @@ def _remote_authentik_port_guard(deploy_cfg, settings, log_fn=None):
 
 
 def _remote_cloudtak_guard_ports(settings):
-    """Ports the remote CloudTAK guard locks. With no domain, CloudTAK's own env sends the
-    browser straight to http://<remote>:5000 and :5002 (_cloudtak_build_env_content), so those
-    two stay open to everyone; with a domain, Caddy on the console is the only way in."""
+    """Ports the remote CloudTAK guard locks: the whole list, with a domain or without one.
+
+    ops #2842: the map (5000) and tiles (5002) ports are on the list in every case, the same as a
+    single-server CloudTAK keeps them on 127.0.0.1 in every case (port policy). Caddy on the console
+    is the way in. A box with no domain has no web address for CloudTAK (Deploy says so,
+    _cloudtak_deploy_domain_problem); _remote_cloudtak_port_guard tells the operator what to set."""
     ports = list(REMOTE_CLOUDTAK_GUARD_PORTS)
-    behind_caddy = bool((settings.get('fqdn') or '').strip()) or all(
-        (_get_service_domain(settings, k) or '').strip()
-        for k in ('cloudtak_map', 'cloudtak_tiles', 'cloudtak_video'))
-    if not behind_caddy:
-        ports = [p for p in ports if p not in (5000, 5002)]
     # ops #2122: Go Live's WebRTC signalling port (the media container's :443) is published for the
     # console's Caddy on a remote host: only the console may reach it. Only where the remote CloudTAK
     # has Go Live; the ICE media port 8189 stays public like the stream ports (browsers connect to it).
@@ -89040,10 +89039,18 @@ def _remote_cloudtak_guard_ports(settings):
 
 
 def _remote_cloudtak_port_guard(deploy_cfg, settings, log_fn=None):
-    """ops #631: lock a remote CloudTAK's published ports to the console (+ peer module hosts)."""
-    return _remote_docker_port_guard(deploy_cfg, settings, 'cloudtak', _remote_cloudtak_guard_ports(settings),
-                                     log_fn=log_fn,
-                                     extra_allow=_remote_module_peer_ips(settings, 'cloudtak_deployment'))
+    """ops #631: lock a remote CloudTAK's published ports to the console (+ peer module hosts).
+
+    ops #2842: with no domain the map and tiles ports are locked too, so say what the box needs."""
+    res = _remote_docker_port_guard(deploy_cfg, settings, 'cloudtak', _remote_cloudtak_guard_ports(settings),
+                                    log_fn=log_fn,
+                                    extra_allow=_remote_module_peer_ips(settings, 'cloudtak_deployment'))
+    if res[0] and log_fn and deploy_cfg.get('target_mode') == 'remote' and _cloudtak_deploy_domain_problem(settings):
+        log_fn("  ⚠ CloudTAK has no web address yet: this box has no domain. Ports 5000 and 5002 on the "
+               "remote host answer only this console, so http://<remote host>:5000 does not open.")
+        log_fn("    Set up your domain on the Caddy SSL page, then press Update config on the CloudTAK page. "
+               "Then open https://map.<your domain>.")
+    return res
 
 
 # ops #737: with CloudTAK on a remote host, video needs TCP 9997 open on THIS box (the console).
