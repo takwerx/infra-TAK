@@ -29,11 +29,12 @@ TEMPLATE = (REPO / 'templates' / 'takserver.html').read_text(encoding='utf-8')
 
 
 def _dialog_text():
-    fn = re.search(r'function restoreSnapshot\(label\)\{(.*?)\n\}', TEMPLATE, re.S)
+    fn = re.search(r'function restoreSnapshot\(label,dbOnly\)\{(.*?)\n\}', TEMPLATE, re.S)
     assert fn, 'restoreSnapshot() not found in takserver.html'
-    m = re.search(r"confirm\('(.*?)'\)\)return;", fn.group(1), re.S)
+    # ops #2888: two texts, one for the database-only restore and one for the full restore
+    m = re.search(r"confirm\(dbOnly\?'(.*?)':'(.*?)'\)\)return;", fn.group(1), re.S)
     assert m, 'restoreSnapshot() has no confirm dialog'
-    return m.group(1)
+    return m.group(2)
 
 
 def test_restore_dialog_says_the_package_stays():
@@ -48,3 +49,12 @@ def test_restore_dialog_keeps_its_original_lines():
                  'CoreConfig.xml, UserAuthenticationFile.xml, certs, and database',
                  'Current data will be overwritten.'):
         assert line in text
+
+
+def test_database_only_dialog_says_what_stays_and_the_button_asks_for_it():
+    text = re.search(r"confirm\(dbOnly\?'(.*?)':'", TEMPLATE, re.S).group(1)
+    for line in ('Save the current state first', 'certificates and the users file stay as they are',
+                 'Data added after the snapshot will be lost.'):
+        assert line in text
+    assert "restoreSnapshot('+jsArg(s.label)+',true)" in TEMPLATE
+    assert 'db_only:!!dbOnly' in TEMPLATE

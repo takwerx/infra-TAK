@@ -124043,6 +124043,10 @@ def _tak_cot_table_oid():
         return None
 
 
+TAK_DB_ONLY_EXTERNAL_MSG = ('This server uses a managed or external database. Database-only '
+                            'restore is not available for it. Nothing was changed.')
+
+
 _PG_RESTORE_REFUSED_RE = re.compile(
     r'unsupported version|archive was made by a newer|input file is too short|'
     r'does not appear to be a valid archive|not a valid archive', re.I)
@@ -125033,7 +125037,7 @@ def _tak_rollback_prepare_local_db(plog, who='rollback'):
     return True
 
 
-def _tak_rollback(label, plog=None):
+def _tak_rollback(label, plog=None, db_only=False):
     """Restore TAK Server from snapshot at /opt/tak/snapshots/<label>/.
 
     Steps:
@@ -125044,6 +125048,10 @@ def _tak_rollback(label, plog=None):
       5. pg_restore --clean -d cot from snapshot; check the schema landed, and bring it up
          to the installed TAK Server's schema if the snapshot is older
       6. systemctl start takserver
+
+    db_only=True (ops #2888) restores the database and nothing else: step 3 is skipped. It
+    does not go ahead unless the current database is saved first, and refuses a managed or
+    external database (ops #2958).
 
     Returns (True, None) on success, (False, error_str) on failure — including a database
     that did not come back, even though the files did.
@@ -125083,6 +125091,9 @@ def _tak_rollback(label, plog=None):
         _rb_meta = {}
     _rb_cfg0 = _get_tak_deployment_config(load_settings())
     _rb_local_db = _rb_cfg0.get('mode') not in ('two_server', 'external_db')
+    if db_only and _rb_cfg0.get('mode') == 'external_db':
+        plog(f"  rollback [{label}]: refused — {TAK_DB_ONLY_EXTERNAL_MSG}")
+        return False, TAK_DB_ONLY_EXTERNAL_MSG
     if _rb_local_db and _rb_meta.get('db_pg_major'):
         _too_new = _tak_rollback_dump_too_new(_rb_meta, _tak_pg_major_local())
         if _too_new:
@@ -125109,6 +125120,7 @@ def _tak_rollback(label, plog=None):
     # dumped (the reason for many rollbacks) must not stop the rollback, so a failure only warns.
     _safety = 'pre-rollback-' + datetime.utcnow().strftime('%Y%m%d-%H%M%S')
     plog(f"  rollback: saving the current state first [{_safety}]…")
+    _sf_dumped = False
     try:
         _sf_ok, _sf_res = _tak_snapshot(_safety, plog)
         if _sf_ok:
@@ -125120,13 +125132,23 @@ def _tak_rollback(label, plog=None):
                 save_settings(_ss)
             except Exception:
                 pass
-            _tak_prune_snapshots('pre-rollback', 2)
-            if not (isinstance(_sf_res, dict) and _sf_res.get('db_dump')):
+            # ops #2888: restoring the older pre-rollback snapshot must not prune it first.
+            _tak_prune_snapshots('pre-rollback', 3 if _rb_meta.get('source') == 'pre-rollback' else 2)
+            _sf_dumped = bool(isinstance(_sf_res, dict) and _sf_res.get('db_dump'))
+            if not _sf_dumped:
                 plog("  ⚠ rollback: the saved current state has NO database dump — the database cannot be undone")
         else:
             plog(f"  ⚠ rollback: could not save the current state first ({str(_sf_res)[:160]}) — going on")
     except Exception as _sf_e:
         plog(f"  ⚠ rollback: could not save the current state first ({str(_sf_e)[:160]}) — going on")
+
+    # ops #2888: a database-only restore replaces nothing but the database, so without a copy of
+    # the current one there is no way back.
+    if db_only and not _sf_dumped:
+        _why = ('The current database could not be saved first, so nothing was changed. If the '
+                'database is damaged, use Restore (it goes on without that copy).')
+        plog(f"  rollback [{label}]: refused — {_why}")
+        return False, _why
 
     # ops #839: the container's user ids are read while it is still running. A stopped
     # container cannot be asked with `docker exec`; the restore used to chown the whole
@@ -125155,7 +125177,7 @@ def _tak_rollback(label, plog=None):
 
     # 3. Restore CoreConfig.xml
     cc_src = os.path.join(snap_path, 'CoreConfig.xml')
-    if os.path.exists(cc_src):
+    if not db_only and os.path.exists(cc_src):
         try:
             _cc_owner = 'tak:tak'
             if _tak_is_container():
@@ -125177,7 +125199,7 @@ def _tak_rollback(label, plog=None):
     # 3b. Restore UserAuthenticationFile.xml (flat-file users incl. optional Phase 1A nodered).
     uaf_src = os.path.join(snap_path, 'UserAuthenticationFile.xml')
     uaf_dst = '/opt/tak/UserAuthenticationFile.xml'
-    if os.path.exists(uaf_src):
+    if not db_only and os.path.exists(uaf_src):
         try:
             subprocess.run(_sudo_wrap(['cp','-p',uaf_src,uaf_dst]), capture_output=True, check=True)
             # Match the ownership convention used elsewhere for /opt/tak files.
@@ -125194,12 +125216,12 @@ def _tak_rollback(label, plog=None):
         except Exception as e:
             plog(f"  rollback: UserAuthenticationFile.xml restore failed: {e}")
             _file_errs.append('UserAuthenticationFile.xml')
-    else:
+    elif not db_only:
         plog("  rollback: snapshot has no UserAuthenticationFile.xml — leaving current file in place")
 
     # 4. Restore JVM heap settings
     heap_src = os.path.join(snap_path, 'takserver.default')
-    if os.path.exists(heap_src):
+    if not db_only and os.path.exists(heap_src):
         try:
             subprocess.run(_sudo_wrap(['cp','-p',heap_src,'/etc/default/takserver']), capture_output=True, check=True)
             plog("  rollback: takserver.default restored")
@@ -125210,7 +125232,7 @@ def _tak_rollback(label, plog=None):
     # 5. Restore certs
     certs_src = os.path.join(snap_path, 'certs')
     certs_dst = '/opt/tak/certs/files'
-    if os.path.isdir(certs_src):
+    if not db_only and os.path.isdir(certs_src):
         try:
             # ops #1337: copy beside the live folder and swap; a failed copy keeps the old certs.
             _sw_ok, _sw_err = _tak_swap_certs(certs_src, certs_dst)
@@ -125291,9 +125313,17 @@ def _tak_rollback(label, plog=None):
             if _rb_key:
                 _rb_ssh += ['-i', _rb_key]
             _rb_remote_cmd = 'sudo -u postgres pg_restore --clean -d cot'
-            _rb_ssh += [f'{_rb_user}@{_rb_host}', _rb_remote_cmd]
+            _rb_ssh += [f'{_rb_user}@{_rb_host}']
+            # ops #2888: exit 1 is also what a restore that did nothing returns. A database-only
+            # restore reads one table id on Server One before and after (see _tak_cot_table_oid).
+            _rb_oid_cmd = _rb_ssh + [
+                'sudo -u postgres psql -tAX -d cot -c "select oid from pg_class where relname = '
+                "'schema_version' and relkind = 'r' and relnamespace = 'public'::regnamespace\""]
+            _rb_oid = lambda: (subprocess.run(_rb_oid_cmd, capture_output=True, text=True,
+                                              timeout=60).stdout or '').strip()
+            _rb_remote_before = _rb_oid() if db_only else ''
             with open(_staged_dump, 'rb') as _f:
-                r2 = subprocess.run(_rb_ssh, stdin=_f, capture_output=True, timeout=300)
+                r2 = subprocess.run(_rb_ssh + [_rb_remote_cmd], stdin=_f, capture_output=True, timeout=300)
             if r2.returncode in (0, 1):
                 stderr = (r2.stderr or b'').decode()[:200]
                 if _tak_pg_restore_refused(stderr):
@@ -125305,6 +125335,10 @@ def _tak_rollback(label, plog=None):
             else:
                 plog(f"  rollback: remote pg_restore failed (exit {r2.returncode}): {(r2.stderr or b'').decode()[:200]}")
                 _db_err = 'pg_restore on Server One failed (see above)'
+            if db_only and not _db_err:
+                _rb_remote_after = _rb_oid()
+                if not _rb_remote_after or _rb_remote_after == _rb_remote_before:
+                    _db_err = 'the cot database on Server One did not change, so it was not restored'
         elif _broker_should_route() and _broker_available():
             # v10.0.8 non-root single-server: broker pg_restore op — the broker
             # opens the dump as root and feeds pg_restore/docker-exec itself, so
@@ -125374,7 +125408,7 @@ def _tak_rollback(label, plog=None):
                 _db_err = 'pg_restore failed (see above)'
     except Exception as e:
         plog(f"  rollback: pg_restore exception: {e}")
-        if not _rb_two_server:
+        if db_only or not _rb_two_server:
             _db_err = f'pg_restore raised: {str(e)[:200]}'
     finally:
         # Remove the staged dump copy (broker-owned by the console uid now).
@@ -125443,8 +125477,14 @@ def _tak_rollback(label, plog=None):
         plog(f"  ✗ rollback [{label}]: database restored, but these files were NOT restored: {_fe}. {_pkg_note}")
         return False, f"these files were not restored: {_fe} (see the log above)"
     if _db_err:
-        plog(f"  ✗ rollback [{label}]: config files and certs restored, database NOT restored. {_pkg_note}")
+        _done = ('Configuration and certificates were not changed; database NOT restored.' if db_only
+                 else 'config files and certs restored, database NOT restored.')
+        plog(f"  ✗ rollback [{label}]: {_done} {_pkg_note}")
         return False, _db_err
+    if db_only:
+        plog(f"  ✓ rollback [{label}]: database restored. Configuration, certificates and user file "
+             f"not changed. {_pkg_note}")
+        return True, None
     # ops #1218: the Snapshots screen shows only this LAST line. It used to say just "complete",
     # and a customer who rolled back after a bad update believed the old TAK Server was back
     # while dpkg still held the new package. Say what came back and what did not.
@@ -127314,6 +127354,9 @@ def takserver_rollback_api():
     if not ok:
         return jsonify({'ok': False, 'error': label_or_err}), 400
     label = label_or_err
+    db_only = bool(data.get('db_only'))     # ops #2888
+    if db_only and _get_tak_deployment_config(load_settings()).get('mode') == 'external_db':
+        return jsonify({'ok': False, 'error': TAK_DB_ONLY_EXTERNAL_MSG}), 400
 
     _rollback_log    = []
     _rollback_status = {'running': True, 'complete': False, 'error': False}
@@ -127324,7 +127367,7 @@ def takserver_rollback_api():
             entry = f"[{datetime.now().strftime('%H:%M:%S')}] {m}"
             _rollback_log.append(entry)
             print(entry, flush=True)
-        ok, err = _tak_rollback(label, plog)
+        ok, err = _tak_rollback(label, plog, db_only=db_only)
         if ok:
             _rollback_status = {'running': False, 'complete': True, 'error': False}
         else:
