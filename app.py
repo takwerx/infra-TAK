@@ -5092,14 +5092,21 @@ def _tak_is_container():
 
 
 def _tak_container_external_db_error(mode, method):
-    """ops #2927: the container install (arm64, or a docker zip) always runs its own local
-    takserver-db container and never reads a managed database. Return a refusal message when
-    External / Managed DB is asked for on the container path, else None."""
-    if (mode or '').strip().lower() == 'external_db' and method == 'container':
+    """ops #2927, #2947: the container install (arm64, or a docker zip) always runs its own local
+    takserver-db container. It never reads a managed database (External / Managed DB, ops #2927)
+    and it never builds a split database + core pair (Split Server, ops #2947). Return a refusal
+    message when either is asked for on the container path, else None."""
+    _m = (mode or '').strip().lower()
+    if _m == 'external_db' and method == 'container':
         return ('External / Managed DB is not available when TAK Server installs as a container '
                 '(ARM64, or the takserver-docker zip). The container install always uses its own '
                 'local database, so a managed database would be ignored. Choose One Server, or '
                 'use the .deb/.rpm package on a supported platform for External / Managed DB.')
+    if _m == 'two_server' and method == 'container':
+        return ('Split Server is not available when TAK Server installs as a container '
+                '(ARM64, or the takserver-docker zip). The container install always uses its own '
+                'local database on this server, so a split database would be ignored. Choose One Server, or '
+                'use the .deb/.rpm packages on a supported platform for Split Server.')
     return None
 
 # --------------------------------------------------------------------------
@@ -18480,7 +18487,7 @@ def takserver_save_deployment_config():
     ident_err = _tak_db_ident_error(cfg)
     if ident_err:
         return jsonify({'success': False, 'error': ident_err}), 400
-    # ops #2927: do not save External / Managed DB on a container box (it would be ignored).
+    # ops #2927, #2947: do not save External / Managed DB or Split Server on a container box (it would be ignored).
     _ctr_err = _tak_container_external_db_error(cfg.get('mode'), _tak_install_method())
     if _ctr_err:
         return jsonify({'success': False, 'error': _ctr_err}), 400
@@ -18499,6 +18506,10 @@ def takserver_two_server_preflight():
         cfg = _normalize_tak_deployment_config(_deep_merge_dict(cfg, data.get('config')))
     if cfg.get('mode') != 'two_server':
         return jsonify({'success': False, 'error': 'Deployment mode is not set to two_server', 'config': cfg}), 400
+    # ops #2947: Split Server is not available on a container box.
+    _ctr_err = _tak_container_external_db_error(cfg.get('mode'), _tak_install_method())
+    if _ctr_err:
+        return jsonify({'success': False, 'error': _ctr_err}), 400
 
     checks = []
     server_one = cfg.get('server_one', {})
@@ -21425,6 +21436,10 @@ def takserver_two_server_open_db_firewall():
         return jsonify({'success': False, 'error': _ident_err}), 400
     if cfg.get('mode') != 'two_server':
         return jsonify({'success': False, 'error': 'Deployment mode is not two_server'}), 400
+    # ops #2947: Split Server is not available on a container box.
+    _ctr_err = _tak_container_external_db_error(cfg.get('mode'), _tak_install_method())
+    if _ctr_err:
+        return jsonify({'success': False, 'error': _ctr_err}), 400
     s1 = cfg.get('server_one', {})
     if not (s1.get('host') or '').strip():
         return jsonify({'success': False, 'error': 'Server One host not set'}), 400
@@ -21466,6 +21481,10 @@ def takserver_two_server_runbook():
     cfg = _get_tak_deployment_config(settings)
     if cfg.get('mode') != 'two_server':
         return jsonify({'success': False, 'error': 'Deployment mode is not set to two_server', 'config': cfg}), 400
+    # ops #2947: Split Server is not available on a container box.
+    _ctr_err = _tak_container_external_db_error(cfg.get('mode'), _tak_install_method())
+    if _ctr_err:
+        return jsonify({'success': False, 'error': _ctr_err}), 400
 
     uploaded = [f for f in os.listdir(UPLOAD_DIR) if f.endswith('.deb') or f.endswith('.rpm')]
     db_pkg = next((f for f in uploaded if 'database' in f.lower()), '')
@@ -21565,6 +21584,10 @@ def takserver_two_server_deploy_server_one():
         return jsonify({'success': False, 'error': _ident_err}), 400
     if cfg.get('mode') != 'two_server':
         return jsonify({'success': False, 'error': 'Deployment mode is not two_server'}), 400
+    # ops #2947: Split Server is not available on a container box.
+    _ctr_err = _tak_container_external_db_error(cfg.get('mode'), _tak_install_method())
+    if _ctr_err:
+        return jsonify({'success': False, 'error': _ctr_err}), 400
     s1_saved = dict(cfg.get('server_one', {}))
     s1 = dict(cfg.get('server_one', {}))
     deploy_alt = (data.get('deploy_target_host') or '').strip()
@@ -21692,6 +21715,10 @@ def takserver_two_server_deploy_server_two():
         return jsonify({'success': False, 'error': _ident_err}), 400
     if cfg.get('mode') != 'two_server':
         return jsonify({'success': False, 'error': 'Deployment mode is not two_server'}), 400
+    # ops #2947: Split Server is not available on a container box.
+    _ctr_err = _tak_container_external_db_error(cfg.get('mode'), _tak_install_method())
+    if _ctr_err:
+        return jsonify({'success': False, 'error': _ctr_err}), 400
     s1 = cfg.get('server_one', {})
     db_host = (s1.get('host') or '').strip()
     if not db_host:
@@ -131915,12 +131942,13 @@ def deploy_takserver():
     requested_mode = (data.get('deployment_mode') or tak_deploy_cfg.get('mode') or 'single_server').strip().lower()
     is_two_server = requested_mode == 'two_server'
     is_external_db = requested_mode == 'external_db'
-    if is_external_db:
-        # ops #2927: refuse first on a container box; its deploy never uses a managed database.
+    if is_external_db or is_two_server:
+        # ops #2927, #2947: refuse first on a container box; its deploy never uses a managed or split database.
         _early_method = (data.get('install_method') if data.get('install_method') in ('native', 'container') else None) or _tak_install_method()
         _ctr_err = _tak_container_external_db_error(requested_mode, _early_method)
         if _ctr_err:
             return jsonify({'error': _ctr_err}), 400
+    if is_external_db:
         _edb_cfg = tak_deploy_cfg.get('external_db', {})
         if not (_edb_cfg.get('host') or '').strip():
             return jsonify({'error': 'External DB: no database host configured. Fill in the host, save config, and run Provision Database (step 2) + Test Connection (step 3) before deploying.'}), 400
@@ -131971,7 +131999,7 @@ def deploy_takserver():
         if not _has_native and _has_zip:
             _method = 'container'
     if _method == 'container':
-        # ops #2927: also catches the zip-only upload that switched a native box to this path.
+        # ops #2927, #2947: also catches the zip-only upload that switched a native box to this path.
         _ctr_err = _tak_container_external_db_error(requested_mode, _method)
         if _ctr_err:
             return jsonify({'error': _ctr_err}), 400
