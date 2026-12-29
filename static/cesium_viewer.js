@@ -228,9 +228,10 @@
     const lib = `${FILES}/lib/${state.version}/`;
     window.CESIUM_BASE_URL = lib;
     const css = el('link'); css.rel = 'stylesheet'; css.href = lib + 'Widgets/CesiumWidget/CesiumWidget.css'; document.head.append(css);
-    // A library in CesiumJS evaluates the text "this" when it loads, to get `window`. The page's CSP allows no eval, so this answers it.
+    // A library in CesiumJS evaluates the text "this" once, when it loads, to get `window`. The page's CSP allows no eval, so this answers it.
+    const own = window.eval;
     window.eval = (s) => { if (s === 'this') return window; throw new EvalError('This page runs no code from text.'); };
-    await script(lib + 'Cesium.js');
+    try { await script(lib + 'Cesium.js'); } finally { window.eval = own; }
     if (!window.Cesium) throw new Error('This browser cannot run CesiumJS. Use a current browser.');
     Cesium.RequestScheduler.maximumRequestsPerServer = 4;           // the console has 8 threads for everybody
     Cesium.CreditDisplay.cesiumCredit = new Cesium.Credit('CesiumJS', true);

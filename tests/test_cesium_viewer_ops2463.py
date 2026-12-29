@@ -267,7 +267,8 @@ def test_the_page_runs_no_inline_script():
 
 def test_cesiumjs_starts_without_eval():
     """Seen in Chromium: Knockout in Cesium.js runs (0, eval)("this"), the CSP refuses it, and `Cesium` stays undefined."""
-    assert JS.index("window.eval = (s) => { if (s === 'this') return window; throw") < JS.index("await script(lib + 'Cesium.js')")
+    a, b, c = (JS.index(t) for t in ("window.eval = (s) => { if (s === 'this') return window; throw", "await script(lib + 'Cesium.js')", 'window.eval = own'))
+    assert a < b < c
 
 
 def test_the_page_names_one_outside_host_and_no_ion():
