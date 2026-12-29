@@ -348,14 +348,23 @@ def test_dashboard_sign_in_start_and_login_page_stay_behind_forward_auth():
 
 
 def _access_policies(apps, bindings):
-    """Run app.py's _ensure_app_access_policies against a fake Authentik."""
+    """Run app.py's _ensure_app_access_policies against a fake Authentik, with the agency admins'
+    rule for the dashboard switched off (test_meshrelay_access.py covers it on)."""
     import json
     import types
     import urllib.error
 
     class Resp:
+        status = 200
+
         def __init__(self, data):
             self.data = data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
 
         def read(self):
             return json.dumps(self.data).encode()
@@ -380,6 +389,8 @@ def _access_policies(apps, bindings):
             return Resp({'results': [{'name': 'authentik Admins', 'pk': 'g'}]})
         if path.startswith('policies/all/'):
             return Resp({'results': [{'name': 'Allow authentik Admins', 'pk': 'P'}]})
+        if path.startswith('policies/expression/?name='):
+            return Resp({'results': []})
         if path.startswith('core/applications/'):
             return Resp({'results': apps})
         if path.startswith('providers/ldap/'):
@@ -392,7 +403,9 @@ def _access_policies(apps, bindings):
     src = APP[start:APP.index('\n\n\ndef ', start + 10)]
     ns = {'__name__': 'mrtest', 'json': json, 'urllib': urllib, 'W1_MFA_POLICY_NAME': 'infratak-require-mfa',
           'REMOTE_ASSIST_OIDC_SLUG': 'remote-assist-oidc',
-          '_atlas_access': types.SimpleNamespace(is_access_binding=lambda b: False)}
+          '_atlas_access': types.SimpleNamespace(is_access_binding=lambda b: False),
+          'mod_registry': types.SimpleNamespace(meshrelay=M),
+          'load_settings': lambda: {M.ACCESS_AUTO_KEY: False}}
     import urllib.request
     real = urllib.request.urlopen
     urllib.request.urlopen = urlopen
