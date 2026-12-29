@@ -141,8 +141,10 @@ def _run_check(pkg_text, sv_reads, catch_ok=True):
     block = body[start:end]
     log, catch_calls = [], []
     ns = _debian_ns(pkg_text, sv_reads, catch_ok, catch_calls)
+    # ops #2895: the block is local-database only when external_db is None; a stop ends in
+    # stop_failed() (the TAK-state note), faked here.
     ns.update(upgrade_log=[pkg_text], _schema_log_from=0, pkg_name=PKG, ulog=log.append,
-              upgrade_status={})
+              upgrade_status={}, external_db=None, stop_failed=lambda: None)
     import textwrap
     inner = textwrap.indent(textwrap.dedent(block), '    ')
     # the block's bare `return` is the "stop" exit; the fall-through is "go on"
