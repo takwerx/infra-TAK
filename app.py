@@ -125788,16 +125788,20 @@ def _tak59_install_pick():
 
 
 def _tak59_two_server_pick():
-    """(core, database) file names the ordinary two-server Update installs: the newest core file and the newest
-    database file by upload time, as `takserver_update` picks them. (None, None) when either is missing."""
+    """(core, database) file names for the two-server card, either None when missing. The core is this
+    host's package type. Server One may run the other OS, and the page load does not ask it: the database
+    is the newest file of either type that matches the core's release, else the newest of all."""
     try:
         ext = '.rpm' if (_distro_family() == 'rhel' or load_settings().get('pkg_mgr') == 'dnf') else '.deb'
-        names = [f for f in os.listdir(UPLOAD_DIR) if f.endswith(ext)]
-        names.sort(key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True)
+        names = sorted(os.listdir(UPLOAD_DIR), reverse=True,
+                       key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)))
     except OSError:
         return None, None
-    return (next((f for f in names if 'core' in f.lower()), None),
-            next((f for f in names if 'database' in f.lower()), None))
+    core = next((f for f in names if f.endswith(ext) and 'core' in f.lower()), None)
+    dbs = [f for f in names if f.endswith(('.deb', '.rpm')) and 'database' in f.lower()]
+    newest_of_type = [next((f for f in dbs if f.endswith(e)), None) for e in ('.deb', '.rpm')]
+    matching = [f for f in dbs if core and f in newest_of_type and _tak_release_key(f) == _tak_release_key(core)]
+    return core, next(iter(matching or dbs), None)
 
 
 def _tak59_plugin_jars():
