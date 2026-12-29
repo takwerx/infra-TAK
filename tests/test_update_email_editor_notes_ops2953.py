@@ -26,35 +26,29 @@ has a Security section. An unreadable release list gives the link only and never
 import json
 import pathlib
 import re
+import sys
 import time
 import types
 
 import pytest
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import app_ns  # noqa: E402
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
-
-
-def _cut(name):
-    return re.search(rf'^def {name}\(.*?(?=^\S)', APP, re.S | re.M).group(0)
-
-
-def _const(name):
-    return re.search(rf'^{name} = .*?(?=^\S)', APP, re.S | re.M).group(0)
 
 
 def _table(name):
     return eval(re.search(rf'^{name} = (\(.*?^\))', APP, re.S | re.M).group(1), {})
 
 
-def _exec(n, *names, consts=()):
-    # a name the app does not have yet is skipped, so on the base branch the tests fail on the
-    # missing mail text and not on this setup
-    names = [x for x in names if re.search(rf'^def {x}\(', APP, re.M)]
-    consts = [c for c in consts if re.search(rf'^{c} = ', APP, re.M)]
-    src = '\n'.join([_const(c) for c in consts] + [_cut(x) for x in names])
-    exec(compile(src, 'app.py', 'exec'), n)
-    return n
+def _load(*names, **stubs):
+    # The shared loader finds every app.py name a function uses (ops #2816). A name the app does
+    # not have yet is skipped, so on the base branch the tests fail on the missing mail text and
+    # not on this setup.
+    have = app_ns.default_index().names
+    return app_ns.load(*[x for x in names if x in have], **stubs)
 
 
 def _rel(tag, body, **kw):
@@ -89,7 +83,7 @@ def _items(releases, installed='2.1.26', latest='2.1.30'):
         return releases
 
     info = _info(installed, latest)
-    n = {
+    stubs = {
         're': re, 'print': lambda *a, **k: None,
         'detect_modules': lambda: {'mediamtx': {'installed': True}},
         '_get_mediamtx_version_info': lambda *a, **k: dict(info),
@@ -98,12 +92,12 @@ def _items(releases, installed='2.1.26', latest='2.1.30'):
         'KNOWN_SECURITY_RELEASES': _table('KNOWN_SECURITY_RELEASES'),
         '_MODULE_UPDATE_ROWS': tuple(r for r in _table('_MODULE_UPDATE_ROWS') if r[0] == 'mediamtx'),
     }
-    _exec(n, '_semver_tuple', '_apply_security_identity', '_known_security_fixed_by',
+    n = _load('_semver_tuple', '_apply_security_identity', '_known_security_fixed_by',
           '_module_update_info', '_module_update_candidates', '_module_update_items',
           '_security_section_summary', '_release_security_summary', '_release_notes_line',
           '_editor_release_info',
-          consts=('_SECURITY_RELEASE_HEADLINE_RE', '_SECURITY_SECTION_HEADING_RE',
-                  '_MD_MARKS_RE', 'MEDIAMTX_EDITOR_RELEASES_REPO'))
+          '_SECURITY_RELEASE_HEADLINE_RE', '_SECURITY_SECTION_HEADING_RE',
+          '_MD_MARKS_RE', 'MEDIAMTX_EDITOR_RELEASES_REPO', **stubs)
     unknown = set()
     items = n['_module_update_items'](unknown)
     assert [p['key'] for p in items] == ['mediamtx-editor'] and not unknown
@@ -112,7 +106,7 @@ def _items(releases, installed='2.1.26', latest='2.1.30'):
 
 def _sweep(pending, state):
     sent, saved = [], []
-    n = {
+    stubs = {
         'socket': types.SimpleNamespace(gethostname=lambda: 'box'),
         'load_settings': lambda: {'guarddog_alert_email': 'ops@example.com', 'fqdn': 'tak.example.com',
                                   'console_port': 5001, 'update_channel': 'main'},
@@ -129,7 +123,7 @@ def _sweep(pending, state):
         '_collect_pending_updates': lambda settings, seen=None, unknown=None, etl=None: (
             json.loads(json.dumps(pending))),
     }
-    _exec(n, '_carried_by_unknown', '_update_notify_check_once')
+    n = _load('_carried_by_unknown', '_update_notify_check_once', **stubs)
     return n['_update_notify_check_once'](), sent, saved
 
 
