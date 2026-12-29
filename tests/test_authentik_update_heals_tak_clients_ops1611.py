@@ -182,8 +182,8 @@ def test_local_update_that_failed_asks_for_no_heal(tmp_path, monkeypatch):
 
 
 def test_local_update_that_was_refused_asks_for_no_heal(tmp_path, monkeypatch):
-    box = _L.Box(tmp_path, running='2026.8', real='2026.11.0-rc2', env='2026.8', compose='2026.8',
-                 images={'2026.8': '2026.11.0-rc2'})
+    box = _L.Box(tmp_path, running='2026.8', real='2026.12.0-rc2', env='2026.8', compose='2026.8',
+                 images={'2026.8': '2026.12.0-rc2'})
     body, status, threads, _ = _run_local(box, monkeypatch, tmp_path, [])
     assert status == 409, body
     assert threads.heal() == [] and box.mutations() == []
@@ -256,7 +256,7 @@ def test_remote_update_that_failed_asks_for_no_heal():
 
 
 def test_remote_update_that_was_refused_asks_for_no_heal():
-    fake = _R.FakeRemote(running='2026.11.0-rc2', compose='2026.11.0-rc2')
+    fake = _R.FakeRemote(running='2026.12.0-rc2', compose='2026.12.0-rc2')
     body, status, threads, _ = _run_remote(fake)
     assert status == 409, body
     assert threads.heal() == []

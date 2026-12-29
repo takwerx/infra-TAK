@@ -44,8 +44,12 @@ def _table(name):
     return eval(re.search(rf'^{name} = (\(.*?^\))', APP, re.S | re.M).group(1), {})
 
 
-def _exec(n, *names):
-    exec(compile('\n'.join(_cut(x) for x in names), 'app.py', 'exec'), n)
+def _const(name):
+    return re.search(rf'^{name} = .*?(?=^\S)', APP, re.S | re.M).group(0)
+
+
+def _exec(n, *names, consts=()):
+    exec(compile('\n'.join([_const(c) for c in consts] + [_cut(x) for x in names]), 'app.py', 'exec'), n)
     return n
 
 
@@ -83,6 +87,9 @@ def _ns(infos, advisories=None):
         '_get_netbird_version_info': getter('netbird'),
         '_get_remote_assist_version_info': getter('remote_assist'),
         '_gh_advisories_fixed_by': gh,
+        # ops #2953: the web editor item reads the mediamtx-installer release list; here it is
+        # readable and empty, so these tests see the link only (the notes are in the ops2953 file)
+        '_gh_json_cached': lambda url, *a, **k: [],
         'KNOWN_SECURITY_RELEASES': _table('KNOWN_SECURITY_RELEASES'),
         '_MODULE_UPDATE_ROWS': _table('_MODULE_UPDATE_ROWS'),
     }
@@ -92,7 +99,11 @@ def _ns(infos, advisories=None):
         infos.setdefault(k, {})
     n['detect_modules'] = lambda: {k: {'installed': bool(v)} for k, v in infos.items()}
     return _exec(n, '_semver_tuple', '_apply_security_identity', '_known_security_fixed_by',
-                 '_module_update_info', '_module_update_candidates', '_module_update_items')
+                 '_module_update_info', '_module_update_candidates', '_module_update_items',
+                 '_security_section_summary', '_release_security_summary', '_release_notes_line',
+                 '_editor_release_info',
+                 consts=('_SECURITY_RELEASE_HEADLINE_RE', '_SECURITY_SECTION_HEADING_RE',
+                         '_MD_MARKS_RE', 'MEDIAMTX_EDITOR_RELEASES_REPO'))
 
 
 def _items(infos, advisories=None):

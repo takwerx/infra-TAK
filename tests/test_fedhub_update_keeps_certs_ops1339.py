@@ -177,6 +177,7 @@ class Update(base.Hub):
             '_fedhub_nonroot_local': lambda cfg: False,  # ops #2636: these tests cover the shell path (root console)
             '_fedhub_local_ssh_before_enable': lambda cfg, run, allow, ssh_ports=None: ([], True),  # ops #2648: the SSH allow before ufw is tested in test_fedhub_local_ufw_ssh_ops2648.py
             '_fw_allow': lambda port, proto='tcp': (True, ''),
+            '_fedhub_federation_ports_step': lambda cfg, settings, was_registered, plog: 'locked',  # ops #2844: the 9101-9103 rules are tested in test_fedhub_peer_ports_ops2844.py
             '_find_fedhub_deb_in_uploads': lambda: ('takserver-fed-hub_5.8-RELEASE105_all.deb', '/tmp/x.deb'),
             '_fedhub_copy_file': lambda cfg, src, dst, timeout=300: (True, 'ok'),
             '_broker_shim_env': lambda base=None: None,   # ops #2645: a root console, the copy to /tmp stays
@@ -197,6 +198,10 @@ class Update(base.Hub):
             '_get_authentik_env_value': lambda s, k: None,
             '_caddy_regenerate_if_fqdn': lambda: None,
         }
+        # ops #2612 part 3: the configure step hands the checked runner on stdin. Stand-in: the
+        # same shell text through the stand-in sudo (the stand-in tree has no configure.sh).
+        ns['_fedhub_db_configure_run'] = lambda cfg, s, timeout=60: self._module_run(
+            cfg, ns['_fedhub_db_configure_cmd'](s, timeout), timeout)
         ns.update(getattr(self, 'extra_ns', None) or {})   # ops #2610: a test can stand in for a helper
         from _vendor_ns import load_vendor_helpers     # ops #1872: the MongoDB key is fingerprint-checked by a shared helper
         load_vendor_helpers(ns)
