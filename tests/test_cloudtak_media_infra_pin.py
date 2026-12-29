@@ -32,6 +32,9 @@ ops #1865: the pin moves to v9.16.0 (MediaMTX 1.22.1). Still an amd64 + arm64 in
 
 ops #1523: the pin moves to v9.19.0 (camera-redirect SSRF fix in the MediaMTX build; HLS segment SSRF and secure-lease
 read checks in v9.17.0 and v9.18.0). Still an amd64 + arm64 index (2026-12-25).
+
+ops #2811: the pin moves to v9.21.0 (playlist limits, signed URL recheck, stream name path check, `POST /auth` on loopback
+only, 2-minute internal lease token). Still an amd64 + arm64 index (2026-12-28).
 """
 
 import ast
@@ -48,7 +51,7 @@ def _func(name):
 
 
 def test_single_multiarch_pin():
-    assert "MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.19.0'" in APP
+    assert "MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.21.0'" in APP
     assert 'MEDIA_INFRA_MULTIARCH = True' in APP
     body = _func('_cloudtak_build_override_yml')
     assert 'media_image = MEDIA_INFRA_IMAGE' in body
@@ -66,7 +69,7 @@ def test_arm64_source_build_is_skipped_for_a_multiarch_pin():
         if isinstance(n, ast.FunctionDef) and n.name == '_cloudtak_build_arm64_media'))
     ran, logs = [], []
     ns = {'_host_arch': lambda: 'arm64', 'MEDIA_INFRA_MULTIARCH': True,
-          'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.19.0',
+          'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.21.0',
           'subprocess': types.SimpleNamespace(run=lambda *a, **k: ran.append(a))}
     exec(compile(src, 'app.py', 'exec'), ns)
     assert ns['_cloudtak_build_arm64_media']('/nonexistent', plog=logs.append) is False
@@ -118,8 +121,23 @@ def test_pin_has_the_camera_redirect_ssrf_fix_ops1523():
     assert pin and tuple(int(x) for x in pin.groups()) >= (9, 19, 0)
 
 
+def test_pin_has_the_hls_proxy_and_lease_hardening_ops2811():
+    """v9.21.0 is the first media-infra with all five security releases after v9.16.0: v9.20.0 (playlist limits, signed
+    URL recheck against the lease, stream name path check) and v9.21.0 (`POST /auth` on loopback only, segment header
+    filter, path name checks). v9.19.0 has only the SSRF half. Fails on the v9.19.0 pin."""
+    pin = re.search(r"^MEDIA_INFRA_IMAGE = 'ghcr\.io/dfpc-coe/media-infra:v(\d+)\.(\d+)\.(\d+)'", APP, re.M)
+    assert pin and tuple(int(x) for x in pin.groups()) >= (9, 21, 0)
+
+
+def test_pin_still_needs_cloudtak_with_the_allow_list_route_ops2811():
+    """From v9.19.0 the media server reads `GET /api/video/proxy` (CloudTAK 14.21.12 and later). The vetted CloudTAK
+    release must not fall below it, or every internal video source is refused."""
+    vetted = re.search(r'^CLOUDTAK_VETTED_RELEASE = "(\d+)\.(\d+)\.(\d+)"', APP, re.M)
+    assert vetted and tuple(int(x) for x in vetted.groups()) >= (14, 21, 12)
+
+
 def test_media_patches_still_match_the_pinned_image_ops1523():
-    """v9.19.0 keeps the two lines our media patches rewrite: the reaper's `'ephemeral', 'all'` query and
+    """v9.19.0 and v9.21.0 keep the two lines our media patches rewrite: the reaper's `'ephemeral', 'all'` query and
     `source: path.proxy,` in createPayload. The converger needs both (checked against the upstream tag)."""
     apply = re.search(r"^_CT_MEDIA_APPLY_SH = r'''(.*?)'''", APP, re.S | re.M).group(1)
     assert "'ephemeral', 'all'" in apply and 'source: path.proxy,' in apply
