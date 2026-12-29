@@ -27,6 +27,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import sys
 import types
 import urllib.error
 import urllib.parse
@@ -35,6 +36,9 @@ import urllib.request
 import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / 'tests'))
+
+import app_ns  # noqa: E402  (app.py cannot be imported in a test; the shared loader, ops #2816)
 
 
 def _load(name, path):
@@ -166,13 +170,12 @@ def _converge(ak, tag=NEW, settings=None):
     """app.py's _ensure_app_access_policies, cut out of app.py, against the fake."""
     if settings is None:
         settings = {'meshrelay': {'tag': tag}}
-    start = APP.index('def _ensure_app_access_policies(')
     none = types.SimpleNamespace(is_access_binding=lambda b: False)
-    ns = {'json': json, 'W1_MFA_POLICY_NAME': MFA, 'REMOTE_ASSIST_OIDC_SLUG': 'remote-assist-oidc',
-          '_atlas_access': none,
-          '_uaslog_access': __import__('modules.uaslog_access', fromlist=['x']), '_portal_enabled': lambda: False,
-          'mod_registry': types.SimpleNamespace(meshrelay=M), 'load_settings': lambda: settings}
-    exec(APP[start:APP.index('\n\n\ndef ', start + 10)], ns)
+    uaslog = __import__('modules.uaslog_access', fromlist=['x'])   # the real TAK UAS Log access module (PR 1310), not a stub
+    ns = app_ns.load('_ensure_app_access_policies', json=json, W1_MFA_POLICY_NAME=MFA,
+                     REMOTE_ASSIST_OIDC_SLUG='remote-assist-oidc', _atlas_access=none, _uaslog_access=uaslog,
+                     _portal_enabled=lambda: False, mod_registry=types.SimpleNamespace(meshrelay=M),
+                     load_settings=lambda: settings)
     logs = []
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(urllib.request, 'urlopen', ak.urlopen)

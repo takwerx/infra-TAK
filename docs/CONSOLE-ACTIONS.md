@@ -50,6 +50,22 @@ infra-TAK rewrites `/etc/caddy/Caddyfile` on every deploy, domain change and Upd
 
 Only files ending in `.caddy` are read, so a `.bak` copy is ignored. Files must be readable by caddy (`0644`). Press **Reload** on the Caddy page to apply them; the page lists the files in use. If an include makes the Caddyfile invalid, infra-TAK writes it without any includes so every site keeps working, and the Caddy page names the files and Caddy's error. Fix the file and press **Reload** again.
 
+## TAK Server run by another tool
+
+If something other than this console runs this host's TAK Server, for example an Ansible deployment or Kubernetes that changes several hosts together, it can say so by writing `/etc/infratak/tak-managed-externally`. The file must be a regular file owned by root that nobody else can write, in a folder owned by root that nobody else can write and everyone can search (`0755`), neither a symlink; anything else is ignored, with one line in the journal. Its first line names the tool (at most 200 characters are shown); it may be empty. Make the file world-readable (`0644`) for the name to show: a file the console cannot read still counts, as managed by an unnamed tool.
+
+While it is there:
+
+- A notice bar at the top of every page says "TAK Server on this host is managed by <tool>". Closing it hides it until the next sign-in.
+- Guard Dog's TAK Server watches and database jobs stand down, and its `/health` stops checking TAK Server (see [GUARDDOG.md](GUARDDOG.md#scope)).
+
+The file is a signal, not a lock. The console's buttons and its own background work still work and can change TAK Server on this host alone. A tool that must be sure nothing changes TAK Server behind its back should not run this console on that host, or run it only while it wants the console to act. Two units can start or restart TAK Server even with the console stopped:
+
+- `takserver-cert-renewal.timer`, on a host where port 8446 uses the Let's Encrypt certificate: daily, it rebuilds TAK's 8446 keystore and restarts TAK Server if that keystore does not match Caddy's current certificate (after a renewal, or when something else replaced the keystore). Disable it if the tool decides when TAK Server restarts, and then renew the 8446 certificate with the tool.
+- Guard Dog's post-start unit, at boot (see [GUARDDOG.md](GUARDDOG.md#scope)).
+
+Delete the file to hand TAK Server back to the console. Nothing changes on a host without it.
+
 ## General Rules
 
 - **Deploy order matters:** Caddy → Authentik → Email Relay → TAK Server → TAK Portal → everything else
