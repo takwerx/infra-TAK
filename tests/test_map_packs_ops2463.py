@@ -64,6 +64,12 @@ def test_a_map_goes_out_and_comes_back_the_same(packs):
     assert packs.import_zip(zipped({**before, 'manifest.json': json.dumps(d)}), 'old') == 'old'
 
 
+def test_an_upload_on_python_3_9_and_3_10_comes_in(packs):
+    b = zipped(files(packs))
+    old = types.SimpleNamespace(read=b.read, seek=b.seek, tell=b.tell)      # tempfile.SpooledTemporaryFile has no seekable() before 3.11
+    assert packs.import_zip(old, 'new') == 'new' and files(packs, 'new') == files(packs)
+
+
 def _bad(b):
     m = json.loads(b['manifest.json'])
     pic = m['imagery']

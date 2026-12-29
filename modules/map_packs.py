@@ -161,6 +161,8 @@ class Packs:
 
     def import_zip(self, stream, name=''):
         """A pack from a zip that `export` made (or one with the same three files). All or nothing; returns its name."""
+        if not hasattr(stream, 'seekable'):         # Flask's upload file on Python 3.9 and 3.10 (Rocky 9, Ubuntu 22.04): it can seek but does not say so
+            stream.seekable = lambda: True
         try:
             with zipfile.ZipFile(stream) as z:
                 found = self._entries(z)
