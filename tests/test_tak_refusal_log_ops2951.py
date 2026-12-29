@@ -217,3 +217,67 @@ def test_the_two_real_routes_are_wrapped_under_login_required():
 
 def test_the_refusal_log_sits_in_the_console_config_dir():
     assert "TAK_REFUSAL_LOG = os.path.join(CONFIG_DIR, 'takserver_refusals.json')" in APP
+
+
+# ── two-server pair: versions, OS of each box, can the console reach the database box ────────
+
+def _pair_cfg(**over):
+    cfg = {'mode': 'two_server', 'database': {'port': 5432},
+           'server_one': {'host': '10.10.10.212', 'ssh_user': 'ubuntu', 'ssh_port': 22}}
+    cfg.update(over)
+    return cfg
+
+
+@pytest.fixture
+def pair():
+    return app_ns.load('_diag_split_pair_lines', re=re)
+
+
+def test_pair_report_names_both_versions_both_os_and_reachability(pair):
+    seen = {}
+
+    def probe(cfg, cmd, timeout=15, stdin_data=None):
+        seen['cmd'] = cmd
+        return True, 'OS=Ubuntu 22.04.5 LTS\nDBVER=5.7-RELEASE62'
+
+    text = '\n'.join(pair['_diag_split_pair_lines'](_pair_cfg(), probe=probe,
+                                                    core_version='5.7-RELEASE62', core_os='Ubuntu 22.04.5 LTS',
+                                                    port_open=lambda h, p: True))
+    assert 'core (this box): 5.7-RELEASE62 on Ubuntu 22.04.5 LTS' in text
+    assert 'database box 10.10.10.212: takserver-database 5.7-RELEASE62 on Ubuntu 22.04.5 LTS' in text
+    assert 'console to database box: SSH ok; PostgreSQL port 5432 open' in text
+    assert 'WARNING' not in text
+    assert 'takserver-database' in seen['cmd'] and 'os-release' in seen['cmd']
+
+
+def test_pair_report_says_when_the_console_cannot_reach_the_database_box(pair):
+    text = '\n'.join(pair['_diag_split_pair_lines'](
+        _pair_cfg(), probe=lambda *a, **k: (False, 'ssh: connect to host 10.10.10.212 port 22: Connection timed out'),
+        core_version='5.7-RELEASE62', core_os='Ubuntu 22.04.5 LTS', port_open=lambda h, p: False))
+    assert 'SSH from this console FAILED' in text and 'Connection timed out' in text
+    assert 'console to database box: SSH FAILED; PostgreSQL port 5432 NOT reachable' in text
+
+
+def test_pair_report_warns_on_different_releases(pair):
+    text = '\n'.join(pair['_diag_split_pair_lines'](
+        _pair_cfg(), probe=lambda *a, **k: (True, 'OS=Rocky Linux 9.4\nDBVER=5.7-RELEASE43'),
+        core_version='1:5.7-RELEASE62', core_os='Ubuntu 22.04.5 LTS', port_open=lambda h, p: True))
+    assert 'WARNING: core 5.7-RELEASE62 and database 5.7-RELEASE43 are different releases' in text
+    assert 'Rocky Linux 9.4' in text
+
+
+def test_pair_report_is_empty_off_a_pair_and_never_raises(pair):
+    f = pair['_diag_split_pair_lines']
+    assert f({'mode': 'single_server'}) == []
+    assert f({'mode': 'external_db'}) == []
+    assert f(_pair_cfg(server_one={'host': ''})) == []
+
+    def boom(*a, **k):
+        raise RuntimeError('x' * 500)
+    out = f(_pair_cfg(), probe=boom)
+    assert len(out) == 1 and 'could not be read' in out[0] and len(out[0]) < 250
+
+
+def test_pair_report_is_called_from_the_takserver_section_for_two_server():
+    sec = APP[APP.index('def _diag_section_takserver(settings):'):APP.index('def _diag_tak_api_ports(')]
+    assert "if _mode == 'two_server':" in sec and '_diag_split_pair_lines(' in sec
