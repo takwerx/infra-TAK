@@ -108,6 +108,8 @@ from modules import mediamtx_login as _ml   # ops #1273: keep the operator's Med
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
+from modules import patch_now_signed as _pns   # ops #2856: signed patch-now list
+from modules import release_sig as _rsig       # ops #2856: release tag signature check
 from modules import takserver_sso as _sso
 from modules import portal_users as _portal   # ops #2556: regular-user portal (hidden until done)
 from modules import logtimes as _logtimes     # ops #1679: times on every module log panel
@@ -5087,6 +5089,18 @@ def _tak_is_container():
     """True when TAK Server runs as a container (vs native systemd service).
     The control shim (Phase 3) routes systemctl/exec sites on this."""
     return _tak_install_method() == 'container'
+
+
+def _tak_container_external_db_error(mode, method):
+    """ops #2927: the container install (arm64, or a docker zip) always runs its own local
+    takserver-db container and never reads a managed database. Return a refusal message when
+    External / Managed DB is asked for on the container path, else None."""
+    if (mode or '').strip().lower() == 'external_db' and method == 'container':
+        return ('External / Managed DB is not available when TAK Server installs as a container '
+                '(ARM64, or the takserver-docker zip). The container install always uses its own '
+                'local database, so a managed database would be ignored. Choose One Server, or '
+                'use the .deb/.rpm package on a supported platform for External / Managed DB.')
+    return None
 
 # --------------------------------------------------------------------------
 # v10.0.1 — Container TAK Server constants + control shim (Phase 3)
@@ -12313,6 +12327,9 @@ def _w1_apply_mfa(h, log):
             log('W1: VERIFY FAILED — MFA binding missing on app %s' % slug); return False
         if _w1_ak_get(ak_url, f'core/applications/{slug}/', ak_headers).get('policy_engine_mode') != 'all':
             log('W1: VERIFY FAILED — %s policy_engine_mode is not "all"' % slug); return False
+        if slug == 'meshrelay':
+            # its two access bindings meant "either"; under `all` they mean "both" (modules/meshrelay.py)
+            _ensure_app_access_policies(ak_url, ak_headers, plog=log)
     w1['ak_app_slug'] = 'infratak'  # console marker for W4 assertion compatibility
 
     # 3) WS3: kill the recovery-flow session bypass — without this, anyone holding a
@@ -12573,6 +12590,8 @@ def _w1_reassert_app_mfa(log=None):
             entry['binding_pk'] = bind_pk
             changed += 1
             _log('W1 re-assert: MFA gate bound to late-created app %s' % slug)
+            if slug == 'meshrelay':     # as in _w1_apply_mfa
+                _ensure_app_access_policies(ak_url, ak_headers, plog=_log)
         if changed:
             save_hardening(h)
         _w1_unbind_recovery_login(h, _log)
@@ -17091,6 +17110,56 @@ def update_progress():
     return resp
 
 
+# ops #2856: Update Now on the main channel installs a release tag only when the tag is signed by
+# the takwerx release key (modules/release_sig.py, key in modules/release_signing.pub) and is not
+# older than the version that runs. Both checks only read: a refusal changes nothing on the box.
+_RELEASE_SIG_FAIL_MSG = ('The newest release did not pass our signature check, so it was not installed. '
+                         'Nothing was changed. Try Update Now again later. If this message stays, tell us.')
+_RELEASE_OLDER_MSG = ('The newest release on GitHub ({tag}) is older than the version this console runs '
+                      '({current}), so it was not installed. Nothing was changed. If this message stays, '
+                      'tell us.')
+
+
+def _update_release_tag_check(console_dir, git_cfg, tag_name, current_version=None,
+                              pubkey_path=None, env=None):
+    """(True, '') when refs/tags/<tag_name> may be installed by Update Now, else (False, plain
+    message). It must be: a release version not lower than the running one (an equal one is fine),
+    a signed tag object (a lightweight tag has none) for exactly this name, signed by a pinned
+    release key, and the local tag must resolve to the commit the signature covers."""
+    current = current_version or VERSION
+    offered, running = _rsig.version_key(tag_name), _rsig.version_key(current)
+    if offered is None:
+        print(f"Update Now: {tag_name!r} is not a release version, refused", flush=True)
+        return False, _RELEASE_SIG_FAIL_MSG
+    if running is not None and offered < running:
+        print(f"Update Now: {tag_name} is older than {current}, refused", flush=True)
+        return False, _RELEASE_OLDER_MSG.format(tag=tag_name, current=current)
+    run_env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0', **(env or {})}
+    try:
+        # bytes, not text: the signature covers the exact bytes of the tag object
+        obj = subprocess.run(list(git_cfg) + ['cat-file', 'tag', f'refs/tags/{tag_name}'],
+                             cwd=console_dir, capture_output=True, timeout=15, env=run_env)
+        if obj.returncode != 0:
+            print(f"Update Now: {tag_name} has no signed tag object, refused", flush=True)
+            return False, _RELEASE_SIG_FAIL_MSG
+        signed, why = _rsig.verify_tag_object(obj.stdout, tag_name,
+                                              pubkey_path or _rsig.RELEASE_PUBKEY)
+        if not signed:
+            print(f"Update Now: {tag_name} refused: {why}", flush=True)
+            return False, _RELEASE_SIG_FAIL_MSG
+        rp = subprocess.run(list(git_cfg) + ['rev-parse', '-q', '--verify', f'refs/tags/{tag_name}^{{commit}}'],
+                            cwd=console_dir, capture_output=True, text=True, timeout=15, env=run_env)
+        if rp.returncode != 0 or (rp.stdout or '').strip().lower() != signed:
+            print(f"Update Now: {tag_name} does not resolve to the signed commit {signed[:12]}, refused",
+                  flush=True)
+            return False, _RELEASE_SIG_FAIL_MSG
+    except Exception as e:
+        print(f"Update Now: release signature check failed for {tag_name}: {str(e)[:160]}", flush=True)
+        return False, _RELEASE_SIG_FAIL_MSG
+    print(f"Update Now: {tag_name} is signed by the takwerx release key (commit {signed[:12]})", flush=True)
+    return True, ''
+
+
 def _update_apply_run(_update_lock, _job_id):
     """The update itself (ops #905: it runs in the thread started by update_apply).
 
@@ -17204,6 +17273,11 @@ def _update_apply_run(_update_lock, _job_id):
                     'success': False,
                     'error': ('Could not find the newest release on GitHub. Nothing was changed. '
                               'Click Update Now again in a minute or two.')})
+            # ops #2856: signed by the takwerx release key and not older than this version, checked
+            # before anything reads or runs the new tree. A refusal changes nothing.
+            _sig_ok, _sig_msg = _update_release_tag_check(console_dir, git_cfg, tag_name, env=git_env)
+            if not _sig_ok:
+                return _fail_release_lock({'success': False, 'error': _sig_msg})
             target_label = tag_name
 
         # ops #1329 (items 1-3): with HEAD still where it was, read the new tree, install the
@@ -18065,6 +18139,69 @@ def _rollback_relay_slot_hazard_here(label):
         return ''
 
 
+def _console_release_service_keys(console_dir, ref):
+    """The keys of SERVICE_DOMAIN_DEFAULTS as release `ref` holds them (the services that get a web
+    address), as a set. None when git cannot read it or the table is not found: no answer, no warning.
+    Read from git's copy, never from the checkout."""
+    if not _ROLLBACK_REF_RE.fullmatch(str(ref or '')):
+        return None
+    try:
+        r = _rollback_git(console_dir, ['grep', '-h', '-A', '80', '-E', r'^SERVICE_DOMAIN_DEFAULTS[[:space:]]*=', ref, '--', 'app.py'])
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    keys, opened = set(), False
+    for line in (r.stdout or '').splitlines():
+        if not opened:
+            opened = line.startswith('SERVICE_DOMAIN_DEFAULTS')
+            continue
+        if line.startswith('}'):
+            return keys or None
+        m = re.match(r'''\s*['"]([A-Za-z0-9_]+)['"]\s*:''', line)
+        if m:
+            keys.add(m.group(1))
+    return None                    # the closing brace is not there: do not guess
+
+
+def _rollback_unknown_module_hazard(console_dir, ref, label, installed):
+    """Plain words for the modules whose web address stops after a rollback, else ''. ops #2868 (found in
+    the 10.5.2 T&E, ops #2727): the older console builds the Caddyfile from the modules it knows. A
+    module added after it (TAK UAS Log, for 10.5.1) gets no site, so its address stops serving the app
+    until Update Now. Containers and data stay. The older code cannot be changed, so say it first.
+    `installed`: [(service key, name shown to the operator)] for each installed module that has a web
+    address on this box. A module counts as unknown when the older release's SERVICE_DOMAIN_DEFAULTS
+    has no key for it."""
+    if not installed:
+        return ''
+    known = _console_release_service_keys(console_dir, ref)
+    if not known:
+        return ''                  # git cannot say: no answer, no warning
+    names = [str(name or key) for key, name in installed if key not in known]
+    if not names:
+        return ''
+    if len(names) == 1:
+        who, what = names[0], 'its web address'
+        verb = 'does not know this module'
+    else:
+        who, what = ', '.join(names[:-1]) + ' and ' + names[-1], 'their web addresses'
+        verb = 'does not know these modules'
+    return (f'{label} {verb}: {who}. After the rollback, {what} will stop serving the app, because that '
+            'version leaves the module out of the Caddy file. The containers and the data stay. '
+            'Press Update Now again to bring the address back.')
+
+
+def _rollback_unknown_module_hazard_here(console_dir, ref, label):
+    """_rollback_unknown_module_hazard with this box's own modules. Never raises: no answer, no warning."""
+    try:
+        mods = detect_modules()
+        installed = [(k, (mods.get(k) or {}).get('name') or k) for k in SERVICE_DOMAIN_DEFAULTS
+                     if (mods.get(k) or {}).get('installed')]
+        return _rollback_unknown_module_hazard(console_dir, ref, label, installed)
+    except Exception:
+        return ''
+
+
 def _rollback_pin_message(label, changes, hazards=()):
     """Plain words for the operator: what the older release puts back by itself, and what it
     would break on this server."""
@@ -18098,7 +18235,8 @@ def console_rollback_preview_api():
         changes = []
     hazards = [h for h in (_rollback_redis_hazard_here(console_dir, ref, label),
                            _rollback_print_hazard_here(console_dir, ref, label),
-                           _rollback_relay_slot_hazard_here(label)) if h]
+                           _rollback_relay_slot_hazard_here(label),
+                           _rollback_unknown_module_hazard_here(console_dir, ref, label)) if h]
     return jsonify({'ok': True, 'available': True, 'label': label,
                     'changes': [{'name': n, 'now': a, 'then': b} for n, a, b in changes],
                     'hazards': hazards,
@@ -18143,6 +18281,7 @@ def console_rollback_api():
         redis_hazard = _rollback_redis_hazard_here(console_dir, target, f'Version {label}')
         print_hazard = _rollback_print_hazard_here(console_dir, target, f'Version {label}')   # ops #1468
         relay_hazard = _rollback_relay_slot_hazard_here(f'Version {label}')   # ops #1495
+        module_hazard = _rollback_unknown_module_hazard_here(console_dir, target, f'Version {label}')   # ops #2868
         try:
             _start_boot_deferred_containers()      # ops #1877: older scripts do not read the boot list
         except Exception:
@@ -18229,7 +18368,7 @@ def console_rollback_api():
                 f'Version {label}',
                 _rollback_pin_changes(console_dir, target,
                                       (s.get('update_channel') or 'main').strip().lower(), globals()),
-                [redis_hazard, print_hazard, relay_hazard])
+                [redis_hazard, print_hazard, relay_hazard, module_hazard])
         except Exception:
             pin_note = ''
         _detached_console_restart()
@@ -18341,6 +18480,10 @@ def takserver_save_deployment_config():
     ident_err = _tak_db_ident_error(cfg)
     if ident_err:
         return jsonify({'success': False, 'error': ident_err}), 400
+    # ops #2927: do not save External / Managed DB on a container box (it would be ignored).
+    _ctr_err = _tak_container_external_db_error(cfg.get('mode'), _tak_install_method())
+    if _ctr_err:
+        return jsonify({'success': False, 'error': _ctr_err}), 400
     settings = load_settings()
     settings['tak_deployment'] = cfg
     save_settings(settings)
@@ -26781,7 +26924,7 @@ def _takserver_tested_card_state(installed_version):
             threading.Thread(target=_takserver_tested_refresh, daemon=True).start()
         return _tst.page_state(installed_version, _tst.cached(_TAKSERVER_TESTED_CACHE))
     except Exception:
-        return {'tested': '', 'tested_date': '', 'state': 'unknown'}
+        return {'tested': '', 'tested_date': '', 'state': 'unknown', 'security': False}
 
 
 def _takserver_tested_items(unknown):
@@ -40254,11 +40397,14 @@ def _os_security_items(seen, unknown, now=None):
 # ── ops #377: patch-now security fixes ─────────────────────────────────────────
 # Some fixes cannot wait for the 36 h grace or the 6 h sweep (actively exploited, critical,
 # "patch now"). Three signals mark a fix patch-now, each from evidence, never a guess:
-#   1. PATCH_NOW_FEED_URL: a takwerx list every box reads hourly (package, fixed version per
-#      OS, what it fixes in plain words). Editing it on GitHub flags a CVE fleet-wide within
-#      the hour, without a release. Each box compares its OWN installed version (dpkg/rpm)
-#      with the fixed one, so "still exposed" and "fixed" come from the package manager.
-#      apt has no offline severity, so on Ubuntu this list is the only patch-now signal.
+#   1. The signed patch-now list: a takwerx list every box reads hourly (package, fixed version
+#      per OS, what it fixes in plain words). It is patch-now.json + .sig in the catalog repo,
+#      signed with the catalog key (modules/patch_now_signed.py has the rules, ops #2856), so
+#      only a list we signed can make a box mail. Publishing a new signed list flags a CVE
+#      fleet-wide within the hour, without a release. Each box compares its OWN installed
+#      version (dpkg/rpm) with the fixed one, so "still exposed" and "fixed" come from the
+#      package manager. apt has no offline severity, so on Ubuntu this list is the only
+#      patch-now signal.
 #   2. A Rocky/RHEL security advisory that dnf rates Critical, for an available update.
 #   3. A critical GitHub advisory that a pending Docker / containerd / Caddy / NetBird update
 #      fixes. Those come from their own repos, which unattended-upgrades skips by design and
@@ -40266,7 +40412,7 @@ def _os_security_items(seen, unknown, now=None):
 #      the ordinary security email (once per version), just not the urgent repeat.
 # A patch-now item mails on the next hourly check, skips the grace, and mails again every
 # 24 h until fixed. Ordinary security patches keep the grace and the one-email rule.
-PATCH_NOW_FEED_URL = 'https://raw.githubusercontent.com/takwerx/infra-TAK/main/security/patch-now.json'
+_PATCH_NOW_CACHE = os.path.join(CONFIG_DIR, 'patch-now')
 PATCH_NOW_CHECK_INTERVAL_S = 3600
 PATCH_NOW_REPEAT_S = 24 * 3600
 PATCH_NOW_FEED_MAX_AGE_S = 7 * 24 * 3600   # last good copy carries a GitHub outage this long
@@ -40413,7 +40559,7 @@ def _pkg_restart_impact(name):
 
 def _patch_now_parse(doc):
     """Validated advisories of a patch-now document. A malformed entry is dropped whole,
-    never half-used. Shape (security/patch-now.json):
+    never half-used. Shape (the "advisories" of the signed patch-now.json, ops #2856):
       {"advisories": [{"id": "CVE-2026-12345",
                        "what": "plain words: what the flaw lets an attacker do",
                        "why": "plain words: why it is urgent (optional)",
@@ -40447,31 +40593,63 @@ def _patch_now_parse(doc):
     return out
 
 
-def _patch_now_advisories(feed, now):
-    """(advisories, feed, ok): PATCH_NOW_BUILTIN plus the fetched list. `feed` is the last
-    good copy ({'at', 'advisories'}, persisted by the caller): a GitHub blip falls back to it
-    for PATCH_NOW_FEED_MAX_AGE_S so reminders do not stop because GitHub did. A 404 is a
-    real "nothing listed". ok=False: no usable list, the caller must treat it as unknown."""
-    import urllib.request
-    import urllib.error
-    feed = feed if isinstance(feed, dict) else {}
+def _patch_now_refresh():
+    """ops #2856: fetch the signed patch-now list at the current commit of the catalog repo's
+    main branch. Returns the verified list (dict) when this fetch proved it current, else None.
+    Never raises. Same rules as _takserver_tested_refresh: both files come from one commit sha,
+    the signature decides, the serial never goes down, and the .sig is written first. A refused
+    or unreadable list (no network, 404, wrong key, older serial, expired, other kind) changes
+    nothing: the verified cache stays as it was."""
     try:
-        req = urllib.request.Request(PATCH_NOW_FEED_URL, headers={'User-Agent': 'infra-TAK'})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            doc = json.loads(resp.read(256 * 1024).decode())
-        feed = {'at': now, 'advisories': _patch_now_parse(doc)}
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            feed = {'at': now, 'advisories': []}
-        else:
-            print(f"[update-notify] patch-now list unreadable: HTTP {e.code}", flush=True)
+        _ref = f'refs/heads/{_pns.PN_BRANCH}'
+        sha = str((_git_ls_remote(_ref, repo=_pns.PN_REPO) or {}).get(_ref) or '')
+        if not _pns.COMMIT_RE.fullmatch(sha):
+            raise ValueError('GitHub returned no commit for the patch-now list')
+        base = f'https://raw.githubusercontent.com/{_pns.PN_REPO}/{sha}/{_pns.PN_FILE}'
+        raw = _takportal_verified_http(base, _pns.PN_MAX_BYTES)
+        sig = _takportal_verified_http(base + '.sig', 4096)
+        have = _pns.cached(_PATCH_NOW_CACHE)
+        try:
+            seen = int((load_settings() or {}).get('patch_now_serial') or 0)
+        except Exception:
+            seen = 0
+        d, why = _pns.accept_fetched(raw, sig, max(_pns.serial_of(have), seen))
+        if d is None:
+            print(f"[update-notify] patch-now list {sha[:12]} refused: {why}", flush=True)
+            return None
+        if have is None or _pns.serial_of(d) != _pns.serial_of(have):
+            # sig first: a cached file with no matching sig is never trusted
+            _etlcat_cache_write(_pns.PN_FILE + '.sig', sig, cache_dir=_PATCH_NOW_CACHE)
+            _etlcat_cache_write(_pns.PN_FILE, raw, cache_dir=_PATCH_NOW_CACHE)
+            s = load_settings()
+            s['patch_now_serial'] = max(seen, _pns.serial_of(d))
+            save_settings(s)
+        return d
     except Exception as e:
-        print(f"[update-notify] patch-now list unreadable: {e}", flush=True)
+        print(f"[update-notify] patch-now list unreadable: {str(e)[:160]}", flush=True)
+        return None
+
+
+def _patch_now_advisories(feed, now):
+    """(advisories, feed, ok): PATCH_NOW_BUILTIN plus the signed list. `feed` is
+    {'at': last time a fetch proved the list current, 'serial': its serial}, persisted by the
+    caller. The advisories always come from the verified cache (_pns.cached, signature checked
+    again on every read), never from `feed`. A GitHub blip, a 404 or a refused list keeps the
+    last verified list for PATCH_NOW_FEED_MAX_AGE_S, so reminders do not stop because GitHub
+    did. "Nothing listed" is a signed list with no advisories. ok=False: no usable list (none
+    verified yet, too old, or a saved state from before the signed list): the caller must treat
+    it as unknown, which carries the reminder state."""
+    feed = feed if isinstance(feed, dict) else {}
+    d = _patch_now_refresh()
+    if d is not None:
+        feed = {'at': now, 'serial': _pns.serial_of(d)}
+    rec = _pns.cached(_PATCH_NOW_CACHE)
     try:
-        ok = now - float(feed.get('at') or 0) <= PATCH_NOW_FEED_MAX_AGE_S
+        ok = (rec is not None and _pns.serial_of(feed) > 0
+              and now - float(feed.get('at') or 0) <= PATCH_NOW_FEED_MAX_AGE_S)
     except (TypeError, ValueError):
         ok = False
-    listed = _patch_now_parse({'advisories': feed.get('advisories')}) if ok else []
+    listed = _patch_now_parse(rec) if ok else []
     return _patch_now_parse({'advisories': list(PATCH_NOW_BUILTIN)}) + listed, feed, ok
 
 
@@ -41199,7 +41377,8 @@ def _update_notify_check_once(fast=False):
         elif sec_items:
             subj = f"🔒 Security update pending on {server_id} — update this machine"
         elif all(p.get('tested_new') for p in new_items):
-            subj = f"✅ TAK Server {new_items[0]['target']} tested: ready to update on {server_id}"
+            subj = (f"🆕 New TAK Server release for {new_items[0].get('line') or 'your version'}: "
+                    f"{new_items[0]['target']} ({server_id})")
         elif all(p.get('etl_new') for p in new_items):
             subj = (f"🆕 New ETL available on {server_id}" if len(new_items) == 1
                     else f"🆕 {len(new_items)} new ETLs available on {server_id}")
@@ -63086,6 +63265,7 @@ def run_takportal_deploy():
 
         # Configure Authentik forward auth for TAK Portal (main: if fqdn and ak_token, single try block)
         fqdn = settings.get('fqdn', '')
+        forward_auth_ok = False
         if fqdn and ak_token:
             plog("")
             plog("\u2501\u2501\u2501 Configuring Authentik Forward Auth \u2501\u2501\u2501")
@@ -63161,61 +63341,23 @@ def run_takportal_deploy():
                     plog(f"  ⚠ No invalidation flow found after 15 min — proxy provider skipped")
 
                 # Create proxy provider
+                # ops #2924: a timed-out POST can still finish on the server, so the helper looks the
+                # provider up by name, retries with a longer timeout, and the deploy fails below
+                # when no application exists at the end (it used to say "deployed successfully").
                 provider_pk = None
                 if flow_pk and inv_flow_pk:
-                    try:
-                        _tp_host = f'https://{_pub_hostport(_get_service_domain(settings, "takportal") or f"takportal.{fqdn}")}'
-                        _tp_cookie = f'.{fqdn.split(":")[0]}'
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/',
-                            data=json_mod.dumps({'name': 'TAK Portal Proxy', 'authorization_flow': flow_pk,
-                                'invalidation_flow': inv_flow_pk,
-                                'external_host': _tp_host, 'mode': 'forward_single',
-                                'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _tp_cookie}).encode(),
-                            headers=_ak_headers, method='POST')
-                        resp = _urlreq.urlopen(req, timeout=10)
-                        provider_pk = json_mod.loads(resp.read().decode())['pk']
-                        plog(f"  \u2713 Proxy provider created")
-                    except Exception as e:
-                        if hasattr(e, 'code') and e.code == 400:
-                            req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/?search=TAK+Portal', headers=_ak_headers)
-                            resp = _urlreq.urlopen(req, timeout=10)
-                            results = json_mod.loads(resp.read().decode())['results']
-                            if results:
-                                provider_pk = results[0]['pk']
-                                try:
-                                    req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/{provider_pk}/',
-                                        data=json_mod.dumps({'external_host': _tp_host, 'cookie_domain': _tp_cookie}).encode(),
-                                        headers=_ak_headers, method='PATCH')
-                                    _urlreq.urlopen(req, timeout=10)
-                                except Exception:
-                                    pass
-                            plog(f"  \u2713 Proxy provider already exists (external_host updated)")
-                        else:
-                            plog(f"  \u26a0 Proxy provider error: {str(e)[:100]}")
+                    _tp_host = f'https://{_pub_hostport(_get_service_domain(settings, "takportal") or f"takportal.{fqdn}")}'
+                    _tp_cookie = f'.{fqdn.split(":")[0]}'
+                    provider_pk = _ak_ensure_proxy_provider(_ak_url, _ak_headers,
+                        {'name': 'TAK Portal Proxy', 'authorization_flow': flow_pk,
+                         'invalidation_flow': inv_flow_pk,
+                         'external_host': _tp_host, 'mode': 'forward_single',
+                         'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _tp_cookie}, plog)
 
                 # Create application (retry — Authentik API can be slow on fresh deploys)
                 if provider_pk:
-                    app_created = False
-                    for app_attempt in range(1, 4):
-                        try:
-                            req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/',
-                                data=json_mod.dumps({'name': 'TAK Portal', 'slug': 'tak-portal',
-                                    'provider': provider_pk, 'open_in_new_tab': True}).encode(),
-                                headers=_ak_headers, method='POST')
-                            _urlreq.urlopen(req, timeout=30)
-                            plog(f"  \u2713 Application 'TAK Portal' created")
-                            app_created = True
-                            break
-                        except Exception as e:
-                            if hasattr(e, 'code') and e.code == 400:
-                                plog(f"  \u2713 Application 'TAK Portal' already exists")
-                                app_created = True
-                                break
-                            elif app_attempt < 3:
-                                plog(f"  \u26a0 Application create: {str(e)[:60]} (retry {app_attempt}/2)")
-                                time.sleep(5)
-                            else:
-                                plog(f"  \u26a0 Application error: {str(e)[:80]}")
+                    app_created = _ak_ensure_takportal_app(_ak_url, _ak_headers, provider_pk, plog, repoint=True)
+                    forward_auth_ok = bool(app_created)
 
                     # Add to embedded outpost (retry-safe; API can still be warming up)
                     outpost_ok = False
@@ -63259,6 +63401,16 @@ def run_takportal_deploy():
                         plog("  \u26a0 Continuing -- outpost attach can self-heal on Authentik reconfigure")
             except Exception as e:
                 plog(f"  \u26a0 Forward auth setup error: {str(e)[:100]}")
+            if not forward_auth_ok:
+                # ops #2924: no Authentik application means takportal.<fqdn> answers 404. Do not say success.
+                plog("")
+                plog("=" * 50)
+                plog("\u2717 TAK Portal containers run, but the Authentik application 'TAK Portal' was not made.")
+                plog("  takportal.<domain> answers 404 until it exists. Restart the console: it makes the application.")
+                plog("=" * 50)
+                _update_boot_stagger_service()
+                takportal_deploy_status.update({'running': False, 'error': True})
+                return
 
         plog("")
         plog("=" * 50)
@@ -69962,7 +70114,17 @@ MEDIA_PORT_SRT=18890
 # infra-TAK writes that list (private-address video). On a CloudTAK without the route every internal source is refused.
 # Upstream diff from v9.16.0: mediamtx.yml unchanged; persist.ts keeps `'ephemeral', 'all'`; payload.ts keeps
 # `source: path.proxy,` (both our patches still match). amd64 + arm64 index checked 2026-12-25.
-MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.19.0'
+# ops #2811, Dec 28, 2026 (SECURITY): v9.21.0 (2026-12-26) adds the rest of the HLS proxy and Video Lease fixes: playlist size
+# and time limits (1 MB, 5,000 entries, 10 s) and a cap on cached entries per lease (v9.20.0); the signed playlist URL is
+# rechecked against the lease; an uppercase `HTTP://` source counts as HLS; a stream name with a path is refused (v9.20.0);
+# segment headers are filtered; path names are checked in the management routes and the path sync; `POST /auth` answers on
+# loopback only (MediaMTX calls 127.0.0.1:9995 inside the container); the internal lease token to CloudTAK lives 2 minutes;
+# `coturn::url` and MTX_WEBRTCADDITIONALHOSTS are written only when they are host names or addresses (v9.21.0). The allow
+# list work of ops #1523 is unchanged. Upstream diff from v9.19.0: mediamtx.yml unchanged; persist.ts still has
+# `'ephemeral', 'all'` (upstream's own now); payload.ts still has `source: path.proxy,` (both our patches still match).
+# amd64 + arm64 index checked 2026-12-28. The image still carries glib CVE-2026-58016 (2.88.4-r0, fixed in r1): the
+# base image is unchanged, so this upgrade does not close that scan finding.
+MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.21.0'
 MEDIA_INFRA_MULTIARCH = True
 
 # ops #110: the postgis image the CloudTAK override pins (wins over CloudTAK's own pin).
@@ -75103,7 +75265,7 @@ def _patch_cloudtak_compose_ports(cloudtak_dir=None):
       media 8888 HLS  Tier 3 → 127.0.0.1:PORT:8888 (via MEDIA_PORT_HLS)
       media RTSP/RTMP/SRT  Tier 1 → public, but listen on + publish the host port 1:1
                        (18554, 11935, 18890/udp) — _cloudtak_media_listen_patch()
-      postgis 5433    Tier 4 → removed
+      postgis 5433    Tier 4 → removed (both `"5433:5432"` and `127.0.0.1:5433:5432`)
       store 9000      Tier 4 → removed
       store 9002      Tier 3 → 127.0.0.1:9002:9002
     """
@@ -75163,9 +75325,15 @@ def _patch_cloudtak_compose_ports(cloudtak_dir=None):
             # stream URLs CloudTAK hands out are reachable (ops #193, GH #256).
             _ct = _cloudtak_media_listen_patch(_ct)
 
-            # Tier 4: postgis 5433 — remove the ports block entirely
+            # Tier 4: postgis 5433 — remove the ports block entirely.
+            # Upstream CloudTAK changed the line from `- "5433:5432"` to the unquoted
+            # `- 127.0.0.1:5433:5432`, which the old pattern missed, so postgis kept its
+            # loopback publish (ops #2872, found in ops #2782). Match both forms: optional
+            # quote, optional host IP (127.0.0.1 / 0.0.0.0), optional /tcp, optional
+            # trailing comment. The end anchor keeps `5433:54320` from matching.
             _ct = _re.sub(
-                r'\n([ \t]+)ports:[ \t]*\n\1[ \t]+- "?5433:5432"?',
+                r'\n([ \t]+)ports:[ \t]*\n\1[ \t]+- ["\']?(?:(?:127\.0\.0\.1|0\.0\.0\.0):)?5433:5432(?:/tcp)?["\']?'
+                r'[ \t]*(?:#[^\n]*)?(?=\n|$)',
                 '', _ct
             )
 
@@ -87256,6 +87424,128 @@ def _repair_embedded_outpost_all_apps(ak_url, ak_headers, settings, plog=None):
         _log(f"  ⚠ Repair outpost: {str(e)[:80]}")
 
 
+def _ak_find_proxy_provider(ak_url, ak_headers, name):
+    """ops #2924: the proxy provider with this exact name, or None. None also when Authentik does not answer."""
+    import urllib.request as _req
+    try:
+        r = _req.Request(f'{ak_url}/api/v3/providers/proxy/?page_size=200', headers=ak_headers)
+        for prov in json.loads(_req.urlopen(r, timeout=20).read().decode()).get('results', []):
+            if (prov.get('name') or '').strip() == name and prov.get('pk'):
+                return prov
+    except Exception:
+        pass
+    return None
+
+
+def _ak_ensure_proxy_provider(ak_url, ak_headers, body, plog=None):
+    """ops #2924: make the proxy provider and return its pk, or None. Never gives up on one timeout.
+
+    A POST that times out on the client can still finish on the Authentik server. So before and
+    after each try we look the provider up by its exact name. A HTTP 400 means the name is taken:
+    we use that provider and set its host (the PATCH needs the provider's own `mode`, ops #708).
+    Any other error (timeout, 5xx) waits a little and tries again with a longer timeout."""
+    import urllib.request as _req
+    log = plog or (lambda m: None)
+    name = body['name']
+
+    def _use(prov):
+        pk = prov['pk']
+        patch = {'external_host': body['external_host'], 'cookie_domain': body['cookie_domain'],
+                 'mode': prov.get('mode') or body['mode']}
+        try:
+            _req.urlopen(_req.Request(f'{ak_url}/api/v3/providers/proxy/{pk}/',
+                data=json.dumps(patch).encode(), headers=ak_headers, method='PATCH'), timeout=30)
+        except Exception as e:
+            log(f"  ⚠ Proxy provider host update: {str(e)[:80]}")
+        return pk
+
+    for attempt, timeout in enumerate((30, 60), start=1):
+        found = _ak_find_proxy_provider(ak_url, ak_headers, name)
+        if found:
+            log("  ✓ Proxy provider already exists (external_host updated)")
+            return _use(found)
+        try:
+            resp = _req.urlopen(_req.Request(f'{ak_url}/api/v3/providers/proxy/',
+                data=json.dumps(body).encode(), headers=ak_headers, method='POST'), timeout=timeout)
+            pk = json.loads(resp.read().decode())['pk']
+            log("  ✓ Proxy provider created")
+            return pk
+        except Exception as e:
+            if getattr(e, 'code', None) == 400:
+                found = _ak_find_proxy_provider(ak_url, ak_headers, name)
+                if found:
+                    log("  ✓ Proxy provider already exists (external_host updated)")
+                    return _use(found)
+                log(f"  ⚠ Proxy provider refused (HTTP 400): {str(e)[:100]}")
+                return None
+            log(f"  ⚠ Proxy provider error: {str(e)[:100]} (try {attempt}/2)")
+            time.sleep(5)
+    # Last look: the server may have finished the second POST after we gave up.
+    found = _ak_find_proxy_provider(ak_url, ak_headers, name)
+    if found:
+        log("  ✓ Proxy provider found after the timeout")
+        return _use(found)
+    return None
+
+
+def _ak_get_application(ak_url, ak_headers, slug):
+    """ops #2924: the application with this slug, or None (missing, or Authentik does not answer)."""
+    import urllib.request as _req
+    try:
+        r = _req.Request(f'{ak_url}/api/v3/core/applications/{slug}/', headers=ak_headers)
+        return json.loads(_req.urlopen(r, timeout=20).read().decode())
+    except Exception:
+        return None
+
+
+def _ak_ensure_takportal_app(ak_url, ak_headers, provider_pk, plog=None, repoint=False):
+    """ops #2924: make the `tak-portal` application and check Authentik lists it. True only when it exists.
+
+    After a timeout we look the application up before we try again, because the server may have
+    made it. An application with no provider is set to ours. An application on another provider is
+    set to ours only when repoint is True (the deploy); the console-start heal leaves it alone."""
+    import urllib.request as _req
+    log = plog or (lambda m: None)
+    slug = 'tak-portal'
+
+    def _have(app):
+        cur = app.get('provider')
+        if cur != provider_pk and (cur is None or repoint):
+            try:
+                _req.urlopen(_req.Request(f'{ak_url}/api/v3/core/applications/{slug}/',
+                    data=json.dumps({'provider': provider_pk}).encode(), headers=ak_headers, method='PATCH'), timeout=30)
+                log("  ✓ Application 'TAK Portal' set to the TAK Portal provider")
+            except Exception as e:
+                log(f"  ⚠ Application provider update: {str(e)[:80]}")
+        return True
+
+    for attempt in range(1, 4):
+        app = _ak_get_application(ak_url, ak_headers, slug)
+        if app:
+            log("  ✓ Application 'TAK Portal' already exists")
+            return _have(app)
+        try:
+            _req.urlopen(_req.Request(f'{ak_url}/api/v3/core/applications/',
+                data=json.dumps({'name': 'TAK Portal', 'slug': slug,
+                    'provider': provider_pk, 'open_in_new_tab': True}).encode(),
+                headers=ak_headers, method='POST'), timeout=30)
+            log("  ✓ Application 'TAK Portal' created")
+            return True
+        except Exception as e:
+            if getattr(e, 'code', None) == 400:
+                app = _ak_get_application(ak_url, ak_headers, slug)
+                if app:
+                    log("  ✓ Application 'TAK Portal' already exists")
+                    return _have(app)
+                log(f"  ⚠ Application refused (HTTP 400): {str(e)[:80]}")
+                return False
+            log(f"  ⚠ Application create: {str(e)[:60]} (try {attempt}/3)")
+            if attempt < 3:
+                time.sleep(5)
+    # Last look: the server may have finished the last POST after we gave up.
+    return bool(_ak_get_application(ak_url, ak_headers, slug))
+
+
 def _sync_authentik_takportal_provider_url(settings, plog=None):
     """Set TAK Portal Proxy external_host/cookie_domain, ensure provider+app exist and are on embedded outpost (fixes 404 on takportal.fqdn)."""
     import urllib.request as _req
@@ -87311,29 +87601,17 @@ def _sync_authentik_takportal_provider_url(settings, plog=None):
             except Exception:
                 pass
             if flow_pk and inv_flow_pk:
-                try:
-                    body = json.dumps({'name': 'TAK Portal Proxy', 'authorization_flow': flow_pk, 'invalidation_flow': inv_flow_pk,
-                        'external_host': desired_host, 'mode': 'forward_single', 'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': desired_cookie})
-                    pr = _req.Request(f'{ak_url}/api/v3/providers/proxy/', data=body.encode(), headers=ak_headers, method='POST')
-                    provider_pk = json.loads(_req.urlopen(pr, timeout=10).read().decode()).get('pk')
-                except urllib.error.HTTPError as e:
-                    if e.code == 400:
-                        sr = _req.Request(f'{ak_url}/api/v3/providers/proxy/?search=TAK+Portal', headers=ak_headers)
-                        results = json.loads(_req.urlopen(sr, timeout=10).read().decode()).get('results', [])
-                        if results:
-                            provider_pk = results[0].get('pk')
-                except Exception:
-                    pass
-            if provider_pk:
-                try:
-                    _req.urlopen(_req.Request(f'{ak_url}/api/v3/core/applications/',
-                        data=json.dumps({'name': 'TAK Portal', 'slug': 'tak-portal', 'provider': provider_pk, 'open_in_new_tab': True}).encode(),
-                        headers=ak_headers, method='POST'), timeout=10)
-                except urllib.error.HTTPError as e:
-                    if e.code != 400:
-                        pass
-        # open_in_new_tab is only set when the app is created above: it is the
+                # ops #2924: longer timeout, a look-up by name after a timeout (the server may have made it).
+                provider_pk = _ak_ensure_proxy_provider(ak_url, ak_headers,
+                    {'name': 'TAK Portal Proxy', 'authorization_flow': flow_pk, 'invalidation_flow': inv_flow_pk,
+                     'external_host': desired_host, 'mode': 'forward_single',
+                     'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': desired_cookie}, plog)
+        # ops #2924: a provider with no application is the state a timed-out deploy leaves (404 on
+        # takportal.<fqdn>). Make the application for it, also when the provider was already there.
+        # open_in_new_tab is only set when the app is created: it is the
         # operator's launch preference, and this runs on every console update (#151).
+        if provider_pk is not None:
+            _ak_ensure_takportal_app(ak_url, ak_headers, provider_pk, plog)
         if provider_pk is not None:
             _outpost_add_providers_safe(ak_url, ak_headers, [provider_pk])
         # Ensure all deployed apps (infra-TAK, MediaMTX, Node-RED, TAK Portal) are on the outpost
@@ -87541,7 +87819,7 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
         # "Allow authentik Admins" to it after any console restart and locked regular users out (P0, Nov 29).
         # Only this one slug is added; no wildcard, never "all apps".
         user_visible_slugs = ['tak-portal', 'stream', 'mediamtx', 'ldap', 'tak-server-sso']   # = takserver_sso.SLUG (tests/test_takserver_sso_ops1550.py pins that)
-        # MeshRelay's OIDC client (modules/meshrelay.py OIDC_SLUG; not 'meshrelay', the admins-only
+        # MeshRelay's OIDC client (modules/meshrelay.py OIDC_SLUG; not 'meshrelay', the
         # forward-auth application, which stays restricted). MeshRelay v4.16.0's self-service phone
         # setup page signs ordinary users in through this client, so they must be allowed to
         # authorize it. It gives no dashboard: MeshRelay refuses a dashboard sign-in from anyone in
@@ -87582,6 +87860,21 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
             reported as 'already restricted' — this is an access control, and a silent
             failure here is what let unbound admin-only apps stay world-visible."""
             bindings = _api_get(f'policies/bindings/?target={app_pk}&page_size=100')['results']
+            # TAK UAS Log carries its own access policy (modules/uaslog_access.py). An
+            # "Allow authentik Admins" binding an earlier build left beside it is one more
+            # requirement under policy_engine_mode=all (Hardened posture), which turns the
+            # instance's non-admin group members away (ops #2876). So this comes BEFORE the
+            # "already" test below, which an old admins binding would satisfy. The binding goes
+            # only while the access binding is in force in the same list.
+            for _stale in _uaslog_access.stale_admins_bindings(bindings):
+                try:
+                    _api_delete(f'policies/bindings/{_stale["pk"]}/')
+                    _log(f"  ✓ {app_name}: removed {pol_name!r}, the instance's own access policy admits the administrators")
+                except Exception as _e:
+                    _log(f"  ⚠ {app_name}: could not remove {pol_name!r} ({str(_e)[:60]}) — "
+                         f"the instance's group members stay locked out under the Hardened posture until it is removed")
+            if any(_uaslog_access.is_access_binding(b) for b in bindings):
+                return 'already'
             already = any(
                 str(b.get('policy')) == str(pol_pk) or
                 (b.get('policy_obj', {}) or {}).get('name') == pol_name
@@ -87594,9 +87887,6 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
             # one more requirement under policy_engine_mode=all (Hardened posture),
             # which turns the agency's administrators away (ops #979).
             if any(_atlas_access.is_access_binding(b) for b in bindings):
-                return 'already'
-            # The same for TAK UAS Log, with its own policy (modules/uaslog_access.py).
-            if any(_uaslog_access.is_access_binding(b) for b in bindings):
                 return 'already'
             try:
                 _api_post('policies/bindings/', {
@@ -87721,6 +88011,33 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
                     _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
                          f"regular users may not reach the user portal")
                 continue
+
+            # MeshRelay's dashboard gate: every active person from MeshRelay v4.23.0 on; before it,
+            # administrators, TAK Portal agency admins and MeshRelay's own role groups
+            # (modules/meshrelay.py ACCESS_POLICY, which gives no role: MeshRelay decides that). When
+            # it is switched off or cannot be set, default-deny below keeps the app restricted.
+            if app_slug == 'meshrelay':
+                try:
+                    _mr = mod_registry.meshrelay
+
+                    def _mr_req(path, method='GET', data=None):
+                        return _mr._ak_http(f'{ak_url}/api/v3', ak_headers, path, method, data)
+
+                    _mr_s = load_settings()
+                    _mr_tag = (_mr_s.get('meshrelay') or {}).get('tag', '')
+                    if _mr_s.get(_mr.ACCESS_AUTO_KEY) is False:
+                        _mr.close_dashboard_access(_mr_req, app_pk, policy_pk, _log)
+                    elif _mr.ensure_dashboard_access(_mr_req, app_pk, policy_pk,
+                                                      app.get('policy_engine_mode'), _mr_tag, _log):
+                        _log(f"  ✓ {app_name}: "
+                             + ('open to every active user, MeshRelay decides the role'
+                                if _mr.access_for_everyone(_mr_tag) else
+                                'restricted to authentik Admins, agency admins and meshrelay-* groups'))
+                        continue
+                except Exception as _e:
+                    ok = False
+                    _log(f"  ✗ {app_name}: could NOT set 'Allow MeshRelay roles' ({str(_e)[:80]}) — "
+                         f"agency admins and dispatchers may not reach the MeshRelay dashboard")
 
             # LDAP apps are matched by provider (above), so keep them out of default-deny
             # even when the slug is not the literal 'ldap'.
@@ -131627,6 +131944,11 @@ def deploy_takserver():
     is_two_server = requested_mode == 'two_server'
     is_external_db = requested_mode == 'external_db'
     if is_external_db:
+        # ops #2927: refuse first on a container box; its deploy never uses a managed database.
+        _early_method = (data.get('install_method') if data.get('install_method') in ('native', 'container') else None) or _tak_install_method()
+        _ctr_err = _tak_container_external_db_error(requested_mode, _early_method)
+        if _ctr_err:
+            return jsonify({'error': _ctr_err}), 400
         _edb_cfg = tak_deploy_cfg.get('external_db', {})
         if not (_edb_cfg.get('host') or '').strip():
             return jsonify({'error': 'External DB: no database host configured. Fill in the host, save config, and run Provision Database (step 2) + Test Connection (step 3) before deploying.'}), 400
@@ -131677,6 +131999,10 @@ def deploy_takserver():
         if not _has_native and _has_zip:
             _method = 'container'
     if _method == 'container':
+        # ops #2927: also catches the zip-only upload that switched a native box to this path.
+        _ctr_err = _tak_container_external_db_error(requested_mode, _method)
+        if _ctr_err:
+            return jsonify({'error': _ctr_err}), 400
         zips = [f for f in os.listdir(UPLOAD_DIR) if f.lower().endswith('.zip') and 'docker' in f.lower()]
         zips, _old_msg = _tak_usable_docker_zips(zips)        # ops #2435
         if _old_msg:
@@ -145828,6 +146154,82 @@ def _startup_converge_mediamtx_moq():
         print('Startup migration: mediamtx MoQ converge warning (non-fatal): %s' % _e)
 
 
+# ops #2877: Caddy proxies `/hls-proxy/*` to MediaMTX's HLS server on 127.0.0.1:8888, so every outside
+# viewer reaches MediaMTX as 127.0.0.1. The stock user `any` (ips 127.0.0.1, ::1) may read, publish and
+# use the API without a password. Only `hlsTrustedProxies: ['127.0.0.1']` makes MediaMTX take the
+# viewer's address from Caddy's X-Forwarded-For (Caddy overwrites it) instead of the socket address.
+# The templates have written the key since Feb 2026, but a file from before that, or from another
+# installer, has no key, and no update step added it: an outside request with no sign-in got 200 (read
+# only; box test Dec 28, 2026: no key = 200, key = 401).
+_MTX_HLS_TRUSTED_KEY = 'hlsTrustedProxies'
+_MTX_HLS_TRUSTED_LINE = "hlsTrustedProxies: ['127.0.0.1']"
+
+
+def _mediamtx_hls_trusted_proxy_patch(text):
+    """Return mediamtx.yml text with `hlsTrustedProxies: ['127.0.0.1']` added at the end when the
+    file has no top-level `hlsTrustedProxies` key. A key that is already there is left alone, even
+    an empty list or another address: the operator owns it (CLAUDE.md, third-party app config). A
+    commented-out line is not a key. Running it on its own output changes nothing."""
+    if re.search(r'(?m)^' + _MTX_HLS_TRUSTED_KEY + r'[ \t]*:', text):
+        return text
+    return (text.rstrip('\n') + '\n\n'
+            '# infra-TAK (ops #2877): Caddy is the only thing that reaches this HLS server, so its\n'
+            "# address (127.0.0.1) is a trusted proxy. Without this line every outside viewer looks like\n"
+            '# localhost and the stock `any` user reads without a login.\n'
+            + _MTX_HLS_TRUSTED_LINE + '\n')
+
+
+def _mediamtx_binary_knows_key(path, key):
+    """True when the MediaMTX binary at `path` holds the config key name (Go keeps each field's name in
+    the binary). A binary that does not know a key can refuse to start on it, so the converge below
+    never writes a key the installed binary lacks. Reads the file in blocks; False when unreadable."""
+    needle = key.encode()
+    tail = b''
+    try:
+        with open(path, 'rb') as f:
+            while True:
+                block = f.read(1 << 20)
+                if not block:
+                    return False
+                if needle in tail + block:
+                    return True
+                tail = block[-(len(needle) - 1):]
+    except OSError:
+        return False
+
+
+def _startup_converge_mediamtx_hls_trusted_proxy():
+    """ops #2877: add `hlsTrustedProxies: ['127.0.0.1']` to an existing mediamtx.yml that has none, so
+    an outside request through Caddy is not taken for localhost (see the note above the patch).
+    Skipped, with one log line, when the installed MediaMTX does not know the key. Restarts MediaMTX
+    only when the file changed and the operator has not stopped it. Idempotent."""
+    try:
+        cfg_path = '/usr/local/etc/mediamtx.yml'
+        binary = '/usr/local/bin/mediamtx'
+        if not os.path.exists(binary) or not os.path.exists(cfg_path):
+            return
+        cur = _read_own_or_priv(cfg_path)
+        patched = _mediamtx_hls_trusted_proxy_patch(cur)
+        if patched == cur:
+            return
+        if not _mediamtx_binary_knows_key(binary, _MTX_HLS_TRUSTED_KEY):
+            print('Startup migration: ⚠ MediaMTX is too old to know hlsTrustedProxies, so an outside HLS '
+                  'viewer still looks like localhost. Update MediaMTX, then restart the console (ops #2877)')
+            return
+        _write_priv(cfg_path, patched)
+        st = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mediamtx']),
+                            capture_output=True, text=True, timeout=15)
+        if (st.stdout or '').strip() != 'inactive':
+            subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']),
+                           capture_output=True, timeout=60)
+        print('Startup migration: ✓ MediaMTX: added hlsTrustedProxies 127.0.0.1, so an outside HLS viewer '
+              'through Caddy must sign in (ops #2877)')
+    except PermissionError:
+        pass
+    except Exception as _e:
+        print('Startup migration: mediamtx hlsTrustedProxies converge warning (non-fatal): %s' % _e)
+
+
 def _startup_converge_mediamtx_editor_write():
     """v10.1.33: make the MediaMTX web editor's Save work on an existing non-root box.
 
@@ -153599,6 +154001,14 @@ def _startup_migrations():
         except Exception as _mtx_moq_e:
             print(f"Startup migration: mediamtx MoQ converge error (non-fatal): {_mtx_moq_e}", flush=True)
 
+        # ops #2877 — an old mediamtx.yml with no hlsTrustedProxies lets an outside viewer through Caddy
+        # read without signing in (Caddy is localhost to MediaMTX). Right after the MoQ converge: both
+        # edit the file and both may restart mediamtx, before the SSL converge below judges the restart.
+        try:
+            _startup_converge_mediamtx_hls_trusted_proxy()
+        except Exception as _mtx_hlstp_e:
+            print(f"Startup migration: mediamtx hlsTrustedProxies converge error (non-fatal): {_mtx_hlstp_e}", flush=True)
+
         # v10.1.33 — wire Caddy's cert into a MediaMTX that never got SSL. MUST run after
         # the MoQ converge: that one may restart mediamtx, and this one judges success by
         # whether the service comes back up. Ordering them the other way would let a MoQ
@@ -159068,6 +159478,7 @@ _MODULE_CTX = {
     '_wazuh_agent_op': _wazuh_agent_op,     # ops #1421
     '_wazuh_server_op': _wazuh_server_op,   # ops #1421 phase 2a
     '_ensure_authentik_meshrelay_app': _ensure_authentik_meshrelay_app,
+    '_ensure_app_access_policies': _ensure_app_access_policies,
     '_fw_deny': _fw_deny,
     # TAK UAS Log: its newest release, and where the operator's own Caddy blocks start
     '_gh_latest_release_tag': _gh_latest_release_tag,
