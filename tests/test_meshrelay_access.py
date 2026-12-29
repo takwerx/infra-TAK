@@ -19,7 +19,8 @@
 app.py's real access converge runs here, with the module, against a fake Authentik that also decides
 who may open an application: no binding = everyone, engine mode any / all, enabled and negate. The
 fake evaluates the policy expression itself with a stand-in for ak_is_group_member. That Authentik
-decides the same way is a box test.
+decides the same way is a box test. MeshRelay v4.23.0 and later get the wide rule (every active
+person), older ones the narrow one (role groups); most tests run on both.
 """
 
 import importlib.util
@@ -54,6 +55,8 @@ DISPATCHER = ['meshrelay-ex-dispatch']
 SUPER = ['meshrelay-super-admins']
 ORDINARY = ['tak_EX', 'svc-meshrelay-directory', 'AgencyAdmin-EX']
 LET_IN = (ADMIN, AGENCY_ADMIN, DISPATCHER, SUPER)
+OLD, NEW = 'v4.22.0', 'v4.23.0'
+both_rules = pytest.mark.parametrize('tag', [OLD, NEW])
 
 
 class FakeAuthentik(O.FakeAuthentikOIDC):
@@ -82,13 +85,14 @@ class FakeAuthentik(O.FakeAuthentikOIDC):
     def writes(self):
         return [c for c in self.calls if c[0] != 'GET']
 
-    def admits(self, slug, groups, mfa=True):
+    def admits(self, slug, groups, mfa=True, active=True, kind='internal'):
         def member(user, **q):
             (key, want), = q.items()
             return any({'name': g == want, 'name__endswith': g.endswith(want),
                         'name__startswith': g.startswith(want)}[key] for g in user.groups)
 
-        request = types.SimpleNamespace(user=types.SimpleNamespace(groups=groups, mfa=mfa))
+        request = types.SimpleNamespace(user=types.SimpleNamespace(groups=groups, mfa=mfa, is_active=active,
+                                                                   type=kind))
         votes = []
         for b in self.bindings:
             if b['target'] == 'pk-' + slug and b['enabled']:
@@ -158,13 +162,15 @@ class FakeAuthentik(O.FakeAuthentikOIDC):
         return r
 
 
-def _converge(ak, settings=None):
+def _converge(ak, tag=NEW, settings=None):
     """app.py's _ensure_app_access_policies, cut out of app.py, against the fake."""
+    if settings is None:
+        settings = {'meshrelay': {'tag': tag}}
     start = APP.index('def _ensure_app_access_policies(')
     none = types.SimpleNamespace(is_access_binding=lambda b: False)
     ns = {'json': json, 'W1_MFA_POLICY_NAME': MFA, 'REMOTE_ASSIST_OIDC_SLUG': 'remote-assist-oidc',
           '_atlas_access': none, '_uaslog_access': none, '_portal_enabled': lambda: False,
-          'mod_registry': types.SimpleNamespace(meshrelay=M), 'load_settings': lambda: settings or {}}
+          'mod_registry': types.SimpleNamespace(meshrelay=M), 'load_settings': lambda: settings}
     exec(APP[start:APP.index('\n\n\ndef ', start + 10)], ns)
     logs = []
     with pytest.MonkeyPatch.context() as mp:
@@ -173,23 +179,64 @@ def _converge(ak, settings=None):
     return ok, logs
 
 
-def _gate_is_right(ak):
+def _gate_is_right(ak, tag=NEW):
     assert all(ak.admits('meshrelay', g) for g in LET_IN)
-    assert not ak.admits('meshrelay', ORDINARY) and not ak.admits('meshrelay', [])
+    for groups in (ORDINARY, []):
+        assert ak.admits('meshrelay', groups) is (tag == NEW)
+        assert not ak.admits('meshrelay', groups, active=False)
+        for kind in ('service_account', 'internal_service_account', 'external'):
+            assert not ak.admits('meshrelay', groups, kind=kind)
 
 
 # ── the console's converge ───────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize('start', [(), ('P-adm',)], ids=['no binding yet', 'admins only'])
-def test_the_gate_admits_admins_agency_admins_and_meshrelay_groups_only(start):
+@both_rules
+def test_the_gate_admits_the_people_the_installed_version_can_sort_out(start, tag):
     ak = FakeAuthentik()
     ak.add_app('meshrelay', *start)
     assert ak.admits('meshrelay', AGENCY_ADMIN) is (not start)
-    ok, logs = _converge(ak)
+    ok, logs = _converge(ak, tag)
     assert ok is True, logs
     assert ak.bound('meshrelay') == [M.ACCESS_POLICY, ADMINS]
     assert ak.apps['meshrelay']['policy_engine_mode'] == 'any'
-    _gate_is_right(ak)
+    _gate_is_right(ak, tag)
+
+
+@pytest.mark.parametrize('tag,wide', [('v4.23.0', True), ('v4.23.1', True), ('v5.0.0', True), ('v4.22.9', False),
+                                      ('v4.9.0', False), ('', False), (None, False), ('not a version', False)])
+def test_only_a_known_version_from_v4230_on_opens_the_gate_to_everyone(tag, wide):
+    assert M.access_for_everyone(tag) is wide
+
+
+def test_the_two_plain_expressions_are_the_ones_checked_on_a_real_authentik():
+    assert M.ACCESS_EXPRESSION == 'return request.user.is_active and request.user.type == "internal"'
+    assert M.ACCESS_EXPRESSION_GROUPS == HAND_MADE
+
+
+@pytest.mark.parametrize('mode', ['any', 'all'])
+def test_the_expression_follows_the_version_in_place_up_and_down(mode):
+    ak = FakeAuthentik()
+    ak.add_app('meshrelay', 'P-adm', mode=mode)
+    _converge(ak, OLD)
+    _gate_is_right(ak, OLD)
+    bindings = json.dumps(ak.bindings)
+    pk = next(p['pk'] for p in ak.policies.values() if p['name'] == M.ACCESS_POLICY)
+    for tag in (NEW, OLD):
+        ak.calls.clear()
+        assert _converge(ak, tag)[0] is True
+        assert ak.writes() == [('PATCH', f'policies/expression/{pk}/')]
+        assert json.dumps(ak.bindings) == bindings
+        _gate_is_right(ak, tag)
+        ak.calls.clear()
+        assert _converge(ak, tag)[0] is True and ak.writes() == []
+
+
+def test_a_hardened_box_keeps_an_administrator_whose_account_is_not_internal():
+    ak = FakeAuthentik()
+    ak.add_app('meshrelay', 'P-adm', mode='all')
+    _converge(ak)
+    assert ak.admits('meshrelay', ADMIN, kind='external') and not ak.admits('meshrelay', ORDINARY, kind='external')
 
 
 HAND_MADE = ('return (\n'
@@ -213,63 +260,67 @@ def test_a_policy_and_binding_made_by_hand_are_adopted_and_nothing_changes():
     _hand_made(ak)
     ak.add_app(M.OIDC_SLUG)
     before = json.dumps([ak.policies, ak.bindings, ak.apps], sort_keys=True)
-    ok, logs = _converge(ak)
+    ok, logs = _converge(ak, OLD)
     assert ok is True, logs
     assert ak.writes() == []
     assert json.dumps([ak.policies, ak.bindings, ak.apps], sort_keys=True) == before
     assert ak.bound(M.OIDC_SLUG) == []
-    _gate_is_right(ak)
+    _gate_is_right(ak, OLD)
 
 
-def test_an_adopted_policy_with_another_expression_is_updated_not_doubled():
+@pytest.mark.parametrize('expression', [HAND_MADE, 'return ak_is_group_member(request.user, name="other")'])
+def test_an_adopted_policy_with_another_expression_is_updated_not_doubled(expression):
     ak = FakeAuthentik()
-    _hand_made(ak, 'return ak_is_group_member(request.user, name__startswith="meshrelay-")')
+    _hand_made(ak, expression)
     assert _converge(ak)[0] is True
     assert [m for m, _ in ak.writes()] == ['PATCH']
     assert [p['pk'] for p in ak.policies.values() if p['name'] == M.ACCESS_POLICY] == ['P-hand']
     _gate_is_right(ak)
 
 
-def test_a_second_run_writes_nothing():
+@both_rules
+def test_a_second_run_writes_nothing(tag):
     ak = FakeAuthentik()
     ak.add_app('meshrelay', 'P-adm')
-    _converge(ak)
+    _converge(ak, tag)
     ak.calls.clear()
-    assert _converge(ak)[0] is True
+    assert _converge(ak, tag)[0] is True
     assert ak.writes() == []
-    _gate_is_right(ak)
+    _gate_is_right(ak, tag)
 
 
-def test_a_hardened_box_keeps_mfa_and_its_engine_mode():
-    """Under `all` two bindings would mean "administrator AND agency admin" and lock everyone out."""
+@both_rules
+def test_a_hardened_box_keeps_mfa_and_its_engine_mode(tag):
+    """Under `all` two bindings mean "both": administrators only at best, nobody with the group rule."""
     ak = FakeAuthentik()
     ak.add_app('meshrelay', 'P-adm', 'P-mfa', mode='all')
-    assert _converge(ak)[0] is True
+    assert _converge(ak, tag)[0] is True
     assert ak.apps['meshrelay']['policy_engine_mode'] == 'all'
     assert ak.bound('meshrelay') == [M.ACCESS_POLICY, MFA]
-    _gate_is_right(ak)
-    assert not any(ak.admits('meshrelay', g, mfa=False) for g in LET_IN)
+    _gate_is_right(ak, tag)
+    assert not any(ak.admits('meshrelay', g, mfa=False) for g in LET_IN + (ORDINARY,))
 
 
-def test_switching_the_hardened_posture_on_and_off_after_the_two_bindings():
+@both_rules
+def test_switching_the_hardened_posture_on_and_off_after_the_two_bindings(tag):
     ak = FakeAuthentik()
     _hand_made(ak)
     ak.apps['meshrelay']['policy_engine_mode'] = 'all'
     ak.bind('meshrelay', 'P-mfa')
     assert not any(ak.admits('meshrelay', g) for g in LET_IN)          # what the refit is for
-    assert _converge(ak)[0] is True
+    assert _converge(ak, tag)[0] is True
     assert ak.bound('meshrelay') == [M.ACCESS_POLICY, MFA]
-    _gate_is_right(ak)
+    _gate_is_right(ak, tag)
     ak.calls.clear()
-    assert _converge(ak)[0] is True and ak.writes() == []
+    assert _converge(ak, tag)[0] is True and ak.writes() == []
     ak.apps['meshrelay']['policy_engine_mode'] = 'any'                 # what the revert does
     ak.bindings = [b for b in ak.bindings if b['policy'] != 'P-mfa']
-    _gate_is_right(ak)
-    assert _converge(ak)[0] is True
+    _gate_is_right(ak, tag)
+    assert _converge(ak, tag)[0] is True
     assert ak.bound('meshrelay') == [M.ACCESS_POLICY, ADMINS]
-    _gate_is_right(ak)
+    _gate_is_right(ak, tag)
     ak.calls.clear()
-    assert _converge(ak)[0] is True and ak.writes() == []
+    assert _converge(ak, tag)[0] is True and ak.writes() == []
 
 
 def test_the_hardening_steps_refit_the_gate_once_the_engine_mode_is_all():
@@ -305,7 +356,7 @@ def test_a_changed_expression_is_put_back():
     ak.add_app('meshrelay')
     _converge(ak)
     next(p for p in ak.policies.values() if p['name'] == M.ACCESS_POLICY)['expression'] = 'return True'
-    assert ak.admits('meshrelay', ORDINARY)
+    assert ak.admits('meshrelay', ORDINARY, active=False)
     assert _converge(ak)[0] is True
     _gate_is_right(ak)
 
@@ -320,17 +371,20 @@ def test_a_binding_switched_off_by_hand_leaves_the_app_admins_only():
     assert ak.admits('meshrelay', ADMIN) and not ak.admits('meshrelay', AGENCY_ADMIN)
 
 
+OFF = {'meshrelay': {'tag': NEW}, M.ACCESS_AUTO_KEY: False}
+
+
 def test_the_switch_off_puts_the_admins_policy_back_and_removes_ours():
     ak = FakeAuthentik()
     ak.add_app('meshrelay', mode='all')
     _converge(ak)
     ak.calls.clear()
-    assert _converge(ak, {M.ACCESS_AUTO_KEY: False})[0] is True
+    assert _converge(ak, settings=OFF)[0] is True
     assert ak.bound('meshrelay') == [ADMINS]
     assert M.ACCESS_POLICY not in [p['name'] for p in ak.policies.values()]
     assert [(m, p.split('/')[1]) for m, p in ak.writes()][:2] == [('POST', 'bindings'), ('DELETE', 'bindings')]
     ak.calls.clear()
-    assert _converge(ak, {M.ACCESS_AUTO_KEY: False})[0] is True and ak.writes() == []
+    assert _converge(ak, settings=OFF)[0] is True and ak.writes() == []
 
 
 @pytest.mark.parametrize('start', [(), ('P-adm',)], ids=['no binding', 'admins only from an older console'])
@@ -377,30 +431,49 @@ def box(monkeypatch):
 
         c = plain()
         c.update(_ensure_authentik_meshrelay_app=app, _deregister_authentik_proxy_app=deregister,
-                 _ensure_app_access_policies=lambda url, headers, plog=None: _converge(b.ak, b.settings)[0])
+                 _ensure_app_access_policies=lambda url, headers, plog=None: _converge(b.ak, settings=b.settings)[0])
         return c
 
     b.ctx = ctx
     return b
 
 
-def test_deploy_sets_the_gate_without_a_console_restart(box):
+@both_rules
+def test_deploy_sets_the_gate_without_a_console_restart(box, monkeypatch, tag):
+    D._pin(monkeypatch, tag, box.web)
     D._deploy(box)
-    _gate_is_right(box.ak)
+    _gate_is_right(box.ak, tag)
     assert box.ak.bound(M.OIDC_SLUG) == []
     D._deploy(box)
     assert box.ak.bound('meshrelay') == [M.ACCESS_POLICY, ADMINS]
 
 
-def test_update_sets_the_gate_on_a_box_that_was_admins_only(box, monkeypatch):
+@both_rules
+def test_update_sets_the_gate_on_a_box_that_was_admins_only(box, monkeypatch, tag):
     D._pin(monkeypatch, 'v4.15.0', box.web)
     D._deploy(box)
     box.ak.bindings = []
     box.ak.bind('meshrelay', 'P-adm')
-    D._pin(monkeypatch, 'v4.16.0', box.web)
+    D._pin(monkeypatch, tag, box.web)
     r = M.update(box.ctx(), plog=lambda m: None)
     assert r.get('success'), r
-    _gate_is_right(box.ak)
+    _gate_is_right(box.ak, tag)
+
+
+def test_update_across_v4230_widens_the_gate_and_rollback_narrows_it_again(box, monkeypatch):
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    D._pin(monkeypatch, OLD, box.web)
+    D._deploy(box)
+    _gate_is_right(box.ak, OLD)
+    D._pin(monkeypatch, NEW, box.web)
+    r = M.update(box.ctx(), plog=lambda m: None)
+    assert r.get('success'), r
+    _gate_is_right(box.ak, NEW)
+    M.rollback(box.ctx(), plog=lambda m: None)
+    assert box.settings['meshrelay']['tag'] == OLD
+    _gate_is_right(box.ak, OLD)
+    assert [p['name'] for p in box.ak.policies.values()].count(M.ACCESS_POLICY) == 1
+    assert box.ak.bound(M.OIDC_SLUG) == []
 
 
 def test_update_changes_no_access_object_where_the_policy_was_made_by_hand(box, monkeypatch):
@@ -449,7 +522,7 @@ def test_uninstall_never_opens_an_application_that_could_not_be_removed(box):
     box.ak.refuse = {('DELETE', 'core/applications/meshrelay')}
     r = M.uninstall(box.ctx(), {}, {})
     assert r['success'] and any('kept: its application is still' in s for s in r['steps'])
-    _gate_is_right(box.ak)
+    _gate_is_right(box.ak, OLD)
 
 
 def test_the_console_hands_the_converge_to_the_module():

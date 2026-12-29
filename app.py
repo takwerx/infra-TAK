@@ -86621,10 +86621,10 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
                          f"regular users may not reach the user portal")
                 continue
 
-            # MeshRelay's dashboard gate: administrators, TAK Portal agency admins and MeshRelay's
-            # own role groups (modules/meshrelay.py ACCESS_POLICY, which gives no role: MeshRelay
-            # decides that). When it is switched off or cannot be set, default-deny below keeps the
-            # app restricted.
+            # MeshRelay's dashboard gate: every active person from MeshRelay v4.23.0 on; before it,
+            # administrators, TAK Portal agency admins and MeshRelay's own role groups
+            # (modules/meshrelay.py ACCESS_POLICY, which gives no role: MeshRelay decides that). When
+            # it is switched off or cannot be set, default-deny below keeps the app restricted.
             if app_slug == 'meshrelay':
                 try:
                     _mr = mod_registry.meshrelay
@@ -86632,17 +86632,21 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
                     def _mr_req(path, method='GET', data=None):
                         return _mr._ak_http(f'{ak_url}/api/v3', ak_headers, path, method, data)
 
-                    if load_settings().get(_mr.ACCESS_AUTO_KEY) is False:
+                    _mr_s = load_settings()
+                    _mr_tag = (_mr_s.get('meshrelay') or {}).get('tag', '')
+                    if _mr_s.get(_mr.ACCESS_AUTO_KEY) is False:
                         _mr.close_dashboard_access(_mr_req, app_pk, policy_pk, _log)
                     elif _mr.ensure_dashboard_access(_mr_req, app_pk, policy_pk,
-                                                      app.get('policy_engine_mode'), _log):
-                        _log(f"  ✓ {app_name}: restricted to authentik Admins, agency admins and "
-                             f"meshrelay-* groups")
+                                                      app.get('policy_engine_mode'), _mr_tag, _log):
+                        _log(f"  ✓ {app_name}: "
+                             + ('open to every active user, MeshRelay decides the role'
+                                if _mr.access_for_everyone(_mr_tag) else
+                                'restricted to authentik Admins, agency admins and meshrelay-* groups'))
                         continue
                 except Exception as _e:
                     ok = False
                     _log(f"  ✗ {app_name}: could NOT set 'Allow MeshRelay roles' ({str(_e)[:80]}) — "
-                         f"agency admins may not reach the MeshRelay dashboard")
+                         f"agency admins and dispatchers may not reach the MeshRelay dashboard")
 
             # LDAP apps are matched by provider (above), so keep them out of default-deny
             # even when the slug is not the literal 'ldap'.

@@ -159,26 +159,40 @@ _OIDC_CLIENT_ID_RE = re.compile(r'[A-Za-z0-9._~-]{1,255}')
 
 # Who gets past Authentik to the dashboard: a policy on the forward-auth application 'meshrelay'.
 # The console's default-deny gives every such application "Allow authentik Admins", which also turns
-# away the people MeshRelay itself lets sign in: TAK Portal's agency admins (Authentik groups named
-# authentik-<COUNTY>-<ABBR>-AgencyAdmin) and members of MeshRelay's role groups (meshrelay-*). This
-# policy, beside the admins one, admits them. It grants no role: MeshRelay decides that at its own
-# sign-in and refuses an account that has none. It goes by group name, so whoever can create a group
-# in Authentik can make one that passes here.
+# away the people MeshRelay itself lets sign in. This policy, beside the admins one, admits them. It
+# grants no role: MeshRelay decides that at its own sign-in, and shows an account that has none a
+# "No dashboard access" page with no data.
+#   * MeshRelay v4.23.0 and later: every active person in Authentik. An agency admin picks the
+#     dispatchers on MeshRelay's own Users page, with no Authentik group to match on. Service
+#     accounts, outposts and external users are not `internal` and stay out.
+#   * Older versions: only the groups they take a role from, TAK Portal's agency admins
+#     (authentik-<COUNTY>-<ABBR>-AgencyAdmin) and MeshRelay's own (meshrelay-*). An unknown version
+#     counts as older. The match is by name, so whoever can create a group can make one that passes.
 # Two bindings mean "either" only under policy_engine_mode=any. The Hardened posture sets `all` (so
-# that MFA is required too), where they would mean "both" and lock everyone out. There the policy
-# names the administrators itself and takes the place of the admins one, as for ATLAS and TAK UAS
-# Log. The engine mode is never written here: `any` on a Hardened box would switch MFA off.
-# An operator who made the policy by hand under this name keeps it: it is adopted, not made twice.
+# that MFA is required too), where they would mean "both" and turn away everyone who is not in both.
+# There the policy names the administrators itself and takes the place of the admins one, as for
+# ATLAS and TAK UAS Log. It names them for the wide rule too, so that an administrator whose account
+# is not `internal` keeps the access the admins policy gave. The engine mode is never written here:
+# `any` on a Hardened box would switch MFA off.
+# An operator who made the policy by hand under this name keeps it: it is adopted, not made twice,
+# and its expression follows the installed version.
 ACCESS_APP_SLUG = 'meshrelay'
 ACCESS_POLICY = 'Allow MeshRelay roles'
 ACCESS_ADMINS_POLICY = 'Allow authentik Admins'  # the console's own (app.py _ensure_app_access_policies)
 ACCESS_BINDING_ORDER = 10
-ACCESS_EXPRESSION = (
+ACCESS_EVERYONE_MIN_VERSION = 'v4.23.0'          # the first MeshRelay with dispatchers chosen on its Users page
+ACCESS_EXPRESSION = 'return request.user.is_active and request.user.type == "internal"'
+ACCESS_EXPRESSION_HARDENED = (
+    'return (\n'
+    '    ak_is_group_member(request.user, name="authentik Admins")\n'
+    '    or (request.user.is_active and request.user.type == "internal")\n'
+    ')')
+ACCESS_EXPRESSION_GROUPS = (
     'return (\n'
     '    ak_is_group_member(request.user, name__endswith="-AgencyAdmin")\n'
     '    or ak_is_group_member(request.user, name__startswith="meshrelay-")\n'
     ')')
-ACCESS_EXPRESSION_HARDENED = (
+ACCESS_EXPRESSION_GROUPS_HARDENED = (
     'return (\n'
     '    ak_is_group_member(request.user, name="authentik Admins")\n'
     '    or ak_is_group_member(request.user, name__endswith="-AgencyAdmin")\n'
@@ -448,7 +462,7 @@ def enroll_page_ok(settings, tag):
 
 # Self-service phone setup (MeshRelay v4.16.0 and later, the server's self_enroll.go). An ordinary
 # user opens /enroll, signs in at Authentik through the server's own OIDC client, and is shown only
-# their own one-time phone code. The page cannot sit behind the admins-only forward_auth, so these
+# their own one-time phone code. The page cannot sit behind the restricted forward_auth, so these
 # two paths, and nothing else, go straight to the loopback dashboard port. Why path tricks do not
 # widen it:
 #   * Caddy's `path` matcher compares the decoded path after cleaning it (dot segments resolved,
@@ -497,7 +511,7 @@ def _enroll_lines():
 
 # The enrolment sign-in comes back through the dashboard sign-on's one registered redirect,
 # GET /api/oidc/callback (the server keeps what each sign-in is for in its own record, never in the
-# request). Behind the admins-only forward_auth an ordinary user would be stopped there, so this one
+# request). Behind the restricted forward_auth an ordinary user would be stopped there, so this one
 # exact path, GET only, also goes straight to the server. Kept apart from ENROLL_MATCHER: it is a
 # dashboard path, opened only because the enrolment page needs it. It finishes only a sign-in this
 # browser started (the state must be in the server's record and in this browser's state cookie). A
@@ -1396,20 +1410,29 @@ def _bind_admins(req, app_pk, admins_policy_pk):
         raise RuntimeError(f'the policy {ACCESS_ADMINS_POLICY} did not stay on the application')
 
 
-def ensure_dashboard_access(req, app_pk, admins_policy_pk, engine_mode, plog):
+def access_for_everyone(tag):
+    """True when MeshRelay `tag` sorts out every signed-in person itself, so the gate may let them
+    all through. False when the version is not known: the gate then stays narrow."""
+    t = _tpv.version_tuple(tag)
+    return bool(t and t >= _tpv.version_tuple(ACCESS_EVERYONE_MIN_VERSION))
+
+
+def ensure_dashboard_access(req, app_pk, admins_policy_pk, engine_mode, tag, plog):
     """Put ACCESS_POLICY on the forward-auth application (idempotent): beside "Allow authentik
-    Admins" under engine mode `any`, in its place under `all`. An existing policy and binding are
-    kept. The application is never without a binding and ACCESS_POLICY is never its only one unless
+    Admins" under engine mode `any`, in its place under `all`. `tag` is the installed MeshRelay,
+    which decides who the policy admits. An existing policy and binding are kept. The application is never without a binding and ACCESS_POLICY is never its only one unless
     it names the administrators. Other bindings (MFA, an operator's own) stay. False when our
     binding was switched off by hand in Authentik: the caller then keeps the application admins
     only. Raises when Authentik refuses a step."""
     hardened = engine_mode == 'all'
     if not hardened:
         _bind_admins(req, app_pk, admins_policy_pk)
-    want = ACCESS_EXPRESSION_HARDENED if hardened else ACCESS_EXPRESSION
+    plain, longer = ((ACCESS_EXPRESSION, ACCESS_EXPRESSION_HARDENED) if access_for_everyone(tag)
+                     else (ACCESS_EXPRESSION_GROUPS, ACCESS_EXPRESSION_GROUPS_HARDENED))
+    want = longer if hardened else plain
     # beside the admins binding both texts admit the same people, so a box that is no longer
     # Hardened keeps the longer one
-    good = [x.split() for x in ({want} if hardened else {want, ACCESS_EXPRESSION_HARDENED})]
+    good = [x.split() for x in ((want,) if hardened else (plain, longer))]
     policy = _access_policy(req)
     if policy is None:
         st, policy = req('policies/expression/', 'POST', {
@@ -2249,6 +2272,7 @@ def rollback(ctx, plog=None):
     plog("↩ Rolled back to the previous version")
     if prev:
         _refresh_caddy(ctx, plog)
+        _reassert_access(ctx, plog)     # who the gate admits depends on the version, too
 
 
 def uninstall(ctx, job, params):
