@@ -27,7 +27,7 @@ icons AJ picked for the two Wazuh modules (ops #1421, Dec 9, 2026).
 
 The MeshRelay logo: a 128 px copy of `web/logo.png` from
 [RyanR3/MeshRelayServer](https://github.com/RyanR3/MeshRelayServer), supplied by the
-MeshRelay author for the MeshRelay module tile and sidebar link.
+MeshRelay author for the MeshRelay module tile, sidebar link and page header.
 
 ## `uaslog-logo.png`
 

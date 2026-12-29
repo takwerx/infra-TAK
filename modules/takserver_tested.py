@@ -51,6 +51,7 @@ TESTED_FILE = 'takserver-tested.json'
 TESTED_SCHEMA = 1
 TESTED_KIND = 'takserver-tested'
 TESTED_MAX_BYTES = 16 * 1024
+MAX_LINES = 8                                # 5.7, 5.8, 5.9 and room to grow
 TESTED_CHECK_SEC = 1800                      # same cadence as the TAK Portal verified file
 COMMIT_RE = _etl.SHA_RE
 EXPIRES_RE = _re.compile(r'^\d{4}-\d{2}-\d{2}$', _re.ASCII)
@@ -97,7 +98,41 @@ def parse(raw):
         raise ValueError('tested-version file does not say both the install and the update passed')
     if _date(d.get('tested')) is None:
         raise ValueError('tested-version file has no valid tested date')
+    _check_lines(d)
     return d
+
+
+def _check_record(r):
+    """One per-line record (same fields as the top level, no schema, kind, serial or expires)."""
+    if not isinstance(r, dict):
+        raise ValueError('tested-version file has a bad line record')
+    v = r.get('version')
+    if not isinstance(v, str) or not normalize(v) or normalize(v) != v:
+        raise ValueError('tested-version file has a line with no valid version')
+    if r.get('installs') is not True or r.get('updates') is not True:
+        raise ValueError('tested-version file has a line that does not say both the install and the update passed')
+    if _date(r.get('tested')) is None:
+        raise ValueError('tested-version file has a line with no valid tested date')
+    if 'security' in r and not isinstance(r['security'], bool):
+        raise ValueError('tested-version file has a line with a bad security flag')
+
+
+def _check_lines(d):
+    """The optional `lines` list (ops #2852): one record per TAK Server line (5.7, 5.8, 5.9), so a box
+    on an older line hears about the tested build of its own line. Shape only. A bad list makes the
+    whole file refused, never half used. Old files have no `lines` and keep working."""
+    if 'lines' not in d:
+        return
+    lines = d['lines']
+    if not isinstance(lines, list) or len(lines) > MAX_LINES:
+        raise ValueError('tested-version file has a bad lines list')
+    seen = set()
+    for r in lines:
+        _check_record(r)
+        key = version_tuple(r['version'])[:2]
+        if key in seen:
+            raise ValueError('tested-version file lists one line twice')
+        seen.add(key)
 
 
 def _date(v):
@@ -158,20 +193,51 @@ def cached(cache_dir, pubkey_path=_etl.CATALOG_PUBKEY):
     return d if _etl.verify_signature(raw, sig, pubkey_path) else None
 
 
+def record_for(installed, record):
+    """The tested record for the TAK Server line the box runs (ops #2852), or None.
+
+    A file with a `lines` list answers per line: the record whose 5.x matches the installed 5.x, and
+    None when the file has no record for that line, the top level included (the page and the mail then say nothing: a 5.8 box
+    is never told to take 5.9 as if it were a patch). A file with no `lines` (every file before
+    ops #2852) is one record for its own line only (a box on another line hears nothing). The top-level record is also
+    the 5.9 record in a file with `lines`, so a box on an older infra-TAK reads the same thing."""
+    if not isinstance(record, dict):
+        return None
+    lines = record.get('lines')
+    have = version_tuple(installed)
+    if not isinstance(lines, list):
+        # The old single record is for its own line only: a 5.7 box is never told about a 5.8 build.
+        # A box whose version cannot be read still gets it (the page shows the tested version, no state).
+        top = version_tuple(record.get('version'))
+        return record if have is None or top is None or top[:2] == have[:2] else None
+    if have is None:
+        return None
+    for r in lines:
+        want = version_tuple(r.get('version')) if isinstance(r, dict) else None
+        if want is not None and want[:2] == have[:2]:
+            return r
+    top = version_tuple(record.get('version'))      # the top level is a record too, for its own line
+    return record if top is not None and top[:2] == have[:2] else None
+
+
 def page_state(installed, record):
     """What the TAK Server page shows next to the installed version.
 
-    {tested, tested_date, state}   state is one of
-      'unknown'  no signed file yet, or the installed version cannot be read: say nothing.
+    {tested, tested_date, state, security}   state is one of
+      'unknown'  no signed file yet, or the installed version cannot be read, or the file has no
+                 record for the line the box runs: say nothing.
       'current'  the box runs the tested version, or a newer one (a newer one is not tested by us).
-      'behind'   the box runs an older version than the one we tested.
+      'behind'   the box runs an older version than the one we tested (same line).
     A box that runs a NEWER version than the tested one gets state 'newer': the page says we have
-    not tested it yet, and never calls it behind."""
-    out = {'tested': '', 'tested_date': '', 'state': 'unknown'}
+    not tested it yet, and never calls it behind. `security` is True when the record says the build
+    carries security fixes (optional field, False when absent)."""
+    out = {'tested': '', 'tested_date': '', 'state': 'unknown', 'security': False}
+    record = record_for(installed, record)
     if not isinstance(record, dict) or not record.get('version'):
         return out
     out['tested'] = record['version']
     out['tested_date'] = record.get('tested') or ''
+    out['security'] = record.get('security') is True
     have, want = version_tuple(installed), version_tuple(record['version'])
     if have is None or want is None:
         return out
@@ -181,18 +247,23 @@ def page_state(installed, record):
 
 def pending_item(installed, record, how):
     """The Guard Dog "pending update" item for a box that runs an older TAK Server than the one we
-    tested, or None. Shape matches app._collect_pending_updates items. The identity is the tested
-    version, so the mail goes out once per tested version and never repeats."""
-    if page_state(installed, record)['state'] != 'behind':
+    tested for its line, or None. Shape matches app._collect_pending_updates items. The identity is
+    the tested version, so the mail goes out once per tested version and never repeats."""
+    st = page_state(installed, record)
+    if st['state'] != 'behind':
         return None
+    record = record_for(installed, record)
     v = record['version']
+    line = '.'.join(str(n) for n in version_tuple(v)[:2])
+    summary = f'A new TAK Server release for {line} is out: {v}.'
+    if st['security']:
+        summary += ' It fixes security problems.'
     return {
         'key': 'takserver-tested', 'label': 'TAK Server', 'installed': str(installed).strip(), 'target': v,
-        'identity': v, 'tested_new': True,
-        'summary': f'We tested TAK Server {v}. It installs and updates fine.',
-        'detail': [f'Tested {record.get("tested")}: a fresh install and an update both worked.',
-                   f'Your server runs {str(installed).strip()}.',
-                   f'Get the new package from tak.gov ({TAK_GOV_URL}), upload it on the TAK Server page, '
-                   'then click Update TAK Server. Read the checks the page shows first.'],
+        'identity': v, 'tested_new': True, 'line': line,
+        'summary': summary,
+        'detail': [f'Your server runs {str(installed).strip()}. We tested the install and the update of {v}.',
+                   f'Get it from tak.gov ({TAK_GOV_URL}), upload it on the TAK Server page, '
+                   'then click Update TAK Server.'],
         'how': how,
     }

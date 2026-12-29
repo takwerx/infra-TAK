@@ -159,6 +159,12 @@ With no script, write the end time yourself: `echo $(( $(date +%s) + 4*3600 )) |
 
 Guard Dog monitors **TAK Server** (port 8089, processes, PostgreSQL, CoT DB size, OOM, disk, network, certificate, Root CA / Intermediate CA). When installed, Guard Dog also monitors Authentik, MediaMTX, Node-RED, and CloudTAK (alert and restart on failure). For those, use each module's page for status and the **health endpoint + Uptime Robot** for outside-in checks. Re-deploy Guard Dog to add monitors for services you install later.
 
+**TAK Server run by another tool:** while a trusted `/etc/infratak/tak-managed-externally` is there (see [CONSOLE-ACTIONS.md](CONSOLE-ACTIONS.md#tak-server-run-by-another-tool)), the jobs that restart TAK Server, alert on it or change its database stand down: process, OOM, JVM, client sessions, the remote database watch and its password resync, the local database watch (which would restart PostgreSQL), auto-VACUUM, the weekly repack and the retention guard. Their alerts stop with them. Each job writes one line to `restarts.log` when it stands down and one when the file goes. The port 8089 watch stands down without a line.
+
+The post-start orchestrator still waits for TAK Server and still opens the 8089 client gate, but neither restarts messaging nor recycles client sessions. Its unit still pulls `takserver.service` up at boot (`Wants=`), and TAK Server's boot sequencer still runs; a tool that decides when TAK Server starts should stop it with an `ExecCondition` drop-in or mask the unit, not only disable it.
+
+`/health` reports `"tak": "managed externally"` instead of the TAK Server checks, without the tool's name, since it needs no sign-in; on a two-server install it still checks the remote database, and `healthy` follows that. So `healthy` can be true while TAK Server is down: watch TAK Server itself with the outside tool, or point an uptime monitor at port 8089. The CoT database size and retention alerts, the reboot detector, host checks (disk, network, certificates) and the other modules carry on as before.
+
 ## Certificate Rotation Workflow
 
 The Root CA / Intermediate CA monitor is the first step in a rotation workflow:

@@ -108,6 +108,8 @@ from modules import mediamtx_login as _ml   # ops #1273: keep the operator's Med
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
+from modules import patch_now_signed as _pns   # ops #2856: signed patch-now list
+from modules import release_sig as _rsig       # ops #2856: release tag signature check
 from modules import takserver_sso as _sso
 from modules import portal_users as _portal   # ops #2556: regular-user portal (hidden until done)
 from modules import logtimes as _logtimes     # ops #1679: times on every module log panel
@@ -2866,6 +2868,60 @@ def ensure_sso_session_current():
     if session.get('authenticated') and not _sso_session_still_current():
         session.clear()
 
+# --------------------------------------------------------------------------
+# TAK Server managed outside this console
+# --------------------------------------------------------------------------
+# Some installs have their TAK Server run by something other than this console (an Ansible
+# deployment, Kubernetes, another tool) that changes every host it manages together. Such a
+# tool writes TAK_MANAGED_EXTERNALLY_FILE; its first line names the tool. While the file is
+# there a notice bar names the tool and Guard Dog stands down its TAK Server watches (its
+# scripts read the same file). The console's buttons and background work are not changed: a
+# tool that must be sure nothing changes TAK Server behind its back does not run this console
+# on that host. No file: no change at all.
+#
+# Trust rule, the same in Guard Dog (gd_root_file_trusted) and /health: a regular file owned by
+# root that nobody else can write, in a folder owned by root that nobody else can write and
+# everyone can search, neither a symlink. Anything else counts as no file and says so once.
+TAK_MANAGED_EXTERNALLY_FILE = '/etc/infratak/tak-managed-externally'
+_TAK_MANAGED_OWNER_UID = 0
+_tak_managed_ignored = {'said': False}
+
+
+def _tak_managed_trusted(path, kind, need=0):
+    st = os.lstat(path)
+    return (kind(st.st_mode) and st.st_uid == _TAK_MANAGED_OWNER_UID and not st.st_mode & 0o022
+            and st.st_mode & need == need)
+
+
+def _tak_managed_externally():
+    """The tool named in TAK_MANAGED_EXTERNALLY_FILE ('' when it names none or the console may not
+    read it), or None when there is no trusted file. Never blocks, never raises."""
+    path = TAK_MANAGED_EXTERNALLY_FILE
+    try:   # in a trusted folder only root can change what is at the path
+        trusted = (_tak_managed_trusted(path, _stat.S_ISREG)
+                   and _tak_managed_trusted(os.path.dirname(path), _stat.S_ISDIR, 0o001))
+    except FileNotFoundError:
+        _tak_managed_ignored['said'] = False
+        return None
+    except OSError:
+        trusted = False
+    if not trusted:
+        if not _tak_managed_ignored['said']:   # one line, not one per page
+            _tak_managed_ignored['said'] = True
+            print(f'{path} ignored: it and its folder must be owned by root, writable by nobody '
+                  'else, not symlinks, the folder searchable by everyone', flush=True)
+        return None
+    _tak_managed_ignored['said'] = False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            first = os.read(fd, 4096).split(b'\n', 1)[0].decode('utf-8', 'replace')
+        finally:
+            os.close(fd)
+    except OSError:
+        return ''
+    return ''.join(ch for ch in first if ch.isprintable()).strip()[:200]
+
 
 # ops #897 (4b): pages whose script-src drops 'unsafe-inline'. A response gets the
 # strict policy only when every template it rendered is in this set; anything else
@@ -5033,6 +5089,18 @@ def _tak_is_container():
     """True when TAK Server runs as a container (vs native systemd service).
     The control shim (Phase 3) routes systemctl/exec sites on this."""
     return _tak_install_method() == 'container'
+
+
+def _tak_container_external_db_error(mode, method):
+    """ops #2927: the container install (arm64, or a docker zip) always runs its own local
+    takserver-db container and never reads a managed database. Return a refusal message when
+    External / Managed DB is asked for on the container path, else None."""
+    if (mode or '').strip().lower() == 'external_db' and method == 'container':
+        return ('External / Managed DB is not available when TAK Server installs as a container '
+                '(ARM64, or the takserver-docker zip). The container install always uses its own '
+                'local database, so a managed database would be ignored. Choose One Server, or '
+                'use the .deb/.rpm package on a supported platform for External / Managed DB.')
+    return None
 
 # --------------------------------------------------------------------------
 # v10.0.1 — Container TAK Server constants + control shim (Phase 3)
@@ -8691,6 +8759,23 @@ def _no_retention_bar(settings):
             'bg': '#2b1414', 'border': 'rgba(239,68,68,.45)', 'html': body}
 
 
+def _tak_managed_bar(settings):
+    """Spec for the "TAK Server on this host is managed by ..." bar (TAK_MANAGED_EXTERNALLY_FILE),
+    or None. Closing it hides it until the next sign-in, like _root_console_bar."""
+    try:
+        manager = _tak_managed_externally()
+        login_id = str(session.get('notice_login') or '')
+    except Exception:
+        return None
+    if manager is None:
+        return None
+    by = f'managed by {manager}' if manager else 'managed outside this console'
+    body = html.escape(f'TAK Server on this host is {by}. Make changes to it with '
+                       f'{manager or "that tool"}: a change made here applies to this host alone.')
+    return {'cls': 'takmanaged-banner', 'key': 'takmanaged:' + login_id, 'fg': '#93c5fd',
+            'bg': '#14213b', 'border': 'rgba(147,197,253,.45)', 'html': body}
+
+
 def _root_console_bar(settings):
     """Spec for the "this console runs as root" bar, or None.
 
@@ -8795,7 +8880,7 @@ def render_notice_bars(settings):
 def _render_notice_bars_inner(settings):
     specs = [b for b in (_gd_delivery_bar(settings), _gd_alert_bar(settings), _no_retention_bar(settings),
                          _tak_cert_names_bar(settings), _root_console_bar(settings),
-                         _legacy_remote_assist_bar(settings)) if b]
+                         _legacy_remote_assist_bar(settings), _tak_managed_bar(settings)) if b]
     if not specs:
         return ''
     base = _custom_banner_height(settings or {})
@@ -12242,6 +12327,9 @@ def _w1_apply_mfa(h, log):
             log('W1: VERIFY FAILED — MFA binding missing on app %s' % slug); return False
         if _w1_ak_get(ak_url, f'core/applications/{slug}/', ak_headers).get('policy_engine_mode') != 'all':
             log('W1: VERIFY FAILED — %s policy_engine_mode is not "all"' % slug); return False
+        if slug == 'meshrelay':
+            # its two access bindings meant "either"; under `all` they mean "both" (modules/meshrelay.py)
+            _ensure_app_access_policies(ak_url, ak_headers, plog=log)
     w1['ak_app_slug'] = 'infratak'  # console marker for W4 assertion compatibility
 
     # 3) WS3: kill the recovery-flow session bypass — without this, anyone holding a
@@ -12502,6 +12590,8 @@ def _w1_reassert_app_mfa(log=None):
             entry['binding_pk'] = bind_pk
             changed += 1
             _log('W1 re-assert: MFA gate bound to late-created app %s' % slug)
+            if slug == 'meshrelay':     # as in _w1_apply_mfa
+                _ensure_app_access_policies(ak_url, ak_headers, plog=_log)
         if changed:
             save_hardening(h)
         _w1_unbind_recovery_login(h, _log)
@@ -17020,6 +17110,56 @@ def update_progress():
     return resp
 
 
+# ops #2856: Update Now on the main channel installs a release tag only when the tag is signed by
+# the takwerx release key (modules/release_sig.py, key in modules/release_signing.pub) and is not
+# older than the version that runs. Both checks only read: a refusal changes nothing on the box.
+_RELEASE_SIG_FAIL_MSG = ('The newest release did not pass our signature check, so it was not installed. '
+                         'Nothing was changed. Try Update Now again later. If this message stays, tell us.')
+_RELEASE_OLDER_MSG = ('The newest release on GitHub ({tag}) is older than the version this console runs '
+                      '({current}), so it was not installed. Nothing was changed. If this message stays, '
+                      'tell us.')
+
+
+def _update_release_tag_check(console_dir, git_cfg, tag_name, current_version=None,
+                              pubkey_path=None, env=None):
+    """(True, '') when refs/tags/<tag_name> may be installed by Update Now, else (False, plain
+    message). It must be: a release version not lower than the running one (an equal one is fine),
+    a signed tag object (a lightweight tag has none) for exactly this name, signed by a pinned
+    release key, and the local tag must resolve to the commit the signature covers."""
+    current = current_version or VERSION
+    offered, running = _rsig.version_key(tag_name), _rsig.version_key(current)
+    if offered is None:
+        print(f"Update Now: {tag_name!r} is not a release version, refused", flush=True)
+        return False, _RELEASE_SIG_FAIL_MSG
+    if running is not None and offered < running:
+        print(f"Update Now: {tag_name} is older than {current}, refused", flush=True)
+        return False, _RELEASE_OLDER_MSG.format(tag=tag_name, current=current)
+    run_env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0', **(env or {})}
+    try:
+        # bytes, not text: the signature covers the exact bytes of the tag object
+        obj = subprocess.run(list(git_cfg) + ['cat-file', 'tag', f'refs/tags/{tag_name}'],
+                             cwd=console_dir, capture_output=True, timeout=15, env=run_env)
+        if obj.returncode != 0:
+            print(f"Update Now: {tag_name} has no signed tag object, refused", flush=True)
+            return False, _RELEASE_SIG_FAIL_MSG
+        signed, why = _rsig.verify_tag_object(obj.stdout, tag_name,
+                                              pubkey_path or _rsig.RELEASE_PUBKEY)
+        if not signed:
+            print(f"Update Now: {tag_name} refused: {why}", flush=True)
+            return False, _RELEASE_SIG_FAIL_MSG
+        rp = subprocess.run(list(git_cfg) + ['rev-parse', '-q', '--verify', f'refs/tags/{tag_name}^{{commit}}'],
+                            cwd=console_dir, capture_output=True, text=True, timeout=15, env=run_env)
+        if rp.returncode != 0 or (rp.stdout or '').strip().lower() != signed:
+            print(f"Update Now: {tag_name} does not resolve to the signed commit {signed[:12]}, refused",
+                  flush=True)
+            return False, _RELEASE_SIG_FAIL_MSG
+    except Exception as e:
+        print(f"Update Now: release signature check failed for {tag_name}: {str(e)[:160]}", flush=True)
+        return False, _RELEASE_SIG_FAIL_MSG
+    print(f"Update Now: {tag_name} is signed by the takwerx release key (commit {signed[:12]})", flush=True)
+    return True, ''
+
+
 def _update_apply_run(_update_lock, _job_id):
     """The update itself (ops #905: it runs in the thread started by update_apply).
 
@@ -17133,6 +17273,11 @@ def _update_apply_run(_update_lock, _job_id):
                     'success': False,
                     'error': ('Could not find the newest release on GitHub. Nothing was changed. '
                               'Click Update Now again in a minute or two.')})
+            # ops #2856: signed by the takwerx release key and not older than this version, checked
+            # before anything reads or runs the new tree. A refusal changes nothing.
+            _sig_ok, _sig_msg = _update_release_tag_check(console_dir, git_cfg, tag_name, env=git_env)
+            if not _sig_ok:
+                return _fail_release_lock({'success': False, 'error': _sig_msg})
             target_label = tag_name
 
         # ops #1329 (items 1-3): with HEAD still where it was, read the new tree, install the
@@ -17994,6 +18139,69 @@ def _rollback_relay_slot_hazard_here(label):
         return ''
 
 
+def _console_release_service_keys(console_dir, ref):
+    """The keys of SERVICE_DOMAIN_DEFAULTS as release `ref` holds them (the services that get a web
+    address), as a set. None when git cannot read it or the table is not found: no answer, no warning.
+    Read from git's copy, never from the checkout."""
+    if not _ROLLBACK_REF_RE.fullmatch(str(ref or '')):
+        return None
+    try:
+        r = _rollback_git(console_dir, ['grep', '-h', '-A', '80', '-E', r'^SERVICE_DOMAIN_DEFAULTS[[:space:]]*=', ref, '--', 'app.py'])
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    keys, opened = set(), False
+    for line in (r.stdout or '').splitlines():
+        if not opened:
+            opened = line.startswith('SERVICE_DOMAIN_DEFAULTS')
+            continue
+        if line.startswith('}'):
+            return keys or None
+        m = re.match(r'''\s*['"]([A-Za-z0-9_]+)['"]\s*:''', line)
+        if m:
+            keys.add(m.group(1))
+    return None                    # the closing brace is not there: do not guess
+
+
+def _rollback_unknown_module_hazard(console_dir, ref, label, installed):
+    """Plain words for the modules whose web address stops after a rollback, else ''. ops #2868 (found in
+    the 10.5.2 T&E, ops #2727): the older console builds the Caddyfile from the modules it knows. A
+    module added after it (TAK UAS Log, for 10.5.1) gets no site, so its address stops serving the app
+    until Update Now. Containers and data stay. The older code cannot be changed, so say it first.
+    `installed`: [(service key, name shown to the operator)] for each installed module that has a web
+    address on this box. A module counts as unknown when the older release's SERVICE_DOMAIN_DEFAULTS
+    has no key for it."""
+    if not installed:
+        return ''
+    known = _console_release_service_keys(console_dir, ref)
+    if not known:
+        return ''                  # git cannot say: no answer, no warning
+    names = [str(name or key) for key, name in installed if key not in known]
+    if not names:
+        return ''
+    if len(names) == 1:
+        who, what = names[0], 'its web address'
+        verb = 'does not know this module'
+    else:
+        who, what = ', '.join(names[:-1]) + ' and ' + names[-1], 'their web addresses'
+        verb = 'does not know these modules'
+    return (f'{label} {verb}: {who}. After the rollback, {what} will stop serving the app, because that '
+            'version leaves the module out of the Caddy file. The containers and the data stay. '
+            'Press Update Now again to bring the address back.')
+
+
+def _rollback_unknown_module_hazard_here(console_dir, ref, label):
+    """_rollback_unknown_module_hazard with this box's own modules. Never raises: no answer, no warning."""
+    try:
+        mods = detect_modules()
+        installed = [(k, (mods.get(k) or {}).get('name') or k) for k in SERVICE_DOMAIN_DEFAULTS
+                     if (mods.get(k) or {}).get('installed')]
+        return _rollback_unknown_module_hazard(console_dir, ref, label, installed)
+    except Exception:
+        return ''
+
+
 def _rollback_pin_message(label, changes, hazards=()):
     """Plain words for the operator: what the older release puts back by itself, and what it
     would break on this server."""
@@ -18027,7 +18235,8 @@ def console_rollback_preview_api():
         changes = []
     hazards = [h for h in (_rollback_redis_hazard_here(console_dir, ref, label),
                            _rollback_print_hazard_here(console_dir, ref, label),
-                           _rollback_relay_slot_hazard_here(label)) if h]
+                           _rollback_relay_slot_hazard_here(label),
+                           _rollback_unknown_module_hazard_here(console_dir, ref, label)) if h]
     return jsonify({'ok': True, 'available': True, 'label': label,
                     'changes': [{'name': n, 'now': a, 'then': b} for n, a, b in changes],
                     'hazards': hazards,
@@ -18072,6 +18281,7 @@ def console_rollback_api():
         redis_hazard = _rollback_redis_hazard_here(console_dir, target, f'Version {label}')
         print_hazard = _rollback_print_hazard_here(console_dir, target, f'Version {label}')   # ops #1468
         relay_hazard = _rollback_relay_slot_hazard_here(f'Version {label}')   # ops #1495
+        module_hazard = _rollback_unknown_module_hazard_here(console_dir, target, f'Version {label}')   # ops #2868
         try:
             _start_boot_deferred_containers()      # ops #1877: older scripts do not read the boot list
         except Exception:
@@ -18158,7 +18368,7 @@ def console_rollback_api():
                 f'Version {label}',
                 _rollback_pin_changes(console_dir, target,
                                       (s.get('update_channel') or 'main').strip().lower(), globals()),
-                [redis_hazard, print_hazard, relay_hazard])
+                [redis_hazard, print_hazard, relay_hazard, module_hazard])
         except Exception:
             pin_note = ''
         _detached_console_restart()
@@ -18270,6 +18480,10 @@ def takserver_save_deployment_config():
     ident_err = _tak_db_ident_error(cfg)
     if ident_err:
         return jsonify({'success': False, 'error': ident_err}), 400
+    # ops #2927: do not save External / Managed DB on a container box (it would be ignored).
+    _ctr_err = _tak_container_external_db_error(cfg.get('mode'), _tak_install_method())
+    if _ctr_err:
+        return jsonify({'success': False, 'error': _ctr_err}), 400
     settings = load_settings()
     settings['tak_deployment'] = cfg
     save_settings(settings)
@@ -26710,7 +26924,7 @@ def _takserver_tested_card_state(installed_version):
             threading.Thread(target=_takserver_tested_refresh, daemon=True).start()
         return _tst.page_state(installed_version, _tst.cached(_TAKSERVER_TESTED_CACHE))
     except Exception:
-        return {'tested': '', 'tested_date': '', 'state': 'unknown'}
+        return {'tested': '', 'tested_date': '', 'state': 'unknown', 'security': False}
 
 
 def _takserver_tested_items(unknown):
@@ -40183,11 +40397,14 @@ def _os_security_items(seen, unknown, now=None):
 # ── ops #377: patch-now security fixes ─────────────────────────────────────────
 # Some fixes cannot wait for the 36 h grace or the 6 h sweep (actively exploited, critical,
 # "patch now"). Three signals mark a fix patch-now, each from evidence, never a guess:
-#   1. PATCH_NOW_FEED_URL: a takwerx list every box reads hourly (package, fixed version per
-#      OS, what it fixes in plain words). Editing it on GitHub flags a CVE fleet-wide within
-#      the hour, without a release. Each box compares its OWN installed version (dpkg/rpm)
-#      with the fixed one, so "still exposed" and "fixed" come from the package manager.
-#      apt has no offline severity, so on Ubuntu this list is the only patch-now signal.
+#   1. The signed patch-now list: a takwerx list every box reads hourly (package, fixed version
+#      per OS, what it fixes in plain words). It is patch-now.json + .sig in the catalog repo,
+#      signed with the catalog key (modules/patch_now_signed.py has the rules, ops #2856), so
+#      only a list we signed can make a box mail. Publishing a new signed list flags a CVE
+#      fleet-wide within the hour, without a release. Each box compares its OWN installed
+#      version (dpkg/rpm) with the fixed one, so "still exposed" and "fixed" come from the
+#      package manager. apt has no offline severity, so on Ubuntu this list is the only
+#      patch-now signal.
 #   2. A Rocky/RHEL security advisory that dnf rates Critical, for an available update.
 #   3. A critical GitHub advisory that a pending Docker / containerd / Caddy / NetBird update
 #      fixes. Those come from their own repos, which unattended-upgrades skips by design and
@@ -40195,7 +40412,7 @@ def _os_security_items(seen, unknown, now=None):
 #      the ordinary security email (once per version), just not the urgent repeat.
 # A patch-now item mails on the next hourly check, skips the grace, and mails again every
 # 24 h until fixed. Ordinary security patches keep the grace and the one-email rule.
-PATCH_NOW_FEED_URL = 'https://raw.githubusercontent.com/takwerx/infra-TAK/main/security/patch-now.json'
+_PATCH_NOW_CACHE = os.path.join(CONFIG_DIR, 'patch-now')
 PATCH_NOW_CHECK_INTERVAL_S = 3600
 PATCH_NOW_REPEAT_S = 24 * 3600
 PATCH_NOW_FEED_MAX_AGE_S = 7 * 24 * 3600   # last good copy carries a GitHub outage this long
@@ -40342,7 +40559,7 @@ def _pkg_restart_impact(name):
 
 def _patch_now_parse(doc):
     """Validated advisories of a patch-now document. A malformed entry is dropped whole,
-    never half-used. Shape (security/patch-now.json):
+    never half-used. Shape (the "advisories" of the signed patch-now.json, ops #2856):
       {"advisories": [{"id": "CVE-2026-12345",
                        "what": "plain words: what the flaw lets an attacker do",
                        "why": "plain words: why it is urgent (optional)",
@@ -40376,31 +40593,63 @@ def _patch_now_parse(doc):
     return out
 
 
-def _patch_now_advisories(feed, now):
-    """(advisories, feed, ok): PATCH_NOW_BUILTIN plus the fetched list. `feed` is the last
-    good copy ({'at', 'advisories'}, persisted by the caller): a GitHub blip falls back to it
-    for PATCH_NOW_FEED_MAX_AGE_S so reminders do not stop because GitHub did. A 404 is a
-    real "nothing listed". ok=False: no usable list, the caller must treat it as unknown."""
-    import urllib.request
-    import urllib.error
-    feed = feed if isinstance(feed, dict) else {}
+def _patch_now_refresh():
+    """ops #2856: fetch the signed patch-now list at the current commit of the catalog repo's
+    main branch. Returns the verified list (dict) when this fetch proved it current, else None.
+    Never raises. Same rules as _takserver_tested_refresh: both files come from one commit sha,
+    the signature decides, the serial never goes down, and the .sig is written first. A refused
+    or unreadable list (no network, 404, wrong key, older serial, expired, other kind) changes
+    nothing: the verified cache stays as it was."""
     try:
-        req = urllib.request.Request(PATCH_NOW_FEED_URL, headers={'User-Agent': 'infra-TAK'})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            doc = json.loads(resp.read(256 * 1024).decode())
-        feed = {'at': now, 'advisories': _patch_now_parse(doc)}
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            feed = {'at': now, 'advisories': []}
-        else:
-            print(f"[update-notify] patch-now list unreadable: HTTP {e.code}", flush=True)
+        _ref = f'refs/heads/{_pns.PN_BRANCH}'
+        sha = str((_git_ls_remote(_ref, repo=_pns.PN_REPO) or {}).get(_ref) or '')
+        if not _pns.COMMIT_RE.fullmatch(sha):
+            raise ValueError('GitHub returned no commit for the patch-now list')
+        base = f'https://raw.githubusercontent.com/{_pns.PN_REPO}/{sha}/{_pns.PN_FILE}'
+        raw = _takportal_verified_http(base, _pns.PN_MAX_BYTES)
+        sig = _takportal_verified_http(base + '.sig', 4096)
+        have = _pns.cached(_PATCH_NOW_CACHE)
+        try:
+            seen = int((load_settings() or {}).get('patch_now_serial') or 0)
+        except Exception:
+            seen = 0
+        d, why = _pns.accept_fetched(raw, sig, max(_pns.serial_of(have), seen))
+        if d is None:
+            print(f"[update-notify] patch-now list {sha[:12]} refused: {why}", flush=True)
+            return None
+        if have is None or _pns.serial_of(d) != _pns.serial_of(have):
+            # sig first: a cached file with no matching sig is never trusted
+            _etlcat_cache_write(_pns.PN_FILE + '.sig', sig, cache_dir=_PATCH_NOW_CACHE)
+            _etlcat_cache_write(_pns.PN_FILE, raw, cache_dir=_PATCH_NOW_CACHE)
+            s = load_settings()
+            s['patch_now_serial'] = max(seen, _pns.serial_of(d))
+            save_settings(s)
+        return d
     except Exception as e:
-        print(f"[update-notify] patch-now list unreadable: {e}", flush=True)
+        print(f"[update-notify] patch-now list unreadable: {str(e)[:160]}", flush=True)
+        return None
+
+
+def _patch_now_advisories(feed, now):
+    """(advisories, feed, ok): PATCH_NOW_BUILTIN plus the signed list. `feed` is
+    {'at': last time a fetch proved the list current, 'serial': its serial}, persisted by the
+    caller. The advisories always come from the verified cache (_pns.cached, signature checked
+    again on every read), never from `feed`. A GitHub blip, a 404 or a refused list keeps the
+    last verified list for PATCH_NOW_FEED_MAX_AGE_S, so reminders do not stop because GitHub
+    did. "Nothing listed" is a signed list with no advisories. ok=False: no usable list (none
+    verified yet, too old, or a saved state from before the signed list): the caller must treat
+    it as unknown, which carries the reminder state."""
+    feed = feed if isinstance(feed, dict) else {}
+    d = _patch_now_refresh()
+    if d is not None:
+        feed = {'at': now, 'serial': _pns.serial_of(d)}
+    rec = _pns.cached(_PATCH_NOW_CACHE)
     try:
-        ok = now - float(feed.get('at') or 0) <= PATCH_NOW_FEED_MAX_AGE_S
+        ok = (rec is not None and _pns.serial_of(feed) > 0
+              and now - float(feed.get('at') or 0) <= PATCH_NOW_FEED_MAX_AGE_S)
     except (TypeError, ValueError):
         ok = False
-    listed = _patch_now_parse({'advisories': feed.get('advisories')}) if ok else []
+    listed = _patch_now_parse(rec) if ok else []
     return _patch_now_parse({'advisories': list(PATCH_NOW_BUILTIN)}) + listed, feed, ok
 
 
@@ -41128,7 +41377,8 @@ def _update_notify_check_once(fast=False):
         elif sec_items:
             subj = f"🔒 Security update pending on {server_id} — update this machine"
         elif all(p.get('tested_new') for p in new_items):
-            subj = f"✅ TAK Server {new_items[0]['target']} tested: ready to update on {server_id}"
+            subj = (f"🆕 New TAK Server release for {new_items[0].get('line') or 'your version'}: "
+                    f"{new_items[0]['target']} ({server_id})")
         elif all(p.get('etl_new') for p in new_items):
             subj = (f"🆕 New ETL available on {server_id}" if len(new_items) == 1
                     else f"🆕 {len(new_items)} new ETLs available on {server_id}")
@@ -42753,6 +43003,96 @@ def fedhub_status_api():
     })
 
 
+def _fedhub_peers_cfg(settings):
+    """(cfg, registered): the hub's deployment config and whether the console has a hub to change."""
+    cfg = _get_fedhub_deployment_config(settings)
+    registered = bool(cfg.get('deployed'))
+    if registered and cfg.get('target_mode') == 'remote' and not (cfg.get('remote', {}).get('host') or '').strip():
+        registered = False
+    return cfg, registered
+
+
+@app.route('/api/fedhub/peers', methods=['GET'])
+@login_required
+def fedhub_peers_get_api():
+    """ops #2844: the federation peer list, which mode the firewall is in, and what the hub host's firewall
+    really does for 9101-9103 right now."""
+    settings = load_settings()
+    cfg, registered = _fedhub_peers_cfg(settings)
+    peers, _e = _fedhub_normalize_peers(settings.get('fedhub_peers'))
+    out = {
+        'registered': registered,
+        'peers': peers,
+        'mode': _fedhub_peers_mode(settings, registered),
+        'legacy': registered and settings.get('fedhub_peers_mode') not in ('locked', 'open'),
+    }
+    if registered:
+        probe, err = _fedhub_federation_probe(cfg)
+        if probe is None:
+            out['probe_error'] = err
+        else:
+            out['probe'] = probe
+            out['exposed'] = (not probe['filtering']) or bool(probe['broad'])
+    return jsonify(out)
+
+
+@app.route('/api/fedhub/peers', methods=['POST'])
+@login_required
+def fedhub_peers_set_api():
+    """ops #2844. Body: {action: 'save'|'lock'|'open_all', peers: [...], allow_empty: bool}.
+    save: store the list and open the ports for those addresses. lock: the same, and remove the
+    "all addresses" rule (last, and only if every peer rule worked). open_all: the old rule."""
+    data = request.get_json(silent=True) or {}
+    action = str(data.get('action') or 'save').strip().lower()
+    if action not in ('save', 'lock', 'open_all'):
+        return jsonify({'success': False, 'error': 'Unknown action'}), 400
+    settings = load_settings()
+    cfg, registered = _fedhub_peers_cfg(settings)
+    old_peers, _e = _fedhub_normalize_peers(settings.get('fedhub_peers'))
+    if 'peers' in data:
+        peers, errs = _fedhub_normalize_peers(data.get('peers'))
+        if errs:
+            return jsonify({'success': False, 'error': ' '.join(errs)}), 400
+    else:
+        peers = old_peers
+    if action == 'open_all':
+        # "Open to all" never edits the peer list: the per-peer rules stay in the firewall, so the saved
+        # list must keep naming them. An emptied text box would leave orphan rules that a later Lock
+        # never removes (box test, ops #2844).
+        peers = old_peers
+    if action == 'lock' and not peers and not data.get('allow_empty'):
+        return jsonify({'success': False, 'needs_confirm': True,
+                        'error': 'No peers are listed. Locking now closes 9101-9103 for everyone and every '
+                                 'federation connection drops. Confirm to continue.'}), 400
+    if not _fedhub_peers_lock.acquire(blocking=False):
+        return jsonify({'success': False, 'error': 'A firewall change is already running.'}), 409
+    try:
+        problems = []
+        if registered:
+            if action == 'open_all':
+                ok, problems = _fedhub_open_all_ports(cfg)
+            else:
+                ok, problems = _fedhub_apply_peer_rules(cfg, peers, old_peers=old_peers,
+                                                        close_broad=(action == 'lock'))
+            if not ok:
+                if action != 'open_all':
+                    s2 = load_settings()
+                    s2['fedhub_peers'] = peers
+                    save_settings(s2)
+                return jsonify({'success': False, 'error': 'Firewall change failed: ' + '; '.join(problems)}), 502
+        s2 = load_settings()
+        s2['fedhub_peers'] = peers
+        if action == 'lock':
+            s2['fedhub_peers_mode'] = 'locked'
+        elif action == 'open_all':
+            s2['fedhub_peers_mode'] = 'open'
+        save_settings(s2)
+        return jsonify({'success': True, 'peers': peers,
+                        'mode': _fedhub_peers_mode(s2, registered), 'applied': registered})
+    finally:
+        _fedhub_peers_lock.release()
+
+
 @app.route('/api/fedhub/control', methods=['POST'])
 @login_required
 def fedhub_control_api():
@@ -44167,6 +44507,7 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             plog('✓ Federation Hub UI started on port 9100')
 
         # --- Auto-enable Authentik OAuth on fresh deploys when Authentik is installed ---
+        proxy_app_failed = False   # ops #2925
         try:
             settings = load_settings()
             fqdn = (settings.get('fqdn') or '').strip()
@@ -44242,7 +44583,9 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
 
                     ak_token2 = _get_authentik_env_value(settings, 'AUTHENTIK_TOKEN') or _get_authentik_env_value(settings, 'AUTHENTIK_BOOTSTRAP_TOKEN')
                     if ak_token2 and fqdn:
-                        _ensure_authentik_fedhub_proxy_app(fqdn, ak_token2, plog=plog, settings=settings)
+                        if not _ensure_authentik_fedhub_proxy_app(fqdn, ak_token2, plog=plog, settings=settings):
+                            # ops #2925: a provider with no application makes the Federation Hub site answer 404.
+                            proxy_app_failed = True
                         try:
                             ak_url = _get_authentik_api_url(settings)
                             ak_headers = {'Authorization': f'Bearer {ak_token2}', 'Content-Type': 'application/json'}
@@ -44275,7 +44618,9 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
         # --- Firewall ---
         # Web UI (8080 HTTP / 9100 HTTPS): for remote hosts, scope to console IP.
         # For local installs, Caddy proxies via 127.0.0.1 — no external access needed.
-        # Federation protocol (9101-9103): remain open for peer TAK servers on the internet.
+        # Federation protocol (9101-9103): ops #2844: closed until the operator lists a peer address, then open
+        # only for those addresses. A hub the console already knew keeps the old "all addresses" rule until
+        # the operator locks it (see _fedhub_federation_ports_step).
         plog('━━━ Firewall (UFW) ━━━')
         if is_remote:
             _module_run(cfg, 'sudo ufw allow 22/tcp > /dev/null 2>&1; true', timeout=15)
@@ -44284,26 +44629,24 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
             # Shared with _startup_harden_fedhub_ports() so the same hardening converges on
             # every config-cycle restart without needing a .deb update (see that fn).
             _fedhub_harden_ui_ports(cfg, settings)
-            for p in ('9101/tcp', '9102/tcp', '9103/tcp'):
-                _module_run(cfg, f'sudo ufw allow {p} > /dev/null 2>&1; true', timeout=15)
+            _fedhub_federation_ports_step(cfg, settings, hub_was_registered, plog)
             _module_run(cfg, 'sudo ufw --force enable > /dev/null 2>&1; true', timeout=15)
-            plog('✓ Firewall: SSH; 8080/9100 scoped to console (broad allow removed); 9101-9103 public (federation peers)')
+            plog('✓ Firewall: SSH; 8080/9100 scoped to console (broad allow removed)')
         else:
             # Local: open federation protocol ports; Caddy handles 8080/9100 via localhost
             # ops #2648: allow SSH BEFORE `ufw --force enable` (the old step did not: a box whose ufw
             # was off dropped every new SSH connection once the deploy turned ufw on). If the SSH
             # allow fails, ufw is NOT enabled.
             _ssh_done, _ssh_ok = _fedhub_local_ssh_before_enable(cfg, _module_run, _fw_allow)
-            for p in ('9101/tcp', '9102/tcp', '9103/tcp'):
-                _module_run(cfg, f'sudo ufw allow {p} > /dev/null 2>&1; true', timeout=15)
+            _fedhub_federation_ports_step(cfg, settings, hub_was_registered, plog)
             if _ssh_ok:
                 _module_run(cfg, 'sudo ufw --force enable > /dev/null 2>&1; true', timeout=15)
-                plog('✓ Firewall: 9101-9103 open for federation peers (8080/9100 not exposed — Caddy proxies locally)')
+                plog('✓ Firewall: enabled (8080/9100 not exposed — Caddy proxies locally)')
                 if _ssh_done:
                     plog(f'✓ Firewall: SSH ({", ".join(str(s) for s in _ssh_done)}/tcp) allowed before ufw was enabled')
             else:
                 plog('⚠ Firewall: could not allow SSH, so ufw was NOT enabled (it would lock SSH out). '
-                     '9101-9103 are allowed. Allow SSH in the firewall, then turn the firewall on.')
+                     'The 9101-9103 rules are set. Allow SSH in the firewall, then turn the firewall on.')
 
         plog('━━━ Verify ━━━')
         ok_9100, out_9100 = _module_run(cfg, 'ss -tlnp | grep :9100 || true', timeout=15)
@@ -44332,7 +44675,10 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
         if is_remote:
             plog('Note: unattended-upgrades remains disabled after deploy/update; re-enable from Console > Unattended Upgrades when ready.')
         plog('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
-        status_dict.update({'running': False, 'complete': True, 'error': False})
+        if proxy_app_failed:
+            plog("✗ Federation Hub runs, but the Authentik application 'Federation Hub' was not made, so the site answers 404.")
+            plog('  Run Deploy again when Authentik is healthy.')
+        status_dict.update({'running': False, 'complete': True, 'error': proxy_app_failed})
         _caddy_regenerate_if_fqdn()
     except Exception as e:
         plog(f'✗ {e}')
@@ -48615,6 +48961,252 @@ def _fedhub_caddy_source_ip(settings):
     except ValueError:
         pass
     return None
+
+
+# ops #2844: Federation Hub federation ports 9101-9103 are opened per peer address, not to everyone.
+# The hub itself knows a peer by its CA chain, not by IP (PLATFORM_REFERENCE.md, Federation Hub), so the
+# console keeps the list of peer addresses in settings (`fedhub_peers`) and writes the firewall rules.
+# `fedhub_peers_mode`: 'locked' = only the listed peers; 'open' = the old "all addresses" rule. A hub that
+# was set up before this change has no mode: it stays 'open' until the operator locks it (an update must
+# never cut a live federation, the console cannot know who the peers are).
+_FEDHUB_FED_PORTS = (9101, 9102, 9103)
+_FEDHUB_PEERS_MAX = 64
+_fedhub_peers_lock = threading.Lock()
+
+
+def _fedhub_normalize_peers(raw):
+    """(peers, errors) from a list, or a comma/space/newline separated string, of IP addresses or
+    networks. A host becomes a plain address, a network keeps its prefix. A network wider than /8
+    (IPv4) or /16 (IPv6) is refused: that is "all addresses" in disguise, and the page has a button for
+    that. Order is kept, duplicates are dropped. Everything returned is safe to put in a shell command."""
+    if raw is None:
+        raw = []
+    if isinstance(raw, str):
+        items = [x for x in re.split(r'[\s,;]+', raw) if x]
+    elif isinstance(raw, (list, tuple)):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        return [], ['Peers must be a list of IP addresses.']
+    peers, errors = [], []
+    for item in items:
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            errors.append('Not an IP address or network: %s' % item[:64])
+            continue
+        if net.prefixlen < (8 if net.version == 4 else 16):
+            errors.append('Too wide (%s): list single addresses, or use "Open to all addresses".' % item[:64])
+            continue
+        txt = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+        if txt not in peers:
+            peers.append(txt)
+    if len(peers) > _FEDHUB_PEERS_MAX:
+        errors.append('At most %d peers.' % _FEDHUB_PEERS_MAX)
+    return peers, errors
+
+
+def _fedhub_peers_mode(settings, was_registered):
+    """'locked' or 'open'. Unset: 'open' for a hub the console already knows (legacy), else 'locked'."""
+    mode = settings.get('fedhub_peers_mode')
+    if mode in ('locked', 'open'):
+        return mode
+    return 'open' if was_registered else 'locked'
+
+
+def _module_fw_from(deploy_cfg, verb, source, port, proto='tcp', log_fn=None):
+    """Open (verb 'allow') or close (verb 'remove') one port for ONE source address or network on the
+    box a module is deployed to. (ok, msg). Local target: the console shims (`_fw_allow_from`,
+    `_fw_remove_from`). Remote target: the same rule written for the target's own firewall (ufw or
+    firewalld), after making sure that firewall is on (ops #630). ops #2844."""
+    proto = 'udp' if str(proto).lower() == 'udp' else 'tcp'
+    try:
+        port = int(port)
+        net = ipaddress.ip_network(str(source), strict=False)
+    except (TypeError, ValueError):
+        return False, 'not an IP address: %s' % str(source)[:64]
+    src = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+    if deploy_cfg.get('target_mode') != 'remote':
+        if verb == 'allow':
+            return _fw_allow_from(src, port, proto)
+        return _fw_remove_from(src, port, proto)
+    if verb == 'allow':
+        act_ok, be, act_msg = _module_fw_ensure_active(deploy_cfg, log_fn=log_fn)
+        if not act_ok:
+            return False, 'firewall not active on target, rule would do nothing (%s)' % act_msg
+    else:
+        be = _module_fw_backend(deploy_cfg, log_fn=log_fn)
+    if be is None:
+        return True, 'no firewall present on target'
+    if be == 'firewalld':
+        fam = 'ipv6' if net.version == 6 else 'ipv4'
+        rule = shlex.quote('rule family="%s" source address="%s" port port="%d" protocol="%s" accept'
+                           % (fam, src, port, proto))
+        if verb == 'allow':
+            cmd = ("$S firewall-cmd --zone=public --permanent --add-rich-rule=%s "
+                   "&& $S firewall-cmd --reload" % rule)
+        else:
+            cmd = ("$S firewall-cmd --zone=public --permanent --remove-rich-rule=%s; "
+                   "$S firewall-cmd --reload" % rule)
+    elif verb == 'allow':
+        cmd = "$S ufw allow from %s to any port %d proto %s" % (src, port, proto)
+    else:
+        cmd = "$S ufw --force delete allow from %s to any port %d proto %s" % (src, port, proto)
+    ok, out = _module_run(deploy_cfg, _REMOTE_SUDO_SH + cmd, timeout=30)
+    return ok, (out or '').strip()[:300]
+
+
+def _fedhub_apply_peer_rules(cfg, peers, old_peers=(), close_broad=False, log_fn=None):
+    """Make 9101-9103 open for exactly `peers` (on top of whatever else is there). Rules for an address in
+    `old_peers` that is not in `peers` are removed. With close_broad, the "all addresses" rule goes LAST
+    and only when every peer rule worked, so a peer that is connected now never sees a gap. (ok, problems)."""
+    problems = []
+    for src in old_peers:
+        if src in peers:
+            continue
+        for port in _FEDHUB_FED_PORTS:
+            _module_fw_from(cfg, 'remove', src, port, log_fn=log_fn)
+    for src in peers:
+        for port in _FEDHUB_FED_PORTS:
+            ok, msg = _module_fw_from(cfg, 'allow', src, port, log_fn=log_fn)
+            if not ok:
+                problems.append('%s port %d: %s' % (src, port, (msg or 'failed')[:120]))
+    if close_broad and not problems:
+        for port in _FEDHUB_FED_PORTS:
+            ok, msg = _module_fw(cfg, 'remove', port, log_fn=log_fn)
+            if not ok:
+                problems.append('close port %d for all addresses: %s' % (port, (msg or 'failed')[:120]))
+    return not problems, problems
+
+
+def _fedhub_open_all_ports(cfg, log_fn=None):
+    """The old rule: 9101-9103 open to every address. (ok, problems)."""
+    problems = []
+    for port in _FEDHUB_FED_PORTS:
+        ok, msg = _module_fw(cfg, 'allow', port, log_fn=log_fn)
+        if not ok:
+            problems.append('port %d: %s' % (port, (msg or 'failed')[:120]))
+    return not problems, problems
+
+
+def _fedhub_federation_ports_step(cfg, settings, was_registered, plog):
+    """The federation-ports part of the hub deploy's Firewall step (ops #2844). Returns the mode used.
+    A new hub starts 'locked': the ports stay closed until a peer is listed. A hub the console already
+    knew keeps the old "all addresses" rule until the operator locks it."""
+    peers, _errs = _fedhub_normalize_peers(settings.get('fedhub_peers'))
+    mode = _fedhub_peers_mode(settings, was_registered)
+    if mode == 'open':
+        ok, problems = _fedhub_open_all_ports(cfg)
+        plog('⚠ Firewall: 9101-9103 are open to ALL addresses (this hub was set up before peer rules). '
+             'On the Federation Hub page list your peers and press "Lock to these peers".')
+        for p in problems:
+            plog('⚠ Firewall: %s' % p)
+        return mode
+    ok, problems = _fedhub_apply_peer_rules(cfg, peers, close_broad=True)
+    if peers:
+        plog('✓ Firewall: 9101-9103 open only to %d peer address(es), closed to everyone else' % len(peers))
+    else:
+        plog('✓ Firewall: 9101-9103 are closed. Add a federation peer on the Federation Hub page to open them for that address.')
+    for p in problems:
+        plog('⚠ Firewall: %s' % p)
+    if settings.get('fedhub_peers_mode') != 'locked':
+        try:
+            s2 = load_settings()
+            s2['fedhub_peers_mode'] = 'locked'
+            save_settings(s2)
+        except Exception as e:
+            plog('⚠ Could not save the Fed Hub peer mode: %s' % str(e)[:120])
+    return mode
+
+
+def _fedhub_federation_probe_cmd(remote):
+    """Shell that prints the firewall rules and the live connections on 9101-9103 of the hub host."""
+    s = '$S ' if remote else 'sudo '
+    body = (
+        "echo '##UFW'; %sufw status 2>/dev/null; "
+        "echo '##FWDSTATE'; %sfirewall-cmd --state 2>/dev/null; "
+        "echo '##FWDPORTS'; %sfirewall-cmd --zone=public --list-ports 2>/dev/null; "
+        "echo '##FWDRICH'; %sfirewall-cmd --zone=public --list-rich-rules 2>/dev/null; "
+        "echo '##EST'; ss -Htn state established '( sport = :9101 or sport = :9102 or sport = :9103 )' 2>/dev/null; "
+        "echo '##END'; true"
+    ) % (s, s, s, s)
+    return (_REMOTE_SUDO_SH + body) if remote else body
+
+
+def _fedhub_parse_federation_probe(text):
+    """Parse the `_fedhub_federation_probe_cmd` output. Returns
+    {'filtering': bool, 'backend': 'ufw'|'firewalld'|None, 'broad': [ports open to every address],
+     'scoped': {port: [sources]}, 'connected': [peer addresses with a live connection]}."""
+    secs, cur = {}, None
+    for line in (text or '').splitlines():
+        if line.startswith('##'):
+            cur = line[2:].strip()
+            secs[cur] = []
+        elif cur is not None:
+            secs[cur].append(line)
+    fed = set(_FEDHUB_FED_PORTS)
+    broad, scoped = set(), {}
+    ufw_active = any(l.strip().lower() == 'status: active' for l in secs.get('UFW', []))
+    fwd_active = any(l.strip() == 'running' for l in secs.get('FWDSTATE', []))
+    rule_re = re.compile(r'^(\d+)(?::(\d+))?(?:/(tcp|udp))?(?:\s+\(v6\))?\s+ALLOW(?:\s+IN)?\s+(.+?)\s*$')
+    if ufw_active:
+        for line in secs.get('UFW', []):
+            m = rule_re.match(line.strip())
+            if not m or (m.group(3) or 'tcp') != 'tcp':
+                continue
+            lo = int(m.group(1))
+            hi = int(m.group(2) or lo)
+            src = m.group(4)
+            for p in fed:
+                if lo <= p <= hi:
+                    if src.startswith('Anywhere'):
+                        broad.add(p)
+                    else:
+                        src = re.sub(r'\s*\(v6\)\s*$', '', src)
+                        if src not in scoped.setdefault(p, []):
+                            scoped[p].append(src)
+    if fwd_active:
+        for tok in ' '.join(secs.get('FWDPORTS', [])).split():
+            m = re.match(r'^(\d+)(?:-(\d+))?/tcp$', tok)
+            if m:
+                lo = int(m.group(1))
+                hi = int(m.group(2) or lo)
+                broad.update(p for p in fed if lo <= p <= hi)
+        for line in secs.get('FWDRICH', []):
+            m = re.search(r'source address="([^"]+)"\s+port port="(\d+)" protocol="tcp" accept', line)
+            if m and int(m.group(2)) in fed:
+                if m.group(1) not in scoped.setdefault(int(m.group(2)), []):
+                    scoped[int(m.group(2))].append(m.group(1))
+    connected = []
+    for line in secs.get('EST', []):
+        cols = line.split()
+        if len(cols) < 4:
+            continue
+        peer = cols[-1].rsplit(':', 1)[0].strip('[]')
+        if peer.startswith('::ffff:'):
+            peer = peer[7:]
+        try:
+            addr = ipaddress.ip_address(peer.split('%')[0])
+        except ValueError:
+            continue
+        if addr.is_loopback or str(addr) in connected:
+            continue
+        connected.append(str(addr))
+    return {
+        'filtering': bool(ufw_active or fwd_active),
+        'backend': 'ufw' if ufw_active else ('firewalld' if fwd_active else None),
+        'broad': sorted(broad),
+        'scoped': {str(k): v for k, v in sorted(scoped.items())},
+        'connected': connected,
+    }
+
+
+def _fedhub_federation_probe(cfg):
+    """Ask the hub host what its firewall does for 9101-9103. (probe dict or None, error text)."""
+    remote = cfg.get('target_mode') == 'remote'
+    ok, out = _module_run(cfg, _fedhub_federation_probe_cmd(remote), timeout=30)
+    if '##END' not in (out or ''):
+        return None, ('could not read the firewall on the hub host: %s' % (out or '')[-160:]).strip()
+    return _fedhub_parse_federation_probe(out), ''
 
 
 def _module_deployment_settings_key(module_name):
@@ -62679,6 +63271,7 @@ def run_takportal_deploy():
 
         # Configure Authentik forward auth for TAK Portal (main: if fqdn and ak_token, single try block)
         fqdn = settings.get('fqdn', '')
+        forward_auth_ok = False
         if fqdn and ak_token:
             plog("")
             plog("\u2501\u2501\u2501 Configuring Authentik Forward Auth \u2501\u2501\u2501")
@@ -62754,61 +63347,23 @@ def run_takportal_deploy():
                     plog(f"  ⚠ No invalidation flow found after 15 min — proxy provider skipped")
 
                 # Create proxy provider
+                # ops #2924: a timed-out POST can still finish on the server, so the helper looks the
+                # provider up by name, retries with a longer timeout, and the deploy fails below
+                # when no application exists at the end (it used to say "deployed successfully").
                 provider_pk = None
                 if flow_pk and inv_flow_pk:
-                    try:
-                        _tp_host = f'https://{_pub_hostport(_get_service_domain(settings, "takportal") or f"takportal.{fqdn}")}'
-                        _tp_cookie = f'.{fqdn.split(":")[0]}'
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/',
-                            data=json_mod.dumps({'name': 'TAK Portal Proxy', 'authorization_flow': flow_pk,
-                                'invalidation_flow': inv_flow_pk,
-                                'external_host': _tp_host, 'mode': 'forward_single',
-                                'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _tp_cookie}).encode(),
-                            headers=_ak_headers, method='POST')
-                        resp = _urlreq.urlopen(req, timeout=10)
-                        provider_pk = json_mod.loads(resp.read().decode())['pk']
-                        plog(f"  \u2713 Proxy provider created")
-                    except Exception as e:
-                        if hasattr(e, 'code') and e.code == 400:
-                            req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/?search=TAK+Portal', headers=_ak_headers)
-                            resp = _urlreq.urlopen(req, timeout=10)
-                            results = json_mod.loads(resp.read().decode())['results']
-                            if results:
-                                provider_pk = results[0]['pk']
-                                try:
-                                    req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/{provider_pk}/',
-                                        data=json_mod.dumps({'external_host': _tp_host, 'cookie_domain': _tp_cookie}).encode(),
-                                        headers=_ak_headers, method='PATCH')
-                                    _urlreq.urlopen(req, timeout=10)
-                                except Exception:
-                                    pass
-                            plog(f"  \u2713 Proxy provider already exists (external_host updated)")
-                        else:
-                            plog(f"  \u26a0 Proxy provider error: {str(e)[:100]}")
+                    _tp_host = f'https://{_pub_hostport(_get_service_domain(settings, "takportal") or f"takportal.{fqdn}")}'
+                    _tp_cookie = f'.{fqdn.split(":")[0]}'
+                    provider_pk = _ak_ensure_proxy_provider(_ak_url, _ak_headers,
+                        {'name': 'TAK Portal Proxy', 'authorization_flow': flow_pk,
+                         'invalidation_flow': inv_flow_pk,
+                         'external_host': _tp_host, 'mode': 'forward_single',
+                         'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _tp_cookie}, plog)
 
                 # Create application (retry — Authentik API can be slow on fresh deploys)
                 if provider_pk:
-                    app_created = False
-                    for app_attempt in range(1, 4):
-                        try:
-                            req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/',
-                                data=json_mod.dumps({'name': 'TAK Portal', 'slug': 'tak-portal',
-                                    'provider': provider_pk, 'open_in_new_tab': True}).encode(),
-                                headers=_ak_headers, method='POST')
-                            _urlreq.urlopen(req, timeout=30)
-                            plog(f"  \u2713 Application 'TAK Portal' created")
-                            app_created = True
-                            break
-                        except Exception as e:
-                            if hasattr(e, 'code') and e.code == 400:
-                                plog(f"  \u2713 Application 'TAK Portal' already exists")
-                                app_created = True
-                                break
-                            elif app_attempt < 3:
-                                plog(f"  \u26a0 Application create: {str(e)[:60]} (retry {app_attempt}/2)")
-                                time.sleep(5)
-                            else:
-                                plog(f"  \u26a0 Application error: {str(e)[:80]}")
+                    app_created = _ak_ensure_takportal_app(_ak_url, _ak_headers, provider_pk, plog, repoint=True)
+                    forward_auth_ok = bool(app_created)
 
                     # Add to embedded outpost (retry-safe; API can still be warming up)
                     outpost_ok = False
@@ -62852,6 +63407,16 @@ def run_takportal_deploy():
                         plog("  \u26a0 Continuing -- outpost attach can self-heal on Authentik reconfigure")
             except Exception as e:
                 plog(f"  \u26a0 Forward auth setup error: {str(e)[:100]}")
+            if not forward_auth_ok:
+                # ops #2924: no Authentik application means takportal.<fqdn> answers 404. Do not say success.
+                plog("")
+                plog("=" * 50)
+                plog("\u2717 TAK Portal containers run, but the Authentik application 'TAK Portal' was not made.")
+                plog("  takportal.<domain> answers 404 until it exists. Restart the console: it makes the application.")
+                plog("=" * 50)
+                _update_boot_stagger_service()
+                takportal_deploy_status.update({'running': False, 'error': True})
+                return
 
         plog("")
         plog("=" * 50)
@@ -69555,7 +70120,17 @@ MEDIA_PORT_SRT=18890
 # infra-TAK writes that list (private-address video). On a CloudTAK without the route every internal source is refused.
 # Upstream diff from v9.16.0: mediamtx.yml unchanged; persist.ts keeps `'ephemeral', 'all'`; payload.ts keeps
 # `source: path.proxy,` (both our patches still match). amd64 + arm64 index checked 2026-12-25.
-MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.19.0'
+# ops #2811, Dec 28, 2026 (SECURITY): v9.21.0 (2026-12-26) adds the rest of the HLS proxy and Video Lease fixes: playlist size
+# and time limits (1 MB, 5,000 entries, 10 s) and a cap on cached entries per lease (v9.20.0); the signed playlist URL is
+# rechecked against the lease; an uppercase `HTTP://` source counts as HLS; a stream name with a path is refused (v9.20.0);
+# segment headers are filtered; path names are checked in the management routes and the path sync; `POST /auth` answers on
+# loopback only (MediaMTX calls 127.0.0.1:9995 inside the container); the internal lease token to CloudTAK lives 2 minutes;
+# `coturn::url` and MTX_WEBRTCADDITIONALHOSTS are written only when they are host names or addresses (v9.21.0). The allow
+# list work of ops #1523 is unchanged. Upstream diff from v9.19.0: mediamtx.yml unchanged; persist.ts still has
+# `'ephemeral', 'all'` (upstream's own now); payload.ts still has `source: path.proxy,` (both our patches still match).
+# amd64 + arm64 index checked 2026-12-28. The image still carries glib CVE-2026-58016 (2.88.4-r0, fixed in r1): the
+# base image is unchanged, so this upgrade does not close that scan finding.
+MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.21.0'
 MEDIA_INFRA_MULTIARCH = True
 
 # ops #110: the postgis image the CloudTAK override pins (wins over CloudTAK's own pin).
@@ -74696,7 +75271,7 @@ def _patch_cloudtak_compose_ports(cloudtak_dir=None):
       media 8888 HLS  Tier 3 → 127.0.0.1:PORT:8888 (via MEDIA_PORT_HLS)
       media RTSP/RTMP/SRT  Tier 1 → public, but listen on + publish the host port 1:1
                        (18554, 11935, 18890/udp) — _cloudtak_media_listen_patch()
-      postgis 5433    Tier 4 → removed
+      postgis 5433    Tier 4 → removed (both `"5433:5432"` and `127.0.0.1:5433:5432`)
       store 9000      Tier 4 → removed
       store 9002      Tier 3 → 127.0.0.1:9002:9002
     """
@@ -74756,9 +75331,15 @@ def _patch_cloudtak_compose_ports(cloudtak_dir=None):
             # stream URLs CloudTAK hands out are reachable (ops #193, GH #256).
             _ct = _cloudtak_media_listen_patch(_ct)
 
-            # Tier 4: postgis 5433 — remove the ports block entirely
+            # Tier 4: postgis 5433 — remove the ports block entirely.
+            # Upstream CloudTAK changed the line from `- "5433:5432"` to the unquoted
+            # `- 127.0.0.1:5433:5432`, which the old pattern missed, so postgis kept its
+            # loopback publish (ops #2872, found in ops #2782). Match both forms: optional
+            # quote, optional host IP (127.0.0.1 / 0.0.0.0), optional /tcp, optional
+            # trailing comment. The end anchor keeps `5433:54320` from matching.
             _ct = _re.sub(
-                r'\n([ \t]+)ports:[ \t]*\n\1[ \t]+- "?5433:5432"?',
+                r'\n([ \t]+)ports:[ \t]*\n\1[ \t]+- ["\']?(?:(?:127\.0\.0\.1|0\.0\.0\.0):)?5433:5432(?:/tcp)?["\']?'
+                r'[ \t]*(?:#[^\n]*)?(?=\n|$)',
                 '', _ct
             )
 
@@ -81221,7 +81802,12 @@ def _run_webodm_deploy_remote(settings, deploy_cfg, plog):
     ak_token = _get_authentik_env_value(s, 'AUTHENTIK_TOKEN') or _get_authentik_env_value(s, 'AUTHENTIK_BOOTSTRAP_TOKEN')
     if fqdn and ak_token:
         plog('━━━ Configuring Authentik for WebODM ━━━')
-        _ensure_authentik_webodm_app(fqdn, ak_token, plog=plog, settings=s)
+        if not _ensure_authentik_webodm_app(fqdn, ak_token, plog=plog, settings=s):
+            # ops #2925: a provider with no application makes the WebODM site answer 404.
+            plog("✗ WebODM runs on the remote host, but the Authentik application 'WebODM' was not made.")
+            _webodm_deploy_status.update({'running': False, 'complete': False,
+                'error': "Authentik application 'WebODM' was not made. Run Deploy again when Authentik is healthy."})
+            return
     else:
         plog('  Authentik not configured — skipping proxy provider setup')
     plog('✓ WebODM deployed on remote.')
@@ -81398,7 +81984,12 @@ def _run_webodm_deploy(settings):
         ak_token = _get_authentik_env_value(s, 'AUTHENTIK_TOKEN') or _get_authentik_env_value(s, 'AUTHENTIK_BOOTSTRAP_TOKEN')
         if fqdn and ak_token:
             plog('Configuring Authentik for WebODM…')
-            _ensure_authentik_webodm_app(fqdn, ak_token, plog=plog, settings=s)
+            if not _ensure_authentik_webodm_app(fqdn, ak_token, plog=plog, settings=s):
+                # ops #2925: a provider with no application makes the WebODM site answer 404.
+                plog("✗ WebODM runs, but the Authentik application 'WebODM' was not made.")
+                _webodm_deploy_status.update({'running': False, 'complete': False,
+                    'error': "Authentik application 'WebODM' was not made. Run Deploy again when Authentik is healthy."})
+                return
         else:
             plog('Authentik not configured — skipping proxy provider setup.')
         plog('WebODM deployed successfully.')
@@ -83676,6 +84267,7 @@ def _ensure_authentik_nodered_app(fqdn, ak_token, plog=None, flow_pk=None, inv_f
     import urllib.error
     _ak_headers = {'Authorization': f'Bearer {ak_token}', 'Content-Type': 'application/json'}
     _ak_url = _get_authentik_api_url(settings) if settings else 'http://127.0.0.1:9090'
+    app_ok = False
 
     try:
         if not flow_pk or not inv_flow_pk:
@@ -83702,63 +84294,17 @@ def _ensure_authentik_nodered_app(fqdn, ak_token, plog=None, flow_pk=None, inv_f
                 return False
             log("  ✓ Got authorization and invalidation flows")
 
-        # Create proxy provider (same payload structure as TAK Portal)
-        provider_pk = None
-        try:
-            _nr_host = f'https://{_pub_hostport(_get_service_domain(settings, "nodered") if settings else f"nodered.{fqdn}")}'
-            _cookie = f'.{fqdn.split(":")[0]}'
-            req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/',
-                data=json.dumps({'name': 'Node-RED Proxy', 'authorization_flow': flow_pk,
-                    'invalidation_flow': inv_flow_pk,
-                    'external_host': _nr_host, 'mode': 'forward_single',
-                    'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _cookie}).encode(),
-                headers=_ak_headers, method='POST')
-            resp = _urlreq.urlopen(req, timeout=10)
-            provider_pk = json.loads(resp.read().decode())['pk']
-            log("  ✓ Proxy provider created")
-        except Exception as e:
-            if hasattr(e, 'code') and e.code == 400:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/?search=Node-RED', headers=_ak_headers)
-                resp = _urlreq.urlopen(req, timeout=10)
-                results = json.loads(resp.read().decode())['results']
-                if results:
-                    provider_pk = results[0]['pk']
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/{provider_pk}/',
-                            data=json.dumps({'external_host': _nr_host, 'cookie_domain': _cookie}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                log("  ✓ Proxy provider already exists (external_host updated)")
-            else:
-                log(f"  ⚠ Proxy provider error: {str(e)[:100]}")
-
-        # Create application
-        if provider_pk:
-            try:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/',
-                    data=json.dumps({'name': 'Node-RED', 'slug': 'node-red',
-                        'provider': provider_pk, 'open_in_new_tab': True}).encode(),
-                    headers=_ak_headers, method='POST')
-                _urlreq.urlopen(req, timeout=10)
-                log("  ✓ Application 'Node-RED' created")
-            except Exception as e:
-                if hasattr(e, 'code') and e.code == 400:
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/node-red/',
-                            data=json.dumps({'provider': provider_pk}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                    log("  ✓ Application 'Node-RED' updated")
-                else:
-                    log(f"  ⚠ Application error: {str(e)[:80]}")
-
-            # 5) Add to embedded outpost
-            _outpost_add_providers_safe(_ak_url, _ak_headers, [provider_pk], plog=log)
-            # 6) Restrict to authentik Admins — MUST run here, not only in the
+        # ops #2925: provider + application + outpost in one helper that survives a timed-out POST.
+        _nr_host = f'https://{_pub_hostport(_get_service_domain(settings, "nodered") if settings else f"nodered.{fqdn}")}'
+        _cookie = f'.{fqdn.split(":")[0]}'
+        provider_pk, app_ok = _ak_ensure_forward_auth_app(_ak_url, _ak_headers,
+            {'name': 'Node-RED Proxy', 'authorization_flow': flow_pk,
+             'invalidation_flow': inv_flow_pk,
+             'external_host': _nr_host, 'mode': 'forward_single',
+             'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _cookie},
+            'Node-RED', 'node-red', plog=log)
+        if app_ok:
+            # Restrict to authentik Admins — MUST run here, not only in the
             # Authentik deploy/reconfigure paths. Fleet deploy order is
             # Caddy → Authentik → … → Node-RED, so at Authentik-deploy time
             # `_is_module_deployed(settings,'nodered')` is False and the app does
@@ -83768,11 +84314,9 @@ def _ensure_authentik_nodered_app(fqdn, ak_token, plog=None, flow_pk=None, inv_f
             # `authentik-<ABBR>-AgencyAdmin`, not `authentik Admins`) therefore
             # saw the Node-RED tile — only GLOBAL admins should. Idempotent.
             _ensure_app_access_policies(_ak_url, _ak_headers, plog=log)
-        else:
-            log("  ⚠ Could not create or find Node-RED proxy provider")
     except Exception as e:
         log(f"  ⚠ Forward auth setup error: {str(e)[:100]}")
-    return True
+    return app_ok
 
 def _ensure_authentik_webodm_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_pk=None, settings=None):
     """Create WebODM proxy provider + application in Authentik, add to embedded outpost.
@@ -83786,6 +84330,7 @@ def _ensure_authentik_webodm_app(fqdn, ak_token, plog=None, flow_pk=None, inv_fl
     import urllib.error
     _ak_headers = {'Authorization': f'Bearer {ak_token}', 'Content-Type': 'application/json'}
     _ak_url = _get_authentik_api_url(settings) if settings else 'http://127.0.0.1:9090'
+    app_ok = False
 
     try:
         if not flow_pk or not inv_flow_pk:
@@ -83812,61 +84357,15 @@ def _ensure_authentik_webodm_app(fqdn, ak_token, plog=None, flow_pk=None, inv_fl
                 return False
             log("  ✓ Got authorization and invalidation flows")
 
-        provider_pk = None
-        try:
-            _wo_host = f'https://{_pub_hostport(_get_service_domain(settings, "webodm") if settings else f"webodm.{fqdn}")}'
-            _cookie = f'.{fqdn.split(":")[0]}'
-            req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/',
-                data=json.dumps({'name': 'WebODM Proxy', 'authorization_flow': flow_pk,
-                    'invalidation_flow': inv_flow_pk,
-                    'external_host': _wo_host, 'mode': 'forward_single',
-                    'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _cookie}).encode(),
-                headers=_ak_headers, method='POST')
-            resp = _urlreq.urlopen(req, timeout=10)
-            provider_pk = json.loads(resp.read().decode())['pk']
-            log("  ✓ Proxy provider created")
-        except Exception as e:
-            if hasattr(e, 'code') and e.code == 400:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/?search=WebODM', headers=_ak_headers)
-                resp = _urlreq.urlopen(req, timeout=10)
-                results = json.loads(resp.read().decode())['results']
-                if results:
-                    provider_pk = results[0]['pk']
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/{provider_pk}/',
-                            data=json.dumps({'external_host': _wo_host, 'cookie_domain': _cookie}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                log("  ✓ Proxy provider already exists (external_host updated)")
-            else:
-                log(f"  ⚠ Proxy provider error: {str(e)[:100]}")
-
-        if provider_pk:
-            try:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/',
-                    data=json.dumps({'name': 'WebODM', 'slug': 'webodm',
-                        'provider': provider_pk, 'open_in_new_tab': True}).encode(),
-                    headers=_ak_headers, method='POST')
-                _urlreq.urlopen(req, timeout=10)
-                log("  ✓ Application 'WebODM' created")
-            except Exception as e:
-                if hasattr(e, 'code') and e.code == 400:
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/webodm/',
-                            data=json.dumps({'provider': provider_pk}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                    log("  ✓ Application 'WebODM' updated")
-                else:
-                    log(f"  ⚠ Application error: {str(e)[:80]}")
-
-            _outpost_add_providers_safe(_ak_url, _ak_headers, [provider_pk], plog=log)
-        else:
-            log("  ⚠ Could not create or find WebODM proxy provider")
+        # ops #2925: provider + application + outpost in one helper that survives a timed-out POST.
+        _wo_host = f'https://{_pub_hostport(_get_service_domain(settings, "webodm") if settings else f"webodm.{fqdn}")}'
+        _cookie = f'.{fqdn.split(":")[0]}'
+        provider_pk, app_ok = _ak_ensure_forward_auth_app(_ak_url, _ak_headers,
+            {'name': 'WebODM Proxy', 'authorization_flow': flow_pk,
+             'invalidation_flow': inv_flow_pk,
+             'external_host': _wo_host, 'mode': 'forward_single',
+             'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _cookie},
+            'WebODM', 'webodm', plog=log)
     except Exception as e:
         log(f"  ⚠ Forward auth setup error: {str(e)[:100]}")
 
@@ -83882,7 +84381,7 @@ def _ensure_authentik_webodm_app(fqdn, ak_token, plog=None, flow_pk=None, inv_fl
         ak_public = _get_authentik_base_url(settings) if settings else ''
         if not ak_public.startswith('https://'):
             log('  ⚠ No public https Authentik URL — skipping WebODM OIDC login setup')
-            return True
+            return app_ok
         wo_base = f'https://{_pub_hostport(_get_service_domain(settings, "webodm") if settings else f"webodm.{fqdn}")}'
         redirect_uris_obj = [{'matching_mode': 'strict', 'url': f'{wo_base}/oidc/callback/'}]
 
@@ -84010,8 +84509,7 @@ def _ensure_authentik_webodm_app(fqdn, ak_token, plog=None, flow_pk=None, inv_fl
             log('  ⚠ No OIDC client secret — WebODM keeps manual login only')
     except Exception as e:
         log(f'  ⚠ WebODM OIDC setup error: {str(e)[:120]}')
-    return True
-
+    return app_ok
 
 def _ensure_authentik_tvr_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_pk=None, settings=None):
     """Create TAK Video Restreamer proxy provider + application in Authentik, add to embedded outpost.
@@ -84025,6 +84523,7 @@ def _ensure_authentik_tvr_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_
     import urllib.error
     _ak_headers = {'Authorization': f'Bearer {ak_token}', 'Content-Type': 'application/json'}
     _ak_url = _get_authentik_api_url(settings) if settings else 'http://127.0.0.1:9090'
+    app_ok = False
 
     try:
         if not flow_pk or not inv_flow_pk:
@@ -84051,65 +84550,18 @@ def _ensure_authentik_tvr_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_
                 return False
             log("  ✓ Got authorization and invalidation flows")
 
-        provider_pk = None
-        try:
-            _tvr_host = f'https://{_pub_hostport(_get_service_domain(settings, "tak_video_restreamer") if settings else f"stream.{fqdn}")}'
-            _cookie = f'.{fqdn.split(":")[0]}'
-            req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/',
-                data=json.dumps({'name': 'TAK Video Restreamer Proxy', 'authorization_flow': flow_pk,
-                    'invalidation_flow': inv_flow_pk,
-                    'external_host': _tvr_host, 'mode': 'forward_single',
-                    'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _cookie}).encode(),
-                headers=_ak_headers, method='POST')
-            resp = _urlreq.urlopen(req, timeout=10)
-            provider_pk = json.loads(resp.read().decode())['pk']
-            log("  ✓ Proxy provider created")
-        except Exception as e:
-            if hasattr(e, 'code') and e.code == 400:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/?search=TAK+Video+Restreamer', headers=_ak_headers)
-                resp = _urlreq.urlopen(req, timeout=10)
-                results = json.loads(resp.read().decode())['results']
-                if results:
-                    provider_pk = results[0]['pk']
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/{provider_pk}/',
-                            data=json.dumps({'external_host': _tvr_host, 'cookie_domain': _cookie}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                log("  ✓ Proxy provider already exists (external_host updated)")
-            else:
-                log(f"  ⚠ Proxy provider error: {str(e)[:100]}")
-
-        if provider_pk:
-            try:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/',
-                    data=json.dumps({'name': 'TAK Video Restreamer', 'slug': 'tak-video-restreamer',
-                        'provider': provider_pk, 'open_in_new_tab': True}).encode(),
-                    headers=_ak_headers, method='POST')
-                _urlreq.urlopen(req, timeout=10)
-                log("  ✓ Application 'TAK Video Restreamer' created")
-            except Exception as e:
-                if hasattr(e, 'code') and e.code == 400:
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/tak-video-restreamer/',
-                            data=json.dumps({'provider': provider_pk}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                    log("  ✓ Application 'TAK Video Restreamer' updated")
-                else:
-                    log(f"  ⚠ Application error: {str(e)[:80]}")
-
-            _outpost_add_providers_safe(_ak_url, _ak_headers, [provider_pk], plog=log)
-        else:
-            log("  ⚠ Could not create or find TAK Video Restreamer proxy provider")
+        # ops #2925: provider + application + outpost in one helper that survives a timed-out POST.
+        _tvr_host = f'https://{_pub_hostport(_get_service_domain(settings, "tak_video_restreamer") if settings else f"stream.{fqdn}")}'
+        _cookie = f'.{fqdn.split(":")[0]}'
+        provider_pk, app_ok = _ak_ensure_forward_auth_app(_ak_url, _ak_headers,
+            {'name': 'TAK Video Restreamer Proxy', 'authorization_flow': flow_pk,
+             'invalidation_flow': inv_flow_pk,
+             'external_host': _tvr_host, 'mode': 'forward_single',
+             'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': _cookie},
+            'TAK Video Restreamer', 'tak-video-restreamer', plog=log)
     except Exception as e:
         log(f"  ⚠ Forward auth setup error: {str(e)[:100]}")
-    return True
-
+    return app_ok
 
 def _wazuh_agent_op(req, timeout=900):
     """ops #1421: one call to the broker's `wazuh_agent` op (Security #1422 C3). Through the
@@ -84291,6 +84743,7 @@ def _ensure_authentik_fedhub_proxy_app(fqdn, ak_token, plog=None, flow_pk=None, 
     import urllib.error
     _ak_headers = {'Authorization': f'Bearer {ak_token}', 'Content-Type': 'application/json'}
     _ak_url = _get_authentik_api_url(settings) if settings else 'http://127.0.0.1:9090'
+    app_ok = False
 
     try:
         if not flow_pk or not inv_flow_pk:
@@ -84318,62 +84771,16 @@ def _ensure_authentik_fedhub_proxy_app(fqdn, ak_token, plog=None, flow_pk=None, 
             log("  ✓ Got authorization and invalidation flows")
 
         fedhub_domain = _get_service_domain(settings, 'fedhub') if settings else f'fedhub.{fqdn}'
-        provider_pk = None
-        try:
-            req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/',
-                data=json.dumps({'name': 'Federation Hub Proxy', 'authorization_flow': flow_pk,
-                    'invalidation_flow': inv_flow_pk,
-                    'external_host': f'https://{_pub_hostport(fedhub_domain)}', 'mode': 'forward_single',
-                    'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': f'.{fqdn.split(":")[0]}'}).encode(),
-                headers=_ak_headers, method='POST')
-            resp = _urlreq.urlopen(req, timeout=10)
-            provider_pk = json.loads(resp.read().decode())['pk']
-            log("  ✓ Federation Hub proxy provider created")
-        except Exception as e:
-            if hasattr(e, 'code') and e.code == 400:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/?search={urllib.parse.quote("Federation Hub")}', headers=_ak_headers)
-                resp = _urlreq.urlopen(req, timeout=10)
-                results = json.loads(resp.read().decode())['results']
-                if results:
-                    provider_pk = results[0]['pk']
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/providers/proxy/{provider_pk}/',
-                            data=json.dumps({'external_host': f'https://{_pub_hostport(fedhub_domain)}', 'cookie_domain': f'.{fqdn.split(":")[0]}'}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                log("  ✓ Federation Hub proxy provider already exists (external_host updated)")
-            else:
-                log(f"  ⚠ Proxy provider error: {str(e)[:100]}")
-
-        if provider_pk:
-            try:
-                req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/',
-                    data=json.dumps({'name': 'Federation Hub', 'slug': 'federation-hub',
-                        'provider': provider_pk, 'open_in_new_tab': True}).encode(),
-                    headers=_ak_headers, method='POST')
-                _urlreq.urlopen(req, timeout=10)
-                log("  ✓ Application 'Federation Hub' created")
-            except Exception as e:
-                if hasattr(e, 'code') and e.code == 400:
-                    try:
-                        req = _urlreq.Request(f'{_ak_url}/api/v3/core/applications/federation-hub/',
-                            data=json.dumps({'provider': provider_pk}).encode(),
-                            headers=_ak_headers, method='PATCH')
-                        _urlreq.urlopen(req, timeout=10)
-                    except Exception:
-                        pass
-                    log("  ✓ Application 'Federation Hub' updated")
-                else:
-                    log(f"  ⚠ Application error: {str(e)[:80]}")
-
-            _outpost_add_providers_safe(_ak_url, _ak_headers, [provider_pk], plog=log)
-        else:
-            log("  ⚠ Could not create or find Federation Hub proxy provider")
+        # ops #2925: provider + application + outpost in one helper that survives a timed-out POST.
+        provider_pk, app_ok = _ak_ensure_forward_auth_app(_ak_url, _ak_headers,
+            {'name': 'Federation Hub Proxy', 'authorization_flow': flow_pk,
+             'invalidation_flow': inv_flow_pk,
+             'external_host': f'https://{_pub_hostport(fedhub_domain)}', 'mode': 'forward_single',
+             'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': f'.{fqdn.split(":")[0]}'},
+            'Federation Hub', 'federation-hub', plog=log)
     except Exception as e:
         log(f"  ⚠ Forward auth setup error: {str(e)[:100]}")
-    return True
+    return app_ok
 
 def _ensure_authentik_console_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_pk=None, ak_url=None):
     """Create infra-TAK Console proxy providers (infratak + console) and applications in Authentik, add to embedded outpost.
@@ -86850,6 +87257,153 @@ def _repair_embedded_outpost_all_apps(ak_url, ak_headers, settings, plog=None):
         _log(f"  ⚠ Repair outpost: {str(e)[:80]}")
 
 
+def _ak_find_proxy_provider(ak_url, ak_headers, name):
+    """ops #2924: the proxy provider with this exact name, or None. None also when Authentik does not answer."""
+    import urllib.request as _req
+    try:
+        r = _req.Request(f'{ak_url}/api/v3/providers/proxy/?page_size=200', headers=ak_headers)
+        for prov in json.loads(_req.urlopen(r, timeout=20).read().decode()).get('results', []):
+            if (prov.get('name') or '').strip() == name and prov.get('pk'):
+                return prov
+    except Exception:
+        pass
+    return None
+
+
+def _ak_ensure_proxy_provider(ak_url, ak_headers, body, plog=None):
+    """ops #2924: make the proxy provider and return its pk, or None. Never gives up on one timeout.
+
+    A POST that times out on the client can still finish on the Authentik server. So before and
+    after each try we look the provider up by its exact name. A HTTP 400 means the name is taken:
+    we use that provider and set its host (the PATCH needs the provider's own `mode`, ops #708).
+    Any other error (timeout, 5xx) waits a little and tries again with a longer timeout."""
+    import urllib.request as _req
+    log = plog or (lambda m: None)
+    name = body['name']
+
+    def _use(prov):
+        pk = prov['pk']
+        patch = {'external_host': body['external_host'], 'cookie_domain': body['cookie_domain'],
+                 'mode': prov.get('mode') or body['mode']}
+        try:
+            _req.urlopen(_req.Request(f'{ak_url}/api/v3/providers/proxy/{pk}/',
+                data=json.dumps(patch).encode(), headers=ak_headers, method='PATCH'), timeout=30)
+        except Exception as e:
+            log(f"  ⚠ Proxy provider host update: {str(e)[:80]}")
+        return pk
+
+    for attempt, timeout in enumerate((30, 60), start=1):
+        found = _ak_find_proxy_provider(ak_url, ak_headers, name)
+        if found:
+            log("  ✓ Proxy provider already exists (external_host updated)")
+            return _use(found)
+        try:
+            resp = _req.urlopen(_req.Request(f'{ak_url}/api/v3/providers/proxy/',
+                data=json.dumps(body).encode(), headers=ak_headers, method='POST'), timeout=timeout)
+            pk = json.loads(resp.read().decode())['pk']
+            log("  ✓ Proxy provider created")
+            return pk
+        except Exception as e:
+            if getattr(e, 'code', None) == 400:
+                found = _ak_find_proxy_provider(ak_url, ak_headers, name)
+                if found:
+                    log("  ✓ Proxy provider already exists (external_host updated)")
+                    return _use(found)
+                log(f"  ⚠ Proxy provider refused (HTTP 400): {str(e)[:100]}")
+                return None
+            log(f"  ⚠ Proxy provider error: {str(e)[:100]} (try {attempt}/2)")
+            time.sleep(5)
+    # Last look: the server may have finished the second POST after we gave up.
+    found = _ak_find_proxy_provider(ak_url, ak_headers, name)
+    if found:
+        log("  ✓ Proxy provider found after the timeout")
+        return _use(found)
+    return None
+
+
+def _ak_get_application(ak_url, ak_headers, slug):
+    """ops #2924: the application with this slug, or None (missing, or Authentik does not answer)."""
+    import urllib.request as _req
+    try:
+        r = _req.Request(f'{ak_url}/api/v3/core/applications/{slug}/', headers=ak_headers)
+        return json.loads(_req.urlopen(r, timeout=20).read().decode())
+    except Exception:
+        return None
+
+
+def _ak_ensure_takportal_app(ak_url, ak_headers, provider_pk, plog=None, repoint=False):
+    """ops #2924: make the `tak-portal` application and check Authentik lists it. True only when it exists."""
+    return _ak_ensure_proxy_app(ak_url, ak_headers, 'TAK Portal', 'tak-portal', provider_pk,
+                                plog=plog, repoint=repoint)
+
+
+def _ak_ensure_forward_auth_app(ak_url, ak_headers, provider_body, app_name, slug, plog=None):
+    """ops #2925: the proxy provider, the application and the embedded outpost for one module.
+
+    Node-RED, WebODM, TVR and Fed Hub share this. Returns (provider_pk, app_ok). app_ok is True
+    only when Authentik lists the application at the end. A provider with no application makes the
+    site answer 404, so the caller must not report success without it."""
+    log = plog or (lambda m: None)
+    provider_pk = _ak_ensure_proxy_provider(ak_url, ak_headers, provider_body, plog=log)
+    if not provider_pk:
+        log(f"  ⚠ Could not create or find {app_name} proxy provider")
+        return None, False
+    app_ok = _ak_ensure_proxy_app(ak_url, ak_headers, app_name, slug, provider_pk, plog=log, repoint=True)
+    if not app_ok:
+        log(f"  ✗ The Authentik application '{app_name}' was not made, so the site answers 404 until it exists.")
+        log("    Run this deploy again when Authentik is healthy.")
+    # The provider goes on the outpost either way: when the application is made later it just works.
+    _outpost_add_providers_safe(ak_url, ak_headers, [provider_pk], plog=log)
+    return provider_pk, app_ok
+
+
+def _ak_ensure_proxy_app(ak_url, ak_headers, name, slug, provider_pk, plog=None, repoint=False):
+    """ops #2924, #2925: make the application `slug` and check Authentik lists it. True only when it exists.
+
+    After a timeout we look the application up before we try again, because the server may have
+    made it. An application with no provider is set to ours. An application on another provider is
+    set to ours only when repoint is True (a deploy); the console-start heal leaves it alone."""
+    import urllib.request as _req
+    log = plog or (lambda m: None)
+
+    def _have(app):
+        cur = app.get('provider')
+        if cur != provider_pk and (cur is None or repoint):
+            try:
+                _req.urlopen(_req.Request(f'{ak_url}/api/v3/core/applications/{slug}/',
+                    data=json.dumps({'provider': provider_pk}).encode(), headers=ak_headers, method='PATCH'), timeout=30)
+                log(f"  ✓ Application '{name}' set to the {name} provider")
+            except Exception as e:
+                log(f"  ⚠ Application provider update: {str(e)[:80]}")
+        return True
+
+    for attempt in range(1, 4):
+        app = _ak_get_application(ak_url, ak_headers, slug)
+        if app:
+            log(f"  ✓ Application '{name}' already exists")
+            return _have(app)
+        try:
+            _req.urlopen(_req.Request(f'{ak_url}/api/v3/core/applications/',
+                data=json.dumps({'name': name, 'slug': slug,
+                    'provider': provider_pk, 'open_in_new_tab': True}).encode(),
+                headers=ak_headers, method='POST'), timeout=30)
+            log(f"  ✓ Application '{name}' created")
+            return True
+        except Exception as e:
+            if getattr(e, 'code', None) == 400:
+                app = _ak_get_application(ak_url, ak_headers, slug)
+                if app:
+                    log(f"  ✓ Application '{name}' already exists")
+                    return _have(app)
+                log(f"  ⚠ Application refused (HTTP 400): {str(e)[:80]}")
+                return False
+            log(f"  ⚠ Application create: {str(e)[:60]} (try {attempt}/3)")
+            if attempt < 3:
+                time.sleep(5)
+    # Last look: the server may have finished the last POST after we gave up.
+    return bool(_ak_get_application(ak_url, ak_headers, slug))
+
+
 def _sync_authentik_takportal_provider_url(settings, plog=None):
     """Set TAK Portal Proxy external_host/cookie_domain, ensure provider+app exist and are on embedded outpost (fixes 404 on takportal.fqdn)."""
     import urllib.request as _req
@@ -86905,29 +87459,17 @@ def _sync_authentik_takportal_provider_url(settings, plog=None):
             except Exception:
                 pass
             if flow_pk and inv_flow_pk:
-                try:
-                    body = json.dumps({'name': 'TAK Portal Proxy', 'authorization_flow': flow_pk, 'invalidation_flow': inv_flow_pk,
-                        'external_host': desired_host, 'mode': 'forward_single', 'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': desired_cookie})
-                    pr = _req.Request(f'{ak_url}/api/v3/providers/proxy/', data=body.encode(), headers=ak_headers, method='POST')
-                    provider_pk = json.loads(_req.urlopen(pr, timeout=10).read().decode()).get('pk')
-                except urllib.error.HTTPError as e:
-                    if e.code == 400:
-                        sr = _req.Request(f'{ak_url}/api/v3/providers/proxy/?search=TAK+Portal', headers=ak_headers)
-                        results = json.loads(_req.urlopen(sr, timeout=10).read().decode()).get('results', [])
-                        if results:
-                            provider_pk = results[0].get('pk')
-                except Exception:
-                    pass
-            if provider_pk:
-                try:
-                    _req.urlopen(_req.Request(f'{ak_url}/api/v3/core/applications/',
-                        data=json.dumps({'name': 'TAK Portal', 'slug': 'tak-portal', 'provider': provider_pk, 'open_in_new_tab': True}).encode(),
-                        headers=ak_headers, method='POST'), timeout=10)
-                except urllib.error.HTTPError as e:
-                    if e.code != 400:
-                        pass
-        # open_in_new_tab is only set when the app is created above: it is the
+                # ops #2924: longer timeout, a look-up by name after a timeout (the server may have made it).
+                provider_pk = _ak_ensure_proxy_provider(ak_url, ak_headers,
+                    {'name': 'TAK Portal Proxy', 'authorization_flow': flow_pk, 'invalidation_flow': inv_flow_pk,
+                     'external_host': desired_host, 'mode': 'forward_single',
+                     'access_token_validity': _PROXY_SESSION_VALIDITY, 'cookie_domain': desired_cookie}, plog)
+        # ops #2924: a provider with no application is the state a timed-out deploy leaves (404 on
+        # takportal.<fqdn>). Make the application for it, also when the provider was already there.
+        # open_in_new_tab is only set when the app is created: it is the
         # operator's launch preference, and this runs on every console update (#151).
+        if provider_pk is not None:
+            _ak_ensure_takportal_app(ak_url, ak_headers, provider_pk, plog)
         if provider_pk is not None:
             _outpost_add_providers_safe(ak_url, ak_headers, [provider_pk])
         # Ensure all deployed apps (infra-TAK, MediaMTX, Node-RED, TAK Portal) are on the outpost
@@ -87135,7 +87677,7 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
         # "Allow authentik Admins" to it after any console restart and locked regular users out (P0, Nov 29).
         # Only this one slug is added; no wildcard, never "all apps".
         user_visible_slugs = ['tak-portal', 'stream', 'mediamtx', 'ldap', 'tak-server-sso']   # = takserver_sso.SLUG (tests/test_takserver_sso_ops1550.py pins that)
-        # MeshRelay's OIDC client (modules/meshrelay.py OIDC_SLUG; not 'meshrelay', the admins-only
+        # MeshRelay's OIDC client (modules/meshrelay.py OIDC_SLUG; not 'meshrelay', the
         # forward-auth application, which stays restricted). MeshRelay v4.16.0's self-service phone
         # setup page signs ordinary users in through this client, so they must be allowed to
         # authorize it. It gives no dashboard: MeshRelay refuses a dashboard sign-in from anyone in
@@ -87176,6 +87718,21 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
             reported as 'already restricted' — this is an access control, and a silent
             failure here is what let unbound admin-only apps stay world-visible."""
             bindings = _api_get(f'policies/bindings/?target={app_pk}&page_size=100')['results']
+            # TAK UAS Log carries its own access policy (modules/uaslog_access.py). An
+            # "Allow authentik Admins" binding an earlier build left beside it is one more
+            # requirement under policy_engine_mode=all (Hardened posture), which turns the
+            # instance's non-admin group members away (ops #2876). So this comes BEFORE the
+            # "already" test below, which an old admins binding would satisfy. The binding goes
+            # only while the access binding is in force in the same list.
+            for _stale in _uaslog_access.stale_admins_bindings(bindings):
+                try:
+                    _api_delete(f'policies/bindings/{_stale["pk"]}/')
+                    _log(f"  ✓ {app_name}: removed {pol_name!r}, the instance's own access policy admits the administrators")
+                except Exception as _e:
+                    _log(f"  ⚠ {app_name}: could not remove {pol_name!r} ({str(_e)[:60]}) — "
+                         f"the instance's group members stay locked out under the Hardened posture until it is removed")
+            if any(_uaslog_access.is_access_binding(b) for b in bindings):
+                return 'already'
             already = any(
                 str(b.get('policy')) == str(pol_pk) or
                 (b.get('policy_obj', {}) or {}).get('name') == pol_name
@@ -87188,9 +87745,6 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
             # one more requirement under policy_engine_mode=all (Hardened posture),
             # which turns the agency's administrators away (ops #979).
             if any(_atlas_access.is_access_binding(b) for b in bindings):
-                return 'already'
-            # The same for TAK UAS Log, with its own policy (modules/uaslog_access.py).
-            if any(_uaslog_access.is_access_binding(b) for b in bindings):
                 return 'already'
             try:
                 _api_post('policies/bindings/', {
@@ -87315,6 +87869,33 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
                     _log(f"  ✗ {app_name}: could NOT check or remove {policy_name!r} ({str(_e)[:60]}) — "
                          f"regular users may not reach the user portal")
                 continue
+
+            # MeshRelay's dashboard gate: every active person from MeshRelay v4.23.0 on; before it,
+            # administrators, TAK Portal agency admins and MeshRelay's own role groups
+            # (modules/meshrelay.py ACCESS_POLICY, which gives no role: MeshRelay decides that). When
+            # it is switched off or cannot be set, default-deny below keeps the app restricted.
+            if app_slug == 'meshrelay':
+                try:
+                    _mr = mod_registry.meshrelay
+
+                    def _mr_req(path, method='GET', data=None):
+                        return _mr._ak_http(f'{ak_url}/api/v3', ak_headers, path, method, data)
+
+                    _mr_s = load_settings()
+                    _mr_tag = (_mr_s.get('meshrelay') or {}).get('tag', '')
+                    if _mr_s.get(_mr.ACCESS_AUTO_KEY) is False:
+                        _mr.close_dashboard_access(_mr_req, app_pk, policy_pk, _log)
+                    elif _mr.ensure_dashboard_access(_mr_req, app_pk, policy_pk,
+                                                      app.get('policy_engine_mode'), _mr_tag, _log):
+                        _log(f"  ✓ {app_name}: "
+                             + ('open to every active user, MeshRelay decides the role'
+                                if _mr.access_for_everyone(_mr_tag) else
+                                'restricted to authentik Admins, agency admins and meshrelay-* groups'))
+                        continue
+                except Exception as _e:
+                    ok = False
+                    _log(f"  ✗ {app_name}: could NOT set 'Allow MeshRelay roles' ({str(_e)[:80]}) — "
+                         f"agency admins and dispatchers may not reach the MeshRelay dashboard")
 
             # LDAP apps are matched by provider (above), so keep them out of default-deny
             # even when the slug is not the literal 'ldap'.
@@ -88592,7 +89173,12 @@ volumes:
     ak_token = _get_authentik_env_value(settings, 'AUTHENTIK_TOKEN') or _get_authentik_env_value(settings, 'AUTHENTIK_BOOTSTRAP_TOKEN')
     if domain and ak_token:
         plog("  Configuring Authentik for Node-RED...")
-        _ensure_authentik_nodered_app(domain, ak_token, plog, settings=settings)
+        if not _ensure_authentik_nodered_app(domain, ak_token, plog, settings=settings):
+            # ops #2925: a provider with no application makes nodered.<domain> answer 404.
+            plog("✗ Node-RED runs on the remote host, but the Authentik application 'Node-RED' was not made.")
+            plog(f"  nodered.{domain} answers 404 until it exists. Run Deploy again when Authentik is healthy.")
+            nodered_deploy_status.update({'running': False, 'complete': False, 'error': True})
+            return
     plog("✓ Node-RED deployed on remote.")
     nodered_deploy_status.update({'running': False, 'complete': True, 'error': False})
 
@@ -88908,6 +89494,7 @@ volumes:
                 plog("  Node-RED itself is running on port 1880.")
         else:
             plog("  No domain configured — access via http://<server>:1880")
+        ak_app_failed = False   # ops #2925
         if not nodered_deploy_status.get('cancelled') and domain and os.path.exists(os.path.expanduser('~/authentik/.env')):
             try:
                 plog("")
@@ -88918,10 +89505,14 @@ volumes:
                         if line.strip().startswith('AUTHENTIK_BOOTSTRAP_TOKEN='):
                             ak_token = line.strip().split('=', 1)[1].strip()
                             break
-                _ensure_authentik_nodered_app(domain, ak_token, plog, settings=settings)
+                if not _ensure_authentik_nodered_app(domain, ak_token, plog, settings=settings):
+                    # ops #2925: a provider with no application makes nodered.<domain> answer 404.
+                    ak_app_failed = True
+                    plog(f"  ✗ The Authentik application 'Node-RED' was not made, so nodered.{domain} answers 404.")
+                    plog("    Node-RED is running. Run this deploy again when Authentik is healthy.")
                 plog("")
                 plog("  Waiting 2 minutes for Authentik outpost to sync...")
-                for i in range(24):
+                for i in range(0 if ak_app_failed else 24):
                     if nodered_deploy_status.get('cancelled'):
                         plog("  ⚠ Cancelled by user")
                         break
@@ -88929,7 +89520,7 @@ volumes:
                     remaining = 120 - (i + 1) * 5
                     if remaining > 0 and remaining % 30 == 0:
                         plog(f"  ⏳ {remaining} seconds remaining...")
-                if not nodered_deploy_status.get('cancelled'):
+                if not nodered_deploy_status.get('cancelled') and not ak_app_failed:
                     plog("  ✓ Sync complete — Node-RED is ready behind Authentik")
             except Exception as _ak_e:
                 plog(f"  ✗ Authentik SSO setup for Node-RED FAILED: {str(_ak_e)[:200]}")
@@ -88938,9 +89529,14 @@ volumes:
         plog("")
         if nodered_deploy_status.get('cancelled'):
             plog("Deployment cancelled.")
+        elif ak_app_failed:
+            plog("✗ Node-RED deploy did not finish: the Authentik application is missing.")
         else:
             plog("✅ Node-RED deployed. Open the flow editor and build your flows.")
-        nodered_deploy_status.update({'running': False, 'complete': not nodered_deploy_status.get('cancelled', False), 'error': False})
+        if ak_app_failed:
+            nodered_deploy_status.update({'running': False, 'complete': False, 'error': True})
+        else:
+            nodered_deploy_status.update({'running': False, 'complete': not nodered_deploy_status.get('cancelled', False), 'error': False})
     except Exception as e:
         plog(f"✗ Error: {str(e)}")
         nodered_deploy_status.update({'running': False, 'error': True})
@@ -131227,6 +131823,11 @@ def deploy_takserver():
     is_two_server = requested_mode == 'two_server'
     is_external_db = requested_mode == 'external_db'
     if is_external_db:
+        # ops #2927: refuse first on a container box; its deploy never uses a managed database.
+        _early_method = (data.get('install_method') if data.get('install_method') in ('native', 'container') else None) or _tak_install_method()
+        _ctr_err = _tak_container_external_db_error(requested_mode, _early_method)
+        if _ctr_err:
+            return jsonify({'error': _ctr_err}), 400
         _edb_cfg = tak_deploy_cfg.get('external_db', {})
         if not (_edb_cfg.get('host') or '').strip():
             return jsonify({'error': 'External DB: no database host configured. Fill in the host, save config, and run Provision Database (step 2) + Test Connection (step 3) before deploying.'}), 400
@@ -131277,6 +131878,10 @@ def deploy_takserver():
         if not _has_native and _has_zip:
             _method = 'container'
     if _method == 'container':
+        # ops #2927: also catches the zip-only upload that switched a native box to this path.
+        _ctr_err = _tak_container_external_db_error(requested_mode, _method)
+        if _ctr_err:
+            return jsonify({'error': _ctr_err}), 400
         zips = [f for f in os.listdir(UPLOAD_DIR) if f.lower().endswith('.zip') and 'docker' in f.lower()]
         zips, _old_msg = _tak_usable_docker_zips(zips)        # ops #2435
         if _old_msg:
@@ -145428,6 +146033,82 @@ def _startup_converge_mediamtx_moq():
         print('Startup migration: mediamtx MoQ converge warning (non-fatal): %s' % _e)
 
 
+# ops #2877: Caddy proxies `/hls-proxy/*` to MediaMTX's HLS server on 127.0.0.1:8888, so every outside
+# viewer reaches MediaMTX as 127.0.0.1. The stock user `any` (ips 127.0.0.1, ::1) may read, publish and
+# use the API without a password. Only `hlsTrustedProxies: ['127.0.0.1']` makes MediaMTX take the
+# viewer's address from Caddy's X-Forwarded-For (Caddy overwrites it) instead of the socket address.
+# The templates have written the key since Feb 2026, but a file from before that, or from another
+# installer, has no key, and no update step added it: an outside request with no sign-in got 200 (read
+# only; box test Dec 28, 2026: no key = 200, key = 401).
+_MTX_HLS_TRUSTED_KEY = 'hlsTrustedProxies'
+_MTX_HLS_TRUSTED_LINE = "hlsTrustedProxies: ['127.0.0.1']"
+
+
+def _mediamtx_hls_trusted_proxy_patch(text):
+    """Return mediamtx.yml text with `hlsTrustedProxies: ['127.0.0.1']` added at the end when the
+    file has no top-level `hlsTrustedProxies` key. A key that is already there is left alone, even
+    an empty list or another address: the operator owns it (CLAUDE.md, third-party app config). A
+    commented-out line is not a key. Running it on its own output changes nothing."""
+    if re.search(r'(?m)^' + _MTX_HLS_TRUSTED_KEY + r'[ \t]*:', text):
+        return text
+    return (text.rstrip('\n') + '\n\n'
+            '# infra-TAK (ops #2877): Caddy is the only thing that reaches this HLS server, so its\n'
+            "# address (127.0.0.1) is a trusted proxy. Without this line every outside viewer looks like\n"
+            '# localhost and the stock `any` user reads without a login.\n'
+            + _MTX_HLS_TRUSTED_LINE + '\n')
+
+
+def _mediamtx_binary_knows_key(path, key):
+    """True when the MediaMTX binary at `path` holds the config key name (Go keeps each field's name in
+    the binary). A binary that does not know a key can refuse to start on it, so the converge below
+    never writes a key the installed binary lacks. Reads the file in blocks; False when unreadable."""
+    needle = key.encode()
+    tail = b''
+    try:
+        with open(path, 'rb') as f:
+            while True:
+                block = f.read(1 << 20)
+                if not block:
+                    return False
+                if needle in tail + block:
+                    return True
+                tail = block[-(len(needle) - 1):]
+    except OSError:
+        return False
+
+
+def _startup_converge_mediamtx_hls_trusted_proxy():
+    """ops #2877: add `hlsTrustedProxies: ['127.0.0.1']` to an existing mediamtx.yml that has none, so
+    an outside request through Caddy is not taken for localhost (see the note above the patch).
+    Skipped, with one log line, when the installed MediaMTX does not know the key. Restarts MediaMTX
+    only when the file changed and the operator has not stopped it. Idempotent."""
+    try:
+        cfg_path = '/usr/local/etc/mediamtx.yml'
+        binary = '/usr/local/bin/mediamtx'
+        if not os.path.exists(binary) or not os.path.exists(cfg_path):
+            return
+        cur = _read_own_or_priv(cfg_path)
+        patched = _mediamtx_hls_trusted_proxy_patch(cur)
+        if patched == cur:
+            return
+        if not _mediamtx_binary_knows_key(binary, _MTX_HLS_TRUSTED_KEY):
+            print('Startup migration: ⚠ MediaMTX is too old to know hlsTrustedProxies, so an outside HLS '
+                  'viewer still looks like localhost. Update MediaMTX, then restart the console (ops #2877)')
+            return
+        _write_priv(cfg_path, patched)
+        st = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mediamtx']),
+                            capture_output=True, text=True, timeout=15)
+        if (st.stdout or '').strip() != 'inactive':
+            subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']),
+                           capture_output=True, timeout=60)
+        print('Startup migration: ✓ MediaMTX: added hlsTrustedProxies 127.0.0.1, so an outside HLS viewer '
+              'through Caddy must sign in (ops #2877)')
+    except PermissionError:
+        pass
+    except Exception as _e:
+        print('Startup migration: mediamtx hlsTrustedProxies converge warning (non-fatal): %s' % _e)
+
+
 def _startup_converge_mediamtx_editor_write():
     """v10.1.33: make the MediaMTX web editor's Save work on an existing non-root box.
 
@@ -148586,6 +149267,40 @@ def _startup_harden_fedhub_ports():
         print(f"Startup migration: Fed Hub port harden error (non-fatal): {_e}")
 
 threading.Thread(target=_startup_harden_fedhub_ports, daemon=True).start()
+
+
+def _startup_converge_fedhub_peer_rules():
+    """ops #2844: a hub in 'locked' mode keeps 9101-9103 open for the listed peers only. If the hub host's
+    firewall was reset or rebuilt, or an old broad rule came back, write the rules again. Does nothing for a
+    hub that is not 'locked' (an old hub keeps its rules until the operator locks it). Daemon thread: an
+    unreachable hub host never blocks console boot. Idempotent."""
+    try:
+        settings = load_settings()
+        cfg, registered = _fedhub_peers_cfg(settings)
+        if not registered or settings.get('fedhub_peers_mode') != 'locked':
+            return
+        peers, _e = _fedhub_normalize_peers(settings.get('fedhub_peers'))
+        probe, err = _fedhub_federation_probe(cfg)
+        if probe is None:
+            print(f"Startup migration: Fed Hub peer rules not checked ({err})")
+            return
+        have = set()
+        for srcs in probe['scoped'].values():
+            have.update(srcs)
+        if probe['filtering'] and not probe['broad'] and set(peers) <= have:
+            return
+        if not _fedhub_peers_lock.acquire(blocking=False):
+            return
+        try:
+            ok, problems = _fedhub_apply_peer_rules(cfg, peers, close_broad=True)
+        finally:
+            _fedhub_peers_lock.release()
+        print("Startup migration: Fed Hub 9101-9103 rules set for %d peer(s)%s"
+              % (len(peers), '' if ok else ' with problems: ' + '; '.join(problems)))
+    except Exception as _e:
+        print(f"Startup migration: Fed Hub peer rules error (non-fatal): {_e}")
+
+threading.Thread(target=_startup_converge_fedhub_peer_rules, daemon=True).start()
 
 
 def _startup_guard_remote_nodered_port():
@@ -153164,6 +153879,14 @@ def _startup_migrations():
             _startup_converge_mediamtx_moq()
         except Exception as _mtx_moq_e:
             print(f"Startup migration: mediamtx MoQ converge error (non-fatal): {_mtx_moq_e}", flush=True)
+
+        # ops #2877 — an old mediamtx.yml with no hlsTrustedProxies lets an outside viewer through Caddy
+        # read without signing in (Caddy is localhost to MediaMTX). Right after the MoQ converge: both
+        # edit the file and both may restart mediamtx, before the SSL converge below judges the restart.
+        try:
+            _startup_converge_mediamtx_hls_trusted_proxy()
+        except Exception as _mtx_hlstp_e:
+            print(f"Startup migration: mediamtx hlsTrustedProxies converge error (non-fatal): {_mtx_hlstp_e}", flush=True)
 
         # v10.1.33 — wire Caddy's cert into a MediaMTX that never got SSL. MUST run after
         # the MoQ converge: that one may restart mediamtx, and this one judges success by
@@ -158634,6 +159357,7 @@ _MODULE_CTX = {
     '_wazuh_agent_op': _wazuh_agent_op,     # ops #1421
     '_wazuh_server_op': _wazuh_server_op,   # ops #1421 phase 2a
     '_ensure_authentik_meshrelay_app': _ensure_authentik_meshrelay_app,
+    '_ensure_app_access_policies': _ensure_app_access_policies,
     '_fw_deny': _fw_deny,
     # TAK UAS Log: its newest release, and where the operator's own Caddy blocks start
     '_gh_latest_release_tag': _gh_latest_release_tag,
