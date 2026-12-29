@@ -66,6 +66,13 @@ def metadata(pack, poses, fps, width, height, mission, start):
     return out
 
 
+def track(poses, fps):
+    """The flight for the engine, two rows a second: [seconds, lat, lon, hae, heading]. The marker on the map follows it."""
+    step = max(1, round(fps / 2))
+    rows = poses[::step] + ([poses[-1]] if (len(poses) - 1) % step else [])
+    return [[round(p['t'], 3), round(p['lat'], 7), round(p['lon'], 7), round(p['hae'], 1), round(p['heading'] % 360.0, 1)] for p in rows]
+
+
 def make(doc, unit, pack, out_dir, name, center=None, seconds=None, width=1280, height=720, fps=30, kbps=2500, look='color',
          start=None, altitude='ground', reticle=True, label=True, log=lambda s: None):
     if not ao.NAME_RE.fullmatch(name):
@@ -99,7 +106,7 @@ def make(doc, unit, pack, out_dir, name, center=None, seconds=None, width=1280, 
              'render_seconds': round(time.monotonic() - began, 1),
              'browser_peak_mb': resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // 1024}
         with open(base + '.json.part', 'w', encoding='utf-8') as f:
-            json.dump(m, f, indent=1)
+            json.dump({**m, 'track': track(poses, fps)}, f)
         os.replace(tmp[1], base + '.ts')
         os.replace(tmp[2], base + '.jpg')
         os.replace(base + '.json.part', base + '.json')       # last: a manifest means the asset is complete

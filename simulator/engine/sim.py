@@ -45,6 +45,7 @@ from . import scenario as sc
 
 CMD_TIMEOUT_S = 10.0
 HEADING_LIMIT_M = 2 * sc.MAX_OFFSET_M      # a `heading` path holds at 400 km from center
+VIDEO_CENTER_M = 50.0            # a synthetic video fits only the center it was made for (ops #2463)
 _DOMAIN_WORD = {'sea': 'vessel', 'air': 'aircraft', 'ground': 'unit'}
 
 
@@ -90,7 +91,7 @@ class Entity:
                  'speed', 'alive', 'next_emit', 'wp_idx', 'wp_pause_until', 'angle', 'walk_area',
                  'walk_center', 'walk_radius', 'start_pos', 'emitted', 'lostlink', 'orbit_entry',
                  'silent', 'detected_type', 'detected_callsign', 'domain', 'trk_n', 'next_look',
-                 'sweep_prev', 'abs_ll', 'abs_hae', 'trk_idx')
+                 'sweep_prev', 'abs_ll', 'abs_hae', 'trk_idx', 'video_t', 'video_free')
 
     def __init__(self, spec, uid, rng, areas):
         self.spec = spec
@@ -115,6 +116,7 @@ class Entity:
         self.abs_ll = None          # S-W1: (lat, lon) of a `track` unit — absolute, not on the plane
         self.abs_hae = None
         self.trk_idx = 0
+        self.video_free = False     # ops #2463: this unit moves by itself, not with its synthetic video
         if p['kind'] == 'track':
             self.start_pos = (0.0, 0.0)     # unused: a track unit reports abs_ll
         elif p['kind'] == 'waypoints':
@@ -146,6 +148,7 @@ class Entity:
         self.wp_pause_until = 0.0
         self.angle = 0.0
         self.orbit_entry = None
+        self.video_t = None         # ops #2463: seconds into its synthetic video, while it follows one
         self.trk_n = 0              # acquisitions this sensor has made (names its tracks T1, T2, …)
         self.next_look = self.spec['spawn_at_s']
         self.sweep_prev = None      # beam azimuth at the previous tick (sweeping sensor)
@@ -496,7 +499,42 @@ class Run:
             elif spec['despawn_at_s'] is not None and self.sim_t >= spec['despawn_at_s']:
                 self._despawn(e)
                 continue
-            e.advance(sim_dt, self.sim_t, self.rng)
+            if not self._follow_video(e):
+                e.advance(sim_dt, self.sim_t, self.rng)
+
+    def _follow_video(self, e):
+        """ops #2463: while a synthetic video plays, its unit is where the picture was made. The video has
+        its own clock (it loops when it ends, and tempo, pause and a scenario restart do not touch it), so
+        the place comes from that clock at each tick and the two cannot drift apart."""
+        v = e.spec.get('video')
+        if e.video_free or not v or not v.get('asset') or self.publishers is None:
+            return False
+        cam = self.publishers.camera(v['stream'], e.spec['id'])
+        if cam is None:
+            if e.video_t is not None:
+                self._leave_video(e)
+            return False
+        t, center, (lat, lon, hae, heading, speed) = cam
+        on_plane = e.spec['path']['kind'] != 'track'
+        if on_plane and geo.gc_distance_m(*self.center, *center) > VIDEO_CENTER_M:
+            self.log(f'video: {v["asset"]} was made for the center {center[0]:.5f},{center[1]:.5f}; '
+                     f'{e.callsign} moves by itself and does not fit the picture')
+            e.video_free = True
+            return False
+        e.video_t, e.abs_ll, e.abs_hae, e.heading, e.speed = t, (lat, lon), hae, heading, speed
+        if on_plane:
+            e.pos = self._plane(lat, lon)
+        return True
+
+    def _leave_video(self, e):
+        """The unit goes on by itself from where the video had it, at the same height."""
+        e.video_t = None
+        e.spec['hae_m'] = e.abs_hae
+        e.set_path(e.spec['path'])
+
+    def _beam_t(self, e):
+        """The time that turns a sweeping sensor: the video's own while the unit follows one."""
+        return self.sim_t if e.video_t is None else e.video_t
 
     def _emit_due(self):
         for e in self.entities:
@@ -514,7 +552,7 @@ class Run:
         azimuth = None
         if sensor and sensor.get('sweep_deg_s'):
             # radar sweep: the cone rotates at sweep_deg_s on top of the heading (W9)
-            azimuth = (e.heading + self.sim_t * sensor['sweep_deg_s']) % 360.0
+            azimuth = (e.heading + self._beam_t(e) * sensor['sweep_deg_s']) % 360.0
         xml = cot.pli_event(e.uid, e.type, self._callsign(e.lane, e.callsign), lat, lon,
                             self._ent_hae(e), e.speed, e.heading, e.team, e.role, e.spec['stale_s'],
                             sensor=sensor, video=self._video_url(e),
@@ -596,7 +634,7 @@ class Run:
             det = sensor['detect']
             sweep = sensor['sweep_deg_s']
             if sweep > 0:
-                az_now = (s.heading + self.sim_t * sweep) % 360.0     # same azimuth the PLI's cone shows
+                az_now = (s.heading + self._beam_t(s) * sweep) % 360.0     # same azimuth the PLI's cone shows
                 az_prev, s.sweep_prev = s.sweep_prev, az_now
                 if az_prev is None:
                     continue
@@ -945,6 +983,11 @@ class Run:
         e = self.by_id.get(cmd['id'])
         if e is None:
             raise LookupError(f'no entity with id {cmd["id"]!r}')
+        if op in ('goto', 'route', 'orbit', 'heading', 'hold', 'alt') and not e.video_free:
+            e.video_free = True                 # the director flies it now; its video plays on
+            if e.video_t is not None:
+                self._leave_video(e)
+                self.log(f'director: {e.callsign} no longer follows its video')
         if op == 'goto':
             e.set_path({'kind': 'waypoints', 'points': [e.pos, tuple(cmd['to'])],
                         'speed_mps': cmd['speed_mps'], 'loop': False, 'pause_s': 0.0})

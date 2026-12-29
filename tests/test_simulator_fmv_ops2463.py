@@ -15,6 +15,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import shutil
 import socket
 import struct
@@ -403,6 +404,181 @@ def test_a_link_out_of_the_folder_is_not_played(tmp_path):
     (tmp_path / 'fmv' / 'sim-a.ts').symlink_to(tmp_path / 'secret')
     assert pl.asset_file(str(tmp_path / 'fmv'), 'sim-a') is None
     assert pl.asset_file(str(tmp_path / 'fmv'), '../secret') is None
+
+
+# ── the marker on the map and the video ───────────────────────────────────────
+
+class _Clock:
+    """The time the engine and the publishers see. The test moves it."""
+    now = 1000.0
+    time = staticmethod(time.time)
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, s):
+        pass
+
+
+class _Lane:
+    exercise = False
+
+    def __init__(self):
+        self.out = []
+
+    def send(self, xml, block=False):
+        self.out.append(xml if isinstance(xml, str) else xml.decode())
+        return True
+
+
+SECONDS = 20.0
+
+
+@pytest.fixture
+def flown(tmp_path, monkeypatch, doc, pack):
+    """fly(seconds): the real run loop steps with a 20 s video of uas1, on a clock the test owns."""
+    from engine import sim
+    clock = _Clock()
+    for m in (pl, pl.video, sim):
+        monkeypatch.setattr(m, 'time', clock, raising=False)
+    poses = make.plan(doc, 'uas1', pack, pack.center, SECONDS, 30, 'ground')
+    side = {'unit': 'uas1', 'center': list(pack.center), 'seconds': SECONDS, 'track': make.track(poses, 30)}
+    (tmp_path / 'sim-uas1.ts').write_bytes(b'x')
+    (tmp_path / 'sim-uas1.json').write_text(json.dumps(side))
+
+    class Flown:
+        def __init__(self):
+            self.pubs, self.procs, self.logs = _pubs(tmp_path)
+            self.poses, self.clock, self.side, self.folder = poses, clock, side, tmp_path
+            self.build()
+
+        def build(self, center=pack.center, tempo=1.0, duration=600):
+            d = sc.validate_bytes(_doc(asset='sim-uas1'))
+            d['duration_s'], d['loop'] = duration, True
+            self.lane = _Lane()
+            self.run = sim.Run(d, {'center': center, 'tempo': tempo, 'loop': None, 'params': {'max_msgs_per_sec': 50}},
+                               {k: self.lane for k in ('1', '2', '3')}, self.logs.append, 'rtsp://stream.x:8554', publishers=self.pubs)
+            self.unit = self.run.by_id['uas1']
+
+        def fly(self, seconds, check=None):
+            r = self.run
+            for _ in range(round(seconds * 10)):
+                clock.now += 0.1
+                r.sim_t += 0.1 * r.tempo
+                r._advance(0.1 * r.tempo)
+                r._emit_due()
+                if check:
+                    check()
+                if r.sim_t >= r.duration:
+                    r._reset_loop()
+
+        def off(self):
+            """Meters, height difference and camera angle between the marker and the frame that plays now."""
+            t = (clock.now - self.pubs._started['uas1']) % SECONDS
+            p = poses[min(len(poses) - 1, int(t * 30))]
+            r, e = self.run, self.unit
+            az = e.heading + r._beam_t(e) * e.spec['sensor']['sweep_deg_s']
+            return (meters(r._ent_latlon(e), (p['lat'], p['lon'])), abs(r._ent_hae(e) - p['hae']), abs((az - p['azimuth'] + 180) % 360 - 180))
+    return Flown()
+
+
+@pytest.mark.parametrize('tempo,duration', [(1.0, 600), (1.0, 33), (4.0, 600)])
+def test_the_marker_stays_with_the_picture(flown, tempo, duration):
+    """PROOF. 20 s video: past four video loops, past scenario restarts, and with a faster scenario. Without the fix the
+    marker is hundreds of meters away after the first loop."""
+    flown.build(tempo=tempo, duration=duration)
+    flown.fly(10)                                          # the publisher has lived long enough by now
+    worst = [0.0, 0.0, 0.0]
+
+    def check():
+        worst[:] = map(max, worst, flown.off())
+    flown.fly(80, check)
+    assert flown.run.loops_done == (2 if duration == 33 else 0)
+    assert worst[0] < 5.0 and worst[1] < 1.0 and worst[2] < 15.0, worst
+    # and the same on the wire
+    lat, lon, hae = (float(re.search(rf' {k}=[\'"]([-\d.]+)', [x for x in flown.lane.out if '-uas1"' in x or "-uas1'" in x][-1]).group(1)) for k in ('lat', 'lon', 'hae'))
+    assert min(meters((lat, lon), (p['lat'], p['lon'])) for p in flown.poses) < 5.0 and hae > flown.unit.spec['hae_m'] + 100
+
+
+def test_a_pause_and_a_new_publisher_keep_them_together(flown):
+    flown.fly(12)
+    flown.clock.now += 41.3                                # paused: the run loop does nothing, the video plays on
+    flown.fly(0.1)
+    assert flown.off()[0] < 5.0
+    flown.procs[0].dead = True                             # MediaMTX restarted
+    before = flown.run._ent_latlon(flown.unit)
+    flown.fly(1)
+    assert meters(before, flown.run._ent_latlon(flown.unit)) < 40          # no jump while it is away
+    flown.pubs.watch()
+    assert len(flown.procs) == 2
+    flown.fly(6)
+    assert flown.off()[0] < 5.0
+
+
+def _alone(flown):
+    """The place the unit has when nothing but the engine's own motion moves it."""
+    return meters(flown.run._latlon(flown.unit.pos), flown.run._ent_latlon(flown.unit)) == 0 and flown.unit.abs_hae is None and flown.unit.video_t is None
+
+
+@pytest.mark.parametrize('why', ['refused', 'no file', 'old video', 'other unit', 'other center', 'no publisher'])
+def test_without_a_fitting_video_the_unit_moves_by_itself(flown, why):
+    if why == 'no file':
+        (flown.folder / 'sim-uas1.ts').unlink()
+    if why in ('old video', 'other unit'):
+        s = dict(flown.side, unit='uas2') if why == 'other unit' else {k: v for k, v in flown.side.items() if k != 'track'}
+        (flown.folder / 'sim-uas1.json').write_text(json.dumps(s))
+    if why == 'other center':
+        flown.build(center=(flown.run.center[0] + 0.01, flown.run.center[1]))
+    if why == 'no publisher':
+        flown.run.publishers = None
+
+    def check():
+        if why == 'refused':
+            for p in flown.procs:
+                p.dead = True
+            flown.pubs.watch()
+        assert _alone(flown)
+    flown.fly(100, check)
+    assert flown.unit.speed > 0 and flown.unit.spec['hae_m'] == 120
+    assert sum('flight data' in x for x in flown.logs) == (why == 'old video')
+    assert sum('was made for the center' in x for x in flown.logs) == (why == 'other center')
+
+
+@pytest.mark.parametrize('cmd', [{'op': 'alt', 'hae_m': 900}, {'op': 'hold'}, {'op': 'orbit', 'radius_m': 200, 'speed_mps': 20}])
+def test_the_director_takes_the_unit_from_its_video(flown, cmd):
+    flown.fly(30)
+    here, high = flown.run._ent_latlon(flown.unit), flown.run._ent_hae(flown.unit)
+    r = flown.run
+    r._apply(sc.validate_cmd({**cmd, 'id': 'uas1'}, r._plane, set(r.by_id), set(), {'1'}, r.doc['defaults']))
+    assert meters(here, flown.run._ent_latlon(flown.unit)) < 0.5                    # no jump
+    assert flown.run._ent_hae(flown.unit) == pytest.approx(cmd.get('hae_m', high))
+    flown.fly(8)
+    assert _alone(flown) and flown.unit.video_free
+    assert meters(here, flown.run._ent_latlon(flown.unit)) < (1 if cmd['op'] == 'hold' else 8 * 45)
+
+
+def test_a_wrong_flight_file_is_not_used(tmp_path):
+    (tmp_path / 'sim-a.ts').write_bytes(b'x')
+    good = {'unit': 'uas1', 'center': [34.0, -117.0], 'seconds': 2.0, 'track': [[0, 34.0, -117.0, 500, 359], [1, 34.001, -117.0, 510, 1], [1.9, 34.002, -117, 520, 5]]}
+
+    def load(text):
+        (tmp_path / 'sim-a.json').write_text(text)
+        return pl.load_track(str(tmp_path), 'sim-a')
+    t = load(json.dumps(good))
+    lat, lon, hae, heading, speed = pl.track_at(t, 0.5)
+    assert (round(lat, 5), round(lon, 5), hae, heading % 360) == (34.0005, -117.0, 505, 0) and 110 < speed < 112
+    assert pl.track_at(t, 1.99)[:3] == pytest.approx((34.002, -117, 520)) and pl.track_at(dict(t, rows=t['rows'][:1]), 1.0)[4] == 0
+    r = good['track']
+    for bad in ({'track': []}, {'track': None}, {'track': [r[1], r[0]]}, {'track': [r[1]]}, {'track': [r[0], r[0]]}, {'track': [r[0][:4]]}, {'track': [[0, 91, 0, 0, 0]]},
+                {'track': [[0, float('nan'), 0, 0, 0]]}, {'track': [[0, 1, 1, float('inf'), 0]]}, {'track': [[0, '1', 1, 1, 0]]}, {'track': [[0, True, 1, 1, 0]]},
+                {'track': [r[0], [2.5, 34, -117, 0, 0]]}, {'track': [r[0]] * 10001}, {'seconds': 0}, {'seconds': 1e9}, {'unit': 7}, {'center': [1]}, {'center': 'ab'}):
+        assert load(json.dumps({**good, **bad})) is None, bad
+    for text in ('', '[]', '{', '[' * 100000, json.dumps(good) + ' ' * pl.TRACK_MAX_BYTES):
+        assert load(text) is None
+    (tmp_path / 'other').write_text(json.dumps(good))
+    (tmp_path / 'sim-a.json').unlink()
+    (tmp_path / 'sim-a.json').symlink_to(tmp_path / 'other')
+    assert pl.load_track(str(tmp_path), 'sim-a') is None and pl.load_track(str(tmp_path), '../sim-a') is None
 
 
 # ── image ─────────────────────────────────────────────────────────────────────

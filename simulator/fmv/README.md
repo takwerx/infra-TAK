@@ -8,7 +8,7 @@ come from one timeline. Every frame says SIMULATED, and so does every metadata p
     python3 -m fmv.make --scenario scenarios/drone-patrol.json --unit uas1 --pack /tmp/pack --out OUT
 
 `OUT/sim-uas1.ts` is H.264 with a KLV track, `.jpg` is the first frame, `.json` says what it is.
-Put the `.ts` in `scenarios/fmv/` and name it in the scenario to play it as a live feed in a loop:
+Put the `.ts` and the `.json` in `scenarios/fmv/` and name it in the scenario to play it as a live feed in a loop:
 
     "video": {"stream": "uas1", "asset": "sim-uas1"}
 
@@ -27,10 +27,13 @@ Good to know
 - Playout uses SRT. ffmpeg cannot send KLV over RTSP. It needs MediaMTX on the same box; Video
   Restreamer keeps the test picture.
 - Do not copy these files with ffmpeg 6.1.1 (Ubuntu 24.04): it cuts the KLV key.
-- `hae_m` counts from the ground at the center (`--height hae` turns that off). The map marker still
-  shows `hae_m` as written, so its height differs from the height in the video.
-- A looped video repeats its times, and after the first lap the marker and the picture can drift apart.
-- A camera with a fixed place (`static`) looks in a random direction in the engine and here.
+- `hae_m` counts from the ground at the center (`--height hae` turns that off).
+- While the video plays, the marker on the map follows it: place, height, heading and camera direction come from the
+  `track` in the `.json`, at the video's own time. So they stay together when the video loops, and when the scenario
+  restarts, pauses or runs at another tempo. The marker moves by itself for the first 5 seconds, when the `.json` has
+  no `track` (an older video), when the run has another center or unit, and after a director command that moves the unit.
+- A looped video repeats its times.
+- A camera with a fixed place (`static`) looks in a random direction. The marker shows the direction of the video.
 
 From the console: TAK Simulator page, card "Synthetic drone video" (`modules/simulator_fmv.py`). `usgs.py` downloads a map
 from USGS (NAIP pictures and 3DEP heights, United States only). It was written from the documentation and tested with
