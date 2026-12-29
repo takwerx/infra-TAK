@@ -240,7 +240,9 @@
       globe = new Cesium.CesiumWidget('globe', { baseLayer: false, creditContainer: 'credits', requestRenderMode: true, maximumRenderTimeChange: Infinity, showRenderLoopErrors: false });
     } catch (e) { throw new Error('This browser cannot show 3D (WebGL). Turn on hardware acceleration, or use another browser.', { cause: e }); }
     scene = globe.scene;
-    scene.globe.baseColor = Cesium.Color.fromCssColorString('#334155');
+    // The ground where there is no picture. CesiumJS stretches the edge of the lowest picture over the whole earth, so one plain color lies below it.
+    const plain = Cesium.Color.fromCssColorString('#334155');
+    scene.imageryLayers.addImageryProvider(new Cesium.GridImageryProvider({ cells: 1, color: plain, glowColor: plain, backgroundColor: plain, canvasSize: 16 }));
     scene.renderError.addEventListener((_s, e) => note('The 3D view stopped: ' + (e?.message || e), true));
     scene.globe.tileLoadProgressEvent.addEventListener((n) => { $('loading').textContent = n ? `Loading ${n} ...` : ''; });
     home = () => globe.camera.flyTo({ destination: Cesium.Rectangle.fromDegrees(-125, 24, -66, 50), duration: 1, complete: draw });

@@ -271,6 +271,12 @@ def test_cesiumjs_starts_without_eval():
     assert a < b < c < JS.index('window.CESIUM_WORKERS = undefined') < JS.index('Cesium.RequestScheduler')      # its blob: workers are refused too
 
 
+def test_a_plain_layer_lies_below_the_picture():
+    """Seen in Chromium: CesiumJS stretches the edge pixels of its lowest shown layer over the whole earth, far past the edge of a map."""
+    adds = re.findall(r'addImageryProvider\((new Cesium\.\w+|\w+)', JS)
+    assert sorted(adds) == ['new Cesium.GridImageryProvider', 'provider'] and 'imageryLayers.removeAll' not in JS and 'baseLayer: false' in JS
+
+
 def test_the_page_names_one_outside_host_and_no_ion():
     assert set(re.findall(r'https?://[^/\'" ]+', HTML + JS + CSS)) == {'https://imagery.nationalmap.gov'}
     assert not re.search(r'Ion\.|IonResource|defaultAccessToken|createWorld|fromIonAssetId', JS)
