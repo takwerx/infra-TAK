@@ -169,7 +169,8 @@ def _converge(ak, tag=NEW, settings=None):
     start = APP.index('def _ensure_app_access_policies(')
     none = types.SimpleNamespace(is_access_binding=lambda b: False)
     ns = {'json': json, 'W1_MFA_POLICY_NAME': MFA, 'REMOTE_ASSIST_OIDC_SLUG': 'remote-assist-oidc',
-          '_atlas_access': none, '_uaslog_access': none, '_portal_enabled': lambda: False,
+          '_atlas_access': none,
+          '_uaslog_access': __import__('modules.uaslog_access', fromlist=['x']), '_portal_enabled': lambda: False,
           'mod_registry': types.SimpleNamespace(meshrelay=M), 'load_settings': lambda: settings}
     exec(APP[start:APP.index('\n\n\ndef ', start + 10)], ns)
     logs = []

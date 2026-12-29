@@ -404,10 +404,10 @@ def _access_policies(apps, bindings):
     ns = {'__name__': 'mrtest', 'json': json, 'urllib': urllib, 'W1_MFA_POLICY_NAME': 'infratak-require-mfa',
           'REMOTE_ASSIST_OIDC_SLUG': 'remote-assist-oidc',
           '_atlas_access': types.SimpleNamespace(is_access_binding=lambda b: False),
-          'mod_registry': types.SimpleNamespace(meshrelay=M),
-          'load_settings': lambda: {M.ACCESS_AUTO_KEY: False}}
+          '_uaslog_access': __import__('modules.uaslog_access', fromlist=['x'])}
     import urllib.request
     real = urllib.request.urlopen
+    ns.update(mod_registry=types.SimpleNamespace(meshrelay=M), load_settings=lambda: {M.ACCESS_AUTO_KEY: False})
     urllib.request.urlopen = urlopen
     try:
         exec(src, ns)
