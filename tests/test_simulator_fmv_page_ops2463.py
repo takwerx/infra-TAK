@@ -19,7 +19,7 @@ import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
-from modules import simulator_fmv as sf  # noqa: E402
+from modules import map_packs, simulator_fmv as sf  # noqa: E402
 from simulator.engine import scenario as sc  # noqa: E402
 from simulator.fmv import ao, usgs  # noqa: E402
 
@@ -33,8 +33,10 @@ class Box:
         for n in ('drone-patrol', 'wildfire-ia', 'load-test'):
             (self.home / 'scenarios' / f'{n}.json').write_bytes((REPO / 'simulator' / 'scenarios' / f'{n}.json').read_bytes())
         self.calls, self.rc, self.alive = [], 0, False
-        self.f = sf.Fmv(str(self.home), str(REPO / 'simulator'), '9.9.9', self.compose, self.docker,
-                        lambda raw, name: sc.validate_bytes(raw, name, sc.MAX_STORED_BYTES), usgs=lambda: usgs)
+        self.packs = map_packs.Packs(str(tmp / 'map-packs'), usgs=lambda: usgs)
+        self.f = sf.Fmv(str(self.home), str(REPO / 'simulator'), '9.9.9', self.packs, self.compose, self.docker,
+                        lambda raw, name: sc.validate_bytes(raw, name, sc.MAX_STORED_BYTES))
+        self.packs.guards['simulator'] = self.f.busy
 
     def compose(self, d, action, timeout):
         self.calls.append((pathlib.Path(d).name, action))
@@ -58,7 +60,7 @@ class Box:
         return self
 
     def pack(self, name='p1'):
-        ao.fictional(str(self.home / 'scenarios/fmv/packs' / name), pixels=16, grid=5)
+        ao.fictional(str(pathlib.Path(self.packs.ready()) / name), pixels=16, grid=5)
         return self
 
     def video(self, name='sim-a', unit='uas1'):
@@ -95,7 +97,7 @@ def test_setup_builds_the_shipped_source_in_a_closed_container(box):
     assert c['name'] == 'tak-simulator-fmv' and s['image'] == 'infratak/tak-simulator-fmv:9.9.9'
     assert s['network_mode'] == 'none' and s['read_only'] is True and s['cap_drop'] == ['ALL'] and s['restart'] == 'no' and 'ports' not in s
     assert (s['cpu_shares'], s['oom_score_adj']) == (2, 1000)      # TAK Server goes first
-    assert (s['mem_limit'], s['cpus']) == ('3g', 2) and s['volumes'] == ['../scenarios:/scenarios']
+    assert (s['mem_limit'], s['cpus']) == ('3g', 2) and s['volumes'] == ['../scenarios:/scenarios', f'{box.packs.folder}:/packs']
     assert (box.home / 'fmv/build/fmv/Dockerfile').is_file() and (box.home / 'fmv/build/engine/sim.py').is_file()
     box.f.version = '9.9.10'                 # a console update: the old image does not know the new code
     assert box.f.state()['image'] == 'missing'
@@ -123,7 +125,7 @@ def test_render_starts_one_container_with_checked_words(box):
     where, cmd = box.calls[-1]
     assert where == 'fmv' and cmd == (
         'run -d --rm --name tak-simulator-fmv fmv --status /scenarios/fmv/job.json --scenario /scenarios/drone-patrol.json --unit uas1 '
-        '--pack /scenarios/fmv/packs/p1 --out /scenarios/fmv --name sim-a --size 960x540 --look ir --fps 30 --seconds 20')
+        '--pack /packs/p1 --out /scenarios/fmv --name sim-a --size 960x540 --look ir --fps 30 --seconds 20')
     assert box.f.job()['state'] == 'running' and box.f.job()['name'] == 'sim-a'
     with pytest.raises(sf.Refused, match='Another job'):
         box.f.render({**GOOD, 'name': 'sim-b'})
@@ -160,7 +162,7 @@ def test_cancel_cleans_up(box):
     (box.home / 'scenarios/fmv/sim-a.ts.part').write_text('x')
     box.f.cancel()
     assert ('docker', 'rm -f tak-simulator-fmv') in box.calls and box.f.job()['state'] == 'idle'
-    assert not list((box.home / 'scenarios/fmv').glob('*.part')) and box.f.pack_list()
+    assert not list((box.home / 'scenarios/fmv').glob('*.part')) and box.packs.list()
 
 
 def test_use_makes_a_copy_the_engine_accepts(box):
@@ -219,7 +221,7 @@ def test_routes(box, web):
     assert web.post('/api/simulator/fmv/videos', data='[1]', content_type='application/json').status_code == 400
     assert web.delete('/api/simulator/fmv/videos/sim-a').get_json() == {'ok': True} and not box.f.videos()
     assert web.delete('/api/simulator/fmv/videos/sim-a').status_code == 400
-    assert web.delete('/api/simulator/fmv/maps/p1').status_code == 200 and not box.f.pack_list()
+    assert web.delete('/api/simulator/fmv/maps/p1').status_code == 200 and not box.packs.list()
 
 
 def test_every_route_goes_through_the_console_login():
@@ -362,7 +364,7 @@ def test_unknown_sea_level_is_said_and_not_guessed(tmp_path):
 def test_the_page_downloads_a_map_in_the_background(box, monkeypatch):
     monkeypatch.setattr(usgs, 'make_pack', lambda folder, name, lat, lon, km, log, get=Usgs(), real=usgs.make_pack: real(folder, name, lat, lon, km, log, get))
     box.f.new_pack({'name': 'st-1', 'kind': 'usgs', 'lat': '34.05', 'lon': '-117.25', 'km': '2'})
-    assert box.wait()['state'] == 'idle' and box.f.pack_list()[0]['name'] == 'st-1'
+    assert box.wait()['state'] == 'idle' and box.packs.list()[0]['name'] == 'st-1'
     for bad in ({'name': 'st-1'}, {'name': 'x', 'lat': 'a', 'lon': 1}, {'name': 'x', 'lat': 34, 'lon': -117, 'km': 50}, {'name': 'x', 'lat': 'nan', 'lon': 1}, {'name': '../x'}):
         with pytest.raises(sf.Refused):
             box.f.new_pack({'kind': 'usgs', **bad})

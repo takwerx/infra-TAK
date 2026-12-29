@@ -16,7 +16,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """Map packs (ops #2463). One pack is one folder that needs no internet:
 
-    manifest.json   name, bounds, terrain grid, source, license, attribution, sha256 of each file
+    manifest.json   name, bounds, terrain grid, source, license, attribution, date (when the pack was made), sha256 of each file
     imagery.png/jpg one picture that covers `bounds` (north up, plain lat/lon)
     terrain.f32     little-endian float32 heights in meters above sea level, row 0 = north edge
 
@@ -31,6 +31,7 @@ import random
 import re
 import struct
 import sys
+import time
 import zlib
 
 NAME_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')
@@ -136,6 +137,7 @@ def write_pack(folder, name, bounds, rows, cols, heights, imagery, source, licen
         f.write(a.tobytes())
     m = {'name': name, 'bounds': bounds, 'terrain': {'rows': rows, 'cols': cols}, 'geoid_m': geoid_m,
          'imagery': imagery, 'source': source, 'license': license_, 'attribution': attribution,
+         'date': time.strftime('%Y-%m-%d', time.gmtime()),
          'sha256': {n: _sha(os.path.join(folder, n)) for n in (imagery, 'terrain.f32')}}
     with open(os.path.join(folder, 'manifest.json'), 'w', encoding='utf-8') as f:
         json.dump(m, f, indent=1)

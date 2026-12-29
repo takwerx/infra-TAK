@@ -18,8 +18,8 @@
 
 Everything lives in ~/tak-simulator/scenarios/fmv/ (the engine already has that folder):
     NAME.ts  NAME.jpg  NAME.json    a finished video
-    packs/NAME/                     a map
     job.json                        how far the current job is; written by the renderer (fmv/make.py --status)
+The maps are in ~/map-packs (modules/map_packs.py), which the 3D viewer uses too; the container sees them as /packs.
 The renderer is its own image, built only when the operator asks for it, and its container runs only while a job runs:
 no network, no port, 3 GB and 2 CPUs at most. One job at a time. This file imports nothing from app.py; modules/simulator.py
 hands it what it needs.
@@ -33,13 +33,14 @@ import subprocess
 import threading
 import time
 
+from .map_packs import NAME_RE, Refused
+
 CONTAINER = 'tak-simulator-fmv'
 IMAGE = 'infratak/tak-simulator-fmv'
-NAME_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,39}')
 UNIT_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,31}')
 SIZES = ('640x360', '960x540', '1280x720', '1920x1080')
 LOOKS = ('color', 'gray', 'ir')
-MAX_SECONDS, MAX_VIDEOS, MAX_PACKS = 900, 40, 20
+MAX_SECONDS, MAX_VIDEOS = 900, 40
 MIN_FREE_GB = 6                     # the image is about 1.5 GB; a full disk stops TAK Server
 QUIET_S = 420                       # no word from the job for this long, and no container: it is dead
 
@@ -55,6 +56,7 @@ services:
     network_mode: none
     volumes:
       - ../scenarios:/scenarios
+      - {packs}:/packs
     read_only: true
     tmpfs:
       - /tmp:size=1g,mode=1777
@@ -73,19 +75,14 @@ services:
 '''
 
 
-class Refused(ValueError):
-    """The request cannot be done; the text is for the operator."""
-
-
 class Fmv:
-    """`compose(dir, action, timeout)` and `docker(args)` run docker and return a CompletedProcess."""
+    """`packs` is the box's map_packs.Packs. `compose(dir, action, timeout)` and `docker(args)` run docker and return a CompletedProcess."""
 
-    def __init__(self, install_dir, source_dir, version, compose, docker, validate, audit=lambda s: None, usgs=None):
-        self.install, self.source, self.version = install_dir, source_dir, version
-        self.compose, self.docker, self.validate, self.audit, self._usgs = compose, docker, validate, audit, usgs
+    def __init__(self, install_dir, source_dir, version, packs, compose, docker, validate, audit=lambda s: None):
+        self.install, self.source, self.version, self.packs = install_dir, source_dir, version, packs
+        self.compose, self.docker, self.validate, self.audit = compose, docker, validate, audit
         self.scenarios = os.path.join(install_dir, 'scenarios')
         self.root = os.path.join(self.scenarios, 'fmv')
-        self.packs = os.path.join(self.root, 'packs')
         self.home = os.path.join(install_dir, 'fmv')           # compose file and build folder
         self.lock = threading.Lock()
         self.work = None                                       # {'kind', 'name', 'message'} while a thread of ours works
@@ -113,19 +110,6 @@ class Fmv:
                                                                      'scenario', 'scenario_file', 'center', 'pack', 'attribution', 'license')}})
         return out
 
-    def pack_list(self):
-        out = []
-        for n in sorted(os.listdir(self.packs)) if os.path.isdir(self.packs) else []:
-            m = self._json(os.path.join(self.packs, n, 'manifest.json'))
-            if NAME_RE.fullmatch(n) and m:
-                b = m.get('bounds') or {}
-                try:
-                    center = [round((b['south'] + b['north']) / 2, 6), round((b['west'] + b['east']) / 2, 6)]
-                except (KeyError, TypeError):
-                    continue
-                out.append({'name': n, 'center': center, 'source': m.get('source'), 'license': m.get('license')})
-        return out
-
     def _running(self):
         r = self.docker(['ps', '-q', '--filter', f'name=^{CONTAINER}$'])
         return r.returncode == 0 and bool((r.stdout or '').strip())
@@ -146,7 +130,7 @@ class Fmv:
         return {'state': 'idle', 'kind': '', 'name': '', 'message': ''}
 
     def state(self):
-        return {'image': 'ready' if self.image_ready() else 'missing', 'job': self.job(), 'videos': self.videos(), 'packs': self.pack_list(),
+        return {'image': 'ready' if self.image_ready() else 'missing', 'job': self.job(), 'videos': self.videos(), 'packs': self.packs.list(),
                 'sizes': SIZES, 'looks': LOOKS}
 
     # ── work ──────────────────────────────────────────────────────────────────
@@ -189,7 +173,7 @@ class Fmv:
             for sub in ('engine', 'fmv'):
                 shutil.copytree(os.path.join(self.source, sub), os.path.join(build, sub), ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
             with open(os.path.join(self.home, 'docker-compose.yml'), 'w', encoding='utf-8') as f:
-                f.write(COMPOSE.format(image=IMAGE, version=self.version, uid=os.getuid(), gid=os.getgid()))
+                f.write(COMPOSE.format(image=IMAGE, version=self.version, uid=os.getuid(), gid=os.getgid(), packs=self.packs.folder))
             r = self.compose(self.home, 'build', 1800)
             if r.returncode:
                 raise RuntimeError('The build failed: ' + ((r.stderr or r.stdout or '').strip()[-240:]))
@@ -206,6 +190,7 @@ class Fmv:
             if self.job()['state'] == 'running':
                 raise Refused('Another job is running. Wait for it, or cancel it.')
             self.error = ''
+            self.packs.ready()
             self._write_job(kind, name)
         self.docker(['rm', '-f', CONTAINER])
         r = self.compose(self.home, f'run -d --rm --name {CONTAINER} fmv --status /scenarios/fmv/job.json ' + ' '.join(args), 120)
@@ -223,23 +208,15 @@ class Fmv:
 
     def new_pack(self, d):
         name = str(d.get('name') or '')
-        if not NAME_RE.fullmatch(name):
-            raise Refused('The name can have lowercase letters, digits and hyphens.')
-        folder = os.path.join(self.packs, name)
-        if os.path.exists(folder):
-            raise Refused('There is already a map with this name.')
-        if len(self.pack_list()) >= MAX_PACKS:
-            raise Refused(f'There are {MAX_PACKS} maps already. Delete one first.')
-        os.makedirs(self.packs, exist_ok=True)
+        self.packs.check_new(name)
         if d.get('kind') == 'fictional':
-            return self._run('map', name, ['--fictional', f'/scenarios/fmv/packs/{name}'])
-        try:
-            lat, lon, km = float(d.get('lat')), float(d.get('lon')), float(d.get('km') or 3)
-        except (TypeError, ValueError):
-            raise Refused('Give the center of the area and its width.') from None
-        if not (-85 < lat < 85 and -180 < lon < 180 and 1 <= km <= 10):
-            raise Refused('The area can be 1 to 10 km wide.')
-        self._start('map', name, lambda say: self._usgs().make_pack(folder, name, lat, lon, km, say))
+            return self._run('map', name, ['--fictional', f'/packs/{name}'])
+        lat, lon, km = self.packs.area(d)
+        self._start('map', name, lambda say: self.packs.make(name, lat, lon, km, say))
+
+    def busy(self):
+        """For map_packs: why no map may go now, or ''."""
+        return 'A job on the Simulator page is running. Wait for it, or cancel it.' if self.job()['state'] == 'running' else ''
 
     def render(self, d):
         name, scen, unit, pack = (str(d.get(k) or '') for k in ('name', 'scenario', 'unit', 'pack'))
@@ -252,12 +229,12 @@ class Fmv:
         doc = self.scenario(scen)
         if unit not in [e['id'] for e in doc['entities'] if e.get('sensor')] or not UNIT_RE.fullmatch(unit):
             raise Refused('Pick a unit that has a camera (a sensor in the scenario).')
-        if pack not in [p['name'] for p in self.pack_list()]:
+        if pack not in self.packs.names():
             raise Refused('Pick a map.')
         size, look = d.get('size') or '1280x720', d.get('look') or 'color'
         if size not in SIZES or look not in LOOKS:
             raise Refused('This picture size or look is not possible.')
-        args = ['--scenario', f'/scenarios/{scen}.json', '--unit', unit, '--pack', f'/scenarios/fmv/packs/{pack}', '--out', '/scenarios/fmv',
+        args = ['--scenario', f'/scenarios/{scen}.json', '--unit', unit, '--pack', f'/packs/{pack}', '--out', '/scenarios/fmv',
                 '--name', name, '--size', size, '--look', look, '--fps', '15' if d.get('fps') == 15 else '30']
         if d.get('seconds') not in (None, ''):
             try:
@@ -329,13 +306,6 @@ class Fmv:
                 pass
         self.audit(f'synthetic video {name} deleted')
 
-    def delete_pack(self, name):
-        if not NAME_RE.fullmatch(name or '') or name not in [p['name'] for p in self.pack_list()]:
-            raise Refused('This map is not there any more.')
-        if self.job()['state'] == 'running':
-            raise Refused('A job is running. Wait for it, or cancel it.')
-        shutil.rmtree(os.path.join(self.packs, name))
-
     def file(self, name, ext):
         p = os.path.join(self.root, f'{name}.{ext}')
         return p if NAME_RE.fullmatch(name or '') and ext in ('ts', 'jpg') and os.path.isfile(p) and not os.path.islink(p) else None
@@ -381,7 +351,7 @@ def routes(get, prefix):
         ('/cameras', 'GET', 'cameras', do(lambda f: {'scenarios': f.cameras()})),
         ('/setup', 'POST', 'setup', do(lambda f: f.build())),
         ('/maps', 'POST', 'map_new', do(lambda f: f.new_pack(body()))),
-        ('/maps/<name>', 'DELETE', 'map_delete', do(lambda f, name: f.delete_pack(name))),
+        ('/maps/<name>', 'DELETE', 'map_delete', do(lambda f, name: f.packs.delete(name))),
         ('/videos', 'POST', 'render', do(lambda f: f.render(body()))),
         ('/videos/<name>', 'DELETE', 'video_delete', do(lambda f, name: f.delete_video(name))),
         ('/videos/<name>.<ext>', 'GET', 'video_file', view(download)),

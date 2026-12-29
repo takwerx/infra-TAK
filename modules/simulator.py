@@ -44,6 +44,7 @@ import urllib.parse
 import urllib.request
 
 from . import register_module, job_log, job_state
+from . import map_packs
 from . import simulator_fmv as fmv
 
 SIM_KEY = 'simulator'
@@ -145,11 +146,6 @@ def _audit(msg):
     print(f'[tak-simulator] {msg}', flush=True)
 
 
-def _usgs_mod():
-    from simulator.fmv import usgs
-    return usgs
-
-
 _fmv = None
 
 
@@ -158,10 +154,10 @@ def _fmv_of(ctx):
     global _fmv
     if _fmv is None:
         sc = _scenario_mod()
-        _fmv = fmv.Fmv(SIM_INSTALL_DIR, SIM_SOURCE_DIR, ctx.get('VERSION', 'dev'),
+        _fmv = fmv.Fmv(SIM_INSTALL_DIR, SIM_SOURCE_DIR, ctx.get('VERSION', 'dev'), map_packs.PACKS,
                        compose=lambda d, action, timeout: ctx['_broker_compose'](d, action, timeout=timeout),
                        docker=lambda args: subprocess.run(ctx['_sudo_wrap'](['docker'] + args), capture_output=True, text=True, timeout=60),
-                       validate=lambda raw, name: sc.validate_bytes(raw, name, sc.MAX_STORED_BYTES), audit=_audit, usgs=_usgs_mod)
+                       validate=lambda raw, name: sc.validate_bytes(raw, name, sc.MAX_STORED_BYTES), audit=_audit)
     return _fmv
 
 
@@ -1053,6 +1049,8 @@ def uninstall(ctx, job, params):
     if os.path.isdir(SIM_INSTALL_DIR):
         shutil.rmtree(SIM_INSTALL_DIR, ignore_errors=True)
         steps.append('Install directory removed (certs, scenarios, uploads)')
+    if map_packs.PACKS.release(SIM_KEY):
+        steps.append('Maps removed (no other module on this box uses them)')
     s = ctx['load_settings']()
     for k in SIM_SETTINGS_KEYS:
         s.pop(k, None)
@@ -1237,6 +1235,8 @@ def resync_publish_entry(ctx, log=None):
 
 def register(ctx):
     from flask import request, jsonify
+    map_packs.PACKS.guards[SIM_KEY] = lambda: _fmv_of(ctx).busy()
+    map_packs.PACKS.users[SIM_KEY] = lambda: os.path.isdir(SIM_INSTALL_DIR)
 
     def _lanes_view():
         return [{k: r.get(k) for k in ('id', 'user', 'channel', 'enrolled_at')} for r in (ctx['load_settings']().get('simulator_lanes') or [])]

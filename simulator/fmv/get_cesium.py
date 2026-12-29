@@ -14,14 +14,15 @@ import sys
 import tarfile
 import urllib.request
 
-URL = 'https://registry.npmjs.org/cesium/-/cesium-1.148.1.tgz'
+VERSION = '1.148.1'
+URL = f'https://registry.npmjs.org/cesium/-/cesium-{VERSION}.tgz'
 SHA512 = 'Lvx3l9KRI6QiPf8E/lkL869a/JzfjOVNeTEtmaqPsOo2Z2jXKets8LrsASCP5D9NgiFa0MCKKOQYGSgbRzWN3g=='
 PRE = 'package/Build/Cesium/'
 
 
 def unpack(data, dest, sha512=SHA512):
     if base64.b64encode(hashlib.sha512(data).digest()).decode() != sha512:
-        raise SystemExit('cesium: checksum mismatch')
+        raise ValueError('this is not the CesiumJS file we expect (checksum mismatch)')
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         for m in tar:
             if not m.isfile() or '..' in m.name:
@@ -36,7 +37,7 @@ def unpack(data, dest, sha512=SHA512):
             with open(out, 'wb') as f:
                 f.write(tar.extractfile(m).read())
     if not os.path.isfile(os.path.join(dest, 'Cesium.js')):
-        raise SystemExit('cesium: Cesium.js is not in the package')
+        raise ValueError('Cesium.js is not in the package')
 
 
 if __name__ == '__main__':

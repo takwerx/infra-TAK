@@ -628,13 +628,13 @@ def test_cesium_is_checked_before_it_is_unpacked(tmp_path):
         return b.getvalue(), base64.b64encode(hashlib.sha512(b.getvalue()).digest()).decode()
     pre = 'package/Build/Cesium/'
     data, sha = tgz([pre + 'Cesium.js', pre + 'Workers/a.js', pre + '../../../evil.js', 'package/LICENSE.md', 'package/Source/no.js'])
-    with pytest.raises(SystemExit, match='checksum'):
+    with pytest.raises(ValueError, match='checksum'):
         get_cesium.unpack(data, str(tmp_path / 'a'))
     assert not (tmp_path / 'a').exists()
     get_cesium.unpack(data, str(tmp_path / 'b'), sha)
     assert sorted(str(f.relative_to(tmp_path)) for f in tmp_path.rglob('*') if f.is_file()) == ['b/Cesium.js', 'b/LICENSE.md', 'b/Workers/a.js']
     data, sha = tgz([pre + 'Workers/a.js'])
-    with pytest.raises(SystemExit, match='Cesium.js'):
+    with pytest.raises(ValueError, match='Cesium.js'):
         get_cesium.unpack(data, str(tmp_path / 'c'), sha)
 
 

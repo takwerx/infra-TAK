@@ -9,8 +9,8 @@
 #   docker run --rm --network none --read-only --tmpfs /tmp:size=1g --shm-size 512m --cap-drop ALL \
 #     --security-opt no-new-privileges --memory 3g --cpus 2 --cpu-shares 2 \
 #     --oom-score-adj 1000 --user "$(id -u):$(id -g)" \
-#     -v ~/tak-simulator/scenarios:/scenarios infratak/tak-simulator-fmv:dev \
-#     --scenario /scenarios/drone-patrol.json --unit uas1 --pack /scenarios/fmv/PACK --out /scenarios/fmv
+#     -v ~/tak-simulator/scenarios:/scenarios -v ~/map-packs:/packs infratak/tak-simulator-fmv:dev \
+#     --scenario /scenarios/drone-patrol.json --unit uas1 --pack /packs/PACK --out /scenarios/fmv
 # Base: the same digest as the engine (simulator/Dockerfile). Re-pin both together.
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
