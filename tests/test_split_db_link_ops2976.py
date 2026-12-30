@@ -19,7 +19,7 @@
 Before, a failed TLS setup on Server One added a plain `md5` access rule and the deploy went on
 with only a log line. Now the deploy stops and adds no rule; a plain link is an explicit operator
 choice that is written to the security log; and the Links check reports what each link does, with
-a CA and name check. Each test cuts the real function out of app.py and fakes the system calls.
+a CA and name check. Each test runs the real function from app.py and fakes the system calls.
 """
 
 import json
@@ -35,6 +35,8 @@ import urllib.parse
 
 import pytest
 
+import app_ns
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 PEM = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----'
@@ -49,13 +51,11 @@ def _cut(name):
 
 
 def _load(names, extra=None, tmp_path=None):
-    ns = {'os': os, 're': re, 'json': json, 'socket': socket, 'ssl': ssl, 'threading': threading,
-          'urllib': urllib, 'print': lambda *a, **k: None, 'CONFIG_DIR': str(tmp_path or '/nonexistent'),
-          '_valid_core_ip': lambda ip: bool(re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', ip or ''))}
-    ns.update(extra or {})
-    for n in names:
-        exec(compile(_cut(n), 'app.py:' + n, 'exec'), ns)
-    return ns
+    stubs = {'os': os, 're': re, 'json': json, 'socket': socket, 'ssl': ssl, 'threading': threading,
+             'urllib': urllib, 'print': lambda *a, **k: None, 'CONFIG_DIR': str(tmp_path or '/nonexistent'),
+             '_valid_core_ip': lambda ip: bool(re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', ip or ''))}
+    stubs.update(extra or {})
+    return app_ns.load(*names, **stubs)
 
 
 # ---- the deploy step ---------------------------------------------------------------------------
