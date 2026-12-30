@@ -125,6 +125,7 @@ class Box:
                    '_TAKPORTAL_VERIFIED_CACHE': str(self.cache),
                    '_TAKPORTAL_VERIFIED_LOCK': threading.Lock(),
                    '_takportal_verified_attempt': {'ts': 0.0},
+                   '_TAKPORTAL_VERIFIED_RETRY_PAUSE_PATIENT': (0.0,),      # ops #2794
                    '_takportal_upstream_cache': {'latest': None, 'ts': 0},
                    'TAKPORTAL_UPSTREAM_CACHE_TTL': 1800, '_ETLCAT_CACHE': str(tmp / 'cfg' / 'etl-catalog'),
                    'load_settings': lambda: json.loads(json.dumps(self.settings)),
@@ -141,7 +142,7 @@ class Box:
     def _ls_remote(self, *patterns, repo=None):
         return self.ls_remote
 
-    def _http(self, url, limit, timeout=8):
+    def _http(self, url, limit, timeout=8, pauses=None):      # pauses: ops #2794
         self.urls.append(url)
         for k, v in self.files.items():
             if url.endswith(k):

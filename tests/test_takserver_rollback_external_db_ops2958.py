@@ -235,6 +235,15 @@ def test_a_restore_that_failed_is_not_reported_as_restored(tmp_path):
     assert any('database NOT restored' in l for l in lines)
 
 
+def test_a_dump_copy_that_failed_on_a_non_root_box_is_not_restored(tmp_path):
+    ns, sub, events, did = _ext(tmp_path)
+    ns.update({'_broker_should_route': lambda: True, '_broker_available': lambda: True,
+               '_cot_copy_into_snapshot': lambda src, dst: (False, 'the copy did not finish')})
+    (ok, err), lines = _go(ns)
+    assert ok is False and 'the copy did not finish' in err
+    assert not any(d.startswith('restore ') for d in did)
+
+
 def test_a_restore_that_changed_nothing_is_not_reported_as_restored(tmp_path):
     ns, sub, events, did = _ext(tmp_path, oids=(10, 10))
     (ok, err), lines = _go(ns)

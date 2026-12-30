@@ -38,7 +38,7 @@ TREE = ast.parse(APP)
 
 NAMES = ('_CT_STRICT_SECURITY_VERSION', '_CT_PLUGIN_ROUTES_SCAN_SH', '_cloudtak_version_tuple',
          '_cloudtak_plugin_routes_without_security', '_cloudtak_plugin_security_blockers',
-         '_cloudtak_plugin_blocker_lines',
+         '_cloudtak_plugin_blocker_lines', '_CT_PLUGIN_MARKETPLACE_NAMES', '_cloudtak_plugin_in_marketplace_copy',
          # the route-block rule (second change on ops #1523, Dec 24): absent from the first guard
          '_CT_PLUGIN_ROUTE_RE', '_CT_PLUGIN_HELPER_DEF_RE', '_CT_PLUGIN_SPREAD_RE',
          '_CT_PLUGIN_ROUTES_SCAN_AWK', '_cloudtak_plugin_file_lacks_security')
@@ -122,7 +122,43 @@ def test_missing_tree_is_not_an_error(tmp_path):
 def test_message_names_plugins_and_says_nothing_changes():
     ns = _load()
     txt = ' '.join(ns['_cloudtak_plugin_blocker_lines'](['cam-depot', 'print'], 'v14.21.2'))
-    assert 'cam-depot, print' in txt and 'changes nothing' in txt and '14.21.2' in txt
+    assert 'Cam Depot, print' in txt and 'changes nothing' in txt and '14.21.2' in txt
+
+
+def test_advice_updates_first_and_removes_last_ops2943():
+    """ops #2943: the newest copy of each plugin passes the scan, so the first step is the Marketplace update."""
+    lines = _load()['_cloudtak_plugin_blocker_lines'](['cam-depot'], 'v14.21.10')
+    txt = ' '.join(lines)
+    assert 'Queue All Updates' in txt and 'press CloudTAK Update again' in txt
+    assert txt.index('Queue All Updates') < txt.index('Remove a plugin')
+    assert 'or wait for its new version' not in txt
+
+
+def test_names_are_the_marketplace_names_ops2943():
+    ns = _load()
+    names = ['addressing', 'cam-depot', 'crosstak', 'dispatcher', 'sidebar-config', 'takcad', 'terrain-data-downloader']
+    txt = ' '.join(ns['_cloudtak_plugin_blocker_lines'](names, 'v14.21.10'))
+    # three Dispatcher route files are one plugin in the Marketplace
+    assert txt.count('Dispatcher') == 2 and 'Sidebar Configurator' in txt and 'Terrain Data Downloader' in txt
+    for route in ('addressing', 'takcad', 'sidebar-config', 'terrain-data-downloader'):
+        assert route not in txt
+
+
+def test_plugin_not_from_marketplace_gets_its_own_line_ops2943(tmp_path):
+    ns = _load()
+    ct = _tree(tmp_path, {'plugin-cam-depot.ts': OLD_STYLE, 'plugin-hazcmdr.ts': OLD_STYLE})
+    ct = pathlib.Path(ct)
+    copy = ct / 'cloudtak-marketplace-plugins' / 'crosstak' / 'core-integration' / 'api' / 'stateless' / 'routes'
+    copy.mkdir(parents=True)
+    (copy / 'plugin-crosstak.ts').write_text(OLD_STYLE)
+    lines = ns['_cloudtak_plugin_blocker_lines'](['cam-depot', 'hazcmdr'], 'v14.21.10', str(ct))
+    assert len(lines) == 3
+    assert 'hazcmdr did not come from the Marketplace' in lines[2]
+    assert 'hazcmdr' not in lines[1] and 'Cam Depot' in lines[1]
+    # a Marketplace copy that holds the route file keeps it in the Marketplace line
+    (copy / 'plugin-hazcmdr.ts').write_text(OLD_STYLE)
+    lines = ns['_cloudtak_plugin_blocker_lines'](['hazcmdr'], 'v14.21.10', str(ct))
+    assert len(lines) == 2 and 'did not come from' not in ' '.join(lines)
 
 
 @pytest.mark.skipif(not shutil.which('grep'), reason='grep not installed')

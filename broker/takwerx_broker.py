@@ -124,9 +124,13 @@ NOSUID_UNIT = '/etc/systemd/system/' + NOSUID_UNIT_NAME
 BROKER_ROOT_LAYOUT = 1
 # 1: W1 root layout. 2: W2 part 1 (unit checks, coreutils flags). 3: W2 part 2a
 # (root renders the Guard Dog scripts). 4: root keeps its own copy of the scripts
-# an operator runs as root (ops #1875). Keep this line as
+# an operator runs as root (ops #1875). 5: TAK's SELinux step runs as a checked copy
+# (ops #2612). 6: TAK's database scripts run as a checked copy (ops #2612 part 3).
+# 7: the console checks CoreConfig.xml before a TAK package install (ops #2776,
+# op tak_check_coreconfig).
+# Keep this line as
 # exactly `BROKER_SECURITY_LEVEL = <n>`: root parses it from candidate commits.
-BROKER_SECURITY_LEVEL = 4
+BROKER_SECURITY_LEVEL = 7
 ROOT_CODE_DIR = '/usr/local/lib/infratak-broker'
 ROOT_CODE_CURRENT = ROOT_CODE_DIR + '/current'
 ROOT_SRC_GIT = '/var/lib/takwerx-broker/src.git'
@@ -636,6 +640,7 @@ PATH_DENY_EXACT |= {'/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', '/var/l
 # ops #645 W0: single files root executes or sources (same reason as above).
 PATH_DENY_EXACT |= {
     '/opt/tak/apply-selinux.sh',         # run as root by the gated `bash` shape
+    '/opt/tak/takserver-policy.te',      # its input (ops #2612: both are digest-checked)
     '/etc/apt/apt.conf',
     '/etc/security/namespace.init',      # pam_namespace runs it as root at login
     '/etc/ufw/before.init',              # ufw runs these as root on start/stop
@@ -2749,11 +2754,13 @@ def _bind_spec_realpath(spec, mount_flag):
     return os.path.realpath(src) + ':' + rest
 
 
-def check_exec(argv, cwd=None):
+def check_exec(argv, cwd=None, has_stdin=False):
     """Validate an exec request against the rulebook. Returns the argv to run or
     raises Denied. argv must be a non-empty list of strings. `cwd` is the
     request's working directory — path-checked coreutils resolve their path
-    args against it so a relative arg + cwd=/etc cannot escape the allowlist."""
+    args against it so a relative arg + cwd=/etc cannot escape the allowlist.
+    `has_stdin` says the request carries standard input for the process
+    (`input_b64`): a rule that reads the argv text for content can refuse it."""
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
         raise Denied('argv must be a non-empty list of strings')
     base = os.path.basename(argv[0])
@@ -2762,7 +2769,7 @@ def check_exec(argv, cwd=None):
     # 0500; the non-root console has no su/sudo). Carve a TIGHT exception BEFORE the
     # deny check: only `runuser -u tak -- <TAK cert script | keytool>`.
     if base == 'runuser':
-        _check_runuser(argv)
+        _check_runuser(argv, has_stdin=has_stdin)
         return argv
     # `bash` is denied (arbitrary shell) — but TAK ships ONE fixed root setup
     # script, apply-selinux.sh (compiles + `semodule -i` of TAK's own policy). It
@@ -3834,8 +3841,11 @@ def _psql_value_ok(flag, v):
 
 def _check_psql_flags(args):
     """Walk psql's argv like getopt does, allowing only the console's flags.
-    Positionals (DB name, user name) must be plain names."""
+    Positionals (DB name, user name) must be plain names. A `-c` is required
+    (ops #2959): without one, psql takes its commands from standard input, which
+    no rule here reads."""
     i = 0
+    has_c = False
     while i < len(args):
         a = args[i]
         if a.startswith('--') or a == '-':
@@ -3856,6 +3866,8 @@ def _check_psql_flags(args):
                     else:
                         raise Denied(f'runuser: psql -{ch} needs a value')
                     _psql_value_ok(ch, v)
+                    if ch == 'c':
+                        has_c = True
                     break
                 raise Denied(f'runuser: psql option not allowed as postgres: -{ch} in {a!r}')
             i += 1
@@ -3863,6 +3875,8 @@ def _check_psql_flags(args):
         if not _PSQL_NAME_RE.fullmatch(a):
             raise Denied(f'runuser: psql argument not allowed as postgres: {a[:60]!r}')
         i += 1
+    if not has_c:
+        raise Denied('runuser: psql as postgres needs -c (inline SQL only)')
 
 
 # ops #2541: `runuser -u tak -- keytool ...` takes the `keytool` of the box's PATH (or that
@@ -3912,7 +3926,7 @@ def _check_tak_keytool(args):
         raise Denied(f'runuser: keytool option not allowed as tak: {a[:40]!r}')
 
 
-def _check_runuser(argv):
+def _check_runuser(argv, has_stdin=False):
     # form: runuser -u <tak|postgres> -- CMD [args...]
     if len(argv) < 5 or argv[1] != '-u' or argv[3] != '--':
         raise Denied('runuser: only `runuser -u <tak|postgres> -- <cmd>` allowed')
@@ -3959,6 +3973,13 @@ def _check_runuser(argv):
             # caller-supplied env.
             # ops #645 W0 add-on (Security review): an exact flag allow-list, not a
             # deny-list of `-f` spellings (`-f/tmp/x.sql`, `--fil=…`, `-qAtf x` passed).
+            # ops #2959: "never from stdin" is now a rule, not only a habit of the
+            # console. _check_psql_flags requires a `-c` (with one, psql does not read
+            # commands from standard input), and a request that carries standard input
+            # is refused: with `-c` it could only be COPY ... FROM STDIN data, which no
+            # console call sends.
+            if has_stdin:
+                raise Denied('runuser: psql as postgres takes no standard input')
             _check_psql_flags(argv[5:])
             blob = ' '.join(' '.join(str(a) for a in argv[4:]).lower().split())
             for tok in _PSQL_FORBIDDEN:
@@ -4076,6 +4097,8 @@ def _check_git_dir_root_owned(repo):
 # TAK's rpm/deb ships apply-selinux.sh which compiles + installs TAK's own SELinux
 # policy module (and uses sudo internally), so it must run as root. Allow ONLY this
 # one exact, TAK-provided script — never `bash -c`, never any other path.
+# ops #2612: _do_exec does not run the file in place. _tak_selinux_checked compares it
+# and takserver-policy.te with the package database and runs a root-only copy.
 _TAK_BASH_SCRIPTS = ('/opt/tak/apply-selinux.sh',)
 
 
@@ -4090,7 +4113,10 @@ def _check_tak_script_trusted(path):
     the write allowlist (and may be a link into the console's own TAK bundle). Run it
     only when the file and every directory up to / are real (no symlink), owned by
     root or the TAK service user, and not writable by group/other — i.e. as the TAK
-    package installed it. Broker writes to the exact path are deny-listed too."""
+    package installed it. Broker writes to the exact path are deny-listed too.
+    This is a first filter only. The `tak` account owns these names and can change
+    them after this check, so it is not what keeps `tak` from root: ops #2612 runs a
+    copy whose bytes match the package database (_tak_selinux_checked)."""
     owners = {0}
     try:
         owners.add(pwd.getpwnam('tak').pw_uid)
@@ -6256,6 +6282,154 @@ def _tak_tree_ln(argv, cwd, input_bytes, timeout, env):
     return _tt_resp(0, out, b'')
 
 
+# ops #2612: TAK's SELinux step. Root never runs /opt/tak/apply-selinux.sh in place. It
+# reads the script and the policy source it compiles (no link, no second hard link),
+# compares each with the digest the package database holds for it, and runs a copy of
+# the two in a new root-only folder. A file that differs from the package is not run.
+TAK_SELINUX_SCRIPT = '/opt/tak/apply-selinux.sh'
+TAK_SELINUX_FILES = ('apply-selinux.sh', 'takserver-policy.te')   # the script, its input
+_TAK_SELINUX_STAGE_ROOT = '/var/lib/takwerx-broker/selinux-stage'
+_TAK_SELINUX_MAX_BYTES = 1 << 20
+_DPKG_INFO_DIR = '/var/lib/dpkg/info'
+_PKG_NAME_RE = re.compile(r'[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?')
+_PKG_DIGEST_BY_LEN = {32: 'md5', 40: 'sha1', 64: 'sha256', 96: 'sha384', 128: 'sha512'}
+
+
+def _parse_dpkg_owners(out, path):
+    """Package names from `dpkg-query -S <path>` output ("pkg[, pkg2]: path")."""
+    names = []
+    for line in (out or '').splitlines():
+        left, sep, right = line.rpartition(': ')
+        if not sep or right.strip() != path:
+            continue
+        for n in left.split(','):
+            n = n.strip()
+            if _PKG_NAME_RE.fullmatch(n):
+                names.append(n)
+    return names
+
+
+def _parse_md5sums(text, path):
+    """The digest one dpkg md5sums list gives for `path` ("<md5>  opt/tak/x"), or None."""
+    want = path.lstrip('/')
+    for line in (text or '').splitlines():
+        digest, _, name = line.partition('  ')
+        if name == want and len(digest) == 32:
+            return digest.lower()
+    return None
+
+
+def _parse_rpm_digests(text, path):
+    """The digest from `rpm -qf --qf '[%{FILENAMES}\\t%{FILEDIGESTS}\\n]' <path>`, or None."""
+    for line in (text or '').splitlines():
+        name, _, digest = line.partition('\t')
+        if name == path and digest.strip():
+            return digest.strip().lower()
+    return None
+
+
+def _pkg_db_run(argv):
+    tool = shutil.which(argv[0], path=BROKER_TRUSTED_PATH)
+    if not tool:
+        return None
+    try:
+        return subprocess.run([tool] + argv[1:], capture_output=True, text=True, timeout=60,
+                              env={'PATH': BROKER_TRUSTED_PATH, 'LC_ALL': 'C'}).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _tak_pkg_digest(path):
+    """(algorithm, hex digest) the package database holds for `path`, or (None, why).
+    Debian/Ubuntu: the md5sums list of the package dpkg names as the owner. Rocky/RHEL:
+    the rpm database (sha256 on current releases; the length of the digest names it)."""
+    if os.path.isdir(_DPKG_INFO_DIR) and shutil.which('dpkg-query', path=BROKER_TRUSTED_PATH):
+        for pkg in _parse_dpkg_owners(_pkg_db_run(['dpkg-query', '-S', path]), path):
+            try:
+                with open(os.path.join(_DPKG_INFO_DIR, pkg + '.md5sums')) as f:
+                    digest = _parse_md5sums(f.read(), path)
+            except OSError:
+                continue
+            if digest:
+                return 'md5', digest
+        return None, 'no installed package lists it'
+    if shutil.which('rpm', path=BROKER_TRUSTED_PATH):
+        digest = _parse_rpm_digests(
+            _pkg_db_run(['rpm', '-qf', '--qf', '[%{FILENAMES}\t%{FILEDIGESTS}\n]', path]), path)
+        algo = _PKG_DIGEST_BY_LEN.get(len(digest or ''))
+        if algo and re.fullmatch(r'[0-9a-f]+', digest):
+            return algo, digest
+        return None, 'no installed package lists it'
+    return None, 'there is no package database (dpkg or rpm) to check it against'
+
+
+def _tak_selinux_read(name):
+    """The bytes of TAK_TREE_ROOT/<name>, read without following a link."""
+    path = TAK_TREE_ROOT.rstrip('/') + '/' + name
+    fd = _tak_tree_open_read(path, 'run')
+    try:
+        chunks, total = [], 0
+        while True:
+            b = os.read(fd, 65536)
+            if not b:
+                break
+            total += len(b)
+            if total > _TAK_SELINUX_MAX_BYTES:
+                raise Denied(f'{TAK_SELINUX_SCRIPT}: {name} is larger than the package file; not run')
+            chunks.append(b)
+        return b''.join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _tak_selinux_checked(timeout, env):
+    """Run TAK's apply-selinux.sh as a checked root-only copy (see TAK_SELINUX_SCRIPT)."""
+    data = {}
+    for name in TAK_SELINUX_FILES:
+        shown = '/opt/tak/' + name
+        try:
+            content = _tak_selinux_read(name)
+        except FileNotFoundError:
+            if name == TAK_SELINUX_FILES[0]:
+                return _tt_resp(127, b'', f'bash: {shown}: No such file or directory\n'.encode())
+            raise Denied(f'{shown} is missing; apply-selinux.sh not run. '
+                         'Reinstall the TAK Server package.') from None
+        algo, want = _tak_pkg_digest(shown)
+        if algo is None:
+            raise Denied(f'{shown}: {want}; apply-selinux.sh not run. '
+                         'Reinstall the TAK Server package.')
+        if hashlib.new(algo, content).hexdigest() != want:
+            raise Denied(f'{shown} is not the file the TAK Server package installed '
+                         f'({algo} differs); apply-selinux.sh not run. '
+                         'Reinstall the TAK Server package.')
+        data[name] = content
+    os.makedirs(_TAK_SELINUX_STAGE_ROOT, mode=0o700, exist_ok=True)
+    if os.path.islink(_TAK_SELINUX_STAGE_ROOT) or not os.path.isdir(_TAK_SELINUX_STAGE_ROOT):
+        raise Denied('SELinux staging dir is not a plain directory')
+    if os.geteuid() == 0:                        # the tests run as an ordinary account
+        os.chown(_TAK_SELINUX_STAGE_ROOT, 0, 0)
+    os.chmod(_TAK_SELINUX_STAGE_ROOT, 0o700)
+    stage = tempfile.mkdtemp(prefix='run-', dir=_TAK_SELINUX_STAGE_ROOT)   # 0700
+    try:
+        for name, content in data.items():
+            fd = os.open(os.path.join(stage, name),
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600)
+            try:
+                _write_all(fd, content)
+            finally:
+                os.close(fd)
+        bash = shutil.which('bash', path=BROKER_TRUSTED_PATH) or '/bin/bash'
+        try:
+            proc = subprocess.run([bash, TAK_SELINUX_FILES[0]], cwd=stage, capture_output=True,
+                                  timeout=timeout, env=env)
+        except subprocess.TimeoutExpired as e:
+            return _tt_resp(124, e.stdout or b'', (e.stderr or b'') + b'apply-selinux.sh: timed out\n')
+        return _tt_resp(proc.returncode, proc.stdout or b'', proc.stderr or b'')
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
 def _tak_tree_exec(argv, cwd, input_bytes, timeout, env):
     """Run a chown, chmod or tee that names a path below TAK_TREE_ROOT so that no
     name there is resolved through a link. Returns the exec response, or None when
@@ -6270,8 +6444,12 @@ def _tak_tree_exec(argv, cwd, input_bytes, timeout, env):
            on opened folders; a link at a name it would use is refused.
     cat, sed, touch, ln -s (ops #2610): done by _tak_tree_cat, _tak_tree_sed,
            _tak_tree_touch and _tak_tree_ln; a link at the name is refused.
+    bash /opt/tak/apply-selinux.sh (ops #2612): _tak_selinux_checked runs a checked
+           root-only copy of the script and its policy source.
     An operand that is missing gets the tool's own message and exit status 1."""
     base = os.path.basename(str(argv[0]))
+    if base == 'bash' and [str(a) for a in argv[1:]] == [TAK_SELINUX_SCRIPT]:
+        return _tak_selinux_checked(timeout, env)
     if base in _TAK_TREE_FILE_TOOLS:
         return _tak_tree_file_step(base, argv, cwd)
     more = {'cat': _tak_tree_cat, 'sed': _tak_tree_sed, 'touch': _tak_tree_touch,
@@ -6630,19 +6808,19 @@ def _check_pg_dump(req):
 # steps TAK is DOWN, so infra-TAK drives both as one operation — which means the
 # unprivileged console must be able to run that script.
 #
-# This is a real privilege grant: the script runs as root, calls pg_upgrade,
-# su - postgres, and systemctl. It is bounded as tightly as that allows:
-#   * ONE hard-coded path. Not caller-supplied, not a prefix, not a glob.
+# The script runs as root, calls pg_upgrade, su - postgres, and systemctl. It is bounded:
+#   * ONE hard-coded job per op. Not caller-supplied, not a prefix, not a glob.
 #   * NO caller argv, env, or cwd reaches it.
-#   * The file must be root-owned and not group/world-writable — checked at call
-#     time, not trusted from install time. If a non-root user can rewrite the
-#     script, running it would launder their code to root through us; refusing on
-#     a bad mode is the difference between a bounded grant and a backdoor.
-#   * It must be a regular file, not a symlink (checked with lstat), so a swapped
-#     symlink cannot redirect the grant at another executable.
-# Vendor-owned content is the residual risk we accept: we are choosing to run
-# TAK's migration script as root, deliberately, because the alternative is an
-# operator doing exactly that by hand with the server already down.
+#   * ops #2612 (part 3): root never runs the file in place. The package installs
+#     db-utils owned by `tak`, so `tak` could change a script (or a file it reads,
+#     such as setup.sql) between a check and the run. broker/tak_checked_run.py
+#     compares every file the package put in db-utils with the package database
+#     digest, copies the files it read into a root-only stage, and runs the script
+#     there through a private mount namespace (the same path, the checked bytes). A
+#     file that differs from the package is refused and named. Without a mount
+#     namespace it stops the TAK service and every `tak` process, checks in place,
+#     runs in place, and logs that it used this weaker method.
+# What stays open: the script reads /opt/tak/CoreConfig.xml, which `tak` owns.
 _TAK58_UPGRADE_DB = '/opt/tak/db-utils/upgrade-db.sh'
 # TAK's schema setup, which runs SchemaManager. Needed as its own op because the
 # 5.8 migration can leave the schema un-applied (EL md5->scram, see app.py) and the
@@ -6650,41 +6828,21 @@ _TAK58_UPGRADE_DB = '/opt/tak/db-utils/upgrade-db.sh'
 _TAK58_SETUP_DB = '/opt/tak/db-utils/takserver-setup-db.sh'
 
 
+_TAK58_JOBS = {'tak58_upgrade_db': 'tak-upgrade-db', 'tak58_setup_db': 'tak-setup-db'}
+TAK_CHECKED_RUN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tak_checked_run.py')
+
+
 def _check_tak58_script(req, path, opname):
     if req.get('argv') or req.get('cwd') or req.get('env'):
         raise Denied('%s: takes no argv/cwd/env' % opname)
     try:
-        st = os.lstat(path)
+        os.lstat(path)
     except OSError:
         raise Denied(f'{opname}: {path} not present (is TAK Server 5.8 installed?)')
-    if stat.S_ISLNK(st.st_mode):
-        raise Denied(f'{opname}: refusing a symlink')
-    if not stat.S_ISREG(st.st_mode):
-        raise Denied(f'{opname}: not a regular file')
-    # OWNERSHIP — measured, not assumed. TAK 5.8-RELEASE75 ships this script
-    # `tak:tak` mode 544 (verified on dev-4, 2026-09-01), NOT root-owned, so a
-    # root-only rule refuses every real box. Accept root or the `tak` service
-    # account that the package installs it under, and nothing else.
-    #
-    # Residual risk, stated plainly rather than engineered around: the `tak` user
-    # can chmod and rewrite a file it owns, so tak -> root is reachable through
-    # this op. That is NOT a risk we introduce — TAK's own documented instruction
-    # is `sudo /opt/tak/db-utils/upgrade-db.sh`, which grants exactly the same
-    # thing to exactly the same user, and TAK Server already runs as `tak`. We
-    # automate the vendor's step; we do not widen it. What we DO add over the
-    # manual path is the write-permission check below: a script any *other* local
-    # user could edit is refused outright.
-    _allowed_uids = {0}
-    try:
-        _allowed_uids.add(pwd.getpwnam('tak').pw_uid)
-    except KeyError:
-        pass
-    if st.st_uid not in _allowed_uids:
-        raise Denied(f'{opname}: {path} is owned by uid {st.st_uid}, expected root or the '
-                     'tak service account — refusing to run it as root')
-    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise Denied(f'{opname}: {path} is group/world-writable '
-                     f'(mode {oct(st.st_mode & 0o7777)}) — refusing to run it as root')
+    # ops #2612 (part 3): the owner, mode, link and content checks are in
+    # tak_checked_run.py, at run time, on the bytes that run (see the note above).
+    if not os.path.isfile(TAK_CHECKED_RUN):
+        raise Denied(f'{opname}: {TAK_CHECKED_RUN} is missing from the broker install')
     return True
 
 
@@ -6697,22 +6855,20 @@ def _check_tak58_setup_db(req):
 
 
 def _do_tak58_script(req, path, opname):
-    """Run the vendor migration, streaming combined output back to the caller.
+    """Run the vendor script as a checked copy (tak_checked_run.py), with the combined
+    output for the caller.
 
-    The script has no shebang and uses bashisms, so /bin/sh (dash on Ubuntu) emits
-    noise while still doing its job — the exit code is the only verdict, and the
-    caller is told as much. Deliberately run under `sh` exactly as the vendor's own
-    instructions do, so we reproduce the supported path rather than a variant.
+    upgrade-db.sh has no shebang and runs under `sh`, as the vendor's instructions say.
+    takserver-setup-db.sh runs under bash, its own #! line (ops #2612; it was `sh`).
+    The exit code is the verdict; 2 is a refusal from the checked-copy step.
     """
     _check_tak58_script(req, path, opname)
-    sh = shutil.which('sh', path=BROKER_TRUSTED_PATH)
-    if not sh:
-        return {'ok': False, 'error': 'sh not found on trusted PATH'}
     timeout = min(int(req.get('timeout') or 6 * 3600), 6 * 3600)
+    argv = [sys.executable, '-I', TAK_CHECKED_RUN, _TAK58_JOBS[opname], '--timeout', str(timeout)]
     try:
-        proc = subprocess.run([sh, path], cwd='/',
+        proc = subprocess.run(argv, cwd='/', stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              timeout=timeout)
+                              timeout=timeout + 120, env={'PATH': BROKER_TRUSTED_PATH})
     except subprocess.TimeoutExpired:
         return {'ok': False, 'error': f'{opname} exceeded {timeout}s'}
     out = (proc.stdout or b'').decode(errors='replace')
@@ -6722,6 +6878,32 @@ def _do_tak58_script(req, path, opname):
 
 def _do_tak58_upgrade_db(req):
     return _do_tak58_script(req, _TAK58_UPGRADE_DB, 'tak58_upgrade_db')
+
+
+# ops #2776: check /opt/tak/CoreConfig.xml BEFORE a TAK Server package is installed. The package's
+# postinst runs the database scripts as root, outside tak_checked_run.py, and reads that file,
+# which `tak` can write. This op runs the runner's check-only job: it reads the file once,
+# checks it, runs nothing else. A missing file is fine. Exit 2 is a refusal (the text says what
+# to change); the console then stops before it touches anything.
+def _check_tak_check_coreconfig(req):
+    if req.get('argv') or req.get('cwd') or req.get('env'):
+        raise Denied('tak_check_coreconfig: takes no argv/cwd/env')
+    if not os.path.isfile(TAK_CHECKED_RUN):
+        raise Denied(f'tak_check_coreconfig: {TAK_CHECKED_RUN} is missing from the broker install')
+    return True
+
+
+def _do_tak_check_coreconfig(req):
+    _check_tak_check_coreconfig(req)
+    argv = [sys.executable, '-I', TAK_CHECKED_RUN, 'tak-check-coreconfig']
+    try:
+        proc = subprocess.run(argv, cwd='/', stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              timeout=120, env={'PATH': BROKER_TRUSTED_PATH})
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'error': 'tak_check_coreconfig exceeded 120s'}
+    out = (proc.stdout or b'').decode(errors='replace')
+    return {'ok': proc.returncode == 0, 'returncode': proc.returncode, 'output': out[-8000:]}
 
 
 # ── TAK Server Java default (infra-TAK 10.5.0 T1) ───────────────────────────
@@ -8837,7 +9019,7 @@ def _do_unload_tls(req):
 #   drop_password  delete the enrollment password file
 #   lock           set /var/ossec/etc root:wazuh 750 once the agent holds a key (770 only while it has none)
 #   uninstall      purge (Debian) or remove + rm /var/ossec (RPM), drop-in, SELinux module
-WAZUH_VERSION = '4.14.11'
+WAZUH_VERSION = '4.14.12'
 WAZUH_HOME = '/var/ossec'
 WAZUH_ETC = WAZUH_HOME + '/etc'
 WAZUH_OSSEC_CONF = WAZUH_ETC + '/ossec.conf'
@@ -8851,16 +9033,17 @@ WAZUH_DROPIN_DIR = '/etc/systemd/system/wazuh-agent.service.d'
 WAZUH_DROPIN = WAZUH_DROPIN_DIR + '/infratak.conf'
 WAZUH_UNIT = 'wazuh-agent'
 WAZUH_GROUP = 'wazuh'
-# C1: the four files Security hashed (Nov 27, 2026). Anything else named wazuh* is refused.
+# C1: the four files Security hashed (Nov 27, 2026; moved to 4.14.12 Dec 28, 2026, ops #2812: each
+# SHA-256 equals the signed apt InRelease / yum repomd entry). Anything else named wazuh* is refused.
 WAZUH_PKG_PINS = {
-    'wazuh-agent_4.14.11-1_amd64.deb':
-        'af1dd6e83350ecdb3e9c26a6467e3cc701766bf5519f63b3f213148dd5e8e89d',
-    'wazuh-agent_4.14.11-1_arm64.deb':
-        '28a57d4bb7cb0c441f7b8046b8f15afd37819f0d768663326b4367dd8a8e0318',
-    'wazuh-agent-4.14.11-1.x86_64.rpm':
-        '17362b1e88be0e53704c9c98664c5a92c560ab0abee8e08fcf6c95d6b7f4f316',
-    'wazuh-agent-4.14.11-1.aarch64.rpm':
-        '6e53002ecb212d35d13714c4efe87bf37d2ec1f8725852aad2f59346ded82684',
+    'wazuh-agent_4.14.12-1_amd64.deb':
+        '10400dd31d93939bf2720bf4d93db5818d067b23dc6cbe90d936b414ab020f6b',
+    'wazuh-agent_4.14.12-1_arm64.deb':
+        '6e535f6885faa6aea5f28e3d4d92c288b449ffdde49c379e94dfaecd829534b5',
+    'wazuh-agent-4.14.12-1.x86_64.rpm':
+        'e88574965576621ea5040526090f4d54a8f62d67dcbc6ec19097363787777f30',
+    'wazuh-agent-4.14.12-1.aarch64.rpm':
+        'f28c45071c251a034c0bd6e673b6942799d312b550986a402f11cfeabc9b6597',
 }
 # C7: the only log sources that can be ticked. Key -> (log_format, {family: exact file}).
 WAZUH_SOURCES = {
@@ -10410,7 +10593,7 @@ def _do_access_harden(req):
 # Fleet constants, never operator fields: image digests, memory limits, ports, retention, paths.
 # The operator fields are the allow-list addresses, the server address (certificate name) and
 # the typed `purge` flag. Each is validated here; the console's checks are not trusted.
-WSRV_VERSION = '4.14.11'
+WSRV_VERSION = '4.14.12'
 WSRV_HOME = '/opt/infratak-wazuh'
 WSRV_PROJECT = 'infratak-wazuh'
 WSRV_COMPOSE = WSRV_HOME + '/compose.yml'
@@ -10431,12 +10614,12 @@ WSRV_MAX_ALLOW = 64
 WSRV_ALERTS_MAX_BYTES = 256 * 1024
 WSRV_ALERTS_MAX_LINE = 16 * 1024
 WSRV_CONFIRM_PURGE = 'delete wazuh data'
-# manifest-list digests (amd64 + arm64), read from Docker Hub on Dec 1, 2026. The pin moves only
+# manifest-list digests (amd64 + arm64), read from Docker Hub on Dec 28, 2026 (4.14.12, ops #2812). The pin moves only
 # through an [upgrade] issue and a full test (Security Q5).
 WSRV_IMAGES = {
-    'manager': 'wazuh/wazuh-manager:4.14.11@sha256:3d0e5752ea98cb3b036530074cd9851dce6ab1fa01122e0d939226b766389a6d',
-    'indexer': 'wazuh/wazuh-indexer:4.14.11@sha256:6855bea0a883fda201cba1b9969a744d01559bb4ee05aa4703b937edee0c11e5',
-    'dashboard': 'wazuh/wazuh-dashboard:4.14.11@sha256:38ad3289540e4c5d42a4e434c82299f092ae8aeb1e10bc28a472fdc268ffb752',
+    'manager': 'wazuh/wazuh-manager:4.14.12@sha256:f7886406c49da4aa4fe3636f3e9e2d564c8b97c45e72c28d6c73f011114a2290',
+    'indexer': 'wazuh/wazuh-indexer:4.14.12@sha256:0f2510adb97bd9fb7032138728c4cb71bc296824f6f399a7fd3412ff37b5dfcf',
+    'dashboard': 'wazuh/wazuh-dashboard:4.14.12@sha256:c4e3395ac49013d4d948ddbe90614927e6753462a6796c7deda393af94c3caf8',
 }
 WSRV_CONTAINERS = {k: f'infratak-wazuh-{k}' for k in WSRV_IMAGES}
 # Passwords Wazuh ships (every user, not only the indexer admin; Security Q2.1). A generated
@@ -10452,7 +10635,7 @@ _WSRV_ACTIONS = {
     'up': (set(), set()),
     'down': (set(), set()),
     'status': (set(), set()),
-    'enroll_open': ({'addresses'}, set()),
+    'enroll_open': ({'addresses'}, {'replace_agent'}),
     'enroll_close': (set(), set()),
     'allow': ({'addresses'}, set()),
     'read_alerts': (set(), set()),
@@ -10508,6 +10691,8 @@ def _check_wazuh_server(req):
     elif action == 'enroll_open':
         if not _wsrv_valid_addresses(req.get('addresses'), allow_empty=False):
             raise Denied('wazuh_server enroll_open: addresses must be 1 to 64 different IPv4 addresses')
+        if 'replace_agent' in req and not _wsrv_valid_agent_name(req['replace_agent']):
+            raise Denied('wazuh_server enroll_open: replace_agent must be one agent name (letters, digits, . _ -)')
     elif action == 'allow':
         if not _wsrv_valid_addresses(req.get('addresses')):
             raise Denied('wazuh_server allow: addresses must be a list of up to 64 different IPv4 addresses')
@@ -11465,6 +11650,36 @@ def _wsrv_status():
             'problems': problems}
 
 
+def _wsrv_valid_agent_name(v):
+    """One exact agent name: what the agent module itself makes (letters, digits, dot, underscore,
+    hyphen; up to 63 characters). Never a pattern, never a list, never an ID."""
+    return isinstance(v, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,62}', v) is not None
+
+
+def _wsrv_remove_agent(name):
+    """Remove the agent called exactly `name` from the manager's registry (Wazuh's own tool,
+    `manage_agents -r ID`, run inside the manager container). Other agents are never touched.
+    Returns (ok, text). A name that is not in the registry is fine: there is nothing to remove.
+    Why: an agent that was installed here before, then the server was removed without purge,
+    is still in the registry; Wazuh refuses a new agent with the same name for 1 hour after
+    its sign-up or while it counts as connected (auth <force> defaults, 4.14 docs)."""
+    r, err = _wsrv_docker(['exec', WSRV_CONTAINERS['manager'], 'cat', '/var/ossec/etc/client.keys'], 30)
+    if r is None:
+        return False, err
+    if r.returncode != 0:
+        return False, 'could not read the manager agent list'
+    ids = []
+    for line in (r.stdout or '').splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == name and re.fullmatch(r'\d{1,6}', parts[0]):
+            ids.append(parts[0])
+    for aid in ids:
+        r, err = _wsrv_docker(['exec', WSRV_CONTAINERS['manager'], '/var/ossec/bin/manage_agents', '-r', aid], 60)
+        if r is None or r.returncode != 0:
+            return False, 'could not remove the old agent ' + name
+    return True, ('removed %d' % len(ids)) if ids else 'none'
+
+
 def _wsrv_enroll_open(req):
     if not os.path.isfile(os.path.join(WSRV_HOME, 'secrets', '.complete')):
         return {'ok': False, 'error': 'the Wazuh server is not installed'}
@@ -11479,8 +11694,18 @@ def _wsrv_enroll_open(req):
         ok, why = _wsrv_restart_manager()
         if not ok:
             return {'ok': False, 'error': 'the manager did not restart: ' + why}
+    removed = None
+    mgr = _wsrv_containers().get(WSRV_CONTAINERS['manager']) or {}
+    if req.get('replace_agent') and mgr.get('state') == 'running':
+        ok, why = _wsrv_remove_agent(req['replace_agent'])
+        if not ok:
+            return {'ok': False, 'error': why}
+        removed = why
     cert = _wsrv_read('config/manager/etc/sslmanager.cert', 1 << 16) or ''
-    return {'ok': True, 'password': pw, 'certificate': cert, 'seconds': WSRV_WINDOW_SECONDS}
+    res = {'ok': True, 'password': pw, 'certificate': cert, 'seconds': WSRV_WINDOW_SECONDS}
+    if removed is not None:
+        res['old_agent'] = removed
+    return res
 
 
 def _wsrv_enroll_close(req):
@@ -12572,7 +12797,8 @@ def _evaluate(req):
     op = req.get('op')
     try:
         if op == 'exec':
-            check_exec(req.get('argv') or [], req.get('cwd'))
+            # has_stdin uses the same test as _do_exec (`if inp`): keep the two the same.
+            check_exec(req.get('argv') or [], req.get('cwd'), has_stdin=bool(req.get('input_b64')))
         elif op == 'write' and _abs(req.get('path')) == _OPENSSL_CNF:
             _check_openssl_cnf_write(req)      # exact-patch gate, not a blanket allow
         elif op in ('write', 'read'):
@@ -12599,6 +12825,8 @@ def _evaluate(req):
             _check_tak58_upgrade_db(req)
         elif op == 'tak58_setup_db':
             _check_tak58_setup_db(req)
+        elif op == 'tak_check_coreconfig':
+            _check_tak_check_coreconfig(req)    # ops #2776
         elif op == 'tak_java_default':
             _check_tak_java_default(req)    # 10.5.0 T1
         elif op == 'java_cacerts_sync':
@@ -12747,7 +12975,7 @@ def _dispatch(req, peer):
         verdict, reason = _evaluate(inner)
         return {'ok': True, 'verdict': verdict, 'reason': reason, 'enforce': ENFORCE}
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
-              'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
+              'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_check_coreconfig', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
               'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
               'relay_return_routes', 'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls'):
         verdict, reason = _evaluate(req)
@@ -12777,6 +13005,8 @@ def _dispatch(req, peer):
             summary = _TAK58_UPGRADE_DB
         elif op == 'tak58_setup_db':
             summary = _TAK58_SETUP_DB
+        elif op == 'tak_check_coreconfig':
+            summary = '/opt/tak/CoreConfig.xml (check only)'
         elif op == 'tak_java_default':
             summary = f"java -> {str(req.get('major'))[:8]}"
         elif op == 'gd_render':
@@ -12826,6 +13056,8 @@ def _dispatch(req, peer):
             return _do_tak58_upgrade_db(req)
         if op == 'tak58_setup_db':
             return _do_tak58_setup_db(req)
+        if op == 'tak_check_coreconfig':
+            return _do_tak_check_coreconfig(req)
         if op == 'tak_java_default':
             return _do_tak_java_default(req)
         if op == 'java_cacerts_sync':
