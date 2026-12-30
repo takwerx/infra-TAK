@@ -17,9 +17,9 @@
 """ops #631 follow-ups for a remote CloudTAK.
 
 1. The DOCKER-USER port guard removes its own jumps for ports that left its list, so a
-   remote CloudTAK whose domain is removed gets 5000/5002 back for browsers (and a changed
-   WebODM port does not stay locked). Update config re-applies the guard, so a domain change
-   reaches the remote host.
+   changed WebODM port (or Go Live's port on a remote CloudTAK, once Go Live is off) does not
+   stay locked. Update config re-applies the guard, so the current list reaches the remote
+   host. (ops #2842: a remote CloudTAK's 5000/5002 never leave the list.)
 2. A remote CloudTAK Update no longer moves media 9997 to 127.0.0.1 on the remote host.
    Caddy on the console proxies video to <remote>:9997; the guard limits 9997 to the console.
    A box an older Update left on 127.0.0.1 is put right on console start.
@@ -119,12 +119,12 @@ def _jumps(rules, chain):
 
 
 def test_guard_removes_jumps_for_ports_no_longer_on_its_list(fake_iptables):
-    # Domain set: 5000/5002 locked with the rest.
-    assert _jumps(fake_iptables('cloudtak', [5000, 5002, 9000, 9997]), 'INFRATAK-CLOUDTAK') == [5000, 5002, 9000, 9997]
-    # Domain removed: the browser goes to 5000/5002 directly, so their jumps must go.
-    assert _jumps(fake_iptables('cloudtak', [9000, 9997]), 'INFRATAK-CLOUDTAK') == [9000, 9997]
-    # Domain set again: locked again, once each.
-    assert _jumps(fake_iptables('cloudtak', [5000, 5002, 9000, 9997]), 'INFRATAK-CLOUDTAK') == [5000, 5002, 9000, 9997]
+    # Go Live on: its signalling port 18889 is locked with the rest.
+    assert _jumps(fake_iptables('cloudtak', [5000, 5002, 9997, 18889]), 'INFRATAK-CLOUDTAK') == [5000, 5002, 9997, 18889]
+    # Go Live off: 18889 left the list, so its jump must go. The others stay.
+    assert _jumps(fake_iptables('cloudtak', [5000, 5002, 9997]), 'INFRATAK-CLOUDTAK') == [5000, 5002, 9997]
+    # Go Live on again: locked again, once each.
+    assert _jumps(fake_iptables('cloudtak', [5000, 5002, 9997, 18889]), 'INFRATAK-CLOUDTAK') == [5000, 5002, 9997, 18889]
 
 
 def test_guard_never_touches_another_guards_jumps(fake_iptables):
