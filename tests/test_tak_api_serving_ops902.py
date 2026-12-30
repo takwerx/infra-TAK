@@ -179,6 +179,7 @@ def _migrate(api_ports_up):
         'subprocess': types.SimpleNamespace(run=fake_run),
         'tak58_log': [], 'tak58_status': {},
         '_sudo_wrap': lambda argv: argv,
+        '_broker_env_for': lambda timeout: {},
         '_distro_family': lambda: 'debian',
         '_tak_58_preflight': pf,
         '_cotdb_fmt_bytes': str,
@@ -197,7 +198,8 @@ def _migrate(api_ports_up):
         '_TAK58_MANAGED_STORAGE': 'provider-managed',
         '_tak_reap_aux_jvms': lambda *a, **k: {'killed': [], 'left': []},   # ops #1981: no JVMs here
     }
-    for helper in ('_tak_stop_and_reap', '_tak58_fmt_measured', '_tak58_preflight_summary_line') + HELPERS:
+    for helper in ('_tak_stop_and_reap', '_tak58_fmt_measured', '_tak58_preflight_summary_line',
+                   '_tak_schema_manager_managed') + HELPERS:
         m = re.search(rf'^def {helper}\(.*?(?=^\S)', APP, re.S | re.M)
         if m:
             exec(compile(m.group(0), 'app.py:' + helper, 'exec'), n)
