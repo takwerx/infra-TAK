@@ -18308,8 +18308,8 @@ def console_rollback_preview_api():
         changes = []
     hazards = [h for h in (_rollback_redis_hazard_here(console_dir, ref, label),
                            _rollback_print_hazard_here(console_dir, ref, label),
-                           _rollback_relay_slot_hazard_here(label),
-                           _rollback_admin_networks_hazard_here()) if h]
+                           _rollback_admin_networks_hazard_here(),
+                           _rollback_relay_slot_hazard_here(label)) if h]
     return jsonify({'ok': True, 'available': True, 'label': label,
                     'changes': [{'name': n, 'now': a, 'then': b} for n, a, b in changes],
                     'hazards': hazards,
