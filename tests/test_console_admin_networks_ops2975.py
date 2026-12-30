@@ -484,6 +484,8 @@ def test_shell_way_back_exists_and_uses_the_loopback_call():
     assert p.stat().st_mode & 0o111
     txt = p.read_text(encoding='utf-8')
     assert 'local-reload' in txt and 'X-Local-Token' in txt and 'python3 -I' in txt
+    # the token goes to curl on stdin, never as a -H argument (ps would show it)
+    assert '-K -' in txt and not re.search(r'-H\s+"X-Local-Token', txt)
 
 
 def test_module_imports_nothing_from_app():

@@ -58,8 +58,9 @@ os.replace(tmp, path)
 print("Cleared the admin networks list." if had else "The list was already off.")
 ' "$SETTINGS"
     PORT="$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("console_port") or 5001))' "$SETTINGS")"
-    if [ -r "$TOKEN_FILE" ] && out="$(curl -ksS --max-time 120 -X POST \
-          -H "X-Local-Token: $(tr -d '[:space:]' < "$TOKEN_FILE")" \
+    # The token goes to curl on stdin (-K -), not on the command line: `ps` must not show it.
+    if [ -r "$TOKEN_FILE" ] && out="$(printf 'header = "X-Local-Token: %s"\n' "$(tr -d '[:space:]' < "$TOKEN_FILE")" \
+          | curl -ksS --max-time 120 -X POST -K - \
           "https://127.0.0.1:${PORT}/api/console/admin-networks/local-reload" 2>&1)"; then
       echo "Console answered: $out"
     else
