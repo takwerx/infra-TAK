@@ -126030,7 +126030,7 @@ def console_stack_backup_download_api(label):
         if enc:
             # ops #2979: tar | gpg. A gpg failure raises, so the download ends broken, never as plain text.
             import backup_crypto
-            yield from backup_crypto.encrypted_stream(['tar', '-czf', '-', '-C', staging, label],
+            yield from backup_crypto.encrypted_stream(staging, label,
                                                       enc['public_key'], enc['fingerprint'],
                                                       on_done=_drop_staging)
             return
@@ -126906,7 +126906,7 @@ def takserver_snapshot_download_api(label):
         if enc:
             # ops #2979: tar | gpg. A gpg failure raises, so the download ends broken, never as plain text.
             import backup_crypto
-            yield from backup_crypto.encrypted_stream(['tar', '-czf', '-', '-C', src_dir, '--', safe_label],
+            yield from backup_crypto.encrypted_stream(src_dir, safe_label,
                                                       enc['public_key'], enc['fingerprint'],
                                                       on_done=_drop_staging)
             return

@@ -6,7 +6,7 @@ the operator, who holds the secret key, can read it. The console never sees the 
 What this module does:
   * inspect_public_key(armored)  checks a pasted key and returns its fingerprint, or says why it is refused.
   * check_encrypt(armored, fpr)  encrypts a few bytes with the key before a download starts.
-  * encrypted_stream(...)        runs `tar | gpg` and yields the encrypted bytes.
+  * encrypted_stream(...)        runs `tar | gpg` on one folder and yields the encrypted bytes.
 
 Rules that hold here:
   * gpg is the real binary (/usr/bin/gpg), run as the console user in a private temp home. It needs no
@@ -191,14 +191,17 @@ def check_encrypt(armored, fpr):
         shutil.rmtree(home, ignore_errors=True)
 
 
-def encrypted_stream(tar_cmd, armored, fpr, on_done=None):
-    """Generator of encrypted bytes for `tar_cmd | gpg --encrypt`. The caller has run check_encrypt first.
+def encrypted_stream(src_dir, name, armored, fpr, on_done=None):
+    """Generator of encrypted bytes for `tar -czf - -C src_dir -- name | gpg --encrypt`. The tar command is
+    built here, so the program is always `tar` and `name` is a folder name after `--`, never an option.
+    The caller has run check_encrypt first.
     If gpg fails part way, this RAISES, so the HTTP stream ends without a clean finish and the browser
     shows a failed download. It never yields plain text. on_done() runs last, on success or failure."""
     home = _home_with_key(armored)
     tar = gpg = None
     try:
-        tar = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        tar = subprocess.Popen(['tar', '-czf', '-', '-C', str(src_dir), '--', str(name)],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         gpg = subprocess.Popen([gpg_path(), '--batch', '--no-tty', '--homedir', home] + _encrypt_args(fpr),
                                stdin=tar.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         tar.stdout.close()      # gpg owns the read end now; tar gets SIGPIPE if gpg dies

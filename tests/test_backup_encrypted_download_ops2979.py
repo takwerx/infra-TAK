@@ -193,7 +193,7 @@ def _tree(tmp_path, size=0):
 
 def test_the_stream_decrypts_with_the_secret_key_and_with_nothing_else(crypto, keys, tmp_path):
     src = _tree(tmp_path)
-    blob = b''.join(crypto.encrypted_stream(['tar', '-czf', '-', '-C', str(src), 'bk1'],
+    blob = b''.join(crypto.encrypted_stream(str(src), 'bk1',
                                             keys['op']['pub'], keys['op']['fpr']))
     assert blob and not blob.startswith(b'\x1f\x8b'), 'the download is a plain gzip file'
     assert MARKER not in blob
@@ -208,13 +208,13 @@ def test_the_stream_decrypts_with_the_secret_key_and_with_nothing_else(crypto, k
 def test_a_large_bundle_round_trips(crypto, keys, tmp_path):
     """Over the broker's 32 MiB single-reply cap: the stream never goes through the broker."""
     src = _tree(tmp_path, size=40 * 1024 * 1024)
-    chunks = list(crypto.encrypted_stream(['tar', '-cf', '-', '-C', str(src), 'bk1'],
+    chunks = list(crypto.encrypted_stream(str(src), 'bk1',
                                           keys['op']['pub'], keys['op']['fpr']))
     blob = b''.join(chunks)
     assert len(blob) > 33 * 1024 * 1024 and len(chunks) > 100
     r = _decrypt(keys['op'], blob)
     assert r.returncode == 0
-    with tarfile.open(fileobj=io.BytesIO(r.stdout), mode='r:') as tf:
+    with tarfile.open(fileobj=io.BytesIO(r.stdout), mode='r:gz') as tf:
         assert len(tf.extractfile('bk1/console-config.tar.gz').read()) == len(MARKER) + 40 * 1024 * 1024
 
 
@@ -223,7 +223,7 @@ def test_a_gpg_failure_raises_and_yields_no_plain_bytes(crypto, keys, tmp_path):
     got = []
     done = []
     with pytest.raises(RuntimeError):
-        for c in crypto.encrypted_stream(['tar', '-czf', '-', '-C', str(src), 'bk1'],
+        for c in crypto.encrypted_stream(str(src), 'bk1',
                                          keys['op']['pub'], 'F' * 40, on_done=lambda: done.append(1)):
             got.append(c)
     assert MARKER not in b''.join(got)
@@ -233,7 +233,7 @@ def test_a_gpg_failure_raises_and_yields_no_plain_bytes(crypto, keys, tmp_path):
 def test_a_cut_stream_does_not_decrypt(crypto, keys, tmp_path):
     """gpg's integrity check: a download that stopped part way is refused, not read as a short backup."""
     src = _tree(tmp_path, size=2 * 1024 * 1024)
-    blob = b''.join(crypto.encrypted_stream(['tar', '-cf', '-', '-C', str(src), 'bk1'],
+    blob = b''.join(crypto.encrypted_stream(str(src), 'bk1',
                                             keys['op']['pub'], keys['op']['fpr']))
     r = _decrypt(keys['op'], blob[:len(blob) // 2])
     assert r.returncode != 0
