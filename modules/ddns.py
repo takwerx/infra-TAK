@@ -44,7 +44,7 @@ from collections import deque
 
 # Flipped to True by the last phase of ops #2555. Not read from settings or the environment: a
 # hidden module must not be switchable by a request or by a stray variable.
-UI_ENABLED = False
+UI_ENABLED = True
 
 CONFIG_NAME = 'ddns.json'
 FORCE_INTERVAL = 24 * 3600      # push again after this long even when the IP did not change
