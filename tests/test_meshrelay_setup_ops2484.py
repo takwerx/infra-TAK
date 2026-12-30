@@ -173,8 +173,9 @@ def test_nothing_else_in_the_site_skips_forward_auth():
     assert after == [WEB]
 
 
-def test_the_guest_paths_stay_closed():
-    """/guest, /guest/* and /ws/guest (web guests, v4.17.0) are a separate decision (ops #2484)."""
+def test_setup_does_not_open_the_guest_paths():
+    """/guest, /guest/* and /ws/guest (web guests, v4.17.0) have an exception of their own, see
+    tests/test_meshrelay_guest.py."""
     for kw in ({'setup': True}, {'enroll': True, 'setup': True}):
         text = '\n'.join(_site(**kw))
         assert 'guest' not in text
@@ -228,7 +229,7 @@ def test_the_caller_hands_in_the_installed_version_and_the_builder_reads_no_stat
     call = APP[i:APP.index('\n\n', i)]
     assert "setup=mod_registry.meshrelay.setup_page_ok(" in call
     assert "enroll=mod_registry.meshrelay.enroll_page_ok(" in call
-    assert call.count("(settings.get('meshrelay') or {}).get('tag', '')") == 3
+    assert call.count("(settings.get('meshrelay') or {}).get('tag', '')") == 4
     src = open(M.__file__, encoding='utf-8').read()
     body = src[src.index('def append_caddy_vhost('):src.index('\n\n\n', src.index('def append_caddy_vhost('))]
     assert 'load_settings' not in body and 'ctx' not in body
@@ -243,7 +244,7 @@ def test_the_reason_it_is_safe_and_the_path_rules_are_written_down_next_to_the_m
     src = open(M.__file__, encoding='utf-8').read()
     note = src[src.index('# Setup invites (MeshRelay v4.19.0'):src.index("SETUP_MIN_VERSION = ")]
     for word in ('GET and HEAD', 'five files', 'connect-src', 'after #', 'UDP 5000', '/setup/../api/users',
-                 '/setupx', '/SETUP', '/guest', '/ws/guest', 'NOT opened'):
+                 '/setupx', '/SETUP', 'GUEST_PATHS'):
         assert word in note, word
 
 

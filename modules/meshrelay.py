@@ -548,8 +548,7 @@ def _oidc_callback_lines():
 #   * Same path rules as /enroll: Caddy's `path` matcher compares the cleaned, decoded path
 #     (/setup/../api/users is /api/users; /setupx matches nothing). It is case-insensitive, so
 #     /SETUP passes; the server's routes are case-sensitive and answer it with its sign-in redirect.
-#   * /guest, /guest/* and /ws/guest (web guests, v4.17.0, off until an admin makes a guest event)
-#     are NOT opened. That is a separate decision.
+#   * The web guest paths (v4.17.0) are not part of this: see GUEST_PATHS below.
 SETUP_MIN_VERSION = 'v4.19.0'
 SETUP_MATCHER = '@meshrelay_setup'
 SETUP_PATHS = ('/setup', '/setup/*')
@@ -569,6 +568,60 @@ def _setup_lines():
             f"            path {' '.join(SETUP_PATHS)}",
             "        }",
             f"        handle {SETUP_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }"]
+
+
+# Web guests (MeshRelay v4.17.0 and later, the server's web_guest.go and docs/WEB_GUESTS.md). An admin
+# makes a guest event and hands out its QR code. Somebody with no app and no account opens the link
+# on a phone, types a name, and talks on the event's channels from the browser. A guest is by
+# definition not in Authentik, so behind forward_auth the feature cannot work at all. Two things skip
+# it, the page and its WebSocket, and that is all the page uses: it calls no /api/ route. Why this is
+# safe:
+#   * /guest and /guest/*: a static page. The server answers exactly five files (the page, guest.js,
+#     guest-worklet.js, guest.css, logo.png), GET and HEAD only, and 404s every other /guest/ path.
+#     They hold no data, and the page may talk to its own server only (connect-src 'self').
+#   * /ws/guest: audio, channel, push-to-talk and position of one guest, all on this one socket. The
+#     server says nothing on it until the first message names a live event's code (256 random bits),
+#     within 10 seconds. It is off until an admin makes such an event, and ends with it. The code opens
+#     that event's channels only: it is no password, no phone enrolment and no dashboard session, and
+#     the server looks at no session here. 10 wrong codes lock an address out for 15 minutes (Caddy
+#     hands on the real address), and 50 guests can be in an event.
+#   * The code is in the part of the link after #, which a browser never sends, and then inside the
+#     socket: it is in no address and no log.
+#   * GET and HEAD for the page, GET for the socket (a WebSocket starts as a GET; Caddy passes the
+#     upgrade on by itself). Exact paths: /ws, /ws/dispatch and the guest event routes an admin uses
+#     (/api/guest-events) stay behind forward_auth.
+#   * Same path rules as /enroll: Caddy's `path` matcher compares the cleaned, decoded path and is
+#     case-insensitive, the server's routes are case-sensitive and answer /GUEST with a sign-in redirect.
+GUEST_MIN_VERSION = 'v4.17.0'
+GUEST_MATCHER = '@meshrelay_guest'
+GUEST_PATHS = ('/guest', '/guest/*')
+GUEST_SOCKET_MATCHER = '@meshrelay_guest_socket'
+GUEST_SOCKET_PATH = '/ws/guest'
+
+
+def guest_page_ok(settings, tag):
+    """True when MeshRelay `tag` has the web guest page (/guest, v4.17.0 and later). Older installs
+    get no block for it, byte for byte. The caller hands the answer to append_caddy_vhost."""
+    t, want = _tpv.version_tuple(tag), _tpv.version_tuple(GUEST_MIN_VERSION)
+    return bool(t and t >= want)
+
+
+def _guest_lines():
+    return ["        # MeshRelay web guests: a guest event's page and its socket, the event's code lets people in",
+            f"        {GUEST_MATCHER} {{",
+            "            method GET HEAD",
+            f"            path {' '.join(GUEST_PATHS)}",
+            "        }",
+            f"        handle {GUEST_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }",
+            f"        {GUEST_SOCKET_MATCHER} {{",
+            "            method GET",
+            f"            path {GUEST_SOCKET_PATH}",
+            "        }",
+            f"        handle {GUEST_SOCKET_MATCHER} {{",
             f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
             "        }"]
 
@@ -621,7 +674,7 @@ def _upload_lines():
 
 
 def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue, root_url, forward_auth_lines=(),
-                       enroll=False, setup=False, upload=False):
+                       enroll=False, setup=False, upload=False, guest=False):
     """Append the dashboard's Caddy site block to `lines` (Security condition 3).
 
     Phones use UDP 5000 only (the app's web router has no route a phone calls), so the whole
@@ -639,10 +692,12 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
 
     `setup` (setup_page_ok()): the installed MeshRelay is v4.19.0 or later, so GET and HEAD on
     /setup and /setup/* skip forward_auth too (SETUP_PATHS). Same condition: only with Authentik.
-    /guest, /guest/* and /ws/guest stay behind forward_auth.
 
     `upload` (handset_upload_ok()): the installed MeshRelay is v4.25.0 or later, so PUT on
-    /handset-upload skips forward_auth too (UPLOAD_PATH). Same condition: only with Authentik."""
+    /handset-upload skips forward_auth too (UPLOAD_PATH). Same condition: only with Authentik.
+
+    `guest` (guest_page_ok()): the installed MeshRelay is v4.17.0 or later, so GET and HEAD on /guest
+    and /guest/*, and GET on /ws/guest, skip forward_auth too. Same condition: only with Authentik."""
     lines.append("# MeshRelay PTT server dashboard (ops #973)")
     lines.append(f"{host} {{")
     if authentik:
@@ -657,6 +712,8 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
             lines.extend(_setup_lines())
         if upload:
             lines.extend(_upload_lines())
+        if guest:
+            lines.extend(_guest_lines())
         lines.extend(forward_auth_lines)
         lines.append(f"        reverse_proxy 127.0.0.1:{WEB_PORT}")
         lines.append("    }")
@@ -2126,7 +2183,8 @@ def transcribe_refresh_needed(old, new):
 
 def _refresh_caddy(ctx, plog):
     """After an Update or a Rollback: write the Caddyfile again, because the site block depends on
-    the installed version (enroll_page_ok, setup_page_ok, handset_upload_ok). Never fails the caller."""
+    the installed version (enroll_page_ok, setup_page_ok, handset_upload_ok,
+    guest_page_ok). Never fails the caller."""
     try:
         gen, reload_ = (ctx or {}).get('generate_caddyfile'), (ctx or {}).get('_caddy_reload')
         if not (gen and reload_):

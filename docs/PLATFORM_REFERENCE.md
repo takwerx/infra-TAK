@@ -84,6 +84,15 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - A Caddy reload ends uploads that are running after `grace_period` (10 s). The admin chooses the recording again. Read in the source and docs, not run.
 - Not verified: a real handset.
 
+## MeshRelay web guests through Caddy
+
+**Source (official):** the project's docs/WEB_GUESTS.md and `web_guest.go` at tag v4.25.0.
+
+- The guest page (v4.17.0 and later) uses GET `/guest`, `/guest/guest.js`, `/guest/guest-worklet.js`, `/guest/guest.css`, `/guest/logo.png` and one WebSocket, `/ws/guest`. Sign-in with the event's code, audio, push-to-talk and position all go over the socket. It uses no `/api/` route.
+- ✅ verified 2026-12-30 on a workstation (macOS arm64; Caddy 2.11.9, the site block this module writes, the v4.25.0 server built from its tag, a stand-in for Authentik; a test program, not a browser): two guests join an event with its code through `/ws/guest`, and what one says arrives at the other. A wrong code is refused by MeshRelay inside the socket. A plain GET on `/ws/guest` gets MeshRelay's 400. POST on both paths, `/guestx`, `/guest/../api/users`, `/ws/dispatch` and `/api/guest-events` go to the sign-in.
+- ✅ verified 2026-12-30, same setup: Caddy 2.11.9 does not announce WebSockets over HTTP/2 (no SETTINGS_ENABLE_CONNECT_PROTOCOL), so a browser starts this socket with a GET over HTTP/1.1, which is what the matcher names.
+- Not verified: a phone's browser with microphone and location.
+
 ## Redis (Authentik's legacy `redis` service): no downgrade over a newer dump
 
 **Source (official):** https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/ (RDB snapshots; with save points set, Redis also saves on shutdown). Authentik stopped using Redis in 2025.10: https://docs.goauthentik.io/releases/2025.10/. The official image sets `REDIS_VERSION` in its environment, so `docker inspect` tells which Redis a floating tag really is.

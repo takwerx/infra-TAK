@@ -102,7 +102,7 @@ def test_exactly_one_request_skips_the_sign_on():
                  '/api/my-agency/handsets/video', '/api/my-agency/handsets/video/fetch',
                  '/api/my-agency/handsets/video/file/abc', '/api/my-agency/handsets/people',
                  '/api/my-agency/handsets/assign', '/api/my-agency/callsign', '/api/adhoc-groups',
-                 '/login.html', '/guest', '/ws/dispatch'):
+                 '/login.html', '/ws/dispatch'):
         for method in ('GET', 'PUT', 'POST'):
             assert not _skips_sign_on(method, path, **every), (method, path)
 
