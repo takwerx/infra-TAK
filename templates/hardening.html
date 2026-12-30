@@ -176,7 +176,7 @@ function setKeysOnly(enabled){
   setOption('ssh_keys_only','keys-only-btn','SSH keys only',enabled,'Turn on SSH keys only? Password sign-in to SSH stops working. Before you do this, open a second terminal and check that you can sign in with your key. Your open session stays open.','Turn off SSH keys only? Password sign-in to SSH works again.');
 }
 function setPamPolicy(enabled){
-  setOption('pam_policy','pam-policy-btn','Account lockout and password rules',enabled,'Turn on account lockout and password rules? Wrong password tries will lock an account for a short time. Root is not locked and SSH keys still work. Before you do this, check that you can sign in with your SSH key.','Turn off account lockout and password rules?');
+  setOption('pam_policy','pam-policy-btn','Account lockout and password rules',enabled,'Turn on account lockout and password rules? Wrong password tries will lock an account for a short time. Root is not locked and SSH keys still work. A locked account cannot use sudo with a password until the time ends. Before you do this, check that you can sign in with your SSH key.','Turn off account lockout and password rules?');
 }
 function loadAssertions(){
   fetch('/api/hardening/assertions').then(function(r){return r.json();}).then(function(d){

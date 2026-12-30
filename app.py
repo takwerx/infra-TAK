@@ -13034,7 +13034,9 @@ def _ac_revert(h, log):
     ok, r = _ac_call('revert')
     if not ok:
         log('W9: revert problem (%s)' % r)
-        return True
+        # ops #2977: the account lockout is still in the PAM stack. Say so: the caller keeps Hardened
+        # on, so the switch stays on the page and can be turned off or retried.
+        return not ('pam-auth-update' in str(r) or 'authselect' in str(r))
     log('W9: reverted: sshd, sudo and cron files removed, old modes back')
     return True
 
@@ -13290,11 +13292,20 @@ def hardening_revert():
     h = load_hardening()
     log_lines = []
     log = log_lines.append
+    pam_left = False
     for c in reversed(_hardening_registry()):
         try:
-            c['revert'](h, log)
+            if c['revert'](h, log) is False and c.get('key') == 'W9_access':
+                pam_left = True
         except Exception:
             log('revert error on %s' % c.get('key'))
+    if pam_left:
+        # ops #2977: the account lockout could not be taken out of PAM. Stay on Hardened so the
+        # switch stays on the page. Turning Hardened off again retries it.
+        log('Hardened stays on: the account lockout is still in the PAM stack. Turn Hardened off again to retry.')
+        save_hardening(h)
+        return jsonify({'success': False, 'posture': h.get('posture'), 'log': log_lines,
+                        'error': 'Account lockout could not be removed. Hardened stays on. Try again.'}), 409
     h['posture'] = 'standard'
     _hardening_history(h, 'revert', 'standard')
     save_hardening(h)

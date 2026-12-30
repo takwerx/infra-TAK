@@ -10586,7 +10586,7 @@ def _access_account_keys(acct, patterns, strict):
         if strict and not _access_path_modes_ok(path, uid, home):
             continue
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY | os.O_NONBLOCK)
         except OSError:
             continue
         try:
@@ -10897,6 +10897,22 @@ def _access_read_text(path, limit=1 << 20):
         return None
 
 
+ACCESS_PAM_AUTHSELECT_DIR = '/etc/authselect/'
+
+
+def _access_pam_stack_text(path):
+    """Text of a PAM stack file. On Rocky and RHEL /etc/pam.d/system-auth is a link into
+    /etc/authselect: follow it only there, never anywhere else."""
+    try:
+        if path and os.path.islink(path):
+            real = os.path.realpath(path)
+            if real.startswith(ACCESS_PAM_AUTHSELECT_DIR):
+                path = real
+    except OSError:
+        return None
+    return _access_read_text(path)
+
+
 def _access_pam_conf_lines():
     return ['deny = %d' % ACCESS_PAM_DENY, 'fail_interval = %d' % ACCESS_PAM_UNLOCK,
             'unlock_time = %d' % ACCESS_PAM_UNLOCK]
@@ -10908,15 +10924,19 @@ def _access_pam_block():
 
 def _access_pam_strip(text):
     """The file text without our marked block."""
+    lines = text.splitlines(True)
     out, skip = [], False
-    for ln in text.splitlines(True):
+    for i, ln in enumerate(lines):
         s = ln.strip()
-        if s == ACCESS_PAM_BEGIN:
+        # A BEGIN line with no END after it is a hand edit: drop the marker line only, never the rest.
+        if s == ACCESS_PAM_BEGIN and any(x.strip() == ACCESS_PAM_END for x in lines[i + 1:]):
             skip = True
             continue
         if skip:
             if s == ACCESS_PAM_END:
                 skip = False
+            continue
+        if s == ACCESS_PAM_BEGIN:
             continue
         out.append(ln)
     return ''.join(out)
@@ -10977,7 +10997,7 @@ def _access_pam_state():
     """The switch as it is on the box now. Reads files only; never raises."""
     try:
         fam = _access_pam_family()
-        auth = _access_read_text(ACCESS_PAM_AUTH.get(fam, '')) if fam in ACCESS_PAM_AUTH else None
+        auth = _access_pam_stack_text(ACCESS_PAM_AUTH.get(fam, '')) if fam in ACCESS_PAM_AUTH else None
         in_stack = 'pam_faillock.so' in _access_pam_active_lines_text(auth)
         if fam == 'debian':
             ours = all(os.path.exists(os.path.join(ACCESS_PAM_PROFILE_DIR, n)) for n in ACCESS_PAM_PROFILE_NAMES)
@@ -10985,7 +11005,7 @@ def _access_pam_state():
             ours = bool(_access_pam_state_load().get('authselect'))
         conf = ACCESS_PAM_BEGIN in (_access_read_text(ACCESS_PAM_FAILLOCK_CONF) or '')
         pw = os.path.exists(ACCESS_PAM_PWQUALITY)
-        pwtext = _access_read_text(ACCESS_PAM_PASSWORD.get(fam, '')) if fam in ACCESS_PAM_PASSWORD else None
+        pwtext = _access_pam_stack_text(ACCESS_PAM_PASSWORD.get(fam, '')) if fam in ACCESS_PAM_PASSWORD else None
         return {'present': bool(ours or conf or pw), 'ours': ours, 'conf': conf, 'password_rules': pw,
                 'in_effect': bool(ours and in_stack and conf), 'lockout_in_stack': in_stack,
                 'pwquality_in_stack': 'pam_pwquality.so' in _access_pam_active_lines_text(pwtext),
@@ -11024,8 +11044,8 @@ def _access_pam_check():
     if fam == 'debian':
         if not shutil.which('pam-auth-update', path=BROKER_TRUSTED_PATH) or not os.path.isdir(ACCESS_PAM_PROFILE_DIR):
             return False, 'pam-auth-update is not on this server: PAM not changed', []
-        auth = _access_read_text(ACCESS_PAM_AUTH['debian'])
-        acct = _access_read_text(ACCESS_PAM_ACCOUNT['debian'])
+        auth = _access_pam_stack_text(ACCESS_PAM_AUTH['debian'])
+        acct = _access_pam_stack_text(ACCESS_PAM_ACCOUNT['debian'])
         for txt in (auth, acct):
             if txt is None or 'pam_unix.so' not in txt or '"Primary" block' not in txt:
                 return False, ('the PAM files are not the ones pam-auth-update writes (set up by hand?): '
@@ -11042,7 +11062,7 @@ def _access_pam_check():
         rc, out = _access_pkg_run([tool, 'check'], ACCESS_PAM_TOOL_TIMEOUT)
         if rc != 0:
             return False, 'authselect check fails (%s): PAM not changed' % out[-120:].replace('\n', ' '), []
-        auth = _access_read_text(ACCESS_PAM_AUTH['rhel'])
+        auth = _access_pam_stack_text(ACCESS_PAM_AUTH['rhel'])
         if ('with-faillock' in feats or 'pam_faillock.so' in _access_pam_active_lines_text(auth)) and not ours:
             return False, 'the server already has an account lockout set up outside Hardened: PAM not changed', []
     return True, '', who
@@ -11062,7 +11082,7 @@ def _access_pam_remove_all():
                 for n in have:
                     rc, out = _access_pkg_run([tool, '--remove', n], ACCESS_PAM_TOOL_TIMEOUT)
                     if rc != 0 and 'pam_faillock.so' in _access_pam_active_lines_text(
-                            _access_read_text(ACCESS_PAM_AUTH['debian'])):
+                            _access_pam_stack_text(ACCESS_PAM_AUTH['debian'])):
                         problems.append('pam-auth-update --remove %s: %s' % (n, out[-120:].replace('\n', ' ')))
             if not problems:
                 for n in have:
@@ -11124,8 +11144,8 @@ def _access_pam_on():
                 if rc != 0:
                     return {'ok': False, 'error': _access_pam_take_back(
                         'pam-auth-update --enable %s failed: %s' % (n, out[-200:].replace('\n', ' ')))[:900]}
-            if not _access_pam_stack_ok(_access_read_text(ACCESS_PAM_AUTH['debian']),
-                                        _access_read_text(ACCESS_PAM_ACCOUNT['debian'])):
+            if not _access_pam_stack_ok(_access_pam_stack_text(ACCESS_PAM_AUTH['debian']),
+                                        _access_pam_stack_text(ACCESS_PAM_ACCOUNT['debian'])):
                 return {'ok': False, 'error': _access_pam_take_back(
                     'the PAM files do not look right after the change (local edits kept pam-auth-update out?)')[:900]}
         else:
@@ -11136,7 +11156,7 @@ def _access_pam_on():
                 return {'ok': False, 'error': _access_pam_take_back(
                     'authselect enable-feature with-faillock failed: ' + out[-200:].replace('\n', ' '))[:900]}
             rc, out = _access_pkg_run([tool, 'check'], ACCESS_PAM_TOOL_TIMEOUT)
-            auth = _access_read_text(ACCESS_PAM_AUTH['rhel'])
+            auth = _access_pam_stack_text(ACCESS_PAM_AUTH['rhel'])
             if rc != 0 or 'pam_faillock.so' not in _access_pam_active_lines_text(auth):
                 return {'ok': False, 'error': _access_pam_take_back(
                     'authselect check fails or pam_faillock is not in the stack after the change')[:900]}
@@ -11144,7 +11164,7 @@ def _access_pam_on():
         return {'ok': False, 'error': _access_pam_take_back('%s: %s' % (type(e).__name__, str(e)[:200]))[:900]}
     stt = _access_pam_state()
     notes = ['Account lockout is on: %d failed tries lock a password sign-in for %d minutes (root is never '
-             'locked; SSH key sign-in is not blocked). Password rules: at least %d characters, %d kinds.'
+             'locked; SSH key sign-in is not blocked, but a locked account cannot use sudo with a password until the time ends). Password rules: at least %d characters, %d kinds.'
              % (ACCESS_PAM_DENY, ACCESS_PAM_UNLOCK // 60, ACCESS_PAM_MINLEN, ACCESS_PAM_MINCLASS)]
     if not stt['pwquality_in_stack']:
         notes.append('pam_pwquality is not in the password stack of this server: the password rules do not apply')

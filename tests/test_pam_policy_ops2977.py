@@ -546,3 +546,91 @@ def test_the_page_has_the_card_and_the_confirm_text():
     html = (REPO / 'templates' / 'hardening.html').read_text(encoding='utf-8')
     assert 'setPamPolicy' in html and "option:opt" in html and 'pam-policy-btn' in html
     assert 'Root is not locked' in html and 'second terminal' in html
+
+
+# ── found by the security review ────────────────────────────────────────────────────────────
+
+def test_rhel_system_auth_is_a_link_into_authselect_and_is_still_read(tmp_path, monkeypatch):
+    b = mk(tmp_path, monkeypatch, family='rhel')
+    real_dir = b.tmp / 'authselect'
+    real_dir.mkdir()
+    monkeypatch.setattr(B, 'ACCESS_PAM_AUTHSELECT_DIR', str(real_dir) + '/')
+    link = pathlib.Path(B.ACCESS_PAM_AUTH['rhel'])
+    (real_dir / 'system-auth').write_text(link.read_text())
+    link.unlink()
+    os.symlink(real_dir / 'system-auth', link)
+    orig = b.write_stack
+
+    def rewrite():
+        (real_dir / 'system-auth').write_text('')
+        link_text = None
+        b.write_stack = orig
+        link.unlink()
+        orig()                                     # a plain file again: the fake tool writes one
+        (real_dir / 'system-auth').write_text(link.read_text())
+        link.unlink()
+        os.symlink(real_dir / 'system-auth', link)
+    monkeypatch.setattr(b, 'write_stack', rewrite)
+    r = act('pam_policy_on')
+    assert r['ok'] is True and r['pam_policy']['in_effect'] is True and r['pam_policy']['lockout_in_stack'] is True
+
+
+def test_a_link_out_of_authselect_is_not_followed(tmp_path, monkeypatch):
+    b = mk(tmp_path, monkeypatch, family='rhel')
+    other = b.tmp / 'elsewhere'
+    other.write_text('auth required pam_faillock.so preauth\n')
+    link = pathlib.Path(B.ACCESS_PAM_AUTH['rhel'])
+    link.unlink()
+    os.symlink(other, link)
+    assert B._access_pam_stack_text(str(link)) is None
+
+
+def test_a_fifo_at_authorized_keys_does_not_hang_the_broker(tmp_path, monkeypatch):
+    import inspect
+    assert 'O_NONBLOCK' in inspect.getsource(B._access_account_keys)
+    b = mk(tmp_path, monkeypatch)
+    home = b.tmp / 'home' / 'bob'
+    (home / '.ssh').mkdir(parents=True)
+    os.mkfifo(home / '.ssh' / 'authorized_keys')
+    acct = ('bob', os.getuid(), os.getgid(), str(home), '/bin/bash')
+    assert B._access_account_keys(acct, ['.ssh/authorized_keys'], False) == 0
+
+
+def test_a_begin_marker_with_no_end_does_not_eat_the_rest_of_the_file():
+    text = '# mine\naudit\n' + B.ACCESS_PAM_BEGIN + '\ndeny = 5\nsilent\n'
+    out = B._access_pam_strip(text)
+    assert 'audit' in out and 'silent' in out and B.ACCESS_PAM_BEGIN not in out
+    assert B._access_pam_strip('x\n' + B._access_pam_block() + 'y\n') == 'x\ny\n'
+
+
+def _revert_ns(reply):
+    c = K.Console(reply)
+    ns = c.ns()
+    saved = []
+    for node in K.TREE.body:
+        import ast as _ast
+        if isinstance(node, _ast.FunctionDef) and node.name in ('_ac_revert', 'hardening_revert'):
+            exec(_ast.get_source_segment(K.APP, node), ns)
+    ns['_hardening_registry'] = lambda: [{'key': 'W9_access', 'revert': ns['_ac_revert']}]
+    ns['load_hardening'] = lambda: {'posture': 'hardened', 'applied': {'W9_access': {}}}
+    ns['save_hardening'] = lambda h: saved.append(dict(h))
+    return c, ns, saved
+
+
+def test_hardened_off_stays_on_when_the_lockout_could_not_be_removed():
+    c, ns, saved = _revert_ns({'ok': False, 'error': 'pam-auth-update --remove infra-tak-faillock failed'})
+    r = ns['hardening_revert']()
+    d, code = r if isinstance(r, tuple) else (r, 200)
+    assert code == 409 and d['success'] is False and saved and saved[-1]['posture'] == 'hardened'
+
+
+def test_hardened_off_goes_on_for_any_other_revert_problem():
+    c, ns, saved = _revert_ns({'ok': False, 'error': 'broker unreachable'})
+    r = ns['hardening_revert']()
+    d, code = r if isinstance(r, tuple) else (r, 200)
+    assert code == 200 and d['success'] is True and saved[-1]['posture'] == 'standard'
+
+
+def test_the_sudo_note_is_in_the_page_and_the_broker_note(box):
+    assert 'cannot use sudo with a password' in (REPO / 'templates' / 'hardening.html').read_text(encoding='utf-8')
+    assert any('sudo with a password' in n for n in act('pam_policy_on')['notes'])
