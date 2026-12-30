@@ -331,7 +331,7 @@
     <div class="form-group">
       <label class="form-label">Hub web UI port (on remote host, HTTP)</label>
       <input id="fedhub-web-ui-port" class="form-input" type="number" min="1" max="65535" value="{{ fedhub_deploy_cfg.web_ui_port }}">
-      <div class="form-hint">Must match the hub web port on the target (recommended <strong>8080</strong> for Caddy upstream). The hub must listen on an IP reachable from <strong>this console</strong> (not only <code style="font-size:11px">127.0.0.1</code>). Caddy proxies to <code style="font-size:11px">SSH host:port</code>.</div>
+      <div class="form-hint">Must match the hub web port on the target (recommended <strong>8080</strong> for Caddy upstream). The hub must listen on an IP reachable from <strong>this console</strong> (not only <code style="font-size:11px">127.0.0.1</code>). Caddy proxies to <code style="font-size:11px">SSH host:port</code>. Port 9100 does not work here, because the hub asks for a client certificate on it. If you enter 9100, the console uses 8080.</div>
     </div>
     <p class="form-hint" style="margin-bottom:10px;line-height:1.45">Client certificate for the hub UI: use <strong>Certificates &amp; CA rotation</strong> → <strong>Download webadmin-fed.p12</strong>. TAK.gov: <a href="https://tak.gov/documentation/resources/civ-documentation/tak-server-documentation/federation-hub" target="_blank" rel="noopener noreferrer" style="color:var(--cyan)">Federation Hub docs</a>.</p>
     <div class="form-hint" style="margin-bottom:8px">Saving the SSH target (or port) below updates settings and regenerates the Caddyfile when a base FQDN is set.</div>
