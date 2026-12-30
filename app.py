@@ -17916,6 +17916,91 @@ def console_rollback_preview_api():
                     'message': _rollback_pin_message(label, changes, hazards)})
 
 
+# ops #2727: Node-RED saved passwords after a rollback to a release older than the
+# `_cp_private_into` fix in nodered/deploy.sh. That old deploy.sh restores
+# /data/flows_cred.json with a plain `docker cp` (root:root 600, unreadable to Node-RED), and
+# its seed logic then writes a new file with only the TLS entry. The old console that starts
+# after the rollback runs that deploy itself, so no new code can fix the file after the fact.
+# So: before the restart, keep one root-only copy of the live file and start ONE fixed
+# transient unit that outlives the restart, waits for the old deploy to end and puts the copy
+# back (scripts/nodered-cred-restore.sh). The broker allows exactly this unit name, this
+# script path and this log; see broker/takwerx_broker.py _check_systemd_run.
+_NR_CRED_RB_UNIT = 'infratak-nodered-cred-restore'
+_NR_CRED_RB_SCRIPT = '/var/lib/infratak-nodered-cred-restore.sh'
+_NR_CRED_RB_DIR = '/var/lib/infratak-nodered-cred-restore'
+_NR_CRED_RB_COPY = _NR_CRED_RB_DIR + '/flows_cred.json'
+_NR_CRED_RB_LOG = '/var/log/infratak-nodered-cred-restore.log'
+_NR_CRED_RB_SCRIPT_SRC = 'scripts/nodered-cred-restore.sh'
+_NR_CRED_RB_FIX_MARK = '_cp_private_into'
+
+
+def _nodered_cred_rollback_unit_cmd():
+    """The one systemd-run shape the broker allows for the Node-RED cred-restore unit."""
+    return [
+        'systemd-run',
+        '--unit=' + _NR_CRED_RB_UNIT,
+        '--description=infra-TAK restore Node-RED saved passwords after rollback (detached)',
+        '--property=StandardOutput=append:' + _NR_CRED_RB_LOG,
+        '--property=StandardError=append:' + _NR_CRED_RB_LOG,
+        '--setenv=PATH=/usr/sbin:/usr/bin:/sbin:/bin',
+        '--no-block',
+        '--collect',
+        '/bin/bash', _NR_CRED_RB_SCRIPT,
+    ]
+
+
+def _nodered_cred_rollback_prepare(console_dir, target):
+    """Before the checkout. Return {'cred': text, 'script': text} when this rollback needs the
+    restore job, else None. Reads only: nothing on the box changes here.
+
+    The job is needed only when the release we go back to restores flows_cred.json the old way
+    (its nodered/deploy.sh has no _cp_private_into) AND the box has a readable, non-empty file
+    with saved configs in the nodered container."""
+    try:
+        r = _rollback_git(console_dir, ['show', f'{target}:nodered/deploy.sh'])
+        old_text = r.stdout or ''
+        if r.returncode != 0 or not old_text.strip() or _NR_CRED_RB_FIX_MARK in old_text:
+            return None
+        with open(os.path.join(BASE_DIR, _NR_CRED_RB_SCRIPT_SRC), encoding='utf-8') as fh:
+            script = fh.read()
+        if not script.startswith('#!/bin/bash'):
+            return None
+        live = subprocess.run(_sudo_wrap(['docker', 'exec', 'nodered', 'cat', '/data/flows_cred.json']),
+                              capture_output=True, text=True, timeout=20)
+        if live.returncode != 0:
+            return None
+        cred = live.stdout or ''
+        data = json.loads(cred)
+        if not isinstance(data, dict) or not data:
+            return None
+        return {'cred': cred, 'script': script}
+    except Exception as e:
+        print(f'Rollback: Node-RED saved passwords step error (non-fatal): {str(e)[:160]}', flush=True)
+        return None
+
+
+def _nodered_cred_rollback_start(prep):
+    """After the checkout, right before the console restart. Stage the copy and the script, start
+    the unit. Returns '' on success, else a short reason (the rollback goes on either way)."""
+    try:
+        _makedirs_priv(_NR_CRED_RB_DIR, mode=0o700)
+        _write_priv(_NR_CRED_RB_COPY, prep['cred'], perm=0o600, atomic=True)
+        _write_priv(_NR_CRED_RB_SCRIPT, prep['script'], perm=0o755)
+        r = subprocess.run(_sudo_wrap(_nodered_cred_rollback_unit_cmd()),
+                           capture_output=True, text=True, timeout=20)
+        if r.returncode != 0:
+            raise RuntimeError(((r.stderr or r.stdout or '').strip() or f'systemd-run returned {r.returncode}')[:160])
+        print(f'Rollback: Node-RED saved passwords: restore job {_NR_CRED_RB_UNIT} started', flush=True)
+        return ''
+    except Exception as e:
+        try:   # the job did not start: do not leave the copy behind
+            subprocess.run(_sudo_wrap(['rm', '-f', _NR_CRED_RB_COPY]), capture_output=True, timeout=10)
+        except Exception:
+            pass
+        print(f'Rollback: Node-RED saved passwords restore job not started: {str(e)[:160]}', flush=True)
+        return str(e)[:160] or 'unknown error'
+
+
 @app.route('/api/console/rollback', methods=['POST'])
 @login_required
 def console_rollback_api():
@@ -17958,6 +18043,11 @@ def console_rollback_api():
             _start_boot_deferred_containers()      # ops #1877: older scripts do not read the boot list
         except Exception:
             pass
+        # ops #2727: read-only. Does this rollback need the Node-RED saved-password restore job?
+        try:
+            nr_cred_prep = _nodered_cred_rollback_prepare(console_dir, target)
+        except Exception:
+            nr_cred_prep = None                    # never stops the rollback
         # 2. Check out FIRST. If this fails nothing else has been touched.
         checkout_r = _rollback_git(console_dir, ['checkout', '--force', target])
         if checkout_r.returncode != 0:
@@ -18043,8 +18133,19 @@ def console_rollback_api():
                 [redis_hazard, print_hazard, relay_hazard])
         except Exception:
             pin_note = ''
+        # ops #2727: last step before the restart, so a rollback that stopped earlier leaves
+        # nothing behind. A failure here never stops the rollback; the message says what to do.
+        nr_cred_state = 'none'
+        if nr_cred_prep:
+            nr_cred_state = 'failed' if _nodered_cred_rollback_start(nr_cred_prep) else 'started'
         _detached_console_restart()
         message = f'Rolled back to {label}. Console is restarting.'
+        if nr_cred_state == 'started':
+            message += (' The saved Node-RED passwords will be put back by a background job '
+                        'within about 10 minutes after the restart.')
+        elif nr_cred_state == 'failed':
+            message += (' The saved Node-RED passwords could not be kept for that version. '
+                        'Enter them again on the Node-RED page after the restart.')
         if editor_reset['state'] == 'reset':
             message += (' The MediaMTX web editor in that version cannot read the new password '
                         'format, so its accounts got new passwords. The admin password is on '
