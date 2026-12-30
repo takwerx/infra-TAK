@@ -127271,6 +127271,17 @@ def _tak_rollback_external_precheck(snap_path, plog):
     if not pg_restore or not os.path.exists(os.path.join(os.path.dirname(pg_restore), 'psql')):
         return None, (f"No PostgreSQL {major} (or newer) client is installed and it could not be installed, "
                       f"so the managed database cannot be restored.")
+    # psql runs what pg_restore writes: without \restrict a crafted object name in the dump can run a command here.
+    try:
+        probe = _tak_external_psql(edb, '\\restrict probe', psql=os.path.join(os.path.dirname(pg_restore), 'psql'))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"The managed database did not answer, so this snapshot cannot be restored: {str(e)[:120]}."
+    if probe.returncode != 0:
+        said = (probe.stderr or '').strip()
+        if 'restrict' in said:
+            return None, ("The PostgreSQL client on this server is too old to restore a snapshot safely. "
+                          "Update the postgresql-client packages, then restore again.")
+        return None, f"The managed database refused the connection, so this snapshot cannot be restored: {said[:160]}."
 
     cc_path = os.path.join(snap_path, 'CoreConfig.xml')
     if os.path.exists(cc_path):

@@ -211,6 +211,15 @@ def test_a_database_that_does_not_answer_is_refused_before_anything_changes(tmp_
     assert _untouched(events, did), (events, did)
 
 
+def test_a_client_that_cannot_block_psql_commands_is_refused(tmp_path):
+    # psql before the \restrict releases would run a backslash command hidden in the dump
+    ns, sub, events, did = _ext(tmp_path)
+    sub.when('restrict probe', rc=1, err='invalid command \\restrict')
+    (ok, err), lines = _go(ns)
+    assert ok is False and 'too old' in err and 'Nothing was changed' in err
+    assert _untouched(events, did), (events, did)
+
+
 def test_a_snapshot_that_points_tak_at_another_database_is_refused(tmp_path):
     ns, sub, events, did = _ext(tmp_path, cc=_cc(host='127.0.0.1'))
     (ok, err), lines = _go(ns)
