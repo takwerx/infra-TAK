@@ -283,6 +283,8 @@ _ROUTE_FUNCS = ['verify_password', 'hash_password', '_hash_method_error', 'store
                 # ops #1468: the route asks for the Print warning too (a failed check gives no warning)
                 '_rollback_print_hazard', '_rollback_print_hazard_here',
                 '_rollback_relay_slot_hazard', '_rollback_relay_slot_hazard_here',
+                # ops #2975: the admin networks warning (a missing console setting gives no warning)
+                '_rollback_admin_networks_hazard_here',
                 '_console_release_app_has']
 _ROUTE_ASSIGNS = ['PASSWORD_HASH_METHOD', '_HASH_METHOD_ERRORS', 'check_password_hash',
                   'generate_password_hash', '_ROLLBACK_REPO_URL', '_ROLLBACK_REF_RE',
