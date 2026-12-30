@@ -39549,6 +39549,13 @@ KNOWN_SECURITY_RELEASES = (
     {'component': 'takportal', 'fixed_in': '2.1.9',
      'reason': 'denial-of-service fixes in a library TAK Portal uses (protobufjs), and Live Map '
                "and Data Packages now limited to the user's own channels"},
+    # ops #2834: MediaMTX web editor 2.1.29 is a security release. The component is the row
+    # key `mediamtx`, which the MediaMTX binary item uses too: binary versions are 1.x, so
+    # they stay below 2.1.29 and never match (tests/test_mediamtx_editor_security_ops2834.py
+    # fails if the binary we ship ever reaches a row here). Does nothing until an editor
+    # release 2.1.29 or newer is on offer.
+    {'component': 'mediamtx', 'fixed_in': '2.1.29',
+     'reason': "the web editor's access levels and limits, and how it shows page text"},
 )
 
 
