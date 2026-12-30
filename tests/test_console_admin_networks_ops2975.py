@@ -488,6 +488,53 @@ def test_shell_way_back_exists_and_uses_the_loopback_call():
     assert '-K -' in txt and not re.search(r'-H\s+"X-Local-Token', txt)
 
 
+def test_local_reload_is_not_stopped_by_the_same_origin_check():
+    # Found on test12 (ops #2975): the shell way back is a curl call with no Origin header, so the
+    # CSRF baseline in ensure_session_valid answered 403 and Caddy kept the gate. The route is
+    # exempt like the other loopback script routes (it needs loopback, no XFF and the token).
+    src = _func_src('ensure_session_valid')
+    i = src.index('CSRF baseline')
+    assert "'/api/console/admin-networks/local-reload'" in src[i:src.index('_same_origin_ok()', i)]
+    # the other admin-networks routes are browser calls and stay under the check
+    for p in ('/api/console/admin-networks', '/api/console/admin-networks/confirm',
+              '/api/console/admin-networks/revert'):
+        assert "'%s'" % p not in src[i:]
+
+
+def _run_way_back(tmp_path, answer):
+    """Run `off` of the real script with a fake curl that answers `answer` (body + status line)."""
+    import os
+    import subprocess
+    cfg = tmp_path / '.config'
+    cfg.mkdir()
+    (cfg / 'settings.json').write_text('{"console_admin_networks": ["10.1.2.0/24"], "console_port": 5001}')
+    (cfg / 'console_admin_local.token').write_text('tok-abc\n')
+    fake = tmp_path / 'bin'
+    fake.mkdir()
+    curl = fake / 'curl'
+    curl.write_text("#!/bin/bash\ncat >/dev/null\nprintf '%s'\n" % answer)
+    curl.chmod(0o755)
+    env = dict(os.environ, PATH='%s:%s' % (fake, os.environ['PATH']),
+               INSTALL_DIR=str(tmp_path), CONFIG_DIR=str(cfg))
+    r = subprocess.run(['bash', str(REPO / 'scripts' / 'console-admin-networks.sh'), 'off'],
+                       capture_output=True, text=True, env=env, timeout=60)
+    return r, cfg
+
+
+def test_shell_way_back_fails_when_the_console_refuses(tmp_path):
+    # The console answered 403 (token, loopback or same-origin check): not success.
+    r, cfg = _run_way_back(tmp_path, '{"error":"CSRF validation failed"}\\n403')
+    assert r.returncode == 1
+    assert 'did not rebuild' in r.stdout and 'systemctl restart' in r.stdout
+    assert 'console_admin_networks' not in (cfg / 'settings.json').read_text()   # the list is cleared
+
+
+def test_shell_way_back_passes_on_a_200_answer(tmp_path):
+    r, _ = _run_way_back(tmp_path, '{"ok":true}\\n200')
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert 'Console answered' in r.stdout
+
+
 def test_module_imports_nothing_from_app():
     src = (REPO / 'modules' / 'console_access.py').read_text(encoding='utf-8')
     assert not re.search(r'^\s*(from|import)\s+(app|flask)\b', src, re.M)

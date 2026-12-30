@@ -59,13 +59,16 @@ print("Cleared the admin networks list." if had else "The list was already off."
 ' "$SETTINGS"
     PORT="$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("console_port") or 5001))' "$SETTINGS")"
     # The token goes to curl on stdin (-K -), not on the command line: `ps` must not show it.
+    # The last output line is the HTTP status. Only 200 counts as done: a 403 (token, loopback
+    # or same-origin check) must not look like success.
     if [ -r "$TOKEN_FILE" ] && out="$(printf 'header = "X-Local-Token: %s"\n' "$(tr -d '[:space:]' < "$TOKEN_FILE")" \
-          | curl -ksS --max-time 120 -X POST -K - \
-          "https://127.0.0.1:${PORT}/api/console/admin-networks/local-reload" 2>&1)"; then
-      echo "Console answered: $out"
+          | curl -ksS --max-time 120 -X POST -K - -w '\n%{http_code}' \
+          "https://127.0.0.1:${PORT}/api/console/admin-networks/local-reload" 2>&1)" \
+       && [ "${out##*$'\n'}" = "200" ]; then
+      echo "Console answered: ${out%$'\n'*}"
     else
-      echo "The console did not answer. The list is cleared in settings."
-      echo "Start the console and it rebuilds Caddy and the firewall rules:"
+      echo "The console did not rebuild Caddy and the firewall rules (answer: ${out:-none}). The list is cleared in settings."
+      echo "Restart the console and it rebuilds both at start:"
       echo "  $RESTART_CMD"
       exit 1
     fi

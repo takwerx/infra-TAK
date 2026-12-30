@@ -2770,7 +2770,10 @@ def ensure_session_valid():
     # refuses anything but a loopback caller itself).
     if request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and request.path.startswith('/api/'):
         if request.path not in ('/api/guarddog/send-sms', '/api/guarddog/send-alert-email',
-                                '/api/guarddog/cloudtak-repair'):   # ops #197
+                                '/api/guarddog/cloudtak-repair',   # ops #197
+                                # ops #2975: the shell way back (curl, no browser). The route itself
+                                # needs a loopback caller, no X-Forwarded-For and the local token.
+                                '/api/console/admin-networks/local-reload'):
             if not _same_origin_ok():
                 return jsonify({'error': 'CSRF validation failed (same-origin required).'}), 403
 
