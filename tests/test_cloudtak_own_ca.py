@@ -45,6 +45,7 @@ import subprocess
 import threading
 import types
 
+import app_ns
 import pytest
 import yaml
 
@@ -123,12 +124,8 @@ class Box:
             '_etlrunner_cfg': lambda s=None: self.settings.get('etl_runner') or {},
             '_etlrunner_ct_local': lambda s: True, '_cloudtak_env_read': lambda p: {}, 'save_settings': lambda s: None,
         }
-        for name in ('_caddy_local_ca', 'CLOUDTAK_CA_BUNDLE', 'CLOUDTAK_CA_BUNDLE_IN_CONTAINER', '_pem_certs',
-                     '_cloudtak_own_ca_certs', '_cloudtak_ca_digest', '_cloudtak_write_ca_bundle',
-                     '_cloudtak_build_override_yml', '_cloudtak_override_service_block', '_cloudtak_refresh_override',
-                     '_cloudtak_write_override_file', '_cloudtak_loaded_ca',
-                     '_etlrunner_write', '_etlrunner_sync_overlay', '_cloudtak_follow_own_ca'):
-            exec(compile(ast.Module(body=[_node(name)], type_ignores=[]), 'app.py', 'exec'), self.ns)
+        app_ns.load('CLOUDTAK_CA_BUNDLE', '_cloudtak_build_override_yml', '_cloudtak_refresh_override',
+                    '_etlrunner_sync_overlay', '_cloudtak_follow_own_ca', '_etlrunner_write', ns=self.ns)
         (self.ct / 'docker-compose.yml').write_text('')
 
     def _wanted(self, svc):

@@ -48,6 +48,7 @@ import tempfile
 import threading
 import types
 
+import app_ns
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -70,16 +71,7 @@ def _src(name):
 
 
 def _load(names, **ns):
-    """Run the named definitions from app.py in a namespace of fakes. Decorators are
-    dropped: routes are called as plain functions."""
-    ns.setdefault('re', re)
-    for name in names:
-        node = _node(name)
-        if isinstance(node, ast.FunctionDef):
-            node = ast.FunctionDef(**{**node.__dict__, 'decorator_list': []})
-        exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])),
-                     'app.py', 'exec'), ns)
-    return ns
+    return app_ns.load(*names, **ns)
 
 
 # --- 1. the global options -----------------------------------------------------------------
@@ -448,25 +440,273 @@ def test_the_daily_heal_stands_down():
     assert isinstance(first.body[-1], ast.Return)
 
 
-def _heal(tmp_path, read):
-    (tmp_path / 'tak').mkdir()
-    logs = []
-    ns = _load(['_selfheal_takserver_le_cert'], os=os, load_settings=lambda: {},
-               _caddy_local_ca=lambda s: True,
-               CORECONFIG_PATH=str(tmp_path / 'tak' / 'CoreConfig.xml'),
-               _read_priv=read, _tak_8446_connector_has_le=lambda c: c == 'le')
-    assert ns['_selfheal_takserver_le_cert'](logs.append) is None
-    return logs
+OWN_CA_LE = ('<Configuration><connector port="8443" _name="https"/><connector port="8446" clientAuth="false" '
+             '_name="LetsEncrypt" keystore="JKS" keystoreFile="certs/files/takserver-le.jks" keystorePass="pw" '
+             'enableAdminUI="true" enableWebtak="false" enableNonAdminUI="false"/></Configuration>')
+OWN_CA_BACK = ('<Configuration><connector port="8443" _name="https"/><connector port="8446" clientAuth="false" '
+               '_name="cert_https" enableAdminUI="true" enableWebtak="false" enableNonAdminUI="false"/>'
+               '</Configuration>')
+RENEWAL = ('/r/takserver-cert-renewal.service', '/r/takserver-cert-renewal.timer', '/r/renew.sh')
 
 
-def test_the_daily_heal_warns_about_an_8446_nothing_renews(tmp_path):
-    logs = _heal(tmp_path, lambda p: 'le')
-    assert len(logs) == 1 and 'nothing renews it' in logs[0]
+def _sh(*argv, **kw):
+    return subprocess.run(argv, capture_output=True, text=True, check=True, **kw).stdout
 
 
-@pytest.mark.parametrize('read', [lambda p: 'own', lambda p: (_ for _ in ()).throw(OSError('denied'))])
-def test_the_daily_heal_is_quiet_otherwise(tmp_path, read):
-    assert _heal(tmp_path, read) == []
+def _ca(d, name, issuer=None, days='7'):
+    """A certificate and key: a root (no issuer), an intermediate or a leaf."""
+    key, crt = d / f'{name}.key', d / f'{name}.crt'
+    _sh('openssl', 'ecparam', '-genkey', '-name', 'prime256v1', '-noout', '-out', str(key))
+    _sh('openssl', 'req', '-new', '-key', str(key), '-subj', f'/CN={name}', '-out', str(d / 'csr'))
+    ext = d / 'ext'
+    ext.write_text('basicConstraints=critical,CA:' + ('FALSE' if name.startswith('leaf') else 'TRUE'))
+    sign = (['-CA', str(d / f'{issuer}.crt'), '-CAkey', str(d / f'{issuer}.key'), '-CAcreateserial'] if issuer
+            else ['-signkey', str(key)])
+    _sh('openssl', 'x509', '-req', '-in', str(d / 'csr'), '-days', days, '-extfile', str(ext), '-out', str(crt), *sign)
+    return crt.read_text()
+
+
+class Tak:
+    """The daily heal in own-CA mode, on a box of fakes: CoreConfig, the renewal's files, calls."""
+
+    def __init__(self, tmp_path, config, chain='', root='', container=False, stops=True, starts=True, sees=True,
+                 renewal=RENEWAL):
+        (tmp_path / 'tak').mkdir()
+        self.path = str(tmp_path / 'tak' / 'CoreConfig.xml')
+        self.files = {self.path: config, '/tak/takserver-le.jks': 'jks', **dict.fromkeys(renewal, 'x')}
+        self.calls, self.logs, self.up = [], [], True
+
+        def run(argv, **kw):
+            if argv[0] == 'openssl':
+                return subprocess.run(argv, **kw)
+            if 'keytool' in argv:       # the keystore is only for the tak account; its password goes on stdin
+                assert argv[:4] == (['docker', 'exec', '-i', 'takserver'] if container
+                                    else ['runuser', '-u', 'tak', '--']) and kw['input'] == 'pw\n'
+            else:
+                self.calls.append(' '.join(argv))
+            if argv[:2] == ['rm', '-f']:
+                self.files.pop(argv[2], None)
+            if argv == ['systemctl', 'stop', 'takserver'] and self.up and stops:
+                self.files[self.path], self.up = config, False      # it writes its running config as it stops
+            rc = 0
+            if argv[0] == 'test':       # sees=False: the folder may not be searched
+                self.calls.pop()
+                rc = 2 if not sees else 0 if argv[1] == '-d' or argv[2] in self.files else 1
+            if argv in (['systemctl', 'start', 'takserver'], ['docker', 'restart', 'takserver']):
+                self.up, rc = starts, 0 if starts else 1
+            out = chain if 'keytool' in argv else ('active' if self.up else 'inactive') if 'is-active' in argv else ''
+            return types.SimpleNamespace(returncode=rc, stdout=out, stderr='')
+
+        def read(p):
+            if isinstance(self.files[p], Exception):
+                raise self.files[p]
+            return self.files[p]
+
+        self.write = lambda p, c, atomic=None: self.files.__setitem__(p, c)
+        self.ns = _load(
+            ['_selfheal_takserver_le_cert'],
+            os=types.SimpleNamespace(remove=os.remove, path=types.SimpleNamespace(
+                exists=lambda p: p in self.files or os.path.isdir(p), basename=os.path.basename, dirname=os.path.dirname, lexists=lambda p: p in self.files)),
+            subprocess=types.SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired),
+            time=types.SimpleNamespace(sleep=lambda s: None),
+            load_settings=lambda: {}, _caddy_local_ca=lambda s: True, _caddy_local_ca_root=lambda: root,
+            CORECONFIG_PATH=self.path, LE_JKS='/tak/takserver-le.jks', TAK_CONTAINER='takserver',
+            LE_RENEW_UNIT=RENEWAL[0], LE_RENEW_SCRIPT=RENEWAL[2], LE_RENEW_SCRIPT_OLD='/r/old.sh',
+            _get_tak_cert_password=lambda s: 'pw', _tak_is_container=lambda: container,
+            _tak_reap_aux_jvms=lambda log: self.calls.append('reap'),
+            _sudo_wrap=lambda a: a, _read_priv=read, _write_priv=lambda *a, **kw: self.write(*a, **kw),
+            _write_coreconfig_copy=self.files.__setitem__,
+            _run_priv_chain=lambda cmds, mode: [run(c) for c in cmds])
+
+    def heal(self):
+        self.calls.clear()
+        self.logs.clear()
+        assert self.ns['_selfheal_takserver_le_cert'](self.logs.append) is None
+        return [c for c in self.calls if c.endswith(' takserver') and 'is-active' not in c]
+
+
+@pytest.fixture(scope='module')
+def own_ca(tmp_path_factory):
+    """This server's own CA: its root, and a leaf with its intermediate as the keystore lists them."""
+    d = tmp_path_factory.mktemp('ca')
+    root = _ca(d, 'root')
+    inter = _ca(d, 'inter', 'root')
+    return types.SimpleNamespace(root=root, chain='Certificate[1]:\n' + _ca(d, 'leaf', 'inter') + inter)
+
+
+@pytest.mark.parametrize('container,restart', [
+    (False, ['systemctl stop takserver', 'systemctl start takserver']), (True, ['docker restart takserver'])])
+def test_a_leaf_of_the_own_ca_leaves_8446(tmp_path, own_ca, container, restart):
+    # An older console, after a rollback, puts it there: it lasts 12 hours and nothing renews it.
+    tak = Tak(tmp_path, OWN_CA_LE, own_ca.chain, own_ca.root, container)
+    assert tak.heal() == restart
+    assert tak.files[tak.path] == OWN_CA_BACK
+    # Nothing puts it back, and no old keystore is left for Guard Dog to report as expired.
+    assert not [p for p in RENEWAL + ('/tak/takserver-le.jks',) if p in tak.files]
+    # A renewal running now would restart TAK in the middle of this.
+    assert tak.calls.index('systemctl stop takserver-cert-renewal.service') < tak.calls.index(restart[0])
+    assert tak.files[tak.path + '.bak-le'] == OWN_CA_LE
+    assert tak.heal() == [] and tak.calls == [] and tak.logs == []
+
+
+def test_the_own_ca_check_is_as_of_the_leafs_issue(tmp_path, own_ca, monkeypatch):
+    # It lives for 12 hours, so by the time the box moves forward it has often expired.
+    import atak_trust
+    asked = []
+    monkeypatch.setattr(atak_trust, '_verify', lambda leaf, rest, ca, at: (asked.append(at), (True, ''))[1])
+    tak = Tak(tmp_path, OWN_CA_LE, own_ca.chain, own_ca.root)
+    assert tak.heal() and tak.files[tak.path] == OWN_CA_BACK
+    leaf = own_ca.chain.split('\n', 1)[1]
+    start = _sh('openssl', 'x509', '-noout', '-startdate', input=leaf).strip().split('=')[1]
+    assert asked == [ssl.cert_time_to_seconds(start) + 60]
+
+
+def test_a_keystore_the_console_cannot_see_is_not_taken_for_gone(tmp_path):
+    # It may be a real Let's Encrypt or uploaded one.
+    tak = Tak(tmp_path, OWN_CA_LE, sees=False)
+    del tak.files['/tak/takserver-le.jks']
+    assert tak.heal() == [] and tak.files[tak.path] == OWN_CA_LE
+    assert 'nothing renews it' in tak.logs[0]
+
+
+def test_tak_runs_before_the_old_keystore_goes(tmp_path, own_ca):
+    # A console killed in between finds nothing left to repair, so TAK must be up by then.
+    tak = Tak(tmp_path, OWN_CA_LE, own_ca.chain, own_ca.root)
+    tak.heal()
+    order = [tak.calls.index(c) for c in ('systemctl stop takserver', 'reap', 'systemctl start takserver',
+                                          'rm -f /tak/takserver-le.jks')]
+    assert order == sorted(order)
+
+
+def test_a_stop_that_times_out_changes_nothing(tmp_path, own_ca):
+    tak = Tak(tmp_path, OWN_CA_LE, own_ca.chain, own_ca.root)
+
+    def slow(log, timeout):
+        raise subprocess.TimeoutExpired('stop', timeout)
+    tak.ns['_tak_stop_and_reap'] = slow
+    assert tak.heal() == ['systemctl start takserver'] and tak.files[tak.path] == OWN_CA_LE
+    assert 'did not stop' in tak.logs[-1]
+
+
+def test_a_config_without_the_connector_after_the_stop_is_not_changed(tmp_path, own_ca):
+    tak = Tak(tmp_path, OWN_CA_LE, own_ca.chain, own_ca.root)
+    tak.ns['_tak_stop_and_reap'] = lambda log, timeout: (setattr(tak, 'up', False),
+                                                         tak.files.__setitem__(tak.path, '<Configuration/>'))
+    tak.heal()
+    assert tak.up and tak.files[tak.path] == '<Configuration/>' and '/tak/takserver-le.jks' in tak.files
+    assert 'no 8446 connector' in tak.logs[-1]
+
+
+def test_a_console_killed_after_the_stop_leaves_no_stopped_tak(tmp_path, own_ca):
+    tak = Tak(tmp_path, OWN_CA_LE, own_ca.chain, own_ca.root)
+
+    def killed(s):
+        raise KeyboardInterrupt
+    tak.ns['time'].sleep = killed
+    with pytest.raises(KeyboardInterrupt):
+        tak.heal()
+    assert not tak.up
+    tak.ns['time'].sleep = lambda s: None
+    tak.heal()
+    assert tak.up and tak.files[tak.path] == OWN_CA_BACK
+
+
+def test_a_tak_server_that_does_not_stop_is_not_changed(tmp_path, own_ca):
+    # It would write its old config back later, naming a keystore that is gone.
+    tak = Tak(tmp_path, OWN_CA_LE, own_ca.chain, own_ca.root, stops=False)
+    assert tak.heal()[-1] == 'systemctl start takserver'
+    assert tak.files[tak.path] == OWN_CA_LE and '/tak/takserver-le.jks' in tak.files
+    assert 'did not stop' in tak.logs[-1]
+
+
+def test_a_keystore_something_else_uses_is_kept(tmp_path, own_ca):
+    config = OWN_CA_LE.replace('</Conf', '<security><tls keystoreFile="certs/files/takserver-le.jks"/></security></Conf')
+    tak = Tak(tmp_path, config, own_ca.chain, own_ca.root)
+    tak.heal()
+    assert '_name="cert_https"' in tak.files[tak.path] and '/tak/takserver-le.jks' in tak.files
+    assert tak.heal() == [] and len(tak.logs) == 1 and 'not as the 8446 certificate' in tak.logs[0]
+
+
+def test_a_missing_keystore_puts_8446_back_too(tmp_path):
+    # TAK's API does not start without it, and here nothing can make it again.
+    tak = Tak(tmp_path, OWN_CA_LE)
+    del tak.files['/tak/takserver-le.jks']
+    tak.heal()
+    assert tak.files[tak.path] == OWN_CA_BACK and tak.up
+
+
+@pytest.mark.parametrize('container', [False, True])
+def test_a_start_that_fails_is_said(tmp_path, own_ca, container):
+    tak = Tak(tmp_path, OWN_CA_LE, own_ca.chain, own_ca.root, container, starts=False)
+    tak.heal()
+    assert 'was not started again' in tak.logs[-1] and not any('✓' in m for m in tak.logs)
+
+
+def test_a_lets_encrypt_or_uploaded_leaf_is_only_warned_about(tmp_path, own_ca):
+    other = _ca(tmp_path, 'root2') and _ca(tmp_path, 'leaf2', 'root2')
+    tak = Tak(tmp_path, OWN_CA_LE, other, own_ca.root)
+    before = dict(tak.files)
+    assert tak.heal() == [] and tak.calls == [] and tak.files == before
+    assert len(tak.logs) == 1 and 'nothing renews it' in tak.logs[0]
+
+
+@pytest.mark.parametrize('chain,root', [('', 'own'), ('own', ''), ('-----BEGIN CERTIFICATE-----\nx', 'own')])
+def test_a_leaf_that_cannot_be_told_is_only_warned_about(tmp_path, own_ca, chain, root):
+    tak = Tak(tmp_path, OWN_CA_LE, own_ca.chain if chain == 'own' else chain, own_ca.root if root else '')
+    assert tak.heal() == [] and tak.files[tak.path] == OWN_CA_LE
+    assert len(tak.logs) == 1 and 'nothing renews it' in tak.logs[0]
+
+
+def test_an_8446_on_taks_own_certificate_is_left_alone(tmp_path):
+    tak = Tak(tmp_path, OWN_CA_BACK, renewal=())
+    before = dict(tak.files)
+    assert tak.heal() == [] and tak.calls == [] and tak.logs == [] and tak.files == before
+
+
+def test_a_renewal_left_behind_goes_without_a_restart(tmp_path):
+    # 8446 put back by hand: the timer would still restart TAK every day.
+    tak = Tak(tmp_path, OWN_CA_BACK)
+    assert tak.heal() == [] and not [p for p in RENEWAL if p in tak.files]
+    assert len(tak.logs) == 1 and 'removed the daily certificate renewal' in tak.logs[0]
+
+
+def test_a_config_that_cannot_be_read_is_left_alone(tmp_path):
+    tak = Tak(tmp_path, OSError('denied'))
+    assert tak.heal() == [] and tak.calls == []
+    assert len(tak.logs) == 1 and 'denied' in tak.logs[0]
+
+
+def test_no_config_yet_is_quiet(tmp_path):
+    assert Tak(tmp_path, FileNotFoundError()).heal() == []
+
+
+def test_a_keystore_on_another_connector_keeps_its_renewal(tmp_path):
+    tak = Tak(tmp_path, OWN_CA_LE.replace('_name="LetsEncrypt"', '_name="cert_https"'))
+    assert tak.heal() == [] and all(p in tak.files for p in RENEWAL)
+    assert 'nothing renews it' in tak.logs[0]
+
+
+@pytest.mark.parametrize('fails', [True, False])
+def test_a_write_that_did_not_land_is_said_and_tak_starts_again(tmp_path, own_ca, fails):
+    tak = Tak(tmp_path, OWN_CA_LE, own_ca.chain, own_ca.root)
+
+    atomics = []
+
+    def write(p, c, atomic=None):
+        atomics.append(atomic)
+        if fails:
+            raise OSError('no space left')
+    tak.write = write
+    assert tak.heal() == ['systemctl stop takserver', 'systemctl start takserver'] and tak.up
+    assert tak.files[tak.path] == OWN_CA_LE and '/tak/takserver-le.jks' in tak.files
+    assert 'was not changed' in tak.logs[-1]
+    assert atomics == [True]            # a write that fails halfway must not leave an empty config
+
+
+def test_the_own_connector_keeps_a_namespace_prefix():
+    ns = _load(['_TAK_8446_CONNECTOR_RE', '_TAK_8446_UI_DEFAULTS', '_tak_8446_ui_flags', '_tak_8446_own_connector'])
+    assert ns['_tak_8446_own_connector'](OWN_CA_LE.replace('<connector', '<ns0:connector')).startswith(
+        '<ns0:connector port="8446" ')
 
 
 @pytest.mark.parametrize('local_ca', [True, False])

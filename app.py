@@ -47308,8 +47308,9 @@ def _rewire_8446_after_acme_flip():
 
 
 # A box whose 8446 serves Caddy's or an uploaded certificate cannot take the local CA: its
-# site certificates live hours, too short for TAK's keystore, and nothing here puts 8446 back
-# on TAK Server's own certificate. Left alone, the old one would expire with no renewal.
+# site certificates live hours, too short for TAK's keystore, and the console puts 8446 back on
+# TAK Server's own certificate only from one of the local CA (_tak_8446_back_to_own_cert). Left
+# alone, the old one would expire with no renewal.
 _LOCAL_CA_8446_REFUSAL = (
     "TAK Server's enrollment port 8446 serves this box's Let's Encrypt or uploaded certificate. "
     "This server's own CA cannot take that over (its certificates live hours, too short for "
@@ -57109,6 +57110,17 @@ def _tak_8446_le_connector(content, cert_pass):
             f'enableWebtak="{f["enableWebtak"]}" enableNonAdminUI="{f["enableNonAdminUI"]}"/>')
 
 
+def _tak_8446_own_connector(content):
+    """TAK Server's own 8446 connector (its certificate, no keystore of its own), with the
+    browser switches and the namespace prefix the current one has."""
+    f = _tak_8446_ui_flags(content)
+    m = _TAK_8446_CONNECTOR_RE.search(content or '')
+    tag = m.group(0)[1:].split('connector', 1)[0] if m else ''
+    return (f'<{tag}connector port="8446" clientAuth="false" _name="cert_https" '
+            f'enableAdminUI="{f["enableAdminUI"]}" enableWebtak="{f["enableWebtak"]}" '
+            f'enableNonAdminUI="{f["enableNonAdminUI"]}"/>')
+
+
 _TAK_8446_WEBTAK_CACHE = {'mtime': None, 'on': True}
 
 
@@ -58143,6 +58155,120 @@ def _atak_heal_custom_chain(cert_path, log):
     return True
 
 
+def _tak_8446_leaf_from_local_ca():
+    """True only when the certificate in the 8446 keystore was issued by this server's own CA
+    (a signature check, whatever its dates). False when it was not, or cannot be told."""
+    argv = ['keytool', '-list', '-rfc', '-keystore', LE_JKS]
+    argv = (['docker', 'exec', '-i', TAK_CONTAINER] if _tak_is_container()
+            else ['runuser', '-u', 'tak', '--']) + argv
+    root_file = None
+    try:
+        r = subprocess.run(_sudo_wrap(argv), capture_output=True, text=True, timeout=30,
+                           input=(_get_tak_cert_password(load_settings()) or '') + '\n')
+        root = _caddy_local_ca_root()
+        if r.returncode != 0 or not root:
+            return False
+        import ssl
+        import atak_trust
+        certs = [atak_trust._to_pem(d) for d in atak_trust.split_certs(r.stdout)]
+        if not certs:
+            return False
+        start = subprocess.run(['openssl', 'x509', '-noout', '-startdate'], input=certs[0],
+                               capture_output=True, text=True, timeout=15).stdout.strip()
+        # As of its issue: it lives for hours, and Caddy replaces the intermediate every week.
+        issued = ssl.cert_time_to_seconds(start.split('=', 1)[1]) + 60
+        root_file = atak_trust._write_tmp(root)
+        return atak_trust._verify(certs[0], ''.join(certs[1:]), root_file, issued)[0]
+    except Exception:
+        return False
+    finally:
+        if root_file:
+            os.remove(root_file)
+
+
+def _le_jks_gone():
+    """True only when the 8446 keystore is known not to exist. The console may not be able to look
+    in TAK's certificate folder, and a keystore it cannot see is not a keystore that is gone."""
+    def test(flag, path):
+        return subprocess.run(_sudo_wrap(['test', flag, path]), capture_output=True, timeout=15).returncode
+    return test('-d', os.path.dirname(LE_JKS)) == 0 and test('-e', LE_JKS) == 1
+
+
+def _le_renew_remove(log):
+    """Remove the daily 8446 renewal: with this server's own CA it would put an hours-long
+    certificate in TAK's keystore and restart TAK every day. An 8446 install writes it again."""
+    paths = [p for p in (LE_RENEW_UNIT, LE_RENEW_UNIT.replace('.service', '.timer'),
+                         LE_RENEW_SCRIPT, LE_RENEW_SCRIPT_OLD) if os.path.lexists(p)]
+    if not paths:
+        return
+    _run_priv_chain([['systemctl', 'disable', '--now', 'takserver-cert-renewal.timer'],
+                     ['systemctl', 'stop', 'takserver-cert-renewal.service']]
+                    + [['rm', '-f', p] for p in paths]
+                    + [['systemctl', 'daemon-reload'],
+                       ['systemctl', 'reset-failed', 'takserver-cert-renewal.service']], 'seq')
+    left = [p for p in paths if os.path.lexists(p)]
+    log(f"⚠ 8446: could not remove the daily certificate renewal: {', '.join(left)}" if left
+        else "8446: removed the daily certificate renewal, not used with this server's own CA")
+
+
+def _tak_8446_back_to_own_cert(log):
+    """Put 8446 back on TAK Server's own certificate and restart TAK Server once. For a box in
+    own-CA mode whose 8446 holds a certificate of that CA (an older console, after a rollback,
+    put it there, and it lasts hours) or names a keystore that is gone. True when it was done.
+
+    TAK Server is always started again, also when it was down: this may be the run after a
+    console that was killed between the stop and the start."""
+    log("8446 is not on a certificate that lasts: putting it back on TAK Server's own certificate "
+        "and restarting TAK Server once...")
+    _le_renew_remove(log)
+    container = _tak_is_container()
+    try:
+        if not container:
+            # TAK Server writes its running config over CoreConfig.xml as it stops, so it has to
+            # be down first. Its unit may take 90 s to stop.
+            try:
+                _tak_stop_and_reap(log, timeout=150)
+            except subprocess.TimeoutExpired:
+                pass
+            state = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'takserver']),
+                                   capture_output=True, text=True, timeout=15).stdout.strip()
+            if state not in ('inactive', 'failed'):
+                raise RuntimeError(f"TAK Server did not stop (systemd says '{state or 'unknown'}')")
+            time.sleep(10)
+        content = _read_priv(CORECONFIG_PATH)
+        own = _tak_8446_own_connector(content)
+        patched = _TAK_8446_CONNECTOR_RE.sub(lambda _m: own, content, count=1)
+        if own not in patched:
+            raise RuntimeError('no 8446 connector in CoreConfig.xml')
+        _write_coreconfig_copy(CORECONFIG_PATH + '.bak-le', content)
+        _write_priv(CORECONFIG_PATH, patched, atomic=True)
+        if _read_priv(CORECONFIG_PATH) != patched:
+            raise RuntimeError('the change to CoreConfig.xml did not stay')
+        done = True
+    except Exception as e:
+        log(f"⚠ 8446 was not changed: {e}. The next console start tries again.")
+        done = False
+    if done or not container:
+        try:
+            r = subprocess.run(_sudo_wrap(['docker', 'restart', TAK_CONTAINER] if container
+                                          else ['systemctl', 'start', 'takserver']),
+                               capture_output=True, text=True, timeout=240)
+            why = '' if r.returncode == 0 else (
+                'TAK Server was not started again, start it on its page: '
+                + ((r.stderr or r.stdout or '').strip()[-200:] or f'exit code {r.returncode}'))
+        except subprocess.TimeoutExpired:
+            why = 'TAK Server is still starting after 240 s, look at its page'
+        if why:
+            log(f"⚠ {why}")
+        elif done:
+            log("✓ 8446 is back on TAK Server's own certificate")
+    if done and os.path.basename(LE_JKS) not in patched:
+        # Nothing uses it now, and Guard Dog would report it as an expired certificate. After the
+        # start: a console killed here must not leave TAK Server stopped.
+        subprocess.run(_sudo_wrap(['rm', '-f', LE_JKS]), capture_output=True, timeout=15)
+    return done
+
+
 def _selfheal_takserver_le_cert(plog=None):
     """v0.9.44: re-sync TAK Server's 8446 Let's Encrypt cert when it has drifted from
     Caddy's current cert.
@@ -58168,17 +58294,31 @@ def _selfheal_takserver_le_cert(plog=None):
             print(m, flush=True)
     try:
         if _caddy_local_ca(load_settings()):
-            # This server's own CA: 8446 keeps TAK Server's own certificate. One still on the
-            # Caddy certificate (an install that raced the switch) is renewed by nothing now.
+            # This server's own CA: 8446 keeps TAK Server's own certificate. A certificate of that
+            # CA goes (an older console put it there after a rollback); a Let's Encrypt or
+            # uploaded one (an install that raced the switch) is renewed by nothing now.
             try:
-                if (os.path.exists(os.path.dirname(CORECONFIG_PATH))
-                        and _tak_8446_connector_has_le(_read_priv(CORECONFIG_PATH))):
+                config = (_read_priv(CORECONFIG_PATH)
+                          if os.path.exists(os.path.dirname(CORECONFIG_PATH)) else '')
+                if not config:
+                    pass
+                elif os.path.basename(LE_JKS) not in config:
+                    _le_renew_remove(_log)
+                elif not _tak_8446_connector_has_le(config):
+                    _log("⚠ CoreConfig.xml still uses takserver-le.jks, not as the 8446 certificate the "
+                         "console installs. This box now uses its own CA, so nothing renews it.")
+                elif _le_jks_gone() or _tak_8446_leaf_from_local_ca():
+                    _tak_8446_back_to_own_cert(_log)
+                else:
                     _log("⚠ TAK Server's 8446 still serves the Let's Encrypt or uploaded "
-                         "certificate, but this box now uses its own CA, so nothing renews it. "
+                         "certificate (or one that cannot be read now), but this box now uses its "
+                         "own CA, so nothing renews it. "
                          "Switch Caddy back to that certificate mode, or put 8446 back on TAK "
                          "Server's own certificate, before it expires.")
-            except Exception:
-                pass
+            except FileNotFoundError:
+                pass        # TAK Server has not started yet
+            except Exception as e:
+                _log(f"⚠ 8446: its certificate was not checked: {str(e)[:200]}")
             return
         _renew_unit   = LE_RENEW_UNIT
         # ops #633: the old /opt/tak path still counts until _startup_move_le_renewal_script ran.
@@ -120877,7 +121017,9 @@ def takserver_rotate_rootca():
             time.sleep(45)
             log("✓ TAK Server restarted")
             # v10.3.5: confirm 8446 still serves Caddy's Let's Encrypt cert; repairs it if not.
-            if _tak_8446_connector_has_le(_read_priv('/opt/tak/CoreConfig.xml')):
+            # With this server's own CA the next console start looks at 8446 instead.
+            if (_tak_8446_connector_has_le(_read_priv('/opt/tak/CoreConfig.xml'))
+                    and not _caddy_local_ca(load_settings())):
                 try:
                     if _selfheal_takserver_le_cert(plog=log):
                         log("✓ 8446 serves the Let's Encrypt cert")
