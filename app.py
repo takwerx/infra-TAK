@@ -125040,10 +125040,12 @@ def _tak_rollback_prepare_local_db(plog, who='rollback'):
     return True
 
 
-# A restore into a managed database leaves extensions as they are: the database user is not a
-# superuser, so it cannot drop or create them, and spatial_ref_sys belongs to PostGIS.
+# A restore into a managed database does not replay what its admin user owns: the database user is
+# not a superuser and may not. --clean never drops any of these, so they stay as they are.
 _PG_TOC_KEEP_AS_IS_RE = re.compile(
-    r'^\d+; \d+ \d+ (EXTENSION - |COMMENT - EXTENSION |TABLE DATA public spatial_ref_sys )')
+    r'^\d+; \d+ \d+ (EXTENSION - |COMMENT - EXTENSION |SCHEMA - public |COMMENT - SCHEMA public '
+    r'|ACL - SCHEMA public |ACL public TABLE spatial_ref_sys |ACL pg_catalog |DEFAULT ACL '
+    r'|TABLE DATA public spatial_ref_sys )')
 
 
 def _tak_external_psql(external_db, sql, password=None, psql='psql'):

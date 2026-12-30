@@ -43,7 +43,21 @@ TOC = """;
 226; 1259 20941 TABLE public schema_version martiuser
 4428; 0 19999 TABLE DATA public spatial_ref_sys martiuser
 4429; 0 20967 TABLE DATA public cot_router martiuser
+4500; 0 0 ACL public TABLE cot_router martiuser
 """
+
+# what the database's admin user owns, as the RDS and Azure dumps of the Dec 29 box run listed it
+ADMIN_ENTRIES = [
+    '6; 2615 2200 SCHEMA - public azure_pg_admin',
+    '4501; 0 0 COMMENT - SCHEMA public pg_database_owner',
+    '4502; 0 0 ACL - SCHEMA public azure_pg_admin',
+    '4503; 0 0 ACL - SCHEMA public pg_database_owner',
+    '4504; 0 0 ACL public TABLE spatial_ref_sys azuresu',
+    '22; 0 0 ACL pg_catalog FUNCTION pg_replication_origin_advance(text, pg_lsn) azuresu',
+    '4505; 0 0 ACL pg_catalog COLUMN pg_config.name azuresu',
+    '2303; 826 19990 DEFAULT ACL public DEFAULT PRIVILEGES FOR SEQUENCES postgres',
+    '2302; 826 19989 DEFAULT ACL public DEFAULT PRIVILEGES FOR TABLES takadmin',
+]
 
 SCRIPT = """--
 \\restrict abc
@@ -73,7 +87,7 @@ def _fake_clients(tmp_path, *, restore_rc=0, psql_rc=0):
     """pg_restore and psql stand-ins that record what they were given."""
     d = tmp_path / 'bin'
     d.mkdir(exist_ok=True)
-    (tmp_path / 'toc.in').write_text(TOC)
+    (tmp_path / 'toc.in').write_text(TOC + '\n'.join(ADMIN_ENTRIES) + '\n')
     (tmp_path / 'script.in').write_text(SCRIPT)
     _exe(d / 'pg_restore', f'''
 if [ "$1" = -l ]; then cat "{tmp_path}/toc.in"; exit 0; fi
@@ -115,6 +129,14 @@ def test_the_restore_is_one_transaction_and_leaves_extensions_alone(tmp_path):
     assert 'TABLE public schema_version' in used and 'TABLE DATA public cot_router' in used
     argv = (tmp_path / 'psql.argv').read_text()
     assert '-h db.example.net' in argv and 'ON_ERROR_STOP=1' in argv and 'new-pw' not in argv
+
+
+def test_what_the_database_admin_owns_is_not_replayed(tmp_path):
+    # the app's database user may not replay these: "permission denied to change default privileges"
+    assert _pipe(tmp_path) is None
+    used = (tmp_path / 'toc.used').read_text().splitlines()
+    assert [ln for ln in ADMIN_ENTRIES if ln in used] == []
+    assert '4500; 0 0 ACL public TABLE cot_router martiuser' in used
 
 
 def test_a_dump_that_cannot_be_read_to_the_end_is_never_committed(tmp_path):
