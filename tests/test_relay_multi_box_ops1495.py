@@ -888,21 +888,21 @@ def test_join_never_trusts_a_tunnel_address_outside_the_box_range(bad):
 
 
 @pytest.mark.parametrize('pub, priv, ok', [
-    ('129.146.3.150', '10.0.0.60', True),
+    ('9.9.9.9', '10.0.0.60', True),
     ('8.8.4.4', '192.168.1.5', True),
     ('8.8.4.4', '172.20.1.5', True),
     ('10.0.0.5', '10.0.0.60', False),          # public IP must be public
     ('203.0.113.50', '10.0.0.60', False),      # documentation range: not a real public address
-    ('129.146.3.150', '8.8.8.8', False),       # private IP must be private
-    ('129.146.3.150', '172.31.99.7', False),   # not the tunnel network
-    ('129.146.3.150', '127.0.0.1', False),
-    ('129.146.3.150', '169.254.169.254', False),
+    ('9.9.9.9', '8.8.8.8', False),       # private IP must be private
+    ('9.9.9.9', '172.31.99.7', False),   # not the tunnel network
+    ('9.9.9.9', '127.0.0.1', False),
+    ('9.9.9.9', '169.254.169.254', False),
     ('2001:db8::1', '10.0.0.60', False),
-    ('129.146.3.150', 'fd00::5', False),
-    ('129.146.3.150; id', '10.0.0.60', False),
-    ('129.146.3.150', '10.0.0.60 && id', False),
+    ('9.9.9.9', 'fd00::5', False),
+    ('9.9.9.9; id', '10.0.0.60', False),
+    ('9.9.9.9', '10.0.0.60 && id', False),
     ('', '10.0.0.60', False),
-    ('129.146.3.150', '', False),
+    ('9.9.9.9', '', False),
 ])
 def test_join_inputs_are_checked_before_anything_reaches_a_shell(pub, priv, ok):
     c = _console()
