@@ -14453,6 +14453,64 @@ def _diag_section_authentik(settings):
     return out
 
 
+# ops #2951: one SSH call to the database box of a two-server pair. Read-only.
+_DIAG_PAIR_PROBE_CMD = (
+    ". /etc/os-release 2>/dev/null; echo \"OS=${PRETTY_NAME:-unknown}\"; "
+    "echo \"DBVER=$(dpkg-query -W -f '${Version}' takserver-database 2>/dev/null "
+    "|| rpm -q --qf '%{VERSION}-%{RELEASE}' takserver-database 2>/dev/null)\"; true")
+
+
+def _diag_split_pair_lines(tak_cfg, probe=None, core_version='', core_os='', port_open=None):
+    """ops #2951: for a two-server pair, the core and database package versions, the OS of each
+    box, and whether this console can reach the database box (SSH, and its PostgreSQL port).
+    The NC-TAK report named none of these, so a version or OS mismatch was a guess. Never
+    raises; one failed probe is a line in the report. No password or key is printed."""
+    probe = probe or _ssh_probe
+    out = []
+    try:
+        s1 = (tak_cfg or {}).get('server_one', {}) or {}
+        host = (s1.get('host') or '').strip()
+        if (tak_cfg or {}).get('mode') != 'two_server' or not host:
+            return out
+        port = int(((tak_cfg or {}).get('database', {}) or {}).get('port') or 5432)
+        if s1.get('use_localhost') or host in ('127.0.0.1', 'localhost', '::1'):
+            out.append('two-server pair: the database "box" is this box (use_localhost)')
+            return out
+        ok, text = probe(s1, _DIAG_PAIR_PROBE_CMD, timeout=12)
+        text = (text or '').strip()
+        db_os, db_ver = '', ''
+        for line in text.splitlines():
+            if line.startswith('OS='):
+                db_os = line[3:].strip()
+            elif line.startswith('DBVER='):
+                v = line[6:].strip()
+                db_ver = v if v[:1].isdigit() else ''
+        if port_open is None:
+            def port_open(h, p):
+                try:
+                    socket.create_connection((h, p), timeout=5).close()
+                    return True
+                except OSError:
+                    return False
+        out.append(f"two-server pair, core (this box): {core_version or 'not installed / unreadable'}"
+                   f" on {core_os or 'unknown OS'}")
+        if ok:
+            out.append(f"two-server pair, database box {host}: takserver-database "
+                       f"{db_ver or 'NOT INSTALLED / unreadable'} on {db_os or 'unknown OS'}")
+        else:
+            why = text.splitlines()[-1][:160] if text else 'no answer'
+            out.append(f"two-server pair, database box {host}: not read, SSH from this console FAILED: {why}")
+        out.append(f"console to database box: SSH {'ok' if ok else 'FAILED'}; "
+                   f"PostgreSQL port {port} {'open' if port_open(host, port) else 'NOT reachable'}")
+        cv = re.sub(r'^\d+:', '', core_version or '')
+        if ok and db_ver and cv and cv != db_ver:
+            out.append(f"WARNING: core {cv} and database {db_ver} are different releases. "
+                       "A two-server update needs the same release on both.")
+    except Exception as e:
+        out.append(f"two-server pair: could not be read ({type(e).__name__}: {str(e)[:120]})")
+    return out
+
+
 def _diag_section_takserver(settings):
     try:
         method = _tak_install_method()
@@ -14547,6 +14605,24 @@ def _diag_section_takserver(settings):
     _mode = _get_tak_deployment_config(settings).get('mode')
     if _mode in ('two_server', 'external_db'):
         out.append(f"cot database sessions: not shown — the database is not on this box ({_mode})")
+        if _mode == 'two_server':
+            _os_name = ''
+            try:
+                with open('/etc/os-release') as _f:
+                    _m = re.search(r'^PRETTY_NAME="?([^"\n]*)', _f.read(), re.M)
+                    _os_name = _m.group(1) if _m else ''
+            except OSError:
+                pass
+            _core_ver = ''
+            for _pkg in ('takserver-core', 'takserver'):
+                _v = (_diag_cmd(['dpkg-query', '-W', '-f=${Version}', _pkg], priv=False)
+                      if shutil.which('dpkg-query')
+                      else _diag_cmd(['rpm', '-q', '--qf', '%{VERSION}-%{RELEASE}', _pkg], priv=False))
+                if _v[:1].isdigit():
+                    _core_ver = _v
+                    break
+            out.extend(_diag_split_pair_lines(_get_tak_deployment_config(settings),
+                                              core_version=_core_ver, core_os=_os_name))
     else:
         out.extend(_cot_stall_report())
         # ops #306: whether a "failed 5.8 migration" left the database unusable is one number.
@@ -14612,6 +14688,7 @@ def _diag_tak_update_history(tail=150):
     hist = _tak_update_history()
     if not hist:
         out.append('TAK Server updates recorded by this console: none (recording began in v10.2.2)')
+        out.extend(_tak_refusal_lines())   # ops #2951: a refused update never starts a run
         return out
     # 'running' is a checkpoint (v10.2.11). Only the newest can still be live; any other —
     # or the newest when no worker is running — was cut off mid-run.
@@ -14628,6 +14705,7 @@ def _diag_tak_update_history(tail=150):
         out.append(f"log of the latest update that did not succeed or is still running ({bad.get('finished')}, "
                    f"{bad.get('kind')}), last {min(len(lines), tail)} of {bad.get('total_lines', len(lines))} lines:")
         out.extend('    ' + str(l)[:300] for l in lines[-tail:])
+    out.extend(_tak_refusal_lines())   # ops #2951
     return out
 
 
@@ -15125,10 +15203,13 @@ def _diag_section_failed_install(settings):
     if not tak_has_tail and deploy_status.get('error') and deploy_log:
         out.append('TAK Server deploy log of this console session (a deploy that failed before it was recorded):')
         out.extend('    ' + l[:240] for l in _mod_log_tail(deploy_log))
+    refused = _tak_refusal_lines()   # ops #2951: refused before any worker started, so no run record exists
     if not shown and not (deploy_status.get('error') and deploy_log):
         out.append('no failed or cut-off install, deploy or update is recorded on this box'
+                   + (' — but the console REFUSED TAK Server update or upload request(s), listed below' if refused else '')
                    + ('' if tak_here else ' — and TAK Server is not installed, so no install attempt reached the '
                       'deploy step on this console'))
+    out.extend(refused)
     return out
 
 
@@ -28479,7 +28560,7 @@ def guarddog_page():
     if is_two_server and s1_host:
         guarddog_services.append({'id': 'remotedb', 'name': f'Remote Database ({s1_host})', 'monitored': gd.get('installed'), 'monitors': [
             {'name': 'TCP + SSH', 'id': 'remotedb_tcp', 'interval': '2 min', 'desc': f'Checks port 5432 on Server One / remote server ({s1_host}) is reachable and PostgreSQL cluster is up. Auto-restarts PG via SSH after 3 consecutive failures. Alerts on persistent failure.'},
-            {'name': 'Health Agent', 'id': 'remotedb_agent', 'interval': 'Always', 'desc': f'Lightweight health endpoint on Server One / remote server ({s1_host}:8080/health) — checks PG ready, cot database, disk usage. If red, click "Deploy health agent to Server One / remote server" below.'},
+            {'name': 'Health Agent', 'id': 'remotedb_agent', 'interval': 'Always', 'desc': f'Lightweight health endpoint on Server One / remote server ({s1_host}:8080/health) — checks PG ready, cot database, disk usage. If red or yellow, click "Deploy health agent to Server One / remote server" below.'},
             {'name': 'DB Auth', 'id': 'remotedb_auth', 'interval': '2 min', 'desc': f'Validates martiuser password from CoreConfig.xml against PostgreSQL on Server One / remote server ({s1_host}). Red means credential drift — Guard Dog auto-resyncs and notifies you.'},
         ]})
     fh_cfg = _get_fedhub_deployment_config(settings)
@@ -28876,17 +28957,119 @@ def _s1_stage_health_agent(s1_cfg, agent_src):
     return stage_cfg, stage, ''
 
 
+# ── Guard Dog health agent on Server One: sign-in ────────────────────────────
+# The agent answers a caller from the network only when it sends the token below. The console
+# makes the token, keeps it in .config (mode 600) and installs it next to the agent, in a file
+# only root reads. It travels on the standard input of the SSH command: never in a command
+# line (other accounts read those with `ps`), never in a log, never in settings.json.
+_GD_AGENT_TOKEN_RE = re.compile(r'^[A-Za-z0-9_-]{32,128}$')
+_gd_agent_token_lock = threading.Lock()
+_gd_agent_install_lock = threading.Lock()     # one install at a time (console start and a button)
+_gd_agent_note = {'note': ''}                 # the last Health Agent check: '', 'old', 'token', 'refused'
+
+
+def _gd_agent_token(create=False):
+    """The token this console shows to the Guard Dog health agent on Server One.
+    '' when none is saved and `create` is False. A saved value that is not a token of ours
+    (empty file, cut short, edited) counts as none."""
+    path = os.path.join(CONFIG_DIR, 'guarddog-agent-token')
+    with _gd_agent_token_lock:
+        try:
+            with open(path, encoding='utf-8') as f:
+                token = f.read().strip()
+        except (OSError, ValueError):
+            token = ''
+        if _GD_AGENT_TOKEN_RE.match(token):
+            return token
+        if not create:
+            return ''
+        token = secrets.token_urlsafe(32)
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp = path + '.new'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(token + '\n')
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return token
+
+
+def _gd_agent_conf_text(token, addresses=()):
+    """The one line of /opt/tak-guarddog/db-health-agent.conf on Server One: the token and the
+    addresses the agent listens on beside 127.0.0.1. Only plain IPv4 addresses are kept; with
+    none the agent listens on every address, as it did before."""
+    bind = []
+    for item in addresses or ():
+        try:
+            address = ipaddress.IPv4Address(str(item or '').strip())
+        except ValueError:
+            continue
+        if address.is_unspecified or address.is_loopback or address.is_multicast:
+            continue
+        if str(address) not in bind:
+            bind.append(str(address))
+    return json.dumps({'bind': bind, 'token': token}, sort_keys=True, separators=(',', ':'))
+
+
+def _gd_agent_conf_install_sh():
+    """Shell for Server One, after `IFS= read -r GDCONF`: write that line to the agent's file,
+    readable by root only. printf is a shell builtin, so the token is in no argument list."""
+    conf = '/opt/tak-guarddog/db-health-agent.conf'
+    return ('[ -n "$GDCONF" ] && sudo mkdir -p /opt/tak-guarddog && '
+            'printf \'%s\\n\' "$GDCONF" | sudo sh -c \'umask 077; cat > ' + conf + '.new && '
+            'chown 0:0 ' + conf + '.new && mv -f ' + conf + '.new ' + conf + '\' && ')
+
+
+def _s1_health_agent_state(s1_cfg):
+    """One SSH call: what Server One holds now. Returns (ok, state, output). state has
+    'installed', 'agent_sha', 'conf_sha' (a checksum; the token itself is never printed) and
+    'address' (the address of Server One that this SSH session arrived at)."""
+    dest = '/opt/tak-guarddog/tak-db-health-agent.py'
+    conf = '/opt/tak-guarddog/db-health-agent.conf'
+    ok, out = _ssh_probe(s1_cfg, (
+        'sha256sum ' + dest + ' 2>/dev/null || echo NOT_INSTALLED; '
+        'echo "CONF_SHA=$(sudo sha256sum ' + conf + ' 2>/dev/null | awk \'{print $1}\')"; '
+        'echo "S1_ADDR=$(echo "$SSH_CONNECTION" | awk \'{print $3}\')"'), timeout=15)
+    out = (out or '').strip()
+    state = {'installed': False, 'agent_sha': '', 'conf_sha': '', 'address': ''}
+    if not ok:
+        return False, state, out
+    for line in out.splitlines():
+        line = line.strip()
+        first = line.split()[0] if line.split() else ''
+        if line.startswith('CONF_SHA='):
+            state['conf_sha'] = line[len('CONF_SHA='):].strip()
+        elif line.startswith('S1_ADDR='):
+            state['address'] = line[len('S1_ADDR='):].strip()
+        elif not state['agent_sha'] and len(first) == 64:
+            state['agent_sha'] = first
+    state['installed'] = 'NOT_INSTALLED' not in out
+    return True, state, out
+
+
+def _gd_agent_conf_for(s1_cfg, state, token):
+    """The file text for this Server One: the token, and the address the console reaches it at."""
+    return _gd_agent_conf_text(token, [state.get('address'), (s1_cfg.get('host') or '').strip()])
+
+
 def _deploy_health_agent_to_server_one(s1_cfg):
     """Deploy Guard Dog health agent to Server One (SCP + systemd + 8080). Returns (ok, message).
 
     v0.9.12 hardening: host firewall for port 8080 is source-scoped to the console's
     source IP and explicitly denied otherwise. The health endpoint exposes Postgres state —
     it was publicly reachable pre-v0.9.12. Falls back to public-allow only when no source IP.
+
+    The deploy also installs the agent's sign-in token (see _gd_agent_token). Every deploy
+    path calls this one function (the Guard Dog deploy had its own copy of these steps).
     """
     scripts_dir = os.path.join(BASE_DIR, 'scripts', 'guarddog')
     agent_src = os.path.join(scripts_dir, 'tak-db-health-agent.py')
     if not os.path.isfile(agent_src):
         return False, 'tak-db-health-agent.py not found'
+    try:
+        token = _gd_agent_token(create=True)
+    except OSError as e:
+        return False, f'could not save the health agent token on the console ({type(e).__name__})'
     # v10.0.5: land in /tmp, not /opt — Server One's SSH user (e.g. rocky) is NOT root and
     # scp can't sudo, so a direct scp to the root-owned /opt failed with "Permission denied".
     # setup_cmd then `sudo mv`s it from /tmp into /opt/tak-guarddog.
@@ -28908,41 +29091,50 @@ def _deploy_health_agent_to_server_one(s1_cfg):
     # Backend-aware (firewalld on RHEL/Rocky, ufw on Debian). $SRC is computed in setup_cmd
     # below (the console IP Server One sees via $SSH_CLIENT), unioned with _src_ip.
     _fw_step = _remote_healthagent_fw_step(_db_port, _src_ip)
-    _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
-    if not stage:
-        return False, _stage_err
-    setup_cmd = (
-        'SRC=$(echo "$SSH_CLIENT" | awk \'{print $1}\'); '
-        'sudo mkdir -p /opt/tak-guarddog && '
-        'sudo mv ' + stage + '/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
-        'sudo chmod 644 /opt/tak-guarddog/tak-db-health-agent.py && '
-        'cat > ' + stage + "/tak-db-health.service << 'UNIT'\n"
-        '[Unit]\n'
-        'Description=TAK Database Health Endpoint\n'
-        'After=network.target postgresql.service\n\n'
-        '[Service]\n'
-        'Type=simple\n'
-        'ExecStart=/usr/bin/python3 /opt/tak-guarddog/tak-db-health-agent.py\n'
-        'Restart=always\n'
-        'RestartSec=10\n\n'
-        '[Install]\n'
-        'WantedBy=multi-user.target\n'
-        "UNIT\n"
-        'sudo mv ' + stage + '/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
-        # RHEL/SELinux: a unit mv'd in from /tmp keeps the tmp context → systemd (init_t) gets
-        # "Failed to open …: Permission denied" and the service never starts. restorecon fixes the
-        # unit + agent dir contexts; no-op on Ubuntu (no restorecon). `; true` keeps the && chain.
-        '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog /etc/systemd/system/tak-db-health.service 2>/dev/null; true; } && '
-        'sudo systemctl daemon-reload && '
-        'sudo systemctl enable tak-db-health.service && '
-        'sudo systemctl restart tak-db-health.service && '
-        + _fw_step +
-        'echo AGENT_OK'
-    )
-    try:
-        ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30)
-    finally:
-        _module_stage_release(_stage_cfg)
+    with _gd_agent_install_lock:
+        _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
+        if not stage:
+            return False, _stage_err
+        setup_cmd = (
+            'IFS= read -r GDCONF; '
+            'SRC=$(echo "$SSH_CLIENT" | awk \'{print $1}\'); '
+            'sudo mkdir -p /opt/tak-guarddog && '
+            + _gd_agent_conf_install_sh() +
+            'sudo mv ' + stage + '/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
+            'sudo chmod 644 /opt/tak-guarddog/tak-db-health-agent.py && '
+            'cat > ' + stage + "/tak-db-health.service << 'UNIT'\n"
+            '[Unit]\n'
+            'Description=TAK Database Health Endpoint\n'
+            'After=network.target postgresql.service\n\n'
+            '[Service]\n'
+            'Type=simple\n'
+            'ExecStart=/usr/bin/python3 /opt/tak-guarddog/tak-db-health-agent.py\n'
+            'Restart=always\n'
+            'RestartSec=10\n\n'
+            '[Install]\n'
+            'WantedBy=multi-user.target\n'
+            "UNIT\n"
+            'sudo mv ' + stage + '/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
+            # RHEL/SELinux: a unit mv'd in from /tmp keeps the tmp context → systemd (init_t) gets
+            # "Failed to open …: Permission denied" and the service never starts. restorecon fixes the
+            # unit + agent dir contexts; no-op on Ubuntu (no restorecon). `; true` keeps the && chain.
+            '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog /etc/systemd/system/tak-db-health.service 2>/dev/null; true; } && '
+            'sudo systemctl daemon-reload && '
+            'sudo systemctl enable tak-db-health.service && '
+            # AGENT_OK only when every step up to the restart worked. The firewall step ends
+            # with `fi; `, so a bare `echo` after it ran even after a failed step.
+            'sudo systemctl restart tak-db-health.service && { '
+            + _fw_step +
+            'echo AGENT_OK; }'
+        )
+        try:
+            _st_ok, _state, _st_out = _s1_health_agent_state(s1_cfg)
+            if not _st_ok:
+                return False, f'Setup failed: {_st_out[:150]}'
+            ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30,
+                                 stdin_data=_gd_agent_conf_for(s1_cfg, _state, token) + '\n')
+        finally:
+            _module_stage_release(_stage_cfg)
     if not ok or 'AGENT_OK' not in (out or ''):
         return False, f'Setup failed: {(out or "")[:150]}'
     _fw_warn = _fw_warn_text(out)
@@ -28958,35 +29150,147 @@ def _refresh_health_agent_on_server_one(s1_cfg):
     v10.2.25 (ops #132): only a full deploy or the agent's own button ever copied the agent, so
     a fix to it (here: pg_isready logging `role "root" does not exist` on every poll) never
     reached a split box on Update. Not installed -> nothing to do. No firewall changes: the
-    deploy already scoped 8080, and an Update click is not the place to re-converge it."""
+    deploy already scoped 8080, and an Update click is not the place to re-converge it.
+
+    The agent's sign-in file is part of "current". An agent whose code is current but whose
+    file is missing, or holds another token or address, gets the file and a restart."""
     agent_src = os.path.join(BASE_DIR, 'scripts', 'guarddog', 'tak-db-health-agent.py')
     if not os.path.isfile(agent_src):
         return False, 'tak-db-health-agent.py not found'
     with open(agent_src, 'rb') as f:
         want = hashlib.sha256(f.read()).hexdigest()
     dest = '/opt/tak-guarddog/tak-db-health-agent.py'
-    ok, out = _ssh_probe(s1_cfg, f'sha256sum {dest} 2>/dev/null || echo NOT_INSTALLED', timeout=15)
-    out = (out or '').strip()
-    if not ok:
-        return False, f'could not check the agent on Server One: {out[:150]}'
-    if 'NOT_INSTALLED' in out:
-        return False, 'not installed on Server One'
-    if out.split()[0:1] == [want]:
-        return False, 'already current'
-    # ops #1882: a private folder made with mktemp -d, not the fixed name /tmp/tak-db-health-agent.py
-    _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
-    if not stage:
-        return False, _stage_err
-    try:
-        ok, out = _ssh_probe(s1_cfg, (
-            f'sudo mv {stage}/tak-db-health-agent.py {dest} && sudo chmod 644 {dest} && '
-            '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -F ' + dest + ' 2>/dev/null; true; } && '
-            'sudo systemctl restart tak-db-health.service && echo AGENT_OK'), timeout=30)
-    finally:
-        _module_stage_release(_stage_cfg)
+    with _gd_agent_install_lock:
+        ok, state, out = _s1_health_agent_state(s1_cfg)
+        if not ok:
+            return False, f'could not check the agent on Server One: {out[:150]}'
+        if not state['installed']:
+            return False, 'not installed on Server One'
+        try:
+            conf = _gd_agent_conf_for(s1_cfg, state, _gd_agent_token(create=True))
+        except OSError as e:
+            return False, f'could not save the health agent token on the console ({type(e).__name__})'
+        agent_stale = state['agent_sha'] != want
+        conf_stale = state['conf_sha'] != hashlib.sha256((conf + '\n').encode('utf-8')).hexdigest()
+        if not agent_stale and not conf_stale:
+            return False, 'already current'
+        cmd = 'IFS= read -r GDCONF; ' + _gd_agent_conf_install_sh()
+        _stage_cfg = None
+        if agent_stale:
+            # ops #1882: a private folder made with mktemp -d, not the fixed name /tmp/tak-db-health-agent.py
+            _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
+            if not stage:
+                return False, _stage_err
+            cmd += f'sudo mv {stage}/tak-db-health-agent.py {dest} && sudo chmod 644 {dest} && '
+        cmd += ('{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog 2>/dev/null; true; } && '
+                'sudo systemctl restart tak-db-health.service && echo AGENT_OK')
+        try:
+            ok, out = _ssh_probe(s1_cfg, cmd, timeout=30, stdin_data=conf + '\n')
+        finally:
+            if _stage_cfg is not None:
+                _module_stage_release(_stage_cfg)
     if not ok or 'AGENT_OK' not in (out or ''):
         return False, f'restart failed: {(out or "")[:150]}'
+    if not agent_stale:
+        return True, 'health agent sign-in updated on Server One'
     return True, 'health agent updated on Server One'
+
+
+def _gd_agent_direct_probe(host, token='', timeout=4):
+    """Ask the Server One health agent over the network, with the token when we hold one.
+    Returns (status, answer): the HTTP status (None when nothing answered) and the JSON
+    answer ({} when there is none)."""
+    try:
+        req = urllib.request.Request(f'http://{host}:8080/health', method='GET',
+                                     headers={'X-Guarddog-Token': token} if token else {})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status, raw = resp.status, resp.read(65536)
+    except urllib.error.HTTPError as e:
+        status = e.code
+        try:
+            raw = e.read(65536)
+        except Exception:
+            raw = b''
+    except Exception:
+        return None, {}
+    try:
+        answer = json.loads(raw.decode('utf-8', 'replace'))
+    except ValueError:
+        answer = {}
+    return status, answer if isinstance(answer, dict) else {}
+
+
+def _gd_agent_local_probe(s1_cfg):
+    """Ask the agent from Server One itself, over the SSH channel we already have (the agent
+    answers its own box with no token). Returns (status, answer) as _gd_agent_direct_probe."""
+    if not (s1_cfg or {}).get('host'):
+        return None, {}
+    ok, out = _ssh_probe(s1_cfg, 'curl -s -m4 -w "\\n%{http_code}" http://127.0.0.1:8080/health', timeout=12)
+    if not ok:
+        return None, {}
+    body, _, code = (out or '').strip().rpartition('\n')
+    if not code.strip().isdigit():
+        return None, {}
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        answer = {}
+    return int(code.strip()), answer if isinstance(answer, dict) else {}
+
+
+def _gd_agent_check(db_host, s1_cfg):
+    """The Health Agent check of the Remote Database card. Returns (healthy, note).
+
+    healthy: True or False. note says why the operator should click "Deploy health agent".
+    With True (the database is fine, the dot is yellow):
+      'old'   the agent is from an older version: it has no sign-in at all
+      'token' the agent has no token, or not this console's token
+    An agent that needs an update is not a database that is down, so neither turns the dot red.
+    With False (the dot is red, with the reason):
+      'refused' the agent did not take our token and we cannot ask from the box itself, so
+                this console cannot see the database at all"""
+    status, answer = _gd_agent_direct_probe(db_host, _gd_agent_token())
+    if status == 200:
+        # No mark: an old agent. 'unset': the agent has no token (this caller is on its own box).
+        mark = answer.get('agent_auth')
+        return True, '' if mark == 'token' else ('token' if mark else 'old')
+    # Fallback: poll /health over the SSH channel we ALREADY have to Server One. On cloud
+    # boxes Server One often has NO host firewall, so 8080 is governed by the provider security
+    # group (allows 22/5432 but not 8080) — the direct hit can't reach it even though the agent
+    # is healthy and SSH is open (TCP+SSH green). This also means 8080 never needs to be
+    # network-exposed (the endpoint exposes PG state), so the monitor works AND stays private.
+    refused = status == 401
+    try:
+        local_status, local = _gd_agent_local_probe(s1_cfg)
+    except Exception:
+        local_status, local = None, {}
+    if local_status is None:
+        # The agent is up but did not take our token, and we cannot ask from the box.
+        return False, 'refused' if refused else ''
+    if local_status != 200:
+        return False, ''
+    mark = local.get('agent_auth')
+    return True, 'old' if not mark else ('token' if (mark != 'token' or refused) else '')
+
+
+def _gd_agent_monitor_check():
+    """Guard Dog page, Health Agent dot: (healthy, note) as _gd_agent_check, and (None, '')
+    when this box has no remote database."""
+    db_host, _dbp = _remotedb_host_port_from_tak_settings()
+    if not db_host:
+        conf_path = '/opt/tak-guarddog/guarddog.conf'
+        if not os.path.isfile(conf_path):
+            return None, ''
+        with open(conf_path) as f:
+            conf = json.load(f)
+        db_host = conf.get('db_host', '')
+    if not db_host:
+        return None, ''
+    try:
+        s1 = _get_tak_deployment_config(load_settings()).get('server_one', {})
+    except Exception:
+        s1 = {}
+    return _gd_agent_check(db_host, s1)
 
 
 def _find_ssh_key_for_server_one(s1_cfg):
@@ -29237,7 +29541,7 @@ def _tak_db_topology(settings=None):
     """v10.1.1 (F7): ground truth for WHERE TAK's CoT database actually lives —
     read from CoreConfig.xml's `<connection url="jdbc:postgresql://HOST:PORT/cot">`
     (what TAK Server itself connects to), NOT from settings alone. NE-TAK is a
-    split box whose CoreConfig points at a remote DB (172.93.50.224) but whose
+    split box whose CoreConfig points at a remote DB (203.0.113.224) but whose
     console settings never recorded two-server mode, so the GD monitors checked a
     nonexistent LOCAL postgres and showed permanent false-red — while a REAL
     remote-DB outage was invisible.
@@ -30799,7 +31103,7 @@ def _f2b_own_addresses():
     """The box's OWN addresses — never bannable. A machine must not ban itself.
 
     Hit for real on test8, 2026-07-27: five failed logins driven from the box itself
-    made the Authentik jail ban 63.250.55.132 — the box's own public IP — and ufw
+    made the Authentik jail ban the box's own public IP — and ufw
     duly installed rules dropping it on EVERY port. Anything that reaches the box via
     its own public address is then severed: a service dialling its own FQDN, a
     health check, a loopback-through-the-edge path. Nothing in the ignore list
@@ -33593,7 +33897,7 @@ def _f2b_tak_ban_details(ips, bantime, jail='takserver', lines=None):
 # v10.3.4 W5 — "Devices TAK is refusing" (help-desk view). TAK names a device when it
 # subscribes, never when it's refused, so the refused address is tied back to the last
 # subscription seen from it:
-#   ... Set client for subscription: tls:9 to TAKWERX-S22 (ANDROID-54a5195bbd8830c2) source=98.97.143.175:48746
+#   ... Set client for subscription: tls:9 to TAKWERX-S22 (ANDROID-54a5195bbd8830c2) source=203.0.113.175:48746
 # The callsign and UID are set by the DEVICE: they're shown escaped and never enter SQL.
 _F2B_TAK_TS_RE = re.compile(r'^(\d{4}-\d{2}-\d{2}-\d{2}:\d{2}:\d{2})')
 _F2B_TAK_SUB_RE = re.compile(r'Set client for subscription: \S+ to (?P<callsign>.*) \((?P<uid>[^()\s]+)\) '
@@ -37256,38 +37560,15 @@ def _monitor_health_check(monitor_id):
             except (OSError, socket.timeout):
                 return False
         if monitor_id == 'remotedb_agent':
-            db_host, _dbp = _remotedb_host_port_from_tak_settings()
-            if not db_host:
-                conf_path = '/opt/tak-guarddog/guarddog.conf'
-                if not os.path.isfile(conf_path):
-                    return None
-                with open(conf_path) as f:
-                    conf = json.load(f)
-                db_host = conf.get('db_host', '')
-            if not db_host:
-                return None
-            # 1) Direct HTTP — works when 8080 is reachable from the console (host-firewall-scoped boxes).
+            # The agent wants the console's token from a network caller. The check (direct with
+            # the token, then from Server One itself over SSH) is _gd_agent_monitor_check; the
+            # note makes the page say "update the agent" for an agent with no sign-in.
+            _healthy, _note = None, ''
             try:
-                req = urllib.request.Request(f'http://{db_host}:8080/health', method='GET')
-                with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
-                        return True
-            except Exception:
-                pass
-            # 2) Fallback: poll /health over the SSH channel we ALREADY have to Server One. On cloud
-            # boxes Server One often has NO host firewall, so 8080 is governed by the provider security
-            # group (allows 22/5432 but not 8080) — the direct hit can't reach it even though the agent
-            # is healthy and SSH is open (TCP+SSH green). This also means 8080 never needs to be
-            # network-exposed (the endpoint exposes PG state), so the monitor works AND stays private.
-            try:
-                _s1 = _get_tak_deployment_config(load_settings()).get('server_one', {})
-                if _s1.get('host'):
-                    ok, out = _ssh_probe(_s1, 'curl -s -m4 -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/health', timeout=12)
-                    if ok and (out or '').strip().endswith('200'):
-                        return True
-            except Exception:
-                pass
-            return False
+                _healthy, _note = _gd_agent_monitor_check()
+            finally:
+                _gd_agent_note['note'] = _note
+            return _healthy
         if monitor_id == 'remotedb_auth':
             settings = load_settings()
             tak_cfg = _get_tak_deployment_config(settings)
@@ -37484,6 +37765,18 @@ def _monitor_health_check(monitor_id):
     return None
 
 
+def _gd_monitor_health_notes(subset):
+    """Beside a monitor's True/False, the reason to show with it ("<id>__note"). Only the Health
+    Agent check has one: the agent on Server One needs an update (yellow dot), or it refused
+    this console's sign-in and the console has no other way to ask ('refused', red dot)."""
+    note = _gd_agent_note.get('note') or ''
+    # The value can come from an older run than the note: show a note only with its own colour.
+    if note and 'remotedb_agent' in subset and \
+            (subset['remotedb_agent'] is False) == (note == 'refused'):
+        subset['remotedb_agent__note'] = note
+    return subset
+
+
 @app.route('/api/guarddog/monitor-health')
 @login_required
 def guarddog_monitor_health_api():
@@ -37493,13 +37786,13 @@ def guarddog_monitor_health_api():
     # If cache has all requested ids, return subset immediately
     if cached and monitor_ids and all(mid in cached for mid in monitor_ids):
         subset = {mid: cached[mid] for mid in monitor_ids}
-        return jsonify(subset)
+        return jsonify(_gd_monitor_health_notes(subset))
     # Cold or partial: ensure full cache then return subset
     if not cached or not all(mid in cached for mid in monitor_ids):
         _guarddog_refresh_page_cache()
         cached = _guarddog_page_cache['monitor_result'] or {}
     subset = {mid: cached[mid] for mid in monitor_ids if mid in cached}
-    return jsonify(subset)
+    return jsonify(_gd_monitor_health_notes(subset))
 
 
 @app.route('/api/guarddog/activity-log')
@@ -42814,66 +43107,15 @@ def run_guarddog_deploy(alert_email, keep_off=False):
         # Two-server: deploy health agent to Server One via SSH/SCP
         if is_two_server and s1_host and os.path.exists(ssh_key_path):
             plog(f"Deploying health agent to Server One / remote server ({s1_host})...")
-            s1_cfg = tak_cfg.get('server_one', {})
-            agent_src = os.path.join(scripts_dir, 'tak-db-health-agent.py')
-            if os.path.isfile(agent_src):
-                # v10.0.5: land in /tmp — Server One's SSH user (e.g. rocky) isn't root and
-                # scp can't sudo, so a scp to root-owned /opt failed ("Permission denied").
-                # ops #1882: a private folder made with mktemp -d, not the fixed names
-                # /tmp/tak-db-health-agent.py and /tmp/tak-db-health.service (installed as root).
-                _gd_stage_cfg, stage, scp_out = _s1_stage_health_agent(s1_cfg, agent_src)
-                scp_ok = bool(stage)
-                if scp_ok:
-                    # Open port 8080 on Server One — backend-aware (firewalld on RHEL, ufw on
-                    # Debian; the old `sudo ufw` hard-code silently no-op'd on a Rocky Server One).
-                    _gd_src_ip = _fedhub_caddy_source_ip(settings)
-                    try:
-                        _gd_dbh, _gd_dbp = _remotedb_host_port_from_tak_settings()
-                        _gd_db_port = int(_gd_dbp or 5432)
-                    except Exception:
-                        _gd_db_port = 5432
-                    _gd_fw_step = _remote_healthagent_fw_step(_gd_db_port, _gd_src_ip)
-                    setup_cmd = (
-                        'SRC=$(echo "$SSH_CLIENT" | awk \'{print $1}\'); '
-                        'sudo mkdir -p /opt/tak-guarddog && '
-                        'sudo mv ' + stage + '/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
-                        'sudo chmod 644 /opt/tak-guarddog/tak-db-health-agent.py && '
-                        'cat > ' + stage + '/tak-db-health.service << \'UNIT\'\n'
-                        '[Unit]\n'
-                        'Description=TAK Database Health Endpoint\n'
-                        'After=network.target postgresql.service\n\n'
-                        '[Service]\n'
-                        'Type=simple\n'
-                        'ExecStart=/usr/bin/python3 /opt/tak-guarddog/tak-db-health-agent.py\n'
-                        'Restart=always\n'
-                        'RestartSec=10\n\n'
-                        '[Install]\n'
-                        'WantedBy=multi-user.target\n'
-                        'UNIT\n'
-                        'sudo mv ' + stage + '/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
-                        # RHEL/SELinux: restore the unit + agent contexts (mv from /tmp keeps tmp_t →
-                        # systemd can't open the unit). No-op on Ubuntu; `; true` keeps the && chain.
-                        '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog /etc/systemd/system/tak-db-health.service 2>/dev/null; true; } && '
-                        'sudo systemctl daemon-reload && '
-                        'sudo systemctl enable tak-db-health.service && '
-                        'sudo systemctl restart tak-db-health.service && '
-                        + _gd_fw_step +
-                        'echo AGENT_OK'
-                    )
-                    try:
-                        ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30)
-                    finally:
-                        _module_stage_release(_gd_stage_cfg)
-                    if ok and 'AGENT_OK' in (out or ''):
-                        plog(f"✓ Health agent running on Server One — http://{s1_host}:8080/health")
-                        if _fw_warn_text(out):
-                            plog(f"⚠ Server One firewall: {_fw_warn_text(out)}")
-                    else:
-                        plog(f"⚠ Health agent install on Server One had issues: {(out or '')[:200]}")
-                else:
-                    plog(f"⚠ Could not SCP health agent to Server One: {(scp_out or '')[:200]}")
+            # One deploy for this path, the Deploy button and the database move. This was a second
+            # copy of the same steps; a second copy is where a new step gets lost.
+            _gd_ha_ok, _gd_ha_msg = _deploy_health_agent_to_server_one(tak_cfg.get('server_one', {}))
+            if _gd_ha_ok:
+                plog(f"✓ Health agent running on Server One — http://{s1_host}:8080/health")
+                if '⚠' in (_gd_ha_msg or ''):
+                    plog(f"⚠ Server One firewall: {_gd_ha_msg.split('⚠', 1)[1].strip()}")
             else:
-                plog("⚠ tak-db-health-agent.py not found in scripts — skipping Server One agent")
+                plog(f"⚠ Health agent install on Server One had issues: {(_gd_ha_msg or '')[:200]}")
         elif is_two_server and s1_host:
             plog("⚠ SSH key not found — skipping Server One health agent deploy")
 
@@ -121430,8 +121672,114 @@ def takserver_uninstall():
         steps.append(f'Caddy regen warning (non-fatal): {caddy_err}')
     return jsonify({'success': True, 'steps': steps})
 
+# ── ops #2951: a refused TAK Server update or package upload leaves a record ─────────────
+# An operator of a two-server box reported that the core package "would not go onto the
+# server". His Diagnostics report said "TAK Server updates recorded by this console: none"
+# and "no failed or cut-off install, deploy or update is recorded on this box". Both were
+# true and no help: the update page and the upload route refuse (HTTP 400/409) BEFORE any
+# worker starts, and only a worker writes a record. The refusal text reached the operator's
+# screen and nowhere else. This keeps the last few refusals and Diagnostics prints them.
+# Recording never changes the answer: a failed write is swallowed.
+TAK_REFUSAL_LOG = os.path.join(CONFIG_DIR, 'takserver_refusals.json')
+_TAK_REFUSAL_KEEP = 10
+_TAK_REFUSAL_LOCK = threading.Lock()
+
+
+def _tak_refusals():
+    """Recorded refusals, newest first ([] when none, unreadable or not a list)."""
+    try:
+        with open(TAK_REFUSAL_LOG) as f:
+            h = json.load(f)
+        return [e for e in h if isinstance(e, dict)] if isinstance(h, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _tak_refusal_record(stage, code, message, files=None):
+    """Save one refusal (console-owned, mode 600). Never raises."""
+    try:
+        entry = {'time': time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime()),
+                 'stage': str(stage), 'code': int(code), 'message': str(message or '')[:600],
+                 'files': [os.path.basename(str(n))[:120] for n in (files or []) if n][:6]}
+        with _TAK_REFUSAL_LOCK:
+            hist = [entry] + _tak_refusals()
+            tmp = TAK_REFUSAL_LOG + '.tmp'
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                json.dump(hist[:_TAK_REFUSAL_KEEP], f)
+            os.replace(tmp, TAK_REFUSAL_LOG)
+    except Exception:
+        pass
+
+
+def _tak_refusal_of(rv):
+    """(status code, message) of what a view returned: Response, (Response, code), dict."""
+    resp, code = rv, None
+    if isinstance(rv, tuple):
+        resp = rv[0] if rv else None
+        code = next((x for x in rv[1:] if isinstance(x, int)), None)
+    if code is None:
+        code = getattr(resp, 'status_code', 200)
+    data = resp if isinstance(resp, dict) else None
+    if data is None and hasattr(resp, 'get_json'):
+        try:
+            data = resp.get_json(silent=True)
+        except Exception:
+            data = None
+    msg = ''
+    if isinstance(data, dict):
+        msg = data.get('error') or data.get('message') or ''
+    return code, msg
+
+
+def _tak_record_refusals(stage):
+    """Decorator (under @login_required): record every answer of 400 or more, and every
+    exception, of a TAK Server update or upload route. The answer itself is not changed."""
+    def deco(fn):
+        @wraps(fn)
+        def wrapper(*a, **kw):
+            def _files():
+                try:
+                    return [x.filename for x in request.files.getlist('files')]
+                except Exception:
+                    return []
+            try:
+                rv = fn(*a, **kw)
+            except Exception as e:
+                code = getattr(e, 'code', None)
+                if not isinstance(code, int):
+                    code = 500
+                _tak_refusal_record(stage, code, getattr(e, 'description', None) or
+                                    '%s: %s' % (type(e).__name__, str(e)[:200]), _files())
+                raise
+            try:
+                code, msg = _tak_refusal_of(rv)
+            except Exception:
+                code, msg = 200, ''
+            if code >= 400:
+                _tak_refusal_record(stage, code, msg, _files() if stage == 'upload' else None)
+            return rv
+        return wrapper
+    return deco
+
+
+def _tak_refusal_lines():
+    """Diagnostics lines for the recorded refusals ([] when there are none)."""
+    hist = _tak_refusals()
+    if not hist:
+        return []
+    out = ['TAK Server %s REFUSED by this console, no worker ran (newest first; this is the text the page showed):'
+           % ('request(s)' if len(hist) > 1 else 'request')]
+    for h in hist:
+        files = ', '.join(h.get('files') or [])
+        out.append(f"  {h.get('time', '?')}  {h.get('stage', '?')}  HTTP {h.get('code', '?')}"
+                   + (f"  files: {files}" if files else '') + f"  {str(h.get('message') or '-')[:400]}")
+    return out
+
+
 @app.route('/api/upload/takserver', methods=['POST'])
 @login_required
+@_tak_record_refusals('upload')
 def upload_takserver_package():
     if 'files' not in request.files:
         return jsonify({'error': 'No files uploaded'}), 400
@@ -124865,8 +125213,38 @@ def _tak_already_on_58():
         return False
 
 
+def _tak_s1_db_package(s1_cfg, files):
+    """ops #2940: the database package must match Server One's OS, which can differ from this
+    host's. Returns (file name, None) or ('', refusal), before anything is changed. `files` is
+    newest first; ('', None) means no database package is uploaded at all."""
+    dbs = [f for f in files if 'database' in f.lower() and f.endswith(('.deb', '.rpm'))]
+    if not dbs:
+        return '', None
+    host = (s1_cfg.get('host') or '').strip()
+    try:
+        ok, out = _ssh_probe(s1_cfg, '. /etc/os-release 2>/dev/null; echo "${ID} ${ID_LIKE}"', timeout=12)
+    except Exception:
+        ok, out = False, ''
+    ids = ((out or '').strip().splitlines() or [''])[-1].lower() if ok else ''
+    if any(t in ids for t in ('rhel', 'rocky', 'almalinux', 'centos', 'fedora')):
+        ext, os_name = '.rpm', 'Rocky/RHEL'
+    elif any(t in ids for t in ('debian', 'ubuntu')):
+        ext, os_name = '.deb', 'Ubuntu/Debian'
+    else:
+        return '', (f'Could not read the operating system of Server One ({host}) over SSH, so the '
+                    'database package type is not known. Check that Server One is on and that SSH '
+                    'works, then try again. Nothing has been changed.')
+    pick = next((f for f in dbs if f.endswith(ext)), '')
+    if not pick:
+        return '', (f'Server One ({host}) runs {os_name}, so it needs the takserver-database {ext} '
+                    f'package. The upload has only {dbs[0]}. Upload the {ext} of the same release, '
+                    'then try again. Nothing has been changed.')
+    return pick, None
+
+
 @app.route('/api/takserver/update', methods=['POST'])
 @login_required
+@_tak_record_refusals('update')
 def takserver_update():
     """Run TAK Server upgrade. Two-server: core first (local), then database (SSH to Server One)."""
     if not os.path.exists('/opt/tak'):
@@ -124998,11 +125376,13 @@ def takserver_update():
             _all = [f for f in os.listdir(UPLOAD_DIR) if f.endswith(_exts)]
             _core = next((f for f in _all if 'core' in f.lower()
                           and (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM), '')
-            # The database package belongs to SERVER ONE's family, which may differ from
-            # this host's (see the upload gate — that is why it is accepted either way).
-            _dbp = next((f for f in os.listdir(UPLOAD_DIR)
-                         if 'database' in f.lower() and f.endswith(('.deb', '.rpm'))
-                         and (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM), '')
+            # ops #2940: the database package belongs to SERVER ONE's family.
+            _dbp, _db_refusal = _tak_s1_db_package(_s1, sorted(
+                [f for f in os.listdir(UPLOAD_DIR)
+                 if (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM],
+                key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True))
+            if _db_refusal:
+                return jsonify({'error': _db_refusal}), 400
             if not _core or not _dbp:
                 return jsonify({'error': _tak_msg_for_release(
                     'Two-server 5.8 upgrade needs BOTH the 5.8 '
@@ -125012,6 +125392,8 @@ def takserver_update():
             _mm = _tak_core_db_mismatch_message(_core, _dbp) or _tak_cross_minor_downgrade_message(_core, _dbp)
             if _mm:
                 return jsonify({'error': _mm}), 400
+            if upgrade_status['running']:  # asking Server One for its OS takes seconds
+                return jsonify({'error': 'Update already in progress'}), 409
             upgrade_log.clear()
             upgrade_status.update({'running': True, 'complete': False, 'error': False})
             threading.Thread(target=_tak_update_job('5.8 migration (two-server)', run_takserver_58_two_server_migration,
@@ -125077,20 +125459,26 @@ def takserver_update():
         # single-server path below, so a split update never touched the DB box.
         if _tak_cfg.get('mode') == 'two_server':
             _core_rpm = next((f for f in _all_rpms if 'core' in f.lower()), '')
-            _db_rpm = next((f for f in _all_rpms if 'database' in f.lower()), '')
-            if not _core_rpm or not _db_rpm:
-                return jsonify({'error': 'Two-server update requires both takserver-core and takserver-database .noarch.rpm packages. Upload both.'}), 400
-            _g = _gate(_core_rpm, _db_rpm) or _tak_core_db_mismatch_message(_core_rpm, _db_rpm)
-            if _g:
-                return jsonify({'error': _g}), 400
             _s1 = _tak_cfg.get('server_one', {})
             if not _s1.get('host'):
                 return jsonify({'error': 'Server One host not configured in deployment settings.'}), 400
+            _db_pkg, _db_refusal = _tak_s1_db_package(_s1, sorted(
+                os.listdir(UPLOAD_DIR),
+                key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True))
+            if _db_refusal:
+                return jsonify({'error': _db_refusal}), 400
+            if not _core_rpm or not _db_pkg:
+                return jsonify({'error': 'Two-server update requires both packages: takserver-core .noarch.rpm for this server, and takserver-database for Server One (.rpm or .deb, to match its OS). Upload both.'}), 400
+            _g = _gate(_core_rpm, _db_pkg) or _tak_core_db_mismatch_message(_core_rpm, _db_pkg)
+            if _g:
+                return jsonify({'error': _g}), 400
+            if upgrade_status['running']:  # asking Server One for its OS takes seconds
+                return jsonify({'error': 'Update already in progress'}), 409
             upgrade_log.clear()
             upgrade_status.update({'running': True, 'complete': False, 'error': False})
             threading.Thread(target=_tak_update_job('upgrade (two-server, rpm)', run_takserver_upgrade_two_server_rhel,
                                                     upgrade_log, upgrade_status), args=(
-                os.path.join(UPLOAD_DIR, _core_rpm), os.path.join(UPLOAD_DIR, _db_rpm), _s1, _tak_cfg,
+                os.path.join(UPLOAD_DIR, _core_rpm), os.path.join(UPLOAD_DIR, _db_pkg), _s1, _tak_cfg,
             ), daemon=True).start()
             return jsonify({'success': True})
         _rpms = sorted([f for f in os.listdir(UPLOAD_DIR)
@@ -125119,15 +125507,21 @@ def takserver_update():
         return jsonify({'error': 'No .deb package found. Upload the new TAK Server .deb from tak.gov first.'}), 400
     if is_two_server:
         core_pkg = next((f for f in pkg_files if 'core' in f.lower()), '')
-        db_pkg = next((f for f in pkg_files if 'database' in f.lower()), '')
-        if not core_pkg or not db_pkg:
-            return jsonify({'error': 'Two-server update requires both takserver-core and takserver-database .deb packages. Upload both.'}), 400
-        _g = _gate(core_pkg, db_pkg) or _tak_core_db_mismatch_message(core_pkg, db_pkg)
-        if _g:
-            return jsonify({'error': _g}), 400
         s1 = tak_cfg.get('server_one', {})
         if not s1.get('host'):
             return jsonify({'error': 'Server One host not configured in deployment settings.'}), 400
+        db_pkg, _db_refusal = _tak_s1_db_package(s1, sorted(
+            os.listdir(UPLOAD_DIR),
+            key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True))
+        if _db_refusal:
+            return jsonify({'error': _db_refusal}), 400
+        if not core_pkg or not db_pkg:
+            return jsonify({'error': 'Two-server update requires both packages: takserver-core .deb for this server, and takserver-database for Server One (.deb or .rpm, to match its OS). Upload both.'}), 400
+        _g = _gate(core_pkg, db_pkg) or _tak_core_db_mismatch_message(core_pkg, db_pkg)
+        if _g:
+            return jsonify({'error': _g}), 400
+        if upgrade_status['running']:  # asking Server One for its OS takes seconds
+            return jsonify({'error': 'Update already in progress'}), 409
         upgrade_log.clear()
         upgrade_status.update({'running': True, 'complete': False, 'error': False})
         threading.Thread(target=_tak_update_job('upgrade (two-server)', run_takserver_upgrade_two_server,
@@ -126009,16 +126403,20 @@ def _tak59_install_pick():
 
 
 def _tak59_two_server_pick():
-    """(core, database) file names the ordinary two-server Update installs: the newest core file and the newest
-    database file by upload time, as `takserver_update` picks them. (None, None) when either is missing."""
+    """(core, database) file names for the two-server card, either None when missing. The core is this
+    host's package type. Server One may run the other OS, and the page load does not ask it: the database
+    is the newest file of either type that matches the core's release, else the newest of all."""
     try:
         ext = '.rpm' if (_distro_family() == 'rhel' or load_settings().get('pkg_mgr') == 'dnf') else '.deb'
-        names = [f for f in os.listdir(UPLOAD_DIR) if f.endswith(ext)]
-        names.sort(key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True)
+        names = sorted(os.listdir(UPLOAD_DIR), reverse=True,
+                       key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)))
     except OSError:
         return None, None
-    return (next((f for f in names if 'core' in f.lower()), None),
-            next((f for f in names if 'database' in f.lower()), None))
+    core = next((f for f in names if f.endswith(ext) and 'core' in f.lower()), None)
+    dbs = [f for f in names if f.endswith(('.deb', '.rpm')) and 'database' in f.lower()]
+    newest_of_type = [next((f for f in dbs if f.endswith(e)), None) for e in ('.deb', '.rpm')]
+    matching = [f for f in dbs if core and f in newest_of_type and _tak_release_key(f) == _tak_release_key(core)]
+    return core, next(iter(matching or dbs), None)
 
 
 def _tak59_plugin_jars():
@@ -126398,6 +126796,12 @@ def _tak_snapshot(label, plog=None):
     import shutil as _shutil
     if plog is None:
         plog = lambda m: print(m, flush=True)
+
+    # Every caller's name goes through the snapshot name rule, as in _tak_rollback (ops #2970).
+    ok, label_or_err = _validate_snapshot_label(label)
+    if not ok:
+        return False, f"Invalid snapshot label: {label_or_err}"
+    label = label_or_err
 
     snap_path = os.path.join(SNAPSHOT_DIR, label)
     plog(f"  snapshot [{label}]: creating at {snap_path}")
@@ -127713,6 +128117,102 @@ def console_stack_backup_status_api():
                     'result': j.get('ok'), 'error': j.get('error') or '', 'log': (j.get('log') or [])[-200:]})
 
 
+# ── Encrypted backup downloads (ops #2979) ─────────────────────────────────────────────────
+# The console keeps only a PUBLIC GPG key. A backup or TAK snapshot that leaves the box is
+# encrypted to it, so only the operator, who holds the secret key, can read the copy. Copies
+# that stay on the box (root-only, same disk as the live secrets) are not changed: the
+# pre-update backup, the OS-upgrade backup and same-box restore work as before.
+def _backup_encryption_prepare():
+    """(cfg, None): encrypt the download to cfg. (None, None): no key saved, download as before.
+    (None, message): refuse the download. There is no plain-text fallback once a key is saved."""
+    cfg = load_settings().get('backup_encryption') or {}
+    if not cfg.get('enabled'):
+        return None, None
+    try:
+        import backup_crypto
+        if not backup_crypto.ensure_gpg(lambda: _pkg_install(['gnupg2'] if _pkg_mgr() == 'dnf' else ['gnupg'],
+                                                             timeout=300)):
+            return None, backup_crypto.ERR_NO_GPG
+        ok, why = backup_crypto.check_encrypt(cfg.get('public_key') or '', cfg.get('fingerprint') or '')
+        if not ok:
+            return None, why + ' The download is refused so that no plain-text copy leaves the box.'
+    except Exception:
+        return None, 'The backup encryption check failed. The download is refused so that no plain-text copy leaves the box.'
+    return cfg, None
+
+
+@app.route('/api/console/backup-encryption', methods=['GET'])
+@login_required
+def console_backup_encryption_status_api():
+    cfg = load_settings().get('backup_encryption') or {}
+    try:
+        import backup_crypto
+        gpg_ok = backup_crypto.gpg_available()
+    except Exception:
+        gpg_ok = False
+    on = bool(cfg.get('enabled'))
+    return jsonify({'ok': True, 'enabled': on, 'gpg': gpg_ok,
+                    'fingerprint': cfg.get('fingerprint') or '' if on else '',
+                    'uid': cfg.get('uid') or '' if on else '',
+                    'set_at': cfg.get('set_at') or '' if on else ''})
+
+
+@app.route('/api/console/backup-encryption', methods=['POST'])
+@login_required
+def console_backup_encryption_set_api():
+    """Save the PUBLIC key that downloaded backups are encrypted to. Console password required.
+    A secret key, a revoked or expired key and a key that cannot encrypt are refused."""
+    data = request.get_json(silent=True) or {}
+    denied = _require_admin_password({'password': data.get('admin_password') or data.get('password') or ''})
+    if denied:
+        return denied
+    try:
+        import backup_crypto
+        if not backup_crypto.ensure_gpg(lambda: _pkg_install(['gnupg2'] if _pkg_mgr() == 'dnf' else ['gnupg'],
+                                                             timeout=300)):
+            return jsonify({'ok': False, 'error': backup_crypto.ERR_NO_GPG}), 503
+        armored = data.get('public_key')
+        if not isinstance(armored, str):
+            return jsonify({'ok': False, 'error': backup_crypto.ERR_NOT_ARMORED}), 400
+        v = backup_crypto.inspect_public_key(armored)
+        if not v.get('ok'):
+            return jsonify({'ok': False, 'error': v.get('error') or 'That key is refused.'}), 400
+        ok, why = backup_crypto.check_encrypt(armored.strip(), v['fingerprint'])
+        if not ok:
+            return jsonify({'ok': False, 'error': why}), 400
+    except Exception:
+        return jsonify({'ok': False, 'error': 'The key check failed. See the console log.'}), 500
+    s = load_settings()
+    s['backup_encryption'] = {'enabled': True, 'public_key': armored.strip() + '\n',
+                              'fingerprint': v['fingerprint'], 'uid': v.get('uid') or '',
+                              'set_at': datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}
+    save_settings(s)
+    try:
+        audit('backup-encryption:set', 'fingerprint=' + v['fingerprint'])
+    except Exception:
+        pass
+    return jsonify({'ok': True, 'fingerprint': v['fingerprint'], 'uid': v.get('uid') or ''})
+
+
+@app.route('/api/console/backup-encryption', methods=['DELETE'])
+@login_required
+def console_backup_encryption_remove_api():
+    """Stop encrypting downloads. Console password required: it lets plain-text copies leave the box."""
+    data = request.get_json(silent=True) or {}
+    denied = _require_admin_password({'password': data.get('admin_password') or data.get('password') or ''})
+    if denied:
+        return denied
+    s = load_settings()
+    old = s.get('backup_encryption') or {}
+    s.pop('backup_encryption', None)
+    save_settings(s)
+    try:
+        audit('backup-encryption:remove', 'fingerprint=' + (old.get('fingerprint') or ''))
+    except Exception:
+        pass
+    return jsonify({'ok': True})
+
+
 @app.route('/api/console/stack-backup/<label>/download', methods=['POST'])
 @login_required
 def console_stack_backup_download_api(label):
@@ -127728,6 +128228,15 @@ def console_stack_backup_download_api(label):
         return denied
     if not any(b.get('label') == label for b in (load_settings().get('stack_backups') or [])):
         return jsonify({'error': 'backup not found'}), 404
+    # ops #2979: with a backup key saved, the download is encrypted to it. Checked before the bundle is
+    # staged, so a broken gpg or key fails in a second and never ends as a plain-text download.
+    enc, enc_err = _backup_encryption_prepare()
+    if enc_err:
+        return jsonify({'error': enc_err}), 503
+    if request.form.get('check') == '1':
+        # The page asks this first (password and key are good), so a refusal shows on the page and the
+        # real form post, which the browser turns into the file download, never navigates away.
+        return jsonify({'ok': True, 'encrypted': True} if enc else {'ok': True})
     src = os.path.join(STACK_BACKUP_DIR, label)
     tak = os.path.join(SNAPSHOT_DIR, label)
     # '.dl-' cannot collide with a backup label (labels start alphanumeric), and the
@@ -127753,7 +128262,20 @@ def console_stack_backup_download_api(label):
             pass
         return jsonify({'error': f'could not stage the backup for download: {str(e)[:200]}'}), 500
 
+    def _drop_staging():
+        try:
+            subprocess.run(_sudo_wrap(['rm', '-rf', staging]), capture_output=True, timeout=120)
+        except Exception:
+            pass
+
     def _stream():
+        if enc:
+            # ops #2979: tar | gpg. A gpg failure raises, so the download ends broken, never as plain text.
+            import backup_crypto
+            yield from backup_crypto.encrypted_stream(staging, label,
+                                                      enc['public_key'], enc['fingerprint'],
+                                                      on_done=_drop_staging)
+            return
         proc = subprocess.Popen(['tar', '-czf', '-', '-C', staging, label],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
@@ -127771,10 +128293,13 @@ def console_stack_backup_download_api(label):
                 pass
 
     try:
-        audit('stack-backup:download', label)
+        audit('stack-backup:download', label + (' (encrypted to ' + enc['fingerprint'] + ')' if enc else ''))
     except Exception:
         pass
     from flask import Response
+    if enc:
+        return Response(_stream(), headers={'Content-Disposition': f'attachment; filename="{label}.tar.gz.gpg"',
+                                            'Content-Type': 'application/octet-stream'})
     return Response(_stream(), headers={'Content-Disposition': f'attachment; filename="{label}.tar.gz"',
                                         'Content-Type': 'application/gzip'})
 
@@ -128504,8 +129029,16 @@ def takserver_snapshot_run_api():
     if _snapshot_status.get('running'):
         return jsonify({'ok': False, 'error': 'Snapshot already running'}), 409
     data   = request.get_json(force=True) or {}
-    source = data.get('source', 'manual')
+    source = data.get('source') or 'manual'
+    # The snapshot name follows the same rule as restore, download and delete (ops #2970).
+    # It is checked before the status changes, so a refused name starts nothing.
+    if not isinstance(source, str) or not _SNAPSHOT_LABEL_RE.fullmatch(source):
+        return jsonify({'ok': False, 'error': 'source must match [A-Za-z0-9._-]+'}), 400
     label  = data.get('label') or f"{source}-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}"
+    ok, label_or_err = _validate_snapshot_label(label)
+    if not ok:
+        return jsonify({'ok': False, 'error': label_or_err}), 400
+    label = label_or_err
     _snapshot_log = []
     _snapshot_status = {'running': True, 'complete': False, 'error': False}
 
@@ -128574,10 +129107,14 @@ def takserver_snapshot_download_api(label):
     snap_path = os.path.join(SNAPSHOT_DIR, safe_label)
     if not os.path.isdir(snap_path):
         return jsonify({'error': 'Snapshot not found'}), 404
+    # ops #2979: with a backup key saved, the download is encrypted to it (see the stack-backup download).
+    enc, enc_err = _backup_encryption_prepare()
+    if enc_err:
+        return jsonify({'error': enc_err}), 503
     if request.form.get('check') == '1':
         # The page asks this first, so a wrong password shows in its dialog and the real
         # form post (which the browser turns into the file download) never navigates away.
-        return jsonify({'ok': True})
+        return jsonify({'ok': True, 'encrypted': True} if enc else {'ok': True})
 
     # v10.0.5 non-root: the snapshot tree under /opt/tak/snapshots is root-owned
     # (config/keystores often 0600). tar run as takwerx would SILENTLY skip the
@@ -128610,7 +129147,19 @@ def takserver_snapshot_download_api(label):
             return jsonify({'error': 'Could not stage snapshot for download. '
                                      'See the console log for the reason.'}), 500
 
+    def _drop_staging():
+        if staging:
+            try: subprocess.run(_sudo_wrap(['rm', '-rf', staging]), capture_output=True, timeout=60)
+            except Exception: pass
+
     def _stream():
+        if enc:
+            # ops #2979: tar | gpg. A gpg failure raises, so the download ends broken, never as plain text.
+            import backup_crypto
+            yield from backup_crypto.encrypted_stream(src_dir, safe_label,
+                                                      enc['public_key'], enc['fingerprint'],
+                                                      on_done=_drop_staging)
+            return
         # Stream tar directly from disk — no in-memory buffering.
         # ops #2610: '--' ends the options, so a snapshot named '-I...' is a folder name to
         # tar, never an option (the label rule allows a leading '-').
@@ -128633,10 +129182,13 @@ def takserver_snapshot_download_api(label):
                 except Exception: pass
 
     try:
-        audit('tak_snapshot_download', f'label={safe_label}')
+        audit('tak_snapshot_download', f'label={safe_label}' + (f' encrypted={enc["fingerprint"]}' if enc else ''))
     except Exception:
         pass
     from flask import Response
+    if enc:
+        return Response(_stream(), headers={'Content-Disposition': f'attachment; filename="{safe_label}.tar.gz.gpg"',
+                                            'Content-Type': 'application/octet-stream'})
     return Response(
         _stream(),
         headers={
@@ -130561,7 +131113,7 @@ def _tak58_db_tls_expected():
 def _tak58_s1_carry_db_tls(s1, say):
     """Carry infra-TAK's database TLS from the OLD cluster onto the freshly upgraded one.
 
-    WHY THIS EXISTS (measured on test8 / Server One 190.102.110.222, 2026-09-27).
+    WHY THIS EXISTS (measured on a two-server test box, 2026-09-27).
     `_enable_server_one_db_tls()` puts four managed lines marked `# infra-TAK-dbtls` into
     Server One's postgresql.conf, keeps the cert/key INSIDE that cluster's data directory,
     and adds a `hostssl` rule to pg_hba.conf. `pg_upgradecluster` builds the new cluster with
@@ -131227,6 +131779,70 @@ def _tak_start_for_update(start_cmd, ulog, shell=False, timeout=240):
         ulog(f"\u26a0 The start command failed ({type(_e_start).__name__}). Checking TAK Server next.")
 
 
+def _tak_s1_db_install(s1_cfg, db_name, db_port, ulog):
+    """Two-server update: install the takserver-database package on Server One. The package type
+    says which package manager Server One has (ops #2940). False when the database is not there
+    and running after it."""
+    rpm = db_name.endswith('.rpm')
+    if rpm:
+        install_cmd = (f'cd /tmp && sudo dnf -y install ./{shlex.quote(db_name)} '
+                       '--setopt=clean_requirements_on_remove=false 2>&1; echo RC=$?')
+    else:
+        install_cmd = _s1_db_apt_install_cmd(db_name)   # GH #1639: past an apt hold, hold put back
+    ulog(f"Installing {db_name} on Server One{' (dnf)' if rpm else ''}...")
+    ok, install_out = _ssh_probe(s1_cfg, install_cmd, timeout=600)
+    lines = [l for l in (install_out or '').strip().split('\n') if l.strip() and 'NEEDRESTART' not in l]
+    for line in (lines[-12:] if rpm else lines):
+        upgrade_log.append("  " + line)
+    if rpm:
+        # dnf can exit non-zero on a re-install though the package is fine: ask PostgreSQL.
+        # ops #1685: join with '; '. The constant ends in "done; true", so a space made the shell run
+        # `true sudo -u postgres psql ...`: no output, no PG_OK, and a good upgrade was reported as failed.
+        verify_cmd = (_PG_REMOTE_PGSVC_SH + '; '
+                      'sudo -u postgres psql -lqt 2>/dev/null | grep -qw cot && systemctl is-active "$PGSVC" >/dev/null 2>&1 && echo PG_OK')
+        _, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=15)
+        good = 'PG_OK' in (vout or '')
+    elif ok:
+        return True
+    else:
+        # Verify PG is still running (SchemaManager may exit non-zero with warnings)
+        _ssh_probe(s1_cfg, _pg_ctl_cmd('start', db_port) + ' >/dev/null 2>&1; true', timeout=20)
+        verify_cmd = 'sudo -u postgres psql -lqt 2>/dev/null | grep -q cot && ' + _pg_isready_cmd(db_port) + ' && echo PG_OK'
+        vok, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=10)
+        good = bool(vok and 'PG_OK' in (vout or ''))
+        if good:
+            ulog("⚠ Install had warnings but PostgreSQL is running and cot database exists")
+    if not good:
+        ulog("✗ Database upgrade failed on Server One (PostgreSQL/cot check did not pass).")
+    return good
+
+
+def _tak_s1_schema_step(s1_cfg, db_port, db_password, ulog):
+    """The database .rpm does NOT build or upgrade the schema (rhel-split-schema-build), so run
+    SchemaManager on Server One after it. Without this the new core answers 500 on /oauth/token.
+    False means: leave TAK Server stopped."""
+    if not db_password:
+        ulog("⚠ No DB password available — cannot run SchemaManager on Server One. Schema NOT upgraded.")
+        return True
+    schema_cmd, schema_stdin = _schema_manager_upgrade_sh(db_port, db_password, tail=12)
+    _, scout = _ssh_probe(s1_cfg, schema_cmd, timeout=300, stdin_data=schema_stdin)
+    for line in (scout or '').strip().split('\n')[-12:]:
+        if line.strip(): upgrade_log.append("  " + line)
+    _why = _tak_schema_output_failure(scout)                        # 10.5.0 T2
+    if _why:
+        ulog("✗ Server One: " + _why)
+        ulog("  TAK Server is left STOPPED rather than starting a new core on an old schema. "
+             "Fix Java on Server One and run the update again, or roll back from the backup.")
+        return False
+    if 'up to date' in (scout or '') or 'Successfully applied' in (scout or ''):
+        ulog("✓ TAK schema applied on Server One (SchemaManager upgrade)")
+    elif 'NO_SCHEMA_MANAGER' in (scout or ''):
+        ulog("⚠ SchemaManager.jar not found on Server One — schema NOT upgraded; 8446 login may 500 on a breaking jump.")
+    else:
+        ulog("⚠ SchemaManager did not confirm — verify Server One cot tables; 8446 login may 500 on a breaking jump.")
+    return True
+
+
 def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg):
     """Two-server upgrade: core first (local), then database (SSH to Server One)."""
     def ulog(msg):
@@ -131347,36 +131963,21 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
         ok, scp_out = _scp_to_host(s1_cfg, db_pkg_path, '/tmp/', timeout=300)
         if not ok:
             ulog(f"✗ SCP failed: {(scp_out or '')[:300]}")
-            ulog("Core was upgraded but database was NOT. You can manually install the database .deb on Server One.")
+            ulog("Core was upgraded but database was NOT. You can manually install the database package on Server One.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True})
             return
         ulog("✓ Package copied to Server One")
 
-        install_cmd = _s1_db_apt_install_cmd(db_name)   # GH #1639: past an apt hold, hold put back
-        ulog(f"Installing {db_name} on Server One...")
-        ok, install_out = _ssh_probe(s1_cfg, install_cmd, timeout=600)
-        if install_out:
-            for line in (install_out or '').strip().split('\n'):
-                if line.strip() and 'NEEDRESTART' not in line:
-                    upgrade_log.append("  " + line)
-        if not ok:
-            # Verify PG is still running (SchemaManager may exit non-zero with warnings)
-            _ssh_probe(s1_cfg, _pg_ctl_cmd('start', db_port) + ' >/dev/null 2>&1; true', timeout=20)
-            verify_cmd = 'sudo -u postgres psql -lqt 2>/dev/null | grep -q cot && ' + _pg_isready_cmd(db_port) + ' && echo PG_OK'
-            vok, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=10)
-            if vok and 'PG_OK' in (vout or ''):
-                ulog("⚠ Install had warnings but PostgreSQL is running and cot database exists")
-            else:
-                ulog(f"✗ Database upgrade failed on Server One")
-                ulog("Core was upgraded but database upgrade had issues. Check Server One manually.")
-                upgrade_status.update({'running': False, 'complete': False, 'error': True})
-                return
+        if not _tak_s1_db_install(s1_cfg, db_name, db_port, ulog):
+            ulog("Core was upgraded but database upgrade had issues. Check Server One manually.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
         _dm, _dw, _dh = _tak_remote_db_pkg_matches(s1_cfg, db_pkg_path)
         if _dm is False:
             ulog(f"✗ Server One still reports takserver-database {_tak_fmt_release(_dh)}, not "
                  f"{_tak_fmt_release(_dw)}. The core here is already upgraded, so TAK Server is "
                  "left STOPPED instead of starting a new core on an old database.")
-            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the apt lines "
+            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the install lines "
                  "above), then run the update again with the same two packages.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True})
             return
@@ -131409,6 +132010,13 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
                 ulog("✓ DB credential verified after upgrade")
             else:
                 ulog(f"⚠ DB credential check failed after upgrade: {pw_msg}")
+
+        if db_name.endswith('.rpm'):   # ops #2940: Server One is Rocky/RHEL
+            ulog("")
+            ulog("Applying TAK schema on Server One (SchemaManager)...")
+            if not _tak_s1_schema_step(s1_cfg, db_port, db_password, ulog):
+                upgrade_status.update({'running': False, 'complete': False, 'error': True})
+                return
 
         # ops #1570: the database package rewrote postgresql.conf and pg_hba.conf on Server One
         # (TLS, keepalives, the hostssl rule). Put them back before TAK starts.
@@ -131637,33 +132245,22 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         ok, scp_out = _scp_to_host(s1_cfg, db_rpm_path, '/tmp/', timeout=300)
         if not ok:
             ulog(f"✗ SCP failed: {(scp_out or '')[:300]}")
-            ulog("Core was upgraded but database was NOT. You can manually `dnf install` the database .rpm on Server One.")
+            ulog("Core was upgraded but database was NOT. You can manually install the database package on Server One.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
         ulog("✓ Package copied to Server One")
-        install_cmd = f'cd /tmp && sudo dnf -y install ./{db_name} --setopt=clean_requirements_on_remove=false 2>&1; echo RC=$?'
-        ulog(f"Installing {db_name} on Server One (dnf)...")
-        ok, install_out = _ssh_probe(s1_cfg, install_cmd, timeout=600)
-        for line in (install_out or '').strip().split('\n')[-12:]:
-            if line.strip(): upgrade_log.append("  " + line)
-        # dnf can exit non-zero on a re-install though the pkg is fine — verify PG + cot on Server One.
-        # ops #1685: join with '; '. The constant ends in "done; true", so a space made the shell run
-        # `true sudo -u postgres psql ...`: no output, no PG_OK, and a good upgrade was reported as failed.
-        verify_cmd = (_PG_REMOTE_PGSVC_SH + '; '
-                      'sudo -u postgres psql -lqt 2>/dev/null | grep -qw cot && systemctl is-active "$PGSVC" >/dev/null 2>&1 && echo PG_OK')
-        vok, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=15)
+        if not _tak_s1_db_install(s1_cfg, db_name, db_port, ulog):
+            ulog("Core was upgraded but database upgrade had issues. Check Server One manually.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
         _dm, _dw, _dh = _tak_remote_db_pkg_matches(s1_cfg, db_rpm_path)
         if _dm is False:
             ulog(f"✗ Server One still reports takserver-database {_tak_fmt_release(_dh)}, not "
                  f"{_tak_fmt_release(_dw)}. The core here is already upgraded, so TAK Server is "
                  "left STOPPED instead of starting a new core on an old database.")
-            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the dnf lines "
+            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the install lines "
                  "above), then run the update again with the same two packages.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
-        if 'PG_OK' in (vout or ''):
-            ulog("✓ Database package upgraded on Server One (PostgreSQL running, cot present)")
-        else:
-            ulog("✗ Database upgrade failed on Server One (PostgreSQL/cot check did not pass). Check Server One manually.")
-            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+        ulog("✓ Database package upgraded on Server One"
+             + (" (PostgreSQL running, cot present)" if db_name.endswith('.rpm') else ""))
 
         # Re-fetch password from Server One — the DB rpm upgrade may have regenerated it.
         fresh_pw, _pw_err = _fetch_db_password_from_server_one(s1_cfg)
@@ -131688,29 +132285,12 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
             ulog("✓ DB credential verified after upgrade" if pw_ok else f"⚠ DB credential check failed after upgrade: {pw_msg}")
 
         # ━━━ Step 4/5: Build schema on Server One (SchemaManager) ━━━
-        # The .noarch.rpm does NOT build/upgrade the schema (rhel-split-schema-build). Run it
-        # explicitly against the split DB so the new version's deltas land, else the upgraded
-        # core 500s on /oauth/token. Idempotent 'upgrade' (mirrors _setup_server_one_rhel Step 7).
+        # Idempotent 'upgrade' (mirrors _setup_server_one_rhel Step 7). A .deb builds it itself.
         ulog(""); ulog("━━━ Step 4/5: Applying TAK schema on Server One (SchemaManager) ━━━")
-        if db_password:
-            schema_cmd, schema_stdin = _schema_manager_upgrade_sh(db_port, db_password, tail=12)
-            _, scout = _ssh_probe(s1_cfg, schema_cmd, timeout=300, stdin_data=schema_stdin)
-            for line in (scout or '').strip().split('\n')[-12:]:
-                if line.strip(): upgrade_log.append("  " + line)
-            _why = _tak_schema_output_failure(scout)                        # 10.5.0 T2
-            if _why:
-                ulog("✗ Server One: " + _why)
-                ulog("  TAK Server is left STOPPED rather than starting a new core on an old schema. "
-                     "Fix Java on Server One and run the update again, or roll back from the backup.")
-                upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
-            if 'up to date' in (scout or '') or 'Successfully applied' in (scout or ''):
-                ulog("✓ TAK schema applied on Server One (SchemaManager upgrade)")
-            elif 'NO_SCHEMA_MANAGER' in (scout or ''):
-                ulog("⚠ SchemaManager.jar not found on Server One — schema NOT upgraded; 8446 login may 500 on a breaking jump.")
-            else:
-                ulog("⚠ SchemaManager did not confirm — verify Server One cot tables; 8446 login may 500 on a breaking jump.")
-        else:
-            ulog("⚠ No DB password available — cannot run SchemaManager on Server One. Schema NOT upgraded.")
+        if db_name.endswith('.deb'):   # ops #2940: Server One is Ubuntu/Debian
+            ulog("✓ The .deb database package applied the schema")
+        elif not _tak_s1_schema_step(s1_cfg, db_port, db_password, ulog):
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
 
         # ops #1570: the database package rewrote postgresql.conf and pg_hba.conf on Server One
         # (TLS, keepalives, the hostssl rule). Put them back before TAK starts.
@@ -149922,6 +150502,29 @@ def _startup_coreconfig_remote_private():
     _coreconfig_remote_keep_private(lambda m: print(f"Startup migration: {m}", flush=True))
 
 threading.Thread(target=_startup_coreconfig_remote_private, daemon=True).start()
+
+
+def _startup_refresh_server_one_health_agent():
+    """On every console boot (Update Now restarts it), a two-server install's database server
+    gets this console's Guard Dog health agent and its sign-in token. Until then an agent from
+    an older version has no sign-in, and the page says so. Only an agent that is already
+    installed is touched; no firewall change. Daemon thread: an unreachable database server
+    never blocks boot."""
+    try:
+        if not os.path.isdir('/opt/tak-guarddog'):
+            return
+        cfg = _get_tak_deployment_config(load_settings())
+        s1 = cfg.get('server_one', {})
+        key = (s1.get('ssh_key_path') or '').strip()
+        if not (cfg.get('mode') == 'two_server' and (s1.get('host') or '').strip()
+                and key and os.path.exists(os.path.expanduser(key))):
+            return
+        _changed, msg = _refresh_health_agent_on_server_one(s1)
+        print(f"Startup migration: Server One health agent: {msg}", flush=True)
+    except Exception as _e:
+        print(f"Startup migration: Server One health agent error (non-fatal): {type(_e).__name__}", flush=True)
+
+threading.Thread(target=_startup_refresh_server_one_health_agent, daemon=True).start()
 
 
 def _startup_ensure_metrics_collector():

@@ -208,6 +208,23 @@ def test_a_rhel_two_server_pair_reads_its_rpm_files(tmp_path):
     assert _state(tmp_path / 'old', '5.8-RELEASE104', [], mode='two_server', family='rhel') is None
 
 
+@pytest.mark.parametrize('family,core_ext,db_name', [
+    ('debian', 'deb', 'takserver-database-5.9-RELEASE24.noarch.rpm'),
+    ('rhel', 'rpm', DB59),
+])
+def test_a_mixed_os_pair_gets_its_card(tmp_path, family, core_ext, db_name):
+    # ops #2940: Server One runs the other OS, so the database file is the other package type.
+    core = {'deb': CORE59, 'rpm': 'takserver-core-5.9-RELEASE24.noarch.rpm'}[core_ext]
+    _stamp(tmp_path, [(core, 2000), (db_name, 2100)])
+    st = _state(tmp_path, '5.8-RELEASE104', [], mode='two_server', family=family)
+    assert st and st['kind'] == 'upgrade' and st['staged'] == core
+
+
+def test_a_mixed_os_pair_is_not_offered_59_on_a_58_database_file(tmp_path):
+    _stamp(tmp_path, [('takserver-database-5.8-RELEASE104.noarch.rpm', 1000), (CORE59, 2000)])
+    assert _state(tmp_path, '5.8-RELEASE104', [], mode='two_server') is None
+
+
 def test_update_now_never_offers_59_by_itself():
     # the card is only data; nothing in it starts a run, and the upgrade route asks the admin password
     body = _seg('takserver_59_upgrade')

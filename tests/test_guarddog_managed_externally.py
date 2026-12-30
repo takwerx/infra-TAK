@@ -36,11 +36,11 @@ Proofs:
      tool's name and answers healthy.
 """
 
-import importlib.util
 import os
 import pathlib
 import stat
 import subprocess
+import types
 
 import pytest
 
@@ -243,9 +243,12 @@ esac
 # --- 4. /health -----------------------------------------------------------------------------
 
 def _health_module():
-    spec = importlib.util.spec_from_file_location('gd_health_endpoint', GD / 'tak-health-endpoint.py')
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # Compiled here, not imported from its path: an import leaves scripts/guarddog/__pycache__
+    # behind, and other tests (test_diagnostics_fixes, broker_gd_render_ops645) read every entry
+    # of that folder as a script, so they fail with IsADirectoryError when they run after this.
+    path = GD / 'tak-health-endpoint.py'
+    mod = types.ModuleType('gd_health_endpoint')
+    exec(compile(path.read_text(encoding='utf-8'), str(path), 'exec'), mod.__dict__)
     return mod
 
 
