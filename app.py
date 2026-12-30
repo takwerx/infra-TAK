@@ -12980,24 +12980,24 @@ ACCESS_HARDEN_KEYS = ('ClientAliveInterval', 'ClientAliveCountMax', 'LoginGraceT
                       'PubkeyAuthentication', 'X11Forwarding', 'X11UseLocalhost')
 
 
-def _ac_call(action):
+def _ac_call(action, timeout=120):
     """Run the access_harden op. Returns (ok, result dict or error text). `broker_old` is True
     when the broker is older than this console (it answers `unknown op`), which is not a fault:
     the broker restarts at Update Now and the next console start tries again."""
     if not _sys.platform.startswith('linux'):
         return True, {'ok': True, 'skipped': 'not Linux'}
-    if action not in ('status', 'apply', 'revert'):
+    if action not in ('status', 'apply', 'revert', 'auditd'):
         return False, 'bad action %r' % (action,)
     if _broker_should_route() and _broker_available():
         try:
-            r = _broker_request({'op': 'access_harden', 'action': action}, timeout=120)
+            r = _broker_request({'op': 'access_harden', 'action': action}, timeout=timeout)
         except BrokerError as e:
             return False, 'broker unreachable: %s' % e
         except Exception as e:
             return False, 'broker request failed: %s' % str(e)[:200]
         if not r.get('ok'):
             err = (r.get('error') or 'broker refused the request')[:300]
-            if 'unknown op' in err:
+            if 'unknown op' in err or 'action must be one of' in err:
                 return False, 'broker too old, restart pending (%s)' % err
             return False, err
         return True, r
@@ -13117,6 +13117,88 @@ def _ensure_access_hardening(plog=None):
         return False
 
 
+# ops #2977 item 2: Hardened installs auditd and turns it on where the OS has not. A separate
+# control, so a box that cannot get the package (no network) still gets the other controls.
+# Revert leaves auditd running: you do not un-audit.
+def _ad_apply(h, log):
+    """Install and start auditd. True on every outcome except a console that cannot reach a
+    broker at all: a missing package, an offline box or an older broker is a note, never a
+    reason to roll Hardened back."""
+    ok, r = _ac_call('auditd', timeout=720)
+    rec = h.setdefault('applied', {})
+    if not ok:
+        reason = str(r)[:200]
+        rec['W10_auditd'] = {'skipped': reason, 'retry': 'broker too old' in reason}
+        log('W10: auditd not set up (%s)%s' % (reason, '; the next console start tries again'
+                                               if rec['W10_auditd']['retry'] else ''))
+        return True
+    r = r if isinstance(r, dict) else {}
+    rec['W10_auditd'] = {'notes': list(r.get('notes') or []), 'skipped': str(r.get('skipped') or '')[:260]}
+    if r.get('skipped'):
+        log('W10: auditd not running (%s)' % str(r.get('skipped'))[:200])
+    else:
+        log('W10: auditd running%s' % (('; ' + '; '.join(r.get('notes') or [])) if r.get('notes') else ''))
+    return True
+
+
+def _ad_revert(h, log):
+    (h.get('applied') or {}).pop('W10_auditd', None)
+    log('W10: auditd left running (audit is one-way)')
+    return True
+
+
+def _ad_verify(h):
+    rec = (h.get('applied') or {}).get('W10_auditd')
+    if not isinstance(rec, dict):
+        return (False, 'auditd not set up')
+    if rec.get('retry'):
+        return (False, 'broker too old, restart pending')
+    ok, r = _ac_call('status')
+    if not ok:
+        return (False, str(r)[:200])
+    if not isinstance(r, dict) or r.get('skipped'):
+        return (True, 'not applicable on this host')
+    a = r.get('auditd')
+    if not isinstance(a, dict):
+        return (False, 'broker too old, restart pending')
+    if a.get('active'):
+        return (True, 'auditd running%s' % ('' if a.get('enabled') else ' (not enabled at boot)'))
+    if rec.get('skipped'):
+        return (True, 'auditd not set up: %s' % rec['skipped'][:200])
+    return (False, 'auditd is not running')
+
+
+def _hardening_control_w10():
+    """W10 — the Linux audit daemon."""
+    return {'key': 'W10_auditd', 'title': 'Linux audit daemon (auditd)',
+            'desc': 'Installs auditd if the server has none, and turns it on so it starts at boot. '
+                    'Its log files have a fixed size cap. Turning Hardened off leaves auditd running. '
+                    'A server that cannot download the package skips this step and still gets the other controls.',
+            'apply': _ad_apply, 'verify': _ad_verify, 'revert': _ad_revert}
+
+
+def _ensure_auditd(plog=None):
+    """Update Now: a box that is already Hardened gets auditd at console start. Standard: nothing.
+    Idempotent: a box that verifies is left alone. Best effort: never raises."""
+    log = plog or (lambda m: print(m, flush=True))
+    try:
+        if not is_hardened():
+            return False
+        h = load_hardening()
+        verdict = _ad_verify(h)
+        if verdict[0]:
+            return False
+        lines = ['was: %s' % verdict[1]]
+        done = _ad_apply(h, lines.append)
+        if done:
+            save_hardening(h)
+        log('Startup migration: auditd (ops #2977): %s' % '; '.join(lines)[:300])
+        return bool(done)
+    except Exception as e:
+        log('Startup migration: auditd skipped (non-fatal): %s' % str(e)[:160])
+        return False
+
+
 def _hardening_registry():
     """Ordered control list. Apply runs in order; revert runs in reverse.
     W1 (the risky auth flip) is always LAST so a working revert exists before it."""
@@ -13128,6 +13210,7 @@ def _hardening_registry():
         _hardening_control_w4(),
         _hardening_control_w8(),
         _hardening_control_w9(),
+        _hardening_control_w10(),
         _hardening_control_w1(),
     ]
 
@@ -153549,6 +153632,12 @@ def _startup_migrations():
             _ensure_access_hardening()
         except Exception as _ac_err:
             print(f"Startup migration: access hardening error (non-fatal): {_ac_err}")
+
+        # ops #2977 item 2: auditd on Hardened boxes.
+        try:
+            _ensure_auditd()
+        except Exception as _ad_err:
+            print(f"Startup migration: auditd error (non-fatal): {_ad_err}")
 
         # v0.9.24 Item 3 + v0.9.26-alpha hotfix #3: Bump PgBouncer pool sizing
         # on existing installs. v0.9.23 shipped 25/5 (30-conn ceiling); v0.9.24

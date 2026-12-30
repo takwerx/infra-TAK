@@ -9731,7 +9731,7 @@ ACCESS_SUDOERS = '/etc/sudoers.d/99-infra-tak-hardened'
 ACCESS_SUDO_LOG = '/var/log/sudo.log'
 ACCESS_LOGROTATE = '/etc/logrotate.d/infra-tak-sudo'
 ACCESS_STATE = '/var/lib/takwerx-broker/access-harden.json'
-ACCESS_ACTIONS = ('status', 'apply', 'revert')
+ACCESS_ACTIONS = ('status', 'apply', 'revert', 'auditd')   # auditd: ops #2977 item 2
 # Keys and values from the CIS Ubuntu 22.04 profile (OpenSCAP). Keep this list short and
 # lock-out safe: every line is a value sshd already uses by default or only drops a dead peer.
 # MaxAuthTries is NOT here on purpose: at 4 an operator whose ssh-agent holds 5 keys or more is
@@ -10373,7 +10373,8 @@ def _access_status():
             'sudo': {'present': sudo_match is not None, 'matches': bool(sudo_match),
                      'logrotate': os.path.exists(ACCESS_LOGROTATE)},
             'cron': cron, 'saved': bool(_access_state_load()),
-            'skipped': list(_access_state_load().get('skipped') or [])}
+            'skipped': list(_access_state_load().get('skipped') or []),
+            'auditd': _access_auditd_state()}
 
 
 def _access_revert_files(st):
@@ -10449,6 +10450,105 @@ def _access_apply():
     return out
 
 
+# ── auditd (ops #2977 item 2): Hardened installs auditd and turns it on where the OS has not ──
+# Fixed argv only. No package name, path or option comes from a request. Revert leaves auditd
+# alone (you do not un-audit; on Rocky and RHEL systemd refuses to stop auditd anyway).
+ACCESS_AUDITD_APT_LOCK_WAIT = 300
+ACCESS_AUDITD_INSTALL_TIMEOUT = 600
+
+
+def _access_pkg_run(argv, timeout=600):
+    """Run a package manager with a fixed argv. Absolute binary, fixed environment."""
+    exe = shutil.which(os.path.basename(argv[0]), path=BROKER_TRUSTED_PATH)
+    if not exe:
+        return 127, f'{argv[0]} not found'
+    env = {'PATH': BROKER_TRUSTED_PATH, 'LC_ALL': 'C', 'DEBIAN_FRONTEND': 'noninteractive'}
+    try:
+        r = subprocess.run([exe] + list(argv[1:]), capture_output=True, text=True, timeout=timeout,
+                           cwd='/', env=env)
+    except subprocess.TimeoutExpired:
+        return 124, f'{argv[0]} did not finish in {timeout}s'
+    except OSError as e:
+        return 126, f'{argv[0]} could not run: {e}'
+    return r.returncode, ((r.stdout or '') + (r.stderr or '')).strip()
+
+
+def _access_auditd_state():
+    """What auditd looks like now: installed, active (running), enabled (starts at boot)."""
+    installed = bool(shutil.which('auditd', path=BROKER_TRUSTED_PATH))
+    sc = shutil.which('systemctl', path=BROKER_TRUSTED_PATH)
+    active = enabled = False
+    if installed and sc:
+        try:
+            rc, out = _access_run([sc, 'is-active', 'auditd'], timeout=20)
+            active = rc == 0 and out.strip() == 'active'
+            rc, out = _access_run([sc, 'is-enabled', 'auditd'], timeout=20)
+            enabled = rc == 0 and out.strip().split('\n')[0] in ('enabled', 'enabled-runtime', 'static',
+                                                                    'alias', 'indirect', 'generated')
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return {'installed': installed, 'active': active, 'enabled': enabled}
+
+
+def _access_auditd_install():
+    """Install the package with a fixed argv. Returns an error text, or '' when it worked."""
+    fam = _wazuh_family()
+    if fam == 'debian':
+        install = ['apt-get', '-o', f'DPkg::Lock::Timeout={ACCESS_AUDITD_APT_LOCK_WAIT}',
+                   'install', '-y', '-q', 'auditd']
+        rc, out = _access_pkg_run(install, ACCESS_AUDITD_INSTALL_TIMEOUT)
+        if rc != 0 and 'Unable to locate package' in out:     # a box that never ran apt-get update
+            _access_pkg_run(['apt-get', '-o', f'DPkg::Lock::Timeout={ACCESS_AUDITD_APT_LOCK_WAIT}',
+                             'update', '-q'], ACCESS_AUDITD_INSTALL_TIMEOUT)
+            rc, out = _access_pkg_run(install, ACCESS_AUDITD_INSTALL_TIMEOUT)
+    elif fam == 'rhel':
+        mgr = 'dnf' if shutil.which('dnf', path=BROKER_TRUSTED_PATH) else 'yum'
+        rc, out = _access_pkg_run([mgr, '-y', '-q', 'install', 'audit'], ACCESS_AUDITD_INSTALL_TIMEOUT)
+    else:
+        return 'no apt-get or dnf on this server'
+    if rc != 0:
+        return ('the package install failed: ' + out[-200:].replace('\n', ' '))[:260]
+    return ''
+
+
+def _access_auditd_apply():
+    """Idempotent. Never a failure of the whole Hardened apply: a box that cannot get the package
+    (no network, no repo) answers ok with `skipped` text and the console shows it."""
+    notes = []
+    stt = _access_auditd_state()
+    if not stt['installed']:
+        err = _access_auditd_install()
+        stt = _access_auditd_state()
+        if err or not stt['installed']:
+            return {'ok': True, 'auditd': stt, 'skipped': err or 'auditd is not on the server after the install',
+                    'notes': notes}
+        notes.append('auditd installed')
+    sc = shutil.which('systemctl', path=BROKER_TRUSTED_PATH)
+    if not sc:
+        return {'ok': True, 'auditd': stt, 'skipped': 'no systemctl on this server', 'notes': notes}
+    problems = []
+    try:
+        if not stt['enabled']:
+            rc, out = _access_run([sc, 'enable', 'auditd'], timeout=60)
+            if rc != 0 and not _access_auditd_state()['enabled']:
+                problems.append('enable: ' + out[-120:].replace('\n', ' '))
+            else:
+                notes.append('auditd enabled at boot')
+        if not stt['active']:
+            rc, out = _access_run([sc, 'start', 'auditd'], timeout=60)
+            if rc != 0 and not _access_auditd_state()['active']:
+                problems.append('start: ' + out[-120:].replace('\n', ' '))
+            else:
+                notes.append('auditd started')
+    except (OSError, subprocess.TimeoutExpired) as e:
+        problems.append(f'{type(e).__name__}: {str(e)[:100]}')
+    stt = _access_auditd_state()
+    out = {'ok': True, 'auditd': stt, 'notes': notes}
+    if problems or not stt['active']:
+        out['skipped'] = ('auditd is not running: ' + '; '.join(problems))[:260]
+    return out
+
+
 def _do_access_harden(req):
     action = req.get('action')
     with _ACCESS_LOCK:
@@ -10456,6 +10556,8 @@ def _do_access_harden(req):
             return _access_status()
         if action == 'apply':
             return _access_apply()
+        if action == 'auditd':
+            return _access_auditd_apply()
         problems = _access_revert_files(_access_state_load())
         if not problems:
             _access_remove(ACCESS_STATE)
