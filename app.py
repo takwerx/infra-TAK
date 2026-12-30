@@ -126939,6 +126939,13 @@ def run_takserver_59_rollback(label, pkg_name):
         if not _tak_precheck_coreconfig(plog, what='Roll back'):      # ops #2776: the older package runs the DB scripts too
             _rollback_status = {'running': False, 'complete': False, 'error': True}
             return
+        # ops #2958: a managed database that cannot take the snapshot must stop this before the package swap.
+        ok, safe_label = _validate_snapshot_label(label)
+        why = _tak_rollback_external_precheck(os.path.join(SNAPSHOT_DIR, safe_label), plog)[1] if ok else None
+        if why:
+            plog(f"✗ {why} Nothing was changed.")
+            _rollback_status = {'running': False, 'complete': False, 'error': True}
+            return
         if not _tak_ensure_java_major(17, plog):
             plog("✗ Java 17 is not ready. Nothing was changed.")
             _rollback_status = {'running': False, 'complete': False, 'error': True}
@@ -127524,6 +127531,213 @@ def _tak_rollback_prepare_local_db(plog, who='rollback'):
     return True
 
 
+# A restore into a managed database does not replay what its admin user owns: the database user is
+# not a superuser and may not. --clean never drops any of these, so they stay as they are.
+_PG_TOC_KEEP_AS_IS_RE = re.compile(
+    r'^\d+; \d+ \d+ (EXTENSION - |COMMENT - EXTENSION |SCHEMA - public |COMMENT - SCHEMA public '
+    r'|ACL - SCHEMA public |ACL public TABLE spatial_ref_sys |ACL pg_catalog |DEFAULT ACL '
+    r'|TABLE DATA public spatial_ref_sys )')
+
+
+def _tak_external_psql(external_db, sql, password=None, psql='psql'):
+    """One query against the managed database over TCP. Returns the completed process."""
+    env = dict(os.environ, PGCONNECT_TIMEOUT='15',
+               PGPASSWORD=(external_db.get('password') or '') if password is None else password)
+    return subprocess.run([psql, '-h', external_db['host'], '-p', str(external_db.get('port') or 5432),
+                           '-U', external_db.get('user') or 'martiuser', '-d', external_db.get('name') or 'cot',
+                           '-X', '-w', '-t', '-A', '-c', sql],
+                          capture_output=True, text=True, timeout=30, env=env)
+
+
+def _tak_external_cot_table_oid(external_db):
+    """The id of the managed database's schema_version table, or None."""
+    try:
+        r = _tak_external_psql(external_db, "select oid from pg_class where relname='schema_version' "
+                                            "and relkind='r' and relnamespace='public'::regnamespace")
+        return int(r.stdout.strip()) if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def _tak_rollback_external_precheck(snap_path, plog):
+    """ops #2958: what a restore into an External / Managed DB needs, asked before anything changes.
+
+    Returns (target, None), (None, why), or (None, None) when this box is not in that mode. The
+    local PostgreSQL is never a fallback."""
+    cfg = _get_tak_deployment_config(load_settings())
+    if cfg.get('mode') != 'external_db':
+        return None, None
+    edb = dict(cfg.get('external_db') or {})
+    edb['host'] = (edb.get('host') or '').strip()
+    major, why = _tak58_managed_pg_major(edb)
+    if major is None:
+        return None, f"The managed database did not answer, so this snapshot cannot be restored: {why}."
+    pg_restore = _pg_client_bin('pg_restore', major, plog)
+    if not pg_restore or not os.path.exists(os.path.join(os.path.dirname(pg_restore), 'psql')):
+        return None, (f"No PostgreSQL {major} (or newer) client is installed and it could not be installed, "
+                      f"so the managed database cannot be restored.")
+    # psql runs what pg_restore writes: without \restrict a crafted object name in the dump can run a command here.
+    try:
+        probe = _tak_external_psql(edb, '\\restrict probe', psql=os.path.join(os.path.dirname(pg_restore), 'psql'))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"The managed database did not answer, so this snapshot cannot be restored: {str(e)[:120]}."
+    if probe.returncode != 0:
+        said = (probe.stderr or '').strip()
+        if 'restrict' in said:
+            return None, ("The PostgreSQL client on this server is too old to restore a snapshot safely. "
+                          "Update the postgresql-client packages, then restore again.")
+        return None, f"The managed database refused the connection, so this snapshot cannot be restored: {said[:160]}."
+
+    cc_path = os.path.join(snap_path, 'CoreConfig.xml')
+    if os.path.exists(cc_path):
+        try:
+            conn = re.search(r'<connection\b[^>]*>', _read_coreconfig(cc_path))
+        except OSError as e:
+            return None, f"The snapshot's CoreConfig.xml could not be read ({str(e)[:120]})."
+        conn = conn.group(0) if conn else ''
+        url = re.search(r'jdbc:postgresql://([^:/"\'?]+)(?::(\d+))?/([A-Za-z0-9_]+)', conn)
+        if not url:
+            return None, "The snapshot's CoreConfig.xml does not name a database that can be checked."
+        port, name = int(edb.get('port') or 5432), edb.get('name') or 'cot'
+        snap_db = (url.group(1).lower().rstrip('.'), int(url.group(2) or 5432), url.group(3))
+        if snap_db != (edb['host'].lower().rstrip('.'), port, name):
+            return None, (f"The snapshot's CoreConfig.xml connects TAK Server to {url.group(1)}:{snap_db[1]}/"
+                          f"{snap_db[2]}, but this install uses the managed database {edb['host']}:{port}/{name}. "
+                          f"This snapshot belongs to another database.")
+        pm = re.search(r'\bpassword\s*=\s*["\']([^"\']*)["\']', conn)
+        old_password = html.unescape(pm.group(1)) if pm else ''
+        if old_password != (edb.get('password') or ''):
+            try:
+                login_ok = _tak_external_psql(edb, 'select 1', password=old_password).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                login_ok = False
+            if not login_ok:
+                return None, ("The snapshot's CoreConfig.xml holds a database password that the managed "
+                              "database does not accept, so TAK Server could not connect after the restore.")
+    return {'edb': edb, 'pg_restore': pg_restore}, None
+
+
+def _tak_restore_dump_over_tcp(dump_path, external_db, pg_restore):
+    """Restore a custom-format dump into a managed database in ONE transaction. Returns None, or why not.
+
+    pg_restore writes SQL into psql, and COMMIT is sent only after pg_restore read the whole dump.
+    `pg_restore --single-transaction` cannot be used: a client from PostgreSQL 17 on sets
+    transaction_timeout, which an older server rejects."""
+    psql = os.path.join(os.path.dirname(pg_restore), 'psql')
+    toc = subprocess.run([pg_restore, '-l', dump_path], capture_output=True, text=True, timeout=600)
+    if toc.returncode != 0:
+        return f"the dump could not be read: {(toc.stderr or '').strip()[:200]}"
+    env = dict(os.environ, PGCONNECT_TIMEOUT='15', PGPASSWORD=external_db.get('password') or '')
+    limit = _cot_dump_timeout(os.path.getsize(dump_path) * 10)
+    with tempfile.TemporaryDirectory() as tmp:
+        list_path = os.path.join(tmp, 'toc.list')
+        with open(list_path, 'w') as f:
+            f.writelines(ln + '\n' for ln in toc.stdout.splitlines() if not _PG_TOC_KEEP_AS_IS_RE.match(ln))
+        with open(os.path.join(tmp, 'restore.err'), 'w+b') as rerr, open(os.path.join(tmp, 'psql.err'), 'w+b') as perr:
+            src = subprocess.Popen([pg_restore, '-f', '-', '--clean', '--if-exists', '-L', list_path, dump_path],
+                                   stdout=subprocess.PIPE, stderr=rerr)
+            dst = subprocess.Popen([psql, '-h', external_db['host'], '-p', str(external_db.get('port') or 5432),
+                                    '-U', external_db.get('user') or 'martiuser',
+                                    '-d', external_db.get('name') or 'cot',
+                                    '-X', '-q', '-w', '-v', 'ON_ERROR_STOP=1'],
+                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=perr, env=env)
+            timed_out = threading.Event()
+
+            def _stop():
+                timed_out.set()
+                src.kill()
+                dst.kill()
+
+            timer = threading.Timer(limit, _stop)
+            timer.start()
+            try:
+                dst.stdin.write(b'BEGIN;\n')
+                # Only the settings at the top are edited; table data passes through untouched.
+                for line in src.stdout:
+                    if line.startswith(b'SET transaction_timeout'):
+                        continue
+                    if line.startswith(b'SET lock_timeout'):
+                        line = b"SET lock_timeout = '10min';\n"
+                    dst.stdin.write(line)
+                    if line.startswith((b'DROP ', b'ALTER ', b'CREATE ', b'COPY ')):
+                        break
+                shutil.copyfileobj(src.stdout, dst.stdin)
+                if src.wait() == 0 and not timed_out.is_set():
+                    dst.stdin.write(b'COMMIT;\n')
+            except BrokenPipeError:
+                pass  # psql stopped at an error; it is read below
+            finally:
+                try:
+                    dst.stdin.close()
+                except BrokenPipeError:
+                    pass
+                src.stdout.close()
+                src.wait()
+                dst.wait()
+                timer.cancel()
+            if timed_out.is_set():
+                return f'it did not finish in {limit // 60} minutes'
+            if src.returncode == 0 and dst.returncode == 0:
+                return None
+
+            def _first_error(f):
+                f.seek(0)
+                for ln in f:
+                    if b'ERROR' in ln or b'FATAL' in ln or b'error:' in ln:
+                        return ln.decode('utf-8', 'replace').strip()[:240]
+                return ''
+
+            return ((dst.returncode != 0 and _first_error(perr)) or _first_error(rerr)
+                    or f'pg_restore exit {src.returncode}, psql exit {dst.returncode}')
+
+
+def _tak_rollback_external_db(target, dump_path, plog):
+    """ops #2958: restore the snapshot's dump into the managed database, check it, and bring its schema
+    up to the installed TAK Server. Returns None, or why the database was not restored."""
+    edb = target['edb']
+    readable = dump_path
+    try:
+        if _broker_should_route() and _broker_available():
+            # the dump is root-only; give the console a copy it can read
+            readable = os.path.join(os.path.dirname(dump_path), '.cot.pgdump.staged')
+            copied, why = _cot_copy_into_snapshot(dump_path, readable)
+            if not copied:
+                plog(f"  rollback: managed database restore failed: {why}")
+                return f'the managed database was not restored: {why}'
+            subprocess.run(_sudo_wrap(['chown', f'{os.getuid()}:{os.getgid()}', readable]),
+                           capture_output=True, check=True, timeout=30)
+        oid_before = _tak_external_cot_table_oid(edb)
+        plog(f"  rollback: restoring the managed database at {edb['host']} (one transaction)…")
+        why = _tak_restore_dump_over_tcp(readable, edb, target['pg_restore'])
+    finally:
+        if readable != dump_path:
+            try:
+                subprocess.run(_sudo_wrap(['rm', '-f', readable]), capture_output=True, timeout=30)
+            except Exception:
+                pass
+    if why:
+        plog(f"  rollback: managed database restore failed: {why}")
+        return f'the managed database was not restored: {why}'
+
+    sv = _tak58_external_schema_version(edb)
+    if not sv:
+        return 'the managed database has no readable TAK schema after the restore'
+    if oid_before is not None and _tak_external_cot_table_oid(edb) == oid_before:
+        return 'the restore changed nothing in the managed database (its tables are the same ones as before)'
+    plog(f"  rollback: managed database restored (schema_version {sv})")
+    inst = _tak_artifact_version('takserver_' + (_get_takserver_version_info().get('version') or ''))
+    if (not _tak_is_container() and inst and inst >= TAK_GATE_BLOCK_FROM
+            and sv < _tak_min_schema_version(inst)):
+        plog(f"  rollback: this snapshot predates TAK Server {inst[0]}.{inst[1]} — applying its schema updates…")
+        lines = []
+        why = _tak_external_schema_update(edb, '%d.%d' % inst[:2], plog, lines)
+        for ln in lines:
+            plog(ln)
+        if why:
+            return f'the TAK Server {inst[0]}.{inst[1]} schema update did not apply: {why}'
+    return None
+
+
 def _tak_rollback(label, plog=None):
     """Restore TAK Server from snapshot at /opt/tak/snapshots/<label>/.
 
@@ -127534,6 +127748,8 @@ def _tak_rollback(label, plog=None):
       4. Local DB: make sure martiuser + cot exist (_tak_rollback_prepare_local_db)
       5. pg_restore --clean -d cot from snapshot; check the schema landed, and bring it up
          to the installed TAK Server's schema if the snapshot is older
+         (External / Managed DB: 4 and 5 are _tak_rollback_external_db, over TCP, and
+         what it needs is checked before step 2)
       6. systemctl start takserver
 
     Returns (True, None) on success, (False, error_str) on failure — including a database
@@ -127579,6 +127795,12 @@ def _tak_rollback(label, plog=None):
         if _too_new:
             plog(f"  rollback [{label}]: refused — {_too_new}")
             return False, _too_new
+    _ext_target = None
+    if _rb_cfg0.get('mode') == 'external_db':
+        _ext_target, _ext_why = _tak_rollback_external_precheck(snap_path, plog)
+        if _ext_why:
+            plog(f"  rollback [{label}]: refused — {_ext_why}")
+            return False, f"{_ext_why} Nothing was changed."
 
     # ops #1337: a rollback is the one action that deletes the current state. Take a snapshot of
     # it first, so a bad rollback can itself be undone. Best effort: a database that cannot be
@@ -127749,15 +127971,18 @@ def _tak_rollback(label, plog=None):
     # (both are 1), so on a local database the result is judged by asking the database
     # afterwards, and a failure is returned as one instead of "complete".
     _db_err = None
-    if not _rb_two_server and not _tak_rollback_prepare_local_db(plog):
+    _rb_local = not _rb_two_server and not _ext_target
+    if _rb_local and not _tak_rollback_prepare_local_db(plog):
         _db_err = 'the local database could not be prepared for the restore (see above)'
     # ops #1337: the id of one table, read before the restore. pg_restore --clean makes a new one.
-    _rb_oid_before = _tak_cot_table_oid() if (not _rb_two_server and not _db_err) else None
+    _rb_oid_before = _tak_cot_table_oid() if (_rb_local and not _db_err) else None
     plog("  rollback: restoring PostgreSQL cot database…")
     try:
         _rb_s1 = _rb_tak_cfg.get('server_one', {})
         if _db_err:
             plog("  rollback: skipping pg_restore")
+        elif _ext_target:
+            _db_err = _tak_rollback_external_db(_ext_target, pg_dump_path, plog)
         elif _rb_two_server:
             plog("  rollback: two-server mode — streaming pg_restore to Server One via SSH")
             _rb_host = (_rb_s1.get('host') or '').strip()
@@ -127864,7 +128089,7 @@ def _tak_rollback(label, plog=None):
     # taken before a 5.8 upgrade (pre-58-*) carries the 5.7 schema; 5.8 must not run on it
     # (see _TAK58_MIN_SCHEMA_VERSION), so apply TAK's own schema update, as the 5.8
     # migration does.
-    if not _rb_two_server and not _db_err:
+    if _rb_local and not _db_err:
         _sv = _tak58_schema_version()
         _want_sv = _rb_meta.get('db_schema_version')
         _oid_after = _tak_cot_table_oid()
