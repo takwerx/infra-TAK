@@ -122408,9 +122408,7 @@ def run_takserver_58_migration(pkg_path, log=None, status=None):
             if not os.path.exists('/opt/tak/db-utils/SchemaManager.jar'):
                 return fail('The 5.8 package did not provide SchemaManager.jar — cannot apply '
                             'the schema updates.', wedged=True)
-            _smr = subprocess.run(
-                'cd /opt/tak && java -jar /opt/tak/db-utils/SchemaManager.jar upgrade 2>&1',
-                shell=True, capture_output=True, text=True, timeout=3600)
+            _smr = _tak_schema_manager_managed(3600)
             for _l in ((_smr.stdout or '') + (_smr.stderr or '')).strip().split('\n')[:40]:
                 if _l.strip():
                     _log.append('    %s' % _l.rstrip())
@@ -127703,6 +127701,18 @@ def _tak_external_azure_extensions_note(external_db, host, say):
             f"extensions.")
 
 
+def _tak_schema_manager_managed(timeout):
+    """ops #3038: run TAK's SchemaManager against the database that CoreConfig.xml names.
+
+    It reads CoreConfig.xml from /opt/tak, and that file is 0640 tak:tak (ops #1530), so it runs
+    as `tak`: the console's own user cannot read it. The broker allows exactly this command."""
+    return subprocess.run(
+        _sudo_wrap(['runuser', '-u', 'tak', '--', 'java', '-jar',
+                    '/opt/tak/db-utils/SchemaManager.jar', 'upgrade']),
+        cwd='/opt/tak', capture_output=True, text=True, timeout=timeout,
+        env=_broker_env_for(timeout))
+
+
 def _tak_external_schema_update(external_db, pkg_name, say, log_lines):
     """ops #2895: apply this package's schema to the MANAGED database and read it back.
 
@@ -127720,8 +127730,7 @@ def _tak_external_schema_update(external_db, pkg_name, say, log_lines):
                 "database schema could not be updated.")
     say(f"External DB: running SchemaManager against the managed database ({host})...")
     try:
-        sm = subprocess.run('cd /opt/tak && java -jar /opt/tak/db-utils/SchemaManager.jar upgrade 2>&1',
-                            shell=True, capture_output=True, text=True, timeout=3600)
+        sm = _tak_schema_manager_managed(3600)
     except subprocess.TimeoutExpired:
         return "SchemaManager did not finish against the managed database in 60 minutes."
     smo = (sm.stdout or '') + (sm.stderr or '')
@@ -133584,10 +133593,7 @@ def run_takserver_deploy(config):
         # already-patched CoreConfig.xml there rather than falling back to example.xml.
         if config.get('external_db') and os.path.exists('/opt/tak/db-utils/SchemaManager.jar'):
             log_step("External DB: running SchemaManager against RDS (ensuring schema is current)...")
-            sm_r = subprocess.run(
-                'cd /opt/tak && java -jar /opt/tak/db-utils/SchemaManager.jar upgrade 2>&1',
-                shell=True, capture_output=True, text=True, timeout=300
-            )
+            sm_r = _tak_schema_manager_managed(300)
             sm_out = (sm_r.stdout or '') + (sm_r.stderr or '')
             for line in sm_out.strip().split('\n')[:30]:
                 if line.strip():

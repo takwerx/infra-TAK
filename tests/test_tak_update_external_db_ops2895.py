@@ -98,6 +98,7 @@ def _ns(box, log, status, names):
         'subprocess': types.SimpleNamespace(run=box.run, TimeoutExpired=TimeoutError),
         'upgrade_log': log, 'upgrade_status': status,
         '_tak_systemctl': lambda a: f'systemctl {a} takserver',
+        '_sudo_wrap': list, '_broker_env_for': lambda timeout: {},
         '_tak58_schema_version': box.local_schema,
         '_tak58_external_schema_version': box.managed_schema,
         '_tak_local_schema_catchup': box.catchup,
@@ -128,7 +129,8 @@ def _ns(box, log, status, names):
     return n
 
 
-_HELPERS = ['_is_azure_pg_host', '_tak_external_schema_precheck','_tak_external_schema_update', '_tak_update_state_note']
+_HELPERS = ['_is_azure_pg_host', '_tak_external_schema_precheck','_tak_external_schema_update', '_tak_update_state_note',
+            '_tak_schema_manager_managed']
 
 
 def _deb(box, external_db=EDB, pkg=DEB):

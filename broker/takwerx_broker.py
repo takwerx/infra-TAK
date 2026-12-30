@@ -2772,7 +2772,7 @@ def check_exec(argv, cwd=None):
     # 0500; the non-root console has no su/sudo). Carve a TIGHT exception BEFORE the
     # deny check: only `runuser -u tak -- <TAK cert script | keytool>`.
     if base == 'runuser':
-        _check_runuser(argv)
+        _check_runuser(argv, cwd)
         return argv
     # `bash` is denied (arbitrary shell) — but TAK ships ONE fixed root setup
     # script, apply-selinux.sh (compiles + `semodule -i` of TAK's own policy). It
@@ -3774,6 +3774,9 @@ _TAK_CERT_SCRIPTS = ('/opt/tak/certs/makeRootCa.sh', '/opt/tak/certs/makeCert.sh
 # console never passes anything else, so nothing else is allowed (not `java` in general).
 _FEDHUB_ADMIN_CERT_ARGV = ('java', '-jar', '/opt/tak/federation-hub/jars/federation-hub-manager.jar',
                            '/opt/tak/federation-hub/certs/files/webadmin-fed.pem')
+# ops #3038: the managed-database schema step. SchemaManager reads CoreConfig.xml (0640 tak:tak)
+# from the folder it starts in, so it runs AS `tak`: this one argv, and from /opt/tak only.
+_TAK_SCHEMA_UPGRADE_ARGV = ('java', '-jar', '/opt/tak/db-utils/SchemaManager.jar', 'upgrade')
 # ops #2522: the 8446 keystore is in a folder of the `tak` account, so that account writes it
 # (never root in a folder another account owns). Exactly one shape: `sh -c` with this fixed
 # text, the keystore on stdin, and this one target name. The text makes a new 0600 file next
@@ -3922,7 +3925,7 @@ def _check_tak_keytool(args):
         raise Denied(f'runuser: keytool option not allowed as tak: {a[:40]!r}')
 
 
-def _check_runuser(argv):
+def _check_runuser(argv, cwd=None):
     # form: runuser -u <tak|postgres> -- CMD [args...]
     if len(argv) < 5 or argv[1] != '-u' or argv[3] != '--':
         raise Denied('runuser: only `runuser -u <tak|postgres> -- <cmd>` allowed')
@@ -3942,6 +3945,11 @@ def _check_runuser(argv):
         # certificate it registers have fixed absolute paths; no other argument, no -cp, no
         # output file, no relative path.
         if argv[4:] == list(_FEDHUB_ADMIN_CERT_ARGV):
+            return
+        if argv[4:] == list(_TAK_SCHEMA_UPGRADE_ARGV):
+            # The tool also reads configuration from its working folder, so the folder is fixed.
+            if cwd not in ('/opt/tak', os.path.realpath('/opt/tak')):
+                raise Denied('runuser: SchemaManager runs from /opt/tak only')
             return
         raise Denied(f'runuser: command not allowed as tak: {cmd}')
     if target == 'postgres':
