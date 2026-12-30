@@ -22,7 +22,7 @@ _APP_NAMES = {
     '_video_docker_ports', '_video_port_limits', '_video_ports_closed', '_video_guard_call', '_video_port_apply',
     '_video_port_reply', '_video_source_change', '_video_rule_parse', '_video_port_limits_clear',
     '_video_port_lines', 'firewall_open_port_api', 'firewall_close_port_api', 'firewall_restrict_source_api',
-    'firewall_delete_rule_api', '_cloudtak_open_stream_ports',
+    'firewall_delete_rule_api', '_cloudtak_open_stream_ports', '_UFW_STATUS_ROW_RE', '_ufw_ipv4_parity_heal',
 }
 
 
@@ -34,7 +34,7 @@ class Box:
         self.reply = reply or {'ok': True}
         self.rows = list(rows)
         ns = {
-            'os': os, 'ipaddress': ipaddress, 'json': json,
+            'os': os, 'ipaddress': ipaddress, 'json': json, 're': __import__('re'),
             'load_settings': lambda: json.loads(json.dumps(self.settings)),
             'save_settings': lambda s: self.settings.update(json.loads(json.dumps(s))),
             '_get_cloudtak_deployment_config': lambda s: {'target_mode': target},
@@ -98,6 +98,23 @@ def test_a_deploy_does_not_open_a_closed_video_port():
     box.ns['_cloudtak_open_stream_ports'](lambda m: None)
     assert (18554, 'tcp') not in box.allowed
     assert {(18554, 'udp'), (11935, 'tcp'), (8189, 'udp')} <= set(box.allowed)
+
+
+def test_the_startup_repair_does_not_open_a_closed_video_port():
+    # The Delete button removes one family, so the (v6) row stays and the repair sees a "lost" IPv4 rule.
+    box = Box(rows=['[ 1] 8189/udp ALLOW IN Anywhere'])
+    box.post('firewall_delete_rule_api', number=1)
+    status = ('Status: active\n\n8189/udp (v6)  ALLOW  Anywhere (v6)\n'
+              '8189/tcp (v6)  ALLOW  Anywhere (v6)\n')
+    added = []
+
+    def run(argv, **kw):
+        if argv != ['ufw', 'status']:
+            added.append(argv)
+        return subprocess.CompletedProcess(argv, 0, status, '')
+    box.ns['subprocess'] = types.SimpleNamespace(run=run)
+    box.ns['_ufw_ipv4_parity_heal'](lambda m: None)
+    assert added == [['ufw', 'allow', '8189/tcp']]
 
 
 def test_nothing_saved_changes_nothing():

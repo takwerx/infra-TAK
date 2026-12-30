@@ -31028,8 +31028,13 @@ def _ufw_ipv4_parity_heal(plog=None):
                 v6.add(key)
         elif not m.group('src').endswith('(v6)'):
             v4.append(key)
+    try:
+        # ops #2978: Delete rule removes one family only, so a closed video port can keep its (v6) row.
+        closed = {('allow', f'{p}/{pr}') for p, pr in _video_ports_closed(load_settings())}
+    except Exception:
+        closed = set()
     added = []
-    for action, to in sorted(v6 - set(v4)):
+    for action, to in sorted(v6 - set(v4) - closed):
         rr = subprocess.run(_sudo_wrap(['ufw', action, to]), capture_output=True, text=True, timeout=120)
         if rr.returncode == 0:
             added.append(f'{action} {to}')
