@@ -2042,6 +2042,7 @@ async function openTakDbFirewall(){
       var cfg=collectTakDeploymentConfigFromForm();
       var r=await fetch('/api/takserver/two-server/open-db-firewall',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config:cfg})});
       var d=await r.json();
+      if(window.linksReload)window.linksReload();
       if(!d.success)throw new Error(d.error||'Failed');
       if(msg){msg.textContent='✓ '+(d.message||'Server One ready');msg.style.color='var(--green)';}
       return d;
@@ -2135,6 +2136,7 @@ async function deployTakServerOne(){
       var cfg=collectTakDeploymentConfigFromForm();
       var r=await fetch('/api/takserver/two-server/deploy-server-one',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config:cfg})});
       var d=await r.json();
+      if(window.linksReload)window.linksReload();
       if(!d.success)throw new Error(d.error||'Deploy failed');
       if(d.db_password_captured){
         if(msg){msg.textContent='✓ Server One ready. DB password captured automatically. Move to step 5 (Deploy Server Two).';msg.style.color='var(--green)';}

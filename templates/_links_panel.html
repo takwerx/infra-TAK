@@ -1,0 +1,55 @@
+{# ops #2976: the links between hosts, from a live check. Hidden when no link is between hosts. #}
+<div id="links-banner" role="alert" style="display:none;background:rgba(239,68,68,0.12);border:1px solid var(--red);border-radius:12px;padding:16px 20px;margin-bottom:16px">
+<div id="links-banner-text" style="font-size:13px;color:var(--red);line-height:1.6;font-weight:600"></div>
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px">
+<button type="button" id="links-allow-plain" style="display:none;padding:8px 14px;background:var(--bg-card);color:var(--red);border:1px solid var(--red);border-radius:8px;font-size:12px;cursor:pointer" onclick="linksPlainChoice(true)">Use a plain link: the database password and data cross the network readable</button>
+<button type="button" id="links-require-tls" style="display:none;padding:8px 14px;background:var(--bg-card);color:var(--text-secondary);border:1px solid var(--border);border-radius:8px;font-size:12px;cursor:pointer" onclick="linksPlainChoice(false)">Require encryption again</button>
+<span id="links-msg" style="font-size:12px;color:var(--text-secondary)"></span>
+</div>
+</div>
+<div id="links-panel" style="display:none;background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:16px 20px;margin-bottom:24px">
+<div class="section-title" style="margin-bottom:10px">Links between servers</div>
+<div id="links-rows"></div>
+<div style="font-size:11px;color:var(--text-dim);margin-top:10px">This list shows the database, sign-in (LDAP and Authentik), Node-RED and the video editor.</div>
+</div>
+<script>
+(function(){
+  var STATES={encrypted:['Encrypted','var(--green)'],plain:['Plain','var(--red)'],unknown:['Could not check','var(--yellow)']};
+  function el(id){return document.getElementById(id);}
+  function span(text,style){var s=document.createElement('span');s.textContent=text;s.style.cssText=style;return s;}
+  function show(data){
+    var rows=el('links-rows');rows.textContent='';
+    var used=(data.links||[]).filter(function(l){return l.state!=='unused';});
+    used.forEach(function(l){
+      var st=STATES[l.state]||STATES.unknown;
+      var row=document.createElement('div');
+      row.style.cssText='display:flex;gap:10px;flex-wrap:wrap;align-items:baseline;padding:6px 0;border-top:1px solid var(--border);font-size:12px';
+      row.appendChild(span(l.label,'min-width:240px;color:var(--text-secondary)'));
+      row.appendChild(span(st[0],'min-width:120px;font-weight:600;color:'+st[1]));
+      row.appendChild(span(l.detail||'','color:var(--text-dim)'));
+      rows.appendChild(row);
+    });
+    el('links-panel').style.display=used.length?'block':'none';
+    var c=data.db_choice||{},text='';
+    if(c.plain_on){text='The database link can be plain. You allowed it. The database password and data cross the network readable.';}
+    else if(c.failed&&c.plain){text='You allowed a plain database link. Deploy Server One again. The database password and data will cross the network readable.';}
+    else if(c.failed){text='Database TLS setup failed on Server One. Fix the cause and deploy Server One again.';}
+    el('links-banner-text').textContent=text;
+    el('links-banner').style.display=text?'block':'none';
+    el('links-allow-plain').style.display=(c.failed&&!c.plain)?'inline-block':'none';
+    el('links-require-tls').style.display=c.plain?'inline-block':'none';
+  }
+  function load(){
+    fetch('/api/links/status',{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){if(d&&d.success)show(d);}).catch(function(){});
+  }
+  window.linksPlainChoice=function(allow){
+    if(allow&&!confirm('Allow a plain database link?\n\nThe database password and all database data will cross the network readable. This is recorded in the security log.'))return;
+    el('links-msg').textContent='Saving...';
+    fetch('/api/takserver/two-server/db-plain-link',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({allow:allow})})
+      .then(function(r){return r.json();}).then(function(d){el('links-msg').textContent=d.message||d.error||'';load();})
+      .catch(function(){el('links-msg').textContent='The console did not answer.';});
+  };
+  window.linksReload=load;
+  load();
+})();
+</script>

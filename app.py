@@ -20018,6 +20018,8 @@ def _setup_server_one_rhel(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=N
                        '(8446 login will 500). Output: ' + (scout or '')[:400])
     # Step 8 (v10.1.9 W1): encrypt the core↔DB wire — TLS + SCRAM (CJIS in-transit).
     tls_pem = _server_one_tls_step(s1, core_ip, db_password, log)
+    if tls_pem is None:
+        return False, log, db_password, ''
 
     # Final gate. Everything above logs warnings and carries on, and this function used to
     # `return True` regardless — so a Server One with no martiuser, no tables and a password
@@ -20285,6 +20287,8 @@ def _setup_server_one(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=None):
 
     # Step 5 (v10.1.9 W1): encrypt the core↔DB wire — TLS + SCRAM (CJIS in-transit).
     tls_pem = _server_one_tls_step(s1, core_ip, db_password, log)
+    if tls_pem is None:
+        return False, log, db_password, ''
 
     # Same final gate as the RHEL path: every step above logs warnings and carries on, so
     # without this a Server One with no martiuser and no tables is handed back as a
@@ -20388,6 +20392,9 @@ def _enable_server_one_db_tls(s1, core_ip, db_password=None, remove_plaintext=Fa
         '&& sudo chown postgres:postgres "$DATA/infratak-db.key" "$DATA/infratak-db.crt" '
         '&& sudo chmod 600 "$DATA/infratak-db.key" && sudo chmod 644 "$DATA/infratak-db.crt" '
         '&& echo CERT_GENERATED || echo CERT_FAILED; else echo CERT_EXISTS; fi; '
+        # `ssl = on` without both files stops PostgreSQL at its next start.
+        '{ sudo test -s "$DATA/infratak-db.crt" && sudo test -s "$DATA/infratak-db.key"; } '
+        '|| { echo CERT_FAILED; exit 0; }; '
         # Managed config lines: delete-then-append keeps this idempotent across re-runs.
         'sudo sed -i "/# infra-TAK-dbtls$/d" "$CONF"; '
         'printf "ssl = on # infra-TAK-dbtls\\n'
@@ -20442,6 +20449,7 @@ def _enable_server_one_db_tls(s1, core_ip, db_password=None, remove_plaintext=Fa
             log.append('DB TLS warning: martiuser SCRAM re-hash did not confirm — '
                        + _redact_db_secret(rout or '', db_password)[:200])
 
+    plain_rule_removed = False
     if remove_plaintext:
         # Only the retrofit calls this, and only after verifying a live TLS connection.
         #
@@ -20493,6 +20501,7 @@ def _enable_server_one_db_tls(s1, core_ip, db_password=None, remove_plaintext=Fa
         rok, rout = _ssh_probe(s1, rm_cmd, timeout=30)
         out_s = rout or ''
         if rok and 'PLAINTEXT_REMOVED=' in out_s:
+            plain_rule_removed = True
             nrem = out_s.split('PLAINTEXT_REMOVED=', 1)[1].split('\n', 1)[0].strip()
             _ips_txt = ', '.join(core_ips)
             log.append('DB TLS: removed %s plaintext pg_hba line(s) for %s.' % (nrem, _ips_txt)
@@ -20523,30 +20532,95 @@ def _enable_server_one_db_tls(s1, core_ip, db_password=None, remove_plaintext=Fa
     if not (pok and pem.startswith('-----BEGIN CERTIFICATE-----')):
         return False, log + ['DB TLS: could not read back the server cert — CoreConfig will NOT be switched to TLS.'], ''
     log.append('DB TLS: server cert captured for JDBC verify-full pinning.')
+    _split_db_link_encrypted(s1.get('host'), plain_rule_removed)
     return True, log, pem
 
 
+def _split_db_link_hosts():
+    """{Server One host: {'failed': its last TLS setup failed, 'plain': the operator allowed a
+    plain link, 'plain_on': the plain rule we added for that is still there}}. Its own 0600 file:
+    settings.json has many writers, and a posted deployment config is merged into it."""
+    try:
+        with open(os.path.join(CONFIG_DIR, 'split-db-link.json')) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _split_db_link_set(host, **flags):
+    h = (host or '').strip().lower()
+    if not h:
+        return
+    data = _split_db_link_hosts()
+    data[h] = dict(data.get(h) or {}, **flags)
+    path = os.path.join(CONFIG_DIR, 'split-db-link.json')
+    tmp = '%s.%d.%d' % (path, os.getpid(), threading.get_ident())
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"Split DB link: could not save the choice file ({e})", flush=True)
+
+
+def _split_db_link_flags(host):
+    entry = _split_db_link_hosts().get((host or '').strip().lower()) or {}
+    return {k: bool(entry.get(k)) for k in ('failed', 'plain', 'plain_on')}
+
+
+def _split_db_link_failed(host):
+    _split_db_link_set(host, failed=True)
+
+
+def _split_db_link_encrypted(host, plain_rule_removed=False):
+    flags = _split_db_link_flags(host)
+    keys = ('failed', 'plain') + (('plain_on',) if plain_rule_removed else ())
+    if any(flags[k] for k in keys):
+        _split_db_link_set(host, **{k: False for k in keys})
+
+
 def _server_one_tls_step(s1, core_ip, db_password, log):
-    """Deploy-tail TLS step shared by the Debian and RHEL Server One paths. Returns cert_pem
-    ('' on failure). On failure also fail-opens a firewalled plaintext pg_hba line — a fresh
-    split only wrote hostssl, which never matches non-TLS connections, so without this a TLS
-    hiccup would leave the core box with no matching pg_hba entry at all."""
+    """Deploy-tail TLS step shared by the Debian and RHEL Server One paths. Returns cert_pem on
+    success, '' when the operator allowed a plain link for this host, and None to stop the
+    deploy. It never removes a rule, so a working box keeps its link."""
     tls_ok, tls_log, tls_pem = _enable_server_one_db_tls(s1, core_ip, db_password=db_password)
     log.extend(tls_log)
     if tls_ok:
         return tls_pem
-    log.append('WARNING: DB TLS enable failed — falling back to the firewalled plaintext path; '
-               'CoreConfig stays non-TLS until a later pass succeeds.')
-    if _valid_core_ip(core_ip):
-        ip_sed = core_ip.replace('.', r'\.')
-        _ssh_probe(s1, (
-            'HBA=$(sudo -u postgres psql -tAc "show hba_file" 2>/dev/null); '
-            '[ -z "$HBA" ] && exit 0; '
-            f'sudo grep -Eq "^host[[:space:]].*{ip_sed}/32" "$HBA" || '
-            f'printf "\\nhost    all    all    {core_ip}/32    md5\\n" | sudo tee -a "$HBA" >/dev/null; '
-            'sudo -u postgres psql -qc "select pg_reload_conf();" >/dev/null 2>&1; true'
-        ), timeout=30)
-    return ''
+    host = (s1.get('host') or '').strip()
+    _split_db_link_failed(host)
+    if _split_db_link_flags(host)['plain'] and _valid_core_ip(core_ip):
+        audit('split_db_plain_link_used', 'server_one=%s' % host, force=True)
+        if _allow_server_one_plain_db(s1, core_ip, db_password, log):
+            return ''
+    log.append('✗ Database TLS setup failed on Server One, so setup stopped. No plain access rule '
+               'was added. Fix the cause above and deploy Server One again.')
+    return None
+
+
+def _allow_server_one_plain_db(s1, core_ip, db_password, log):
+    """Operator choice only: admit the core without TLS, with scram-sha-256."""
+    if db_password:
+        sql = ("SET password_encryption = 'scram-sha-256';\nALTER USER martiuser WITH PASSWORD '"
+               + db_password.replace("'", "''") + "';\n")
+        _ssh_probe(s1, 'sudo -u postgres psql -q -v ON_ERROR_STOP=1', timeout=30, stdin_data=sql)
+    hba_cmd = 'HBA=$(sudo -u postgres psql -tAc "show hba_file" 2>/dev/null); [ -z "$HBA" ] && exit 1; '
+    for ip in _server_one_core_ips(s1, core_ip):
+        ip_sed = ip.replace('.', r'\.')
+        hba_cmd += (f'sudo grep -Eq "^host[[:space:]].*{ip_sed}/32" "$HBA" || '
+                    f'printf "\\nhost    all    all    {ip}/32    scram-sha-256\\n" | sudo tee -a "$HBA" >/dev/null; ')
+    ok, _ = _ssh_probe(s1, hba_cmd + 'sudo -u postgres psql -qc "select pg_reload_conf();" >/dev/null 2>&1',
+                       timeout=30)
+    if not ok:
+        log.append('✗ Could not add the plain database access rule on Server One.')
+        return False
+    _split_db_link_set(s1.get('host'), plain_on=True)
+    _split_db_tls_state('')   # let a later TLS pass close this rule again
+    log.append('WARNING: the database link is NOT encrypted, because you allowed a plain link. The '
+               'database password and data cross the network readable.')
+    return True
 
 
 TAK_DB_TLS_ROOTCERT_PATH = '/opt/tak/certs/files/takdb-root.crt'
@@ -20620,6 +20694,10 @@ def _coreconfig_db_tls_converge(cc, settings=None):
             return cc
         # Materialize the pinned root cert (idempotent, tak-readable); stamp only if it is verifiably there.
         stamp_ok = _ensure_db_tls_rootcert(s) in ('ok', 'written')
+        # An allowed plain link while TLS is broken: a pinned cert would only break it.
+        _link = _split_db_link_flags(s1_host)
+        if _link['failed'] and _link['plain']:
+            stamp_ok = False
 
         def _stamp(m):
             attrs, close = m.group(1), m.group(2)
@@ -21208,6 +21286,7 @@ def _migrate_split_db_tls_run(settle_s=90):
         for line in tls_log:
             _p(line)
         if not tls_ok or not pem:
+            _split_db_link_failed(_s1_host)
             _p("server-side TLS enable failed — plaintext path untouched; will retry next boot")
             return 'retry'
         s = load_settings()
@@ -21291,6 +21370,7 @@ def _migrate_split_db_tls_run(settle_s=90):
         _write_priv('/opt/tak/CoreConfig.xml', cc_orig)
         subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, timeout=180)
         _split_db_tls_state(f'attempts:{attempts + 1}')
+        _split_db_link_failed(_s1_host)
         _p(f"rolled back and takserver restarted; attempt {attempts + 1}/3 recorded — will retry next boot")
         return 'rolled-back'
     except Exception as e:
@@ -21615,6 +21695,167 @@ def takserver_two_server_open_db_firewall():
     return jsonify({'success': True, 'message': f'Server One ready: PostgreSQL listening, UFW open for {core_ip} → port {db_port}. Next: 5. Deploy Server Two (Core), then fill out certs and hit Deploy TAK Server.', 'log': log})
 
 
+@app.route('/api/takserver/two-server/db-plain-link', methods=['POST'])
+@login_required
+def takserver_two_server_db_plain_link():
+    """ops #2976: the operator's explicit choice to run the database link without TLS."""
+    data = request.get_json(silent=True) or {}
+    cfg = _get_tak_deployment_config(load_settings())
+    host = (cfg.get('server_one', {}).get('host') or '').strip().lower()
+    if cfg.get('mode') != 'two_server' or not host:
+        return jsonify({'success': False, 'error': 'This is not a two-server deployment.'}), 400
+    allow = data.get('allow')
+    if allow is True:
+        if not _split_db_link_flags(host)['failed']:
+            return jsonify({'success': False, 'error': 'A plain link is possible only after the '
+                            'database TLS setup failed on Server One.'}), 400
+        _split_db_link_set(host, plain=True)
+        audit('split_db_plain_link_allowed', 'server_one=%s' % host, force=True)
+        return jsonify({'success': True, 'message': 'Plain link allowed. Deploy Server One again.'})
+    if allow is False:
+        _split_db_link_set(host, plain=False)
+        audit('split_db_plain_link_disallowed', 'server_one=%s' % host, force=True)
+        return jsonify({'success': True, 'message': 'Encryption is required again.'})
+    return jsonify({'success': False, 'error': 'allow must be true or false'}), 400
+
+
+def _link_tls_probe(host, port, name=None, timeout=5, cafile=None):
+    """One TLS handshake with the CA and name check: 'ok', 'cert', 'no-tls' or 'unreached'."""
+    try:
+        raw = socket.create_connection((host, int(port)), timeout=timeout)
+    except (OSError, ValueError):
+        return 'unreached'
+    try:
+        ctx = ssl.create_default_context(cafile=cafile)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.wrap_socket(raw, server_hostname=name or host).close()
+    except ssl.SSLCertVerificationError:
+        return 'cert'
+    except (ssl.SSLError, OSError, ValueError):
+        return 'no-tls'
+    finally:
+        raw.close()
+    return 'ok'
+
+
+def _link_state_from_probe(result):
+    return {
+        'ok': ('encrypted', 'TLS works and the certificate is correct.'),
+        'cert': ('unknown', 'The certificate check failed.'),
+        'no-tls': ('plain', 'The port answers without TLS.'),
+    }.get(result, ('unknown', 'The console could not connect.'))
+
+
+def _link_remote_host(settings, key):
+    cfg = _get_module_deployment_config(settings, key)
+    if cfg.get('target_mode') != 'remote' or not cfg.get('deployed'):
+        return ''
+    return (cfg.get('remote', {}).get('host') or '').strip()
+
+
+def _link_state_database(settings):
+    cfg = _get_tak_deployment_config(settings)
+    if cfg.get('mode') == 'external_db':
+        return 'unknown', 'External database. infra-TAK does not check this link.'
+    s1 = cfg.get('server_one', {})
+    if cfg.get('mode') != 'two_server' or not (s1.get('host') or '').strip():
+        return 'unused', ''
+    name = (cfg.get('database', {}).get('name') or 'cot').strip()
+    val = _tak58_s1_sql(
+        s1, "select count(*) || '/' || count(*) filter (where s.ssl) from pg_stat_activity a "
+            "left join pg_stat_ssl s on s.pid = a.pid where a.datname = current_database() "
+            "and a.client_addr is not null and not (a.client_addr <<= inet '127.0.0.0/8' "
+            "or a.client_addr = inet '::1') "
+            "and coalesce(a.application_name, '') not in ('psql', 'pg_dump', 'pg_restore')",
+        db=name, timeout=15)
+    total, _, enc = (val or '').partition('/')
+    if not (total.isdigit() and enc.isdigit()):
+        return 'unknown', 'Server One did not answer.'
+    if int(total) == 0:
+        return 'unknown', 'TAK Server has no database session now.'
+    if int(enc) == int(total):
+        return 'encrypted', '%s of %s database sessions use TLS.' % (enc, total)
+    return 'plain', '%s of %s database sessions do not use TLS.' % (int(total) - int(enc), total)
+
+
+def _link_state_ldap(settings):
+    host = _link_remote_host(settings, 'authentik_deployment')
+    if not host:
+        return 'unused', ''
+    try:
+        coreconfig = _read_priv(CORECONFIG_PATH) or ''
+    except FileNotFoundError:
+        return 'unused', ''
+    m = re.search(r'<ldap\s[^>]*?\burl="(ldaps?)://([^"/:]+)(?::(\d+))?', coreconfig)
+    if not m:
+        return 'unused', ''
+    scheme, url_host, port = m.groups()
+    if url_host.lower() != host.lower():
+        return 'unknown', "TAK Server's LDAP address is not the Authentik host in Settings."
+    if scheme == 'ldap':
+        return 'plain', 'TAK Server uses ldap://, not ldaps://.'
+    return _link_state_from_probe(_link_tls_probe(host, port or 636))
+
+
+def _link_state_authentik(settings):
+    host = _link_remote_host(settings, 'authentik_deployment')
+    if not host:
+        return 'unused', ''
+    url = urllib.parse.urlsplit(_get_authentik_api_url(settings))
+    if url.scheme != 'https':
+        return 'plain', 'The console and Caddy use plain HTTP.'
+    return _link_state_from_probe(_link_tls_probe(url.hostname, url.port or 443))
+
+
+def _link_state_web(settings, key, port):
+    """Node-RED and the MediaMTX editor: what the live Caddyfile sends to the remote host."""
+    host = _link_remote_host(settings, key)
+    if not host:
+        return 'unused', ''
+    try:
+        caddyfile = _read_priv(CADDYFILE_PATH) or ''
+    except Exception:
+        caddyfile = ''
+    upstream = r'(?<![\w.\-])(https://|http://)?' + re.escape('%s:%d' % (host, port)) + r'(?!\d)'
+    schemes = re.findall(upstream, caddyfile)
+    if not schemes:
+        return _link_state_from_probe(_link_tls_probe(host, port))
+    if any(s != 'https://' for s in schemes):
+        return 'plain', 'Caddy uses plain HTTP.'
+    m = re.search(upstream + r'\s*\{(?:(?!reverse_proxy).)*?tls_server_name\s+(\S+)', caddyfile, re.S)
+    state, detail = _link_state_from_probe(_link_tls_probe(host, port, name=m.group(2) if m else None))
+    if state == 'encrypted' and key == 'mediamtx_deployment':
+        detail = 'Caddy uses TLS. The editor port still accepts plain HTTP.'
+    return state, detail
+
+
+@app.route('/api/links/status', methods=['GET'])
+@login_required
+def split_links_status():
+    """ops #2976: the live state of each link between hosts. Addresses come from saved settings,
+    never from the request; the answer holds no secret."""
+    settings = load_settings()
+    checks = (
+        ('database', 'TAK Server → database', lambda: _link_state_database(settings)),
+        ('ldap', 'TAK Server → Authentik (LDAP)', lambda: _link_state_ldap(settings)),
+        ('authentik', 'Console and Caddy → Authentik', lambda: _link_state_authentik(settings)),
+        ('nodered', 'Caddy → Node-RED', lambda: _link_state_web(settings, 'nodered_deployment', 1880)),
+        ('mediamtx', 'Caddy → video editor', lambda: _link_state_web(settings, 'mediamtx_deployment', 5080)),
+    )
+    links = []
+    for key, label, check in checks:
+        try:
+            state, detail = check()
+        except Exception as e:
+            print(f"Links check: {key} failed ({e})", flush=True)
+            state, detail = 'unknown', 'The check failed.'
+        links.append({'key': key, 'label': label, 'state': state, 'detail': detail})
+    cfg = _get_tak_deployment_config(settings)
+    host = ((cfg.get('server_one', {}).get('host') or '').strip()
+            if cfg.get('mode') == 'two_server' else '')
+    return jsonify({'success': True, 'links': links, 'db_choice': _split_db_link_flags(host)})
+
+
 @app.route('/api/takserver/two-server/runbook', methods=['GET'])
 @login_required
 def takserver_two_server_runbook():
@@ -21865,6 +22106,11 @@ def takserver_two_server_deploy_server_two():
     db_host = (s1.get('host') or '').strip()
     if not db_host:
         return jsonify({'success': False, 'error': 'Server One host not set'}), 400
+    # TAK's own database setup leaves a plain rule open, so the core must not be pointed at it.
+    _link = _split_db_link_flags(db_host)
+    if _link['failed'] and not _link['plain']:
+        return jsonify({'success': False, 'error': 'Database TLS setup failed on Server One. Deploy '
+                        'Server One again and wait for it to succeed, then deploy Server Two.'}), 400
     db_port = int(cfg.get('database', {}).get('port') or 5432)
     db_password = (cfg.get('database', {}).get('password') or '').strip()
     # ops #1816: TAK Server 5.9 is not supported yet; refuse a staged 5.9 package before anything starts.
