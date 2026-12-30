@@ -124617,6 +124617,12 @@ def _tak_snapshot(label, plog=None):
     if plog is None:
         plog = lambda m: print(m, flush=True)
 
+    # Every caller's name goes through the snapshot name rule, as in _tak_rollback (ops #2970).
+    ok, label_or_err = _validate_snapshot_label(label)
+    if not ok:
+        return False, f"Invalid snapshot label: {label_or_err}"
+    label = label_or_err
+
     snap_path = os.path.join(SNAPSHOT_DIR, label)
     plog(f"  snapshot [{label}]: creating at {snap_path}")
 
@@ -126666,8 +126672,16 @@ def takserver_snapshot_run_api():
     if _snapshot_status.get('running'):
         return jsonify({'ok': False, 'error': 'Snapshot already running'}), 409
     data   = request.get_json(force=True) or {}
-    source = data.get('source', 'manual')
+    source = data.get('source') or 'manual'
+    # The snapshot name follows the same rule as restore, download and delete (ops #2970).
+    # It is checked before the status changes, so a refused name starts nothing.
+    if not isinstance(source, str) or not _SNAPSHOT_LABEL_RE.fullmatch(source):
+        return jsonify({'ok': False, 'error': 'source must match [A-Za-z0-9._-]+'}), 400
     label  = data.get('label') or f"{source}-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}"
+    ok, label_or_err = _validate_snapshot_label(label)
+    if not ok:
+        return jsonify({'ok': False, 'error': label_or_err}), 400
+    label = label_or_err
     _snapshot_log = []
     _snapshot_status = {'running': True, 'complete': False, 'error': False}
 
