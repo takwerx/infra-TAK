@@ -8,7 +8,6 @@ console runs as `takwerx`, so `java -jar SchemaManager.jar upgrade` failed with 
 denied", the schema stayed on 99 and TAK stayed stopped. The call runs as `tak` now, and the
 root broker must accept exactly that command."""
 
-import ast
 import importlib.util
 import os
 import pathlib
@@ -18,8 +17,9 @@ import types
 
 import pytest
 
+import app_ns
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
-APP = (REPO / 'app.py').read_text(encoding='utf-8')
 JAR = '/opt/tak/db-utils/SchemaManager.jar'
 ARGV = ['runuser', '-u', 'tak', '--', 'java', '-jar', JAR, 'upgrade']
 
@@ -27,25 +27,19 @@ _spec = importlib.util.spec_from_file_location('_broker3038', REPO / 'broker' / 
 B = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(B)
 
-FUNCS = {n.name: ast.get_source_segment(APP, n) for n in ast.parse(APP).body
-         if isinstance(n, ast.FunctionDef)}
-
-
 def _run_helper(uid, routed, container=False):
     """The real helper and the real _sudo_wrap; returns (argv, kwargs) of the one command."""
     seen = []
-    n = {
-        'os': types.SimpleNamespace(getuid=lambda: uid, environ={}, path=os.path),
-        'subprocess': types.SimpleNamespace(run=lambda cmd, **kw: seen.append((cmd, kw)),
-                                            PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT),
-        'shlex': shlex, 'TAK_CONTAINER': 'takserver', '_tak_is_container': lambda: container,
-        '_broker_should_route': lambda: routed, '_broker_available': lambda: routed,
-        '_sys': types.SimpleNamespace(executable='/usr/bin/python3'),
-        '_BROKER_CLIENT_PYFLAGS': ['-I', '-S'], '_BROKER_CLIENT': '/x/takwerx_brokerctl.py',
-    }
-    for name in ('_sudo_wrap', '_broker_env_for', '_tak_jar_argv', '_tak_schema_upgrade_run'):
-        exec(compile(FUNCS[name], 'app.py:' + name, 'exec'), n)
-    n['_tak_schema_upgrade_run'](3600)
+    ns = app_ns.load(
+        '_sudo_wrap', '_broker_env_for', '_tak_jar_argv', '_tak_schema_upgrade_run',
+        os=types.SimpleNamespace(getuid=lambda: uid, environ={}, path=os.path),
+        subprocess=types.SimpleNamespace(run=lambda cmd, **kw: seen.append((cmd, kw)),
+                                         PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT),
+        shlex=shlex, TAK_CONTAINER='takserver', _tak_is_container=lambda: container,
+        _broker_should_route=lambda: routed, _broker_available=lambda: routed,
+        _sys=types.SimpleNamespace(executable='/usr/bin/python3'),
+        _BROKER_CLIENT_PYFLAGS=['-I', '-S'], _BROKER_CLIENT='/x/takwerx_brokerctl.py')
+    ns['_tak_schema_upgrade_run'](3600)
     assert len(seen) == 1
     return seen[0]
 
