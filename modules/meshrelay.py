@@ -204,22 +204,22 @@ ACCESS_EXPRESSION_GROUPS_HARDENED = (
 # Admins only again, from the next Deploy, Update or console start.
 ACCESS_AUTO_KEY = 'meshrelay_access_auto'
 
-# The pinned release: Ryan's public v4.23.1 (RyanR3/MeshRelayServer, AGPL-3.0, published
-# Mon Dec 28, 2026, 8:44 PM PT; tag commit 3d1d18bbcf1ee055d016ababe72b979e67374558, not signed).
+# The pinned release: Ryan's public v4.25.0 (RyanR3/MeshRelayServer, AGPL-3.0, published
+# Tue Dec 29, 2026, 9:22 PM PT; tag commit 9905928d080322312f94efbb3827228246cdf229, not signed).
 # The SHA-256 values below were computed from files downloaded from the public release
 # (v4.20.0 was ops #2484, v4.16.0 ops #1864) and match the release's SHA256SUMS and GitHub's own asset
 # digests. Raise the pin only in a PR, with every value re-checked the same way. An empty or
 # wrong value makes the install refuse (pin_problem).
 RELEASE = {
-    'tag': 'v4.23.1',
+    'tag': 'v4.25.0',
     'assets': {
         # arch -> (file name in the release, sha256)
         'amd64': ('ptt-server-linux',
-                  'd75a74a7c495c7013ba0ac59c00db8ae74b75d60d63d7a3264e687b1a2a9d726'),
+                  '46737bed41aa3696e0c9c261214568d389ff9275f88575378b69cb43932a5f82'),
         'arm64': ('ptt-server-linux-arm64',
-                  'bb19b8068fb6cb9124988f4524908d6bf06030c94b2f25dda5505149b49881f0'),
+                  'c15ace17e8a807e8fd73c04c120d283485400c286b70c1716dec67a1ce625ee5'),
     },
-    'web': ('web.tar.gz', '5ae116bd21eeba96286d2b8cac3914ef327b02d91e01967541def333b2c45b0c'),
+    'web': ('web.tar.gz', 'edf72b362a9f539e4ae35185feb7190c819a15648fac59f197e842949212e301'),
 }
 
 # Vetted vs Available (ops #1739), the same two words TAK Portal shows. Vetted is RELEASE above: the

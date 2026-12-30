@@ -91,8 +91,8 @@ def _defs(text):
 
 # ── the pin ─────────────────────────────────────────────────────────────────────────────────────
 
-def test_the_pin_is_v4_23_1_with_all_three_hashes_filled():
-    assert M.RELEASE['tag'] == 'v4.23.1'
+def test_the_pin_is_v4_25_0_with_all_three_hashes_filled():
+    assert M.RELEASE['tag'] == 'v4.25.0'
     assert M.pin_problem(arch='amd64') == '' and M.pin_problem(arch='arm64') == ''
 
 
