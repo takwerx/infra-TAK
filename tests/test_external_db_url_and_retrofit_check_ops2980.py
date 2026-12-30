@@ -190,16 +190,11 @@ def _cc(url):
             'password="old"/></repository></Configuration>')
 
 
-def _deploy(start_url):
-    """Run the deploy's three CoreConfig blocks. Returns (url after each block, final text)."""
-    box = {'cc': _cc(start_url)}
-    cfg = {'external_db': True, 'tak_deploy_cfg': {'external_db': {
-        'host': HOST, 'port': 5432, 'username': 'takadmin', 'password': 'pw1'}}}
-
+def _namespace(cfg, box):
     def write(path, text):
         box['cc'] = text
 
-    ns = app_ns.load(**{
+    return app_ns.load(**{
         'config': cfg, 'log_step': lambda *a: None,
         'os': types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True)),
         # The file is 640 tak:tak: a plain `cat` by the non-root console gets nothing.
@@ -209,6 +204,15 @@ def _deploy(start_url):
         '_write_priv': write, '_coreconfig_db_tls_converge': lambda cc, s=None: cc,
         'CORECONFIG_EXAMPLE_PATH': '/x', '_tak_coreconfig_give_to_tak': lambda: None,
     })
+
+
+def _deploy(start_url):
+    """Run the deploy's three CoreConfig blocks. Returns (url after each block, final text)."""
+    box = {'cc': _cc(start_url)}
+    cfg = {'external_db': True, 'tak_deploy_cfg': {'external_db': {
+        'host': HOST, 'port': 5432, 'username': 'takadmin', 'password': 'pw1'}}}
+
+    ns = _namespace(cfg, box)
 
     urls = []
 
@@ -249,6 +253,30 @@ def test_a_url_with_no_option_gets_none():
 def test_a_second_deploy_does_not_empty_a_config_the_console_cannot_read_directly():
     _, text = _deploy(f'jdbc:postgresql://{HOST}:5432/cot')
     assert ET.fromstring(text).find('repository/connection').get('password') == 'pw1'
+
+
+def _two_server_deploy(start_url):
+    """A two-server deploy runs one of the three blocks: the one that checks the JDBC target."""
+    box = {'cc': _cc(start_url)}
+    cfg = {'two_server': True, 'tak_deploy_cfg': {
+        'server_one': {'host': '10.0.0.5'}, 'database': {'port': 5432, 'password': 'pw1'}}}
+    ns = _namespace(cfg, box)
+    ns['_edb_jdbc_opts'] = ''
+    exec(_between('        import re\n        _needs_jdbc_patch',
+                  '        # ops #2254: Step 7 wiped'), ns)
+    return box['cc']
+
+
+def test_a_second_two_server_deploy_does_not_empty_the_config():
+    before = _cc('jdbc:postgresql://10.0.0.5:5432/cot?sslmode=require')
+    assert _two_server_deploy('jdbc:postgresql://10.0.0.5:5432/cot?sslmode=require') == before
+
+
+def test_a_two_server_deploy_points_a_local_url_at_server_one_and_keeps_its_option():
+    text = _two_server_deploy('jdbc:postgresql://127.0.0.1:5432/cot?sslmode=require')
+    conn = ET.fromstring(text).find('repository/connection')
+    assert conn.get('url') == 'jdbc:postgresql://10.0.0.5:5432/cot?sslmode=require'
+    assert conn.get('password') == 'pw1'
 
 
 def test_no_console_path_replaces_the_whole_jdbc_url():
