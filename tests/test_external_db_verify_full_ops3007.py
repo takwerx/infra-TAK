@@ -459,3 +459,34 @@ def test_tak_update_with_option_off_never_stops_for_a_read_error(ns, ca_pem):
     assert ns['_tak_external_db_tls_restamp'](_edb(ca_pem, mode=''), lambda m: None) is None
     # with verify-full chosen the same error stops the update
     assert ns['_tak_external_db_tls_restamp'](_edb(ca_pem), lambda m: None)
+
+
+# --- SchemaManager failure must show its real error in the deploy log (db-20261230-150420) ---------
+
+_SM_FAILED_OUTPUT = '''07:22:32,901 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found resource [logback.xml]
+07:22:32,942 |-WARN in ch.qos.logback.classic.model.processor.ConfigurationModelHandlerFull - Missing watchable .xml
+07:22:32,997 |-INFO in ch.qos.logback.classic.joran.JoranConfigurator@13acb0d1 - Registering current configuration
+
+07:22:32.997 [main] WARN  com.bbn.tak.schema.SchemaManager -  Trying current directory /opt/tak
+07:22:33.768 [main] ERROR com.bbn.tak.schema.SchemaManager - Failed to initialize pool: The hostname 10.0.0.5 could not be verified by hostnameverifier PgjdbcHostnameVerifier.
+'''
+
+
+def test_schema_manager_log_keeps_the_real_error_and_drops_logback_status():
+    lines = app_ns.load('_schema_manager_log_lines')['_schema_manager_log_lines'](_SM_FAILED_OUTPUT, 30)
+    assert any('could not be verified by hostnameverifier' in ln for ln in lines)
+    assert not any('|-INFO' in ln or '|-WARN' in ln for ln in lines)
+
+
+def test_schema_manager_log_with_a_long_preamble_still_ends_with_the_error():
+    # forty status lines come first, as the real jar prints them: the old "first 30 lines" log
+    # showed only these and lost the error.
+    pre = ''.join('07:22:32,%03d |-INFO in ch.qos.logback.core - status line %d\n' % (i, i) for i in range(40))
+    lines = app_ns.load('_schema_manager_log_lines')['_schema_manager_log_lines'](pre + _SM_FAILED_OUTPUT, 30)
+    assert 'could not be verified' in lines[-1]
+    assert len(lines) <= 30
+
+
+def test_deploy_logs_schema_manager_output_through_the_filter():
+    src = app_ns.APP_PATH.read_text()
+    assert "_schema_manager_log_lines(sm_out" in src

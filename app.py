@@ -5612,6 +5612,17 @@ def _tak_schema_upgrade_run(timeout):
         _tak_jar_argv(['java', '-jar', '/opt/tak/db-utils/SchemaManager.jar', 'upgrade'], cwd='/opt/tak'),
         cwd='/opt/tak', stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
 
+_LOGBACK_STATUS_RE = re.compile(r'^\s*\d{1,2}:\d{2}:\d{2}[,.]\d+\s+\|-')
+
+def _schema_manager_log_lines(out, keep=30):
+    """ops #3007: the LAST `keep` meaningful lines of SchemaManager output. The jar prints about
+    forty logback status lines (`HH:MM:SS,mmm |-INFO in ...`) before it does any work, so the old
+    "first 30 lines" log held only that preamble and a failed run never showed its real error
+    (db-20261230-150420: exit 2, no cause logged). Drop those status lines, then keep the tail."""
+    lines = [ln.rstrip() for ln in (out or '').splitlines()
+             if ln.strip() and not _LOGBACK_STATUS_RE.match(ln)]
+    return lines[-keep:]
+
 def _tak_systemctl(action):
     """Return a shell string for a TAK Server lifecycle action.
       native    → `systemctl <action> takserver`
@@ -136800,9 +136811,8 @@ def run_takserver_deploy(config):
             log_step("External DB: running SchemaManager against RDS (ensuring schema is current)...")
             sm_r = _tak_schema_upgrade_run(300)
             sm_out = (sm_r.stdout or '') + (sm_r.stderr or '')
-            for line in sm_out.strip().split('\n')[:30]:
-                if line.strip():
-                    deploy_log.append(f"  {line.rstrip()}")
+            for line in _schema_manager_log_lines(sm_out, 30):
+                deploy_log.append(f"  {line}")
             # Do not trust the exit code, and do not settle for a warning. Measured on a
             # fresh RDS PostgreSQL 18 instance 2026-09-04: SchemaManager exited 2 with
             # "function addgeometrycolumn(...) does not exist" (PostGIS was never created
