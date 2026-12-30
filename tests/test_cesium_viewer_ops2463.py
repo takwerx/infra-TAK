@@ -277,6 +277,12 @@ def test_a_plain_layer_lies_below_the_picture():
     assert sorted(adds) == ['new Cesium.GridImageryProvider', 'provider'] and 'imageryLayers.removeAll' not in JS and 'baseLayer: false' in JS
 
 
+def test_the_light_on_3d_tiles_does_not_follow_the_clock():
+    """Seen in Chromium at 3:50 AM: CesiumJS lights models with the real sun, so houses that were bright at noon were almost black."""
+    made, use = JS.index('scene.light = new Cesium.DirectionalLight('), JS.index('scene.preRender.addEventListener(')
+    assert JS.index('scene = globe.scene;') < made < use and 'Cartesian3.clone(cam.directionWC, d)' in JS and 'SunLight' not in JS
+
+
 def test_the_loading_text_counts_the_3d_tiles_too():
     """Seen in Chromium: the text went empty while a 3D Tiles set was still on its way, because it followed only the ground."""
     assert "tileLoadProgressEvent.addEventListener((n) => loading('', n))" in JS and 't.loadProgress.addEventListener(' in JS

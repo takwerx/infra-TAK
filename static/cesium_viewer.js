@@ -246,6 +246,12 @@
     // The ground where there is no picture. CesiumJS stretches the edge of the lowest picture over the whole earth, so one plain color lies below it.
     const plain = Cesium.Color.fromCssColorString('#334155');
     scene.imageryLayers.addImageryProvider(new Cesium.GridImageryProvider({ cells: 1, color: plain, glowColor: plain, backgroundColor: plain, canvasSize: 16 }));
+    // CesiumJS lights 3D models with the sun of the real clock, so they are dark at night. This light comes from behind the camera, a little from the left, so walls and roofs differ.
+    scene.light = new Cesium.DirectionalLight({ direction: globe.camera.directionWC });
+    scene.preRender.addEventListener(() => {
+      const cam = globe.camera, d = scene.light.direction, add = (v, k) => Cesium.Cartesian3.add(d, Cesium.Cartesian3.multiplyByScalar(v, k, new Cesium.Cartesian3()), d);
+      Cesium.Cartesian3.clone(cam.directionWC, d); add(cam.rightWC, 0.4); add(cam.upWC, 0.2);
+    });
     scene.renderError.addEventListener((_s, e) => note('The 3D view stopped: ' + (e?.message || e), true));
     scene.globe.tileLoadProgressEvent.addEventListener((n) => loading('', n));
     home = () => globe.camera.flyTo({ destination: Cesium.Rectangle.fromDegrees(-125, 24, -66, 50), duration: 1, complete: draw });
