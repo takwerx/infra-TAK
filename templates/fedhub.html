@@ -129,6 +129,22 @@
   {% endif %}
 
   {% if fh.installed %}
+  <div class="card" id="fedhub-peers-card">
+    <div class="card-title">Federation ports (9101-9103)</div>
+    <div id="fedhub-peers-status" style="font-size:13px;line-height:1.5;margin-bottom:10px;color:var(--text-dim)">Checking the firewall...</div>
+    <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px">Addresses of the federation peers (TAK Servers and other hubs). One per line. IPv4, IPv6 or CIDR (for example 203.0.113.7 or 198.51.100.0/24).</div>
+    <textarea id="fedhub-peers-input" rows="4" style="width:100%;font-family:'JetBrains Mono',monospace;font-size:12px" placeholder="203.0.113.7"></textarea>
+    <div class="controls" style="margin-top:10px">
+      <button class="btn btn-ghost" type="button" onclick="fedhubPeersAddConnected()">Add connected peers</button>
+      <button class="control-btn" type="button" onclick="fedhubPeersSend('save')">Save peers</button>
+      <button class="control-btn btn-start" type="button" onclick="fedhubPeersSend('lock')">Lock to these peers</button>
+      <button class="btn btn-danger" type="button" onclick="fedhubPeersSend('open_all')">Open to all addresses</button>
+    </div>
+    <div id="fedhub-peers-msg" style="margin-top:10px;font-size:12px"></div>
+  </div>
+  {% endif %}
+
+  {% if fh.installed %}
   <details class="fh-section">
     <summary><span>Certificates &amp; CA rotation</span><span class="chev">&#9662;</span></summary>
     <div class="fh-section-body">
@@ -960,6 +976,61 @@ function fedhubControl(act){
       fedhubRefreshStatus();
     }).catch(function(e){if(el){el.style.color='var(--red)';el.textContent='Failed';}});
 }
+var fedhubPeersConnected=[];
+function fedhubPeersMsg(t,ok){
+  var m=document.getElementById('fedhub-peers-msg');
+  if(m){m.style.color=ok?'var(--green)':'var(--red)';m.textContent=t;}
+}
+function fedhubPeersRefresh(){
+  var st=document.getElementById('fedhub-peers-status');
+  if(!st)return;
+  fetch('/api/fedhub/peers',{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){
+    var inp=document.getElementById('fedhub-peers-input');
+    if(inp&&!inp.dataset.touched)inp.value=(d.peers||[]).join(String.fromCharCode(10));
+    var p=d.probe||null;
+    fedhubPeersConnected=(p&&p.connected)||[];
+    var t='';var c='var(--text-dim)';
+    if(!d.registered){t='The hub is not registered. The list is saved and used at the next deploy.';}
+    else if(d.probe_error){t='Could not read the firewall of the hub host: '+d.probe_error;c='var(--red)';}
+    else if(d.exposed){
+      c='var(--red)';
+      t='Ports 9101-9103 are open to ALL addresses'+(p&&!p.filtering?' (the firewall is not on).':'.');
+      if(d.legacy)t+=' This hub was set up by an older version. Add your peers, then click "Lock to these peers".';
+      else t+=' Click "Lock to these peers" to close them for everyone else.';
+    }else{
+      c='var(--green)';
+      t='Locked. Ports 9101-9103 accept only the listed peers.';
+    }
+    if(fedhubPeersConnected.length)t+=' Connected now: '+fedhubPeersConnected.join(', ')+'.';
+    st.style.color=c;st.textContent=t;
+  }).catch(function(){st.textContent='Could not read the status.';});
+}
+function fedhubPeersAddConnected(){
+  var inp=document.getElementById('fedhub-peers-input');
+  if(!inp)return;
+  var have=inp.value.split(/[\s,;]+/).filter(function(x){return x;});
+  fedhubPeersConnected.forEach(function(a){if(have.indexOf(a)<0)have.push(a);});
+  inp.value=have.join(String.fromCharCode(10));
+  inp.dataset.touched='1';
+}
+function fedhubPeersSend(action,confirmed){
+  var inp=document.getElementById('fedhub-peers-input');
+  var peers=inp?inp.value:'';
+  if(action==='open_all'&&!confirm('Open 9101-9103 to all addresses?'))return;
+  fedhubPeersMsg('Working...',true);
+  fetch('/api/fedhub/peers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:action,peers:peers,allow_empty:!!confirmed}),credentials:'same-origin'})
+    .then(function(r){return r.json();}).then(function(d){
+      if(d&&d.needs_confirm){
+        if(confirm(d.error))fedhubPeersSend(action,true);else fedhubPeersMsg('Cancelled.',false);
+        return;
+      }
+      if(d&&d.success){
+        if(inp)inp.dataset.touched='';
+        fedhubPeersMsg(action==='lock'?'Locked.':(action==='open_all'?'Open to all addresses.':'Saved.'),true);
+        fedhubPeersRefresh();
+      }else{fedhubPeersMsg((d&&d.error)||'Failed',false);}
+    }).catch(function(){fedhubPeersMsg('Failed',false);});
+}
 function fedhubRefreshStatus(){
   fetch('/api/fedhub/status',{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){
     var s=document.getElementById('fedhub-svc-state');
@@ -972,6 +1043,7 @@ function fedhubRefreshStatus(){
 document.addEventListener('DOMContentLoaded',function(){
   if(document.getElementById('fedhub-progress-area'))fedhubRefreshPackageRowsFromServer();
   if(document.getElementById('fedhub-svc-state'))fedhubRefreshStatus();
+  if(document.getElementById('fedhub-peers-card'))fedhubPeersRefresh();
   {% if fedhub_deploying %}
   fedhubLogIndex=0;
   fedhubPollLog();

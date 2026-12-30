@@ -33,7 +33,6 @@ enough. ATLAS has a swap for this (ops #919); TAK UAS Log had none.
 Every test asks the customer's question, **who gets in?** `can_open` is Authentik's decision modelled
 from its documented rule: `any` admits when one binding passes, `all` only when every one passes.
 """
-import ast
 import json
 import pathlib
 import re
@@ -46,6 +45,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 
+import app_ns  # noqa: E402  (shared loader for code cut out of app.py, ops #2816)
 from modules import uaslog_access as access  # noqa: E402
 from test_atlas_agency_admins import FakeAuthentik  # noqa: E402
 
@@ -129,18 +129,13 @@ class ConvergeAuthentik(FakeAuthentik):
         return super().open(req, timeout)
 
 
-_APP_SRC = (ROOT / 'app.py').read_text(encoding='utf-8')
-
-
 def _converge():
-    """`_ensure_app_access_policies`, cut out of app.py (which cannot be imported in a test)."""
-    tree = ast.parse(_APP_SRC)
-    src = next(ast.get_source_segment(_APP_SRC, n) for n in tree.body
-               if isinstance(n, ast.FunctionDef) and n.name == '_ensure_app_access_policies')
+    """`_ensure_app_access_policies`, cut out of app.py (which cannot be imported in a test), with the
+    shared loader (ops #2816): a new helper call in app.py needs no stub here."""
     from modules import atlas_access
-    ns = {'json': json, '_atlas_access': atlas_access, '_uaslog_access': access,
-          'REMOTE_ASSIST_OIDC_SLUG': 'eud-remote-assist', 'W1_MFA_POLICY_NAME': MFA}
-    exec(src, ns)
+    ns = app_ns.load('_ensure_app_access_policies', json=json, _atlas_access=atlas_access,
+                     _uaslog_access=access, REMOTE_ASSIST_OIDC_SLUG='eud-remote-assist',
+                     W1_MFA_POLICY_NAME=MFA)
     return ns['_ensure_app_access_policies']
 
 

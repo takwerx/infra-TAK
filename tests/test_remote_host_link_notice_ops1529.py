@@ -525,7 +525,7 @@ def test_remote_authentik_deploy_still_locks_ports_before_the_containers_start()
     ('127.0.0.1', 'private'), ('169.254.10.1', 'private'),
     ('100.64.0.7', 'private'),            # VPN overlay range (Tailscale, NetBird)
     ('fd12:3456::1', 'private'), ('[fd12:3456::1]', 'private'),
-    ('8.8.8.8', 'public'), ('52.14.201.7', 'public'), ('2606:4700:4700::1111', 'public'),
+    ('8.8.8.8', 'public'), ('9.9.9.9', 'public'), ('2606:4700:4700::1111', 'public'),
     ('authentik.example.com', 'name'), ('ak-host', 'name'), ('10.0.0', 'name'),
 ])
 def test_address_kind(host, kind):
@@ -538,10 +538,10 @@ def _settings(mode, host):
 
 def test_public_host_is_named_only_for_a_remote_module_on_a_public_address():
     f = lambda s: _ns(settings=s)['_remote_link_public_host']('authentik_deployment')
-    assert f(_settings('remote', '52.14.201.7')) == '52.14.201.7'
+    assert f(_settings('remote', '9.9.9.9')) == '9.9.9.9'
     assert f(_settings('remote', '10.0.0.15')) == ''
     assert f(_settings('remote', 'authentik.example.com')) == ''
-    assert f(_settings('local', '52.14.201.7')) == '', 'a saved host with a local target is not in use'
+    assert f(_settings('local', '9.9.9.9')) == '', 'a saved host with a local target is not in use'
     assert f({}) == ''
 
 
@@ -585,9 +585,9 @@ _USE = ("{% from '_remote_link_notice.html' import remote_link_note, remote_link
 
 
 def test_banner_shows_for_a_public_host_and_names_it():
-    out = _env(remote_link_public_host=lambda key: '52.14.201.7').from_string(_USE).render()
+    out = _env(remote_link_public_host=lambda key: '9.9.9.9').from_string(_USE).render()
     banner, note = out.split('|')
-    assert 'Authentik runs on 52.14.201.7, a public address' in banner
+    assert 'Authentik runs on 9.9.9.9, a public address' in banner
     assert 'not encrypted' in banner and 'private network' in banner
     assert 'not encrypted' in note and 'private network' in note
 

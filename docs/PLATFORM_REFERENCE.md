@@ -228,6 +228,17 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - The `recordPath without '%z'` warning also appears in 1.21.4 (same lines in `internal/conf/path.go`); the editor's recordPath has no `%z`. It is a log line, not an error.
 - On a box with Guard Dog's boot sequencer, MediaMTX is stopped about 35 seconds after boot on purpose (`tak-boot-sequencer.sh`) and is back about 5 minutes later; a check right after a reboot sees it inactive.
 
+## MediaMTX 1.22.1 behind Caddy: `hlsTrustedProxies` (ops #2877)
+
+**Source (official):** `mediamtx.yml` at the v1.22.1 tag (https://github.com/bluenviron/mediamtx/blob/v1.22.1/mediamtx.yml): `hlsTrustedProxies`: "IPs or CIDRs of proxies placed before the HLS server. If the server receives a request from one of these entries, IP in logs will be taken from the X-Forwarded-For header." Default `[]`. The same file has `apiTrustedProxies`, `metricsTrustedProxies`, `pprofTrustedProxies`, `playbackTrustedProxies`, `webrtcTrustedProxies`, `rtspTrustedProxies`, `rtmpTrustedProxies` and `moqTrustedProxies`, all default `[]`.
+
+- ✅ verified 2026-12-28 on a fresh-install ubuntu-22.04 box (Caddy 2.11.9, MediaMTX v1.22.1) with a live test stream, probed through Caddy from the box's own LAN address (not 127.0.0.1): with `hlsTrustedProxies: ['127.0.0.1']` MediaMTX takes the client address from Caddy's `X-Forwarded-For`, and Caddy replaces a header the client sends. The upstream comment says only "IP in logs". The probe steps and results are in the private notes (ops #2877).
+- ✅ verified 2026-12-28: the HLS server's first answer is a 302 with a `cookieCheck=1` cookie; a probe needs `curl -L` and a cookie jar to see the real answer.
+- ✅ verified 2026-12-28: Caddy sends only `/hls-proxy/*` to MediaMTX (HLS, 127.0.0.1:8888); the web editor gets the rest. The MediaMTX API listens on 127.0.0.1:9898 and is not behind Caddy. `webrtc`, `metrics`, `pprof` and `playback` are `no` in both deploy templates, so their trusted-proxy keys are not needed there; RTSP (8554) is not behind Caddy. Publishing is not possible over HLS.
+- Template history: both deploy templates and `modules/tvr.py` write the key since 2026-02-23. A `mediamtx.yml` from before that, or written by another installer, has none, and no update step added it until ops #2877 (`_startup_converge_mediamtx_hls_trusted_proxy`, runs at console start; adds the key only when absent, never for a binary that does not hold the key name).
+- ✅ verified 2026-12-28 on the box's MediaMTX v1.22.1 binary: the key names `hlsTrustedProxies` and `apiTrustedProxies` are inside the binary (`grep -c -a`); a made-up name is not.
+- Assumed (not checked): CloudTAK's media container runs its own MediaMTX with its own file; it is not covered here.
+
 ## CloudTAK: documentation site
 
 **Source (official):** https://docs.cloudtak.io/ ("Get started with CloudTAK | CloudTAK Documentation"). The same site holds the integrations (ETL) pages at https://docs.cloudtak.io/integrations/, which the CloudTAK page already links.

@@ -174,7 +174,7 @@ def test_no_remote_pg_isready_is_left_without_a_port():
     """Every pg_isready sent over SSH to Server One names its port (the helper does it)."""
     # app.py text: only look at strings handed to _ssh_probe / built for it, not the local or
     # container pg_isready calls (those pick their own server and are not this bug).
-    fn_src = ast.get_source_segment(APP, _fn('run_takserver_upgrade_two_server'))
+    fn_src = ast.get_source_segment(APP, _fn('_tak_s1_db_install'))   # ops #2940
     assert 'pg_isready -q &&' not in fn_src
     assert '_pg_isready_cmd(db_port)' in fn_src
     ctl_src = ast.get_source_segment(APP, _fn('takserver_control'))
