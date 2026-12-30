@@ -2754,11 +2754,13 @@ def _bind_spec_realpath(spec, mount_flag):
     return os.path.realpath(src) + ':' + rest
 
 
-def check_exec(argv, cwd=None):
+def check_exec(argv, cwd=None, has_stdin=False):
     """Validate an exec request against the rulebook. Returns the argv to run or
     raises Denied. argv must be a non-empty list of strings. `cwd` is the
     request's working directory — path-checked coreutils resolve their path
-    args against it so a relative arg + cwd=/etc cannot escape the allowlist."""
+    args against it so a relative arg + cwd=/etc cannot escape the allowlist.
+    `has_stdin` says the request carries standard input for the process
+    (`input_b64`): a rule that reads the argv text for content can refuse it."""
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
         raise Denied('argv must be a non-empty list of strings')
     base = os.path.basename(argv[0])
@@ -2767,7 +2769,7 @@ def check_exec(argv, cwd=None):
     # 0500; the non-root console has no su/sudo). Carve a TIGHT exception BEFORE the
     # deny check: only `runuser -u tak -- <TAK cert script | keytool>`.
     if base == 'runuser':
-        _check_runuser(argv)
+        _check_runuser(argv, has_stdin=has_stdin)
         return argv
     # `bash` is denied (arbitrary shell) — but TAK ships ONE fixed root setup
     # script, apply-selinux.sh (compiles + `semodule -i` of TAK's own policy). It
@@ -3783,15 +3785,34 @@ rm -f "$new"
 exit 1'''
 # Postgres admin tooling run AS the postgres OS user (peer-auth) — the non-root
 # console has no `sudo -u postgres`, so TAK Server DB ops (health probes, vacuum/
-# reindex, db size/stats, snapshot pg_dump, rollback pg_restore, purge drop) route
-# `runuser -u postgres -- <pg tool>` through the broker. This grants the postgres
-# privilege level (DB admin) the ops already need. The postgres OS user is
-# unprivileged at the OS layer, BUT psql `COPY … TO PROGRAM`/untrusted-language
-# functions execute shell AS postgres, and postgres → root is a documented pivot
-# (shared_preload). So we whitelist the pg binaries (no `runuser -u postgres --
-# bash`) AND bound `psql` to non-RCE SQL via _PSQL_FORBIDDEN below.
-_PG_AS_POSTGRES = {'psql', 'pg_dump', 'pg_dumpall', 'pg_restore', 'pg_isready',
-                   'vacuumdb', 'reindexdb', 'createdb', 'dropdb', 'pg_basebackup'}
+# reindex, db size/stats, purge drop) route `runuser -u postgres -- <pg tool>`
+# through the broker. This grants the postgres privilege level (DB admin) the ops
+# already need. The postgres OS user is unprivileged at the OS layer, BUT psql
+# `COPY … TO PROGRAM`/untrusted-language functions execute shell AS postgres, and
+# postgres → root is a documented pivot (shared_preload). So we whitelist the pg
+# binaries (no `runuser -u postgres -- bash`) AND bound `psql` to non-RCE SQL via
+# _PSQL_FORBIDDEN below.
+# ops #2962: one shape for each tool, and only the tools the console sends. That is
+# `psql` (all of the above is inline SQL) and `createdb --owner=martiuser cot` (deploy
+# and rollback, when the cot database is missing). The snapshot dump and the rollback
+# restore are the named ops `pg_dump` / `pg_restore`, which build their own argv: they
+# never came through here. A console call of another tool as postgres needs its own
+# rule here first (tests/test_broker_pg_tools_ops2962.py reads the console's calls).
+_PG_AS_POSTGRES = frozenset(('psql', 'createdb'))
+# PostgreSQL manual, createdb: https://www.postgresql.org/docs/current/app-createdb.html
+_PG_CREATEDB_ARGS = ('--owner=martiuser', 'cot')
+
+
+def _pg_tool(cmd):
+    """The tool name of `cmd` when it is a bare name (found on the broker's own PATH) or
+    that name in a folder of BROKER_TRUSTED_PATH; '' for a name in any other folder."""
+    if not isinstance(cmd, str):
+        return ''
+    folder, name = os.path.split(cmd)
+    if folder and folder not in BROKER_TRUSTED_PATH.split(':'):
+        return ''
+    return name
+
 
 # psql sub-strings that yield code execution / arbitrary file IO as the postgres
 # OS user. Matched case-insensitively against the whitespace-normalized psql argv
@@ -3839,8 +3860,11 @@ def _psql_value_ok(flag, v):
 
 def _check_psql_flags(args):
     """Walk psql's argv like getopt does, allowing only the console's flags.
-    Positionals (DB name, user name) must be plain names."""
+    Positionals (DB name, user name) must be plain names. A `-c` is required
+    (ops #2959): without one, psql takes its commands from standard input, which
+    no rule here reads."""
     i = 0
+    has_c = False
     while i < len(args):
         a = args[i]
         if a.startswith('--') or a == '-':
@@ -3861,6 +3885,8 @@ def _check_psql_flags(args):
                     else:
                         raise Denied(f'runuser: psql -{ch} needs a value')
                     _psql_value_ok(ch, v)
+                    if ch == 'c':
+                        has_c = True
                     break
                 raise Denied(f'runuser: psql option not allowed as postgres: -{ch} in {a!r}')
             i += 1
@@ -3868,6 +3894,8 @@ def _check_psql_flags(args):
         if not _PSQL_NAME_RE.fullmatch(a):
             raise Denied(f'runuser: psql argument not allowed as postgres: {a[:60]!r}')
         i += 1
+    if not has_c:
+        raise Denied('runuser: psql as postgres needs -c (inline SQL only)')
 
 
 # ops #2541: `runuser -u tak -- keytool ...` takes the `keytool` of the box's PATH (or that
@@ -3917,7 +3945,7 @@ def _check_tak_keytool(args):
         raise Denied(f'runuser: keytool option not allowed as tak: {a[:40]!r}')
 
 
-def _check_runuser(argv):
+def _check_runuser(argv, has_stdin=False):
     # form: runuser -u <tak|postgres> -- CMD [args...]
     if len(argv) < 5 or argv[1] != '-u' or argv[3] != '--':
         raise Denied('runuser: only `runuser -u <tak|postgres> -- <cmd>` allowed')
@@ -3940,17 +3968,23 @@ def _check_runuser(argv):
             return
         raise Denied(f'runuser: command not allowed as tak: {cmd}')
     if target == 'postgres':
-        pgcmd = os.path.basename(cmd)
+        pgcmd = _pg_tool(cmd)
         if pgcmd not in _PG_AS_POSTGRES:
             raise Denied(f'runuser: command not allowed as postgres: {cmd}')
+        # ops #2962: no tool as postgres takes standard input; no console call sends any.
+        if has_stdin:
+            raise Denied(f'runuser: {pgcmd} as postgres takes no standard input')
+        if pgcmd == 'createdb':
+            if tuple(argv[5:]) != _PG_CREATEDB_ARGS:
+                raise Denied('runuser: createdb as postgres: only `createdb --owner=martiuser cot` allowed')
+            return
         # `psql` can be turned into arbitrary code execution AS the postgres OS
         # user — COPY … TO/FROM PROGRAM, \copy … PROGRAM, the \! shell escape, the
         # untrusted procedural languages, and lo_*/server-side file functions — and
         # postgres-OS-user → root is a documented pivot (write shared_preload, wait
         # for a cluster restart; see the PGMiner incident). The console only ever
         # runs admin SELECT/ALTER/size queries here, so refuse any of those
-        # primitives in the psql argv. pg_dump/pg_restore/pg_isready take no inline
-        # SQL and pass through. NB: a token blocklist is defense-in-depth, not a
+        # primitives in the psql argv. NB: a token blocklist is defense-in-depth, not a
         # hermetic seal — the real boundary is that the console never passes
         # attacker-controlled SQL.
         if pgcmd == 'psql':
@@ -3964,6 +3998,11 @@ def _check_runuser(argv):
             # caller-supplied env.
             # ops #645 W0 add-on (Security review): an exact flag allow-list, not a
             # deny-list of `-f` spellings (`-f/tmp/x.sql`, `--fil=…`, `-qAtf x` passed).
+            # ops #2959: "never from stdin" is now a rule, not only a habit of the
+            # console. _check_psql_flags requires a `-c` (with one, psql does not read
+            # commands from standard input), and a request that carries standard input
+            # is refused: with `-c` it could only be COPY ... FROM STDIN data, which no
+            # console call sends (the has_stdin test above, for each tool since ops #2962).
             _check_psql_flags(argv[5:])
             blob = ' '.join(' '.join(str(a) for a in argv[4:]).lower().split())
             for tok in _PSQL_FORBIDDEN:
@@ -8990,6 +9029,185 @@ def _do_unload_tls(req):
             **({} if r.returncode == 0 else {'error': out or f'rc={r.returncode}'})}
 
 
+# ── CloudTAK video port guard (ops #2978) ──
+# Docker publishes these ports with its own NAT and FORWARD rules, so closing them in ufw or firewalld
+# does nothing. A closed or limited port is held in DOCKER-USER instead
+# (https://docs.docker.com/engine/network/packet-filtering-firewalls/). The request names only a port from
+# the fixed set, a flag and addresses; this file writes the script and the unit.
+VPG_PORTS = ((8189, 'tcp'), (8189, 'udp'), (8190, 'tcp'), (8190, 'udp'),
+             (11935, 'tcp'), (18554, 'tcp'), (18554, 'udp'), (18890, 'udp'))
+VPG_SCRIPT = '/usr/local/sbin/infratak-video-port-guard'
+VPG_UNIT_NAME = 'infratak-video-port-guard.service'
+VPG_UNIT = '/etc/systemd/system/' + VPG_UNIT_NAME
+VPG_MAX_ADDRESSES = 64
+
+
+def _vpg_net(value):
+    """(family, canonical CIDR) of one address the request carries. The canonical text is what goes in the script."""
+    if not isinstance(value, str) or len(value) > 50 or '%' in value:
+        raise Denied('video_port_guard: bad address')
+    try:
+        net = ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        raise Denied('video_port_guard: bad address')
+    return net.version, str(net)
+
+
+def _vpg_rules(req):
+    """{(port, proto): (closed, allow, deny)} for the rules that change something at Docker."""
+    if set(req) - {'op', 'rules'}:
+        raise Denied('video_port_guard: takes only rules')
+    rules = req.get('rules')
+    if not isinstance(rules, list) or len(rules) > len(VPG_PORTS):
+        raise Denied('video_port_guard: rules must be a list, one entry for each port at most')
+    out = {}
+    for rule in rules:
+        if not isinstance(rule, dict) or set(rule) != {'port', 'proto', 'closed', 'allow', 'deny'}:
+            raise Denied('video_port_guard: a rule is port, proto, closed, allow and deny')
+        port, proto, closed = rule['port'], rule['proto'], rule['closed']
+        if type(port) is not int or (port, proto) not in VPG_PORTS:
+            raise Denied('video_port_guard: not a CloudTAK video port')
+        if type(closed) is not bool or (port, proto) in out:
+            raise Denied('video_port_guard: bad or repeated rule')
+        nets = {}
+        for key in ('allow', 'deny'):
+            if not isinstance(rule[key], list) or len(rule[key]) > VPG_MAX_ADDRESSES:
+                raise Denied(f'video_port_guard: {key} must be a list of at most {VPG_MAX_ADDRESSES} addresses')
+            nets[key] = sorted({_vpg_net(v) for v in rule[key]})
+        out[(port, proto)] = (closed, nets['allow'], nets['deny'])
+    return {k: v for k, v in out.items() if v[0] or v[2]}
+
+
+def _vpg_chain_lines(tool, chain, closed, allow, deny, refuse):
+    lines = [f'{tool} -N {chain} 2>/dev/null || {tool} -F {chain} || exit 1']
+    lines += [f'{tool} -A {chain} -s {ip} -j DROP || exit 1' for ip in deny]
+    if closed:
+        lines += [f'{tool} -A {chain} -s {ip} -j RETURN || exit 1' for ip in allow]
+        # A br-* that is not Docker's (an operator's LAN bridge) is outside traffic; containers are not.
+        lines.append(f'for i in $NOTDOCKER; do {tool} -A {chain} -i "$i" {refuse} || exit 1; done')
+        lines.append(f'{tool} -A {chain} -i docker0 -j RETURN || exit 1')
+        lines.append(f'{tool} -A {chain} -i br-+ -j RETURN || exit 1')
+        lines.append(f'{tool} -A {chain} {refuse} || exit 1')
+    return lines
+
+
+def _vpg_jump(tool, parent, match):
+    return f'{tool} -C {parent} {match} 2>/dev/null || {tool} -I {parent} {match} || exit 1'
+
+
+def _vpg_unjump(tool, parent, match):
+    return [f'while {tool} -C {parent} {match} 2>/dev/null; do {tool} -D {parent} {match} || exit 1; done']
+
+
+def _vpg_drop_chain(tool, chain):
+    return [f'{tool} -F {chain} 2>/dev/null', f'{tool} -X {chain} 2>/dev/null']
+
+
+def _vpg_files(rules):
+    """(script, unit). Every port of the fixed set gets its rules, or the removal of them.
+
+    DOCKER-USER matches the port before NAT. `raw` PREROUTING holds the same list, because a firewalld
+    reload makes Docker skip DOCKER-USER for about 0.65 s (ops #1422); `--dst-type LOCAL` keeps it to
+    packets for this server. IPv6 has no Docker NAT here: docker-proxy takes it through INPUT (ops #672)."""
+    v4, raw, v6 = 'iptables -w', 'iptables -w -t raw', 'ip6tables -w'
+    lines = ['#!/bin/sh',
+             '# Written by infra-TAK (Firewall page). A closed or limited CloudTAK video port stays that way.',
+             'command -v iptables >/dev/null 2>&1 || { echo "infratak-video-port-guard: iptables not found" >&2; exit 1; }',
+             f'{v4} -N DOCKER-USER 2>/dev/null || true',
+             'NOTDOCKER=""',
+             'for d in /sys/class/net/br-*; do',
+             '  [ -e "$d" ] || continue',
+             '  i=${d##*/}',
+             '  [ "$i" = br-cloudtak-etl ] && continue',
+             "  printf '%s\\n' \"$i\" | grep -Eq '^br-[0-9a-f]{12}$' && continue",
+             '  NOTDOCKER="$NOTDOCKER $i"',
+             'done',
+             'set -f',
+             f'RAW=""; {raw} -S PREROUTING >/dev/null 2>&1 && RAW=1',
+             f'V6=""; [ -e /proc/net/if_inet6 ] && {v6} -S INPUT >/dev/null 2>&1 && V6=1']
+    for port, proto in VPG_PORTS:
+        chain = f'INFRATAK-V{port}{proto[0].upper()}'
+        flags = ' --tcp-flags SYN,RST,ACK SYN' if proto == 'tcp' else ''
+        fwd = f'-p {proto} -m conntrack --ctorigdstport {port} --ctdir ORIGINAL -j {chain}'
+        pre = f'-p {proto} --dport {port}{flags} -m addrtype --dst-type LOCAL ! -i lo -j {chain}-RAW'
+        inp = f'-p {proto} --dport {port} -j {chain}'
+        closed, allow, deny = rules.get((port, proto), (False, [], []))
+        allow4, allow6 = ([ip for v, ip in allow if v == fam] for fam in (4, 6))
+        deny4, deny6 = ([ip for v, ip in deny if v == fam] for fam in (4, 6))
+        if closed or deny4:
+            lines += _vpg_chain_lines(v4, chain, closed, allow4, deny4, '-j DROP')
+            lines.append(_vpg_jump(v4, 'DOCKER-USER', fwd))
+            lines.append('if [ -n "$RAW" ]; then')
+            lines += _vpg_chain_lines(raw, f'{chain}-RAW', closed, allow4, deny4, '-j DROP')
+            lines.append(_vpg_jump(raw, 'PREROUTING', pre))
+            lines.append('fi')
+        else:
+            lines += _vpg_unjump(v4, 'DOCKER-USER', fwd) + _vpg_drop_chain(v4, chain)
+            lines += _vpg_unjump(raw, 'PREROUTING', pre) + _vpg_drop_chain(raw, f'{chain}-RAW')
+        if closed or deny6:
+            # The kernel takes a TCP reset only on a rule that also matches TCP.
+            refuse = '-p tcp -j REJECT --reject-with tcp-reset' if proto == 'tcp' else '-j DROP'
+            lines.append('if [ -n "$V6" ]; then')
+            body = _vpg_chain_lines(v6, chain, closed, allow6, deny6, refuse)
+            lines += [body[0], f'{v6} -A {chain} -i lo -j RETURN || exit 1'] + body[1:]
+            lines.append(_vpg_jump(v6, 'INPUT', inp))
+            lines.append(f'if {v6} -S DOCKER-USER >/dev/null 2>&1; then')
+            lines.append(_vpg_jump(v6, 'DOCKER-USER', fwd))
+            lines.append('fi')
+            lines.append('fi')
+        else:
+            lines += _vpg_unjump(v6, 'INPUT', inp) + _vpg_unjump(v6, 'DOCKER-USER', fwd) + _vpg_drop_chain(v6, chain)
+    lines.append('exit 0')
+    unit = ('[Unit]\n'
+            'Description=infra-TAK video port guard: closed or limited CloudTAK video ports stay that way\n'
+            'After=ufw.service firewalld.service netfilter-persistent.service\n'
+            'Before=docker.service\n'
+            'PartOf=docker.service\n\n'
+            '[Service]\n'
+            'Type=oneshot\n'
+            'RemainAfterExit=yes\n'
+            f'ExecStart={VPG_SCRIPT}\n\n'
+            '[Install]\n'
+            'WantedBy=docker.service multi-user.target\n')
+    return '\n'.join(lines) + '\n', unit
+
+
+def _check_video_port_guard(req):
+    _vpg_rules(req)
+
+
+def _do_video_port_guard(req):
+    rules = _vpg_rules(req)
+    if not rules and not (os.path.lexists(VPG_SCRIPT) or os.path.lexists(VPG_UNIT)):
+        return {'ok': True, 'active': []}       # nothing is limited, and nothing was: leave the server alone
+    if rules:
+        if not shutil.which('iptables', path=BROKER_TRUSTED_PATH):
+            return {'ok': False, 'error': 'the iptables command is missing on this server'}
+        fb, _ = _wsrv_docker(['info', '--format', '{{.FirewallBackend.Driver}}'], 30)
+        if fb is not None and fb.returncode == 0 and (fb.stdout or '').strip().lower().startswith('nft'):
+            return {'ok': False, 'error': 'Docker on this server uses the nftables firewall, which this guard does not cover'}
+    script, unit = _vpg_files(rules)
+    try:
+        _wsrv_atomic_root_file(VPG_SCRIPT, script, 0o750)
+        _wsrv_atomic_root_file(VPG_UNIT, unit, 0o644)
+    except OSError as e:
+        return {'ok': False, 'error': f'could not write the guard: {e}'[:300]}
+    _wazuh_run(['systemctl', 'daemon-reload'], 60)
+    for verb in (('enable', 'restart') if rules else ('restart',)):
+        r, err = _wazuh_run(['systemctl', verb, VPG_UNIT_NAME], 120)
+        if r is None or r.returncode != 0:
+            return {'ok': False, 'error': (err or (r.stderr or '').strip() or f'systemctl {verb} failed')[-300:]}
+    if not rules:
+        _wazuh_run(['systemctl', 'disable', VPG_UNIT_NAME], 60)
+        for path in (VPG_SCRIPT, VPG_UNIT):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        _wazuh_run(['systemctl', 'daemon-reload'], 60)
+    return {'ok': True, 'active': [f'{p}/{pr}' for p, pr in sorted(rules)]}
+
+
 # ── Wazuh agent (ops #1421; Security review ops #1422, conditions C1 to C12) ──
 # ONE op, fixed actions, no generic exec. The console never sends config text: this
 # file builds ossec.conf from a fixed template and validated fields, so a hacked
@@ -11203,7 +11421,7 @@ def _wsrv_guard_files(ev_ips, enr_ips):
 def _wsrv_atomic_root_file(path, data, mode):
     """Write a root-owned file at one of our two fixed system paths (guard script, guard unit,
     sysctl file), never through a link."""
-    if path not in (WSRV_GUARD_SCRIPT, WSRV_GUARD_UNIT, WSRV_SYSCTL):
+    if path not in (WSRV_GUARD_SCRIPT, WSRV_GUARD_UNIT, WSRV_SYSCTL, VPG_SCRIPT, VPG_UNIT):
         raise Denied(f'wazuh_server: {path} is not a file this op writes')
     d = os.path.dirname(path)
     fd, tmp = tempfile.mkstemp(dir=d, prefix='.infratak-')
@@ -12781,7 +12999,8 @@ def _evaluate(req):
     op = req.get('op')
     try:
         if op == 'exec':
-            check_exec(req.get('argv') or [], req.get('cwd'))
+            # has_stdin uses the same test as _do_exec (`if inp`): keep the two the same.
+            check_exec(req.get('argv') or [], req.get('cwd'), has_stdin=bool(req.get('input_b64')))
         elif op == 'write' and _abs(req.get('path')) == _OPENSSL_CNF:
             _check_openssl_cnf_write(req)      # exact-patch gate, not a blanket allow
         elif op in ('write', 'read'):
@@ -12841,6 +13060,8 @@ def _evaluate(req):
             _check_caddy_reload(req)        # ops #814
         elif op == 'unload_tls':
             _check_unload_tls(req)          # ops #2412
+        elif op == 'video_port_guard':
+            _check_video_port_guard(req)    # ops #2978
         elif op == 'wazuh_agent':
             _check_wazuh_agent(req)         # ops #1421
         elif op == 'wazuh_server':
@@ -12960,7 +13181,8 @@ def _dispatch(req, peer):
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
               'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_check_coreconfig', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
               'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
-              'relay_return_routes', 'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls'):
+              'relay_return_routes', 'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls',
+              'video_port_guard'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
             summary = req.get('container', '')
@@ -13002,6 +13224,10 @@ def _dispatch(req, peer):
             summary = CADDY_RELOAD_FILE
         elif op == 'unload_tls':
             summary = 'modprobe -r tls'
+        elif op == 'video_port_guard':
+            _r = req.get('rules') if isinstance(req.get('rules'), list) else []
+            summary = ('video port guard: ' + (', '.join(
+                f"{x.get('port')}/{x.get('proto')}" for x in _r[:8] if isinstance(x, dict)) or 'none'))[:160]
         elif op == 'wazuh_agent':
             # never the password, the certificate text or any file text (ops #1421 C3)
             summary = f"action={str(req.get('action'))[:20]} server={str(req.get('server', '-'))[:80]}"
@@ -13065,6 +13291,8 @@ def _dispatch(req, peer):
             return _do_caddy_reload(req)
         if op == 'unload_tls':
             return _do_unload_tls(req)
+        if op == 'video_port_guard':
+            return _do_video_port_guard(req)
         if op == 'wazuh_agent':
             return _do_wazuh_agent(req)
         if op == 'wazuh_server':
@@ -13843,6 +14071,53 @@ def _do_enforce_enable(req):
                      else 'opted in; will enforce once the audit window is clean — %s' % rd['reason'])}
 
 
+# ops #2115 (module 2.6): the MediaMTX API listens on loopback tcp 9898. The stock policy
+# labels that port postgresql_port_t (5432 and 9898), so the console's name_connect to it
+# was denied (about one line every 10 s from the Go Live mirror loop). A rule for
+# postgresql_port_t would also open 5432, so the port gets http_port_t instead: the confined
+# console may already connect to that type, so no new allow rule and no wider reach.
+MEDIAMTX_API_PORT = 9898
+
+
+def _selinux_label_mediamtx_api_port():
+    """Root only. Idempotent: label tcp 9898 http_port_t (`semanage port -a`, then `-m` when
+    policy already defines the port under another type). Never raises and never blocks the
+    module refresh: a failure is one audit line and the next broker start tries again."""
+    port = str(MEDIAMTX_API_PORT)
+    try:
+        semanage = shutil.which('semanage')
+        if not semanage and shutil.which('dnf'):
+            subprocess.run(['dnf', 'install', '-y', 'policycoreutils-python-utils'],
+                           capture_output=True, timeout=300)
+            semanage = shutil.which('semanage')
+        if not semanage:
+            AUDIT.info(json.dumps({'op': 'selinux-policy', 'verdict': 'ERROR',
+                                   'summary': f'tcp/{port} not labelled http_port_t: semanage unavailable'}))
+            return False
+        cur = subprocess.run([semanage, 'port', '-l'], capture_output=True, text=True,
+                             timeout=60).stdout or ''
+        for ln in cur.splitlines():
+            f = ln.split()
+            if (len(f) >= 3 and f[0] == 'http_port_t' and f[1] == 'tcp'
+                    and port in [p.strip(',') for p in f[2:]]):
+                return False   # already labelled
+        err = ''
+        for flag in ('-a', '-m'):
+            r = subprocess.run([semanage, 'port', flag, '-t', 'http_port_t', '-p', 'tcp', port],
+                               capture_output=True, text=True, timeout=120)
+            if r.returncode == 0:
+                AUDIT.info(json.dumps({'op': 'selinux-policy', 'verdict': 'INFO',
+                                       'summary': f'tcp/{port} (MediaMTX API) labelled http_port_t'}))
+                return True
+            err = (r.stderr or r.stdout or '').strip()
+        AUDIT.info(json.dumps({'op': 'selinux-policy', 'verdict': 'ERROR',
+                               'summary': f'tcp/{port} not labelled http_port_t: {err[:300]}'}))
+    except Exception as e:
+        AUDIT.info(json.dumps({'op': 'selinux-policy', 'verdict': 'ERROR',
+                               'summary': f'tcp/{port} label: {type(e).__name__}: {e}'}))
+    return False
+
+
 def _selinux_policy_converge():
     """v10.1.18 (SELinux enforce-the-domain): refresh the console's shipped
     SELinux modules on EXISTING boxes. start.sh installs them at provision time,
@@ -13931,6 +14206,11 @@ def _selinux_policy_converge():
                                    'summary': f'{name}: {type(e).__name__}: {e}'}))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+    # ops #2115 (module 2.6): the port label that goes with the confined module. Runs on
+    # every broker start, not only when the stamp differs, so a box whose first try failed
+    # is retried. Same refresh-only rule: only where the confined module is installed.
+    if 'takwerx_console_confined' in installed:
+        _selinux_label_mediamtx_api_port()
 
 
 # ---------------------------------------------------------------------------

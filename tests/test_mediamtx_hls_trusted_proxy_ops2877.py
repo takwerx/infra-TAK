@@ -14,17 +14,15 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""An old mediamtx.yml with no `hlsTrustedProxies` lets an outside viewer read without signing in (ops #2877).
+"""Add `hlsTrustedProxies: ['127.0.0.1']` to an older mediamtx.yml that lacks the key (ops #2877).
 
-Caddy sends `/hls-proxy/*` to MediaMTX's HLS server on 127.0.0.1:8888, so every outside viewer reaches MediaMTX
-as 127.0.0.1, and the stock user `any` (ips 127.0.0.1, ::1) may read there with no password. With
-`hlsTrustedProxies: ['127.0.0.1']` MediaMTX takes the viewer's address from Caddy's X-Forwarded-For instead.
-The templates write the key since Feb 2026; no update step added it to an older file. The converge adds it
-when it is absent, leaves any key that is there alone, and never writes it for a binary that lacks the key.
+Caddy sends `/hls-proxy/*` to MediaMTX's HLS server on 127.0.0.1:8888, so Caddy's address is a trusted proxy.
+With the key MediaMTX takes the client's address from Caddy's X-Forwarded-For. The templates write the key
+since Feb 2026; no update step added it to an older file. The converge adds it when it is absent, leaves any
+key that is there alone, and never writes it for a binary that lacks the key.
 
 Proof tests: test_old_file_gets_the_key and test_old_file_is_healed_at_console_start fail on the base (no
-such function) and pass with the fix. Box proof (Ubuntu 22.04, Caddy + MediaMTX 1.22.1, Dec 28, 2026):
-no key = outside request 200; key = 401.
+such function) and pass with the fix. Box results are in the private notes (ops #2877).
 """
 
 import os
