@@ -121,6 +121,15 @@ def test_a_split_server_restore_that_did_nothing_is_a_failure(tmp_path, oids):
     assert ok is False and 'did not change' in err, (ok, err)
 
 
+def test_a_refused_restore_removes_only_its_own_useless_copy(tmp_path):
+    ns, sub, events = _ns(tmp_path, safety=(True, {'db_dump': False}))
+    pruned = []
+    ns['_tak_prune_snapshots'] = lambda source, keep: pruned.append((source, keep))
+    (ok, err), lines = _go(ns)
+    assert ok is False, lines
+    assert pruned == [('pre-rollback-unusable', 0)]
+
+
 def test_restoring_the_older_saved_state_does_not_prune_it(tmp_path):
     ns, sub, events = _ns(tmp_path, meta={'db_schema_version': 105, 'source': 'pre-rollback'})
     kept = []
@@ -132,7 +141,7 @@ def test_restoring_the_older_saved_state_does_not_prune_it(tmp_path):
 
 # ── the route ─────────────────────────────────────────────────────────────────────────
 
-def _route(body, mode='single_server', managed=False):
+def _route(body, mode='single_server', managed=False, lock=None, status=None):
     seen = []
 
     class _Now:
@@ -147,7 +156,8 @@ def _route(body, mode='single_server', managed=False):
         'jsonify': lambda d: d, 'threading': type('T', (), {'Thread': _Now}),
         'datetime': __import__('datetime').datetime,
         '_rollback_status': {'running': False}, '_rollback_log': [],
-        '_cot_cleanup_status': {'running': False, 'preview': None},
+        '_cot_cleanup_status': status if status is not None else {'running': False, 'preview': None},
+        '_cot_cleanup_lock': lock or threading.Lock(),
         '_validate_snapshot_label': lambda l: (True, l), 'load_settings': lambda: {},
         '_get_tak_deployment_config': lambda s: {'mode': mode},
         '_cotdb_managed': lambda cfg=None: managed,
@@ -165,6 +175,21 @@ def _route(body, mode='single_server', managed=False):
 def test_the_route_passes_the_choice_on(body, expect):
     out, seen = _route(body)
     assert out['ok'] is True and seen == [expect]
+
+
+def test_a_cleanup_that_starts_first_stops_the_restore():
+    status = {'running': False, 'preview': None}
+
+    class _CleanupWins:
+        """The cleanup takes the lock first and is running when the restore gets it."""
+        def __enter__(self):
+            status['running'] = True
+
+        def __exit__(self, *a):
+            return False
+
+    out, seen = _route({'label': 'snap1'}, lock=_CleanupWins(), status=status)
+    assert out[1] == 409 and 'cleanup is running' in out[0]['error'] and seen == []
 
 
 @pytest.mark.parametrize('kw', [{'mode': 'external_db'}, {'managed': True}])

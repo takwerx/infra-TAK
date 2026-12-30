@@ -125126,17 +125126,22 @@ def _tak_rollback(label, plog=None, db_only=False):
     try:
         _sf_ok, _sf_res = _tak_snapshot(_safety, plog)
         if _sf_ok:
+            _sf_dumped = bool(isinstance(_sf_res, dict) and _sf_res.get('db_dump'))
+            # ops #2888: a copy that a database-only restore is about to refuse must not push an
+            # older good copy out. It gets its own source and is removed.
+            _sf_useless = db_only and not _sf_dumped
+            _sf_source = 'pre-rollback-unusable' if _sf_useless else 'pre-rollback'
             try:
                 _ss = load_settings()
                 for sn in (_ss.get('tak_snapshots') or []):
                     if sn.get('label') == _safety:
-                        sn['source'] = 'pre-rollback'
+                        sn['source'] = _sf_source
                 save_settings(_ss)
             except Exception:
                 pass
             # ops #2888: restoring the older pre-rollback snapshot must not prune it first.
-            _tak_prune_snapshots('pre-rollback', 3 if _rb_meta.get('source') == 'pre-rollback' else 2)
-            _sf_dumped = bool(isinstance(_sf_res, dict) and _sf_res.get('db_dump'))
+            _tak_prune_snapshots(_sf_source, 0 if _sf_useless else
+                                 3 if _rb_meta.get('source') == 'pre-rollback' else 2)
             if not _sf_dumped:
                 plog("  ⚠ rollback: the saved current state has NO database dump — the database cannot be undone")
         else:
@@ -127197,7 +127202,8 @@ def _tak_snapshot_install_brokered(staged, label):
             folders.extend(os.path.join(into, d) for d in subdirs)
             for f in files:
                 copies.setdefault(into, []).append(os.path.join(root, f))
-                modes.setdefault(os.stat(os.path.join(root, f)).st_mode & 0o777,
+                # no write bit for group or others: the folder ends up readable by all
+                modes.setdefault(os.stat(os.path.join(root, f)).st_mode & 0o755,
                                  []).append(os.path.join(into, f))
         for batch in _batches(folders):         # os.walk is top down: parents come first
             _run(['mkdir'] + batch)
@@ -127585,13 +127591,16 @@ def takserver_rollback_api():
         _cfg = _get_tak_deployment_config(load_settings())
         if _cfg.get('mode') == 'external_db' or _cotdb_managed(_cfg):
             return jsonify({'ok': False, 'error': TAK_DB_ONLY_EXTERNAL_MSG}), 400
-    # ops #2888: a running cleanup would go on deleting from the restored database.
-    if _cot_cleanup_status.get('running'):
-        return jsonify({'ok': False, 'error': 'A data cleanup is running. Restore after it ends.'}), 409
-    _cot_cleanup_status['preview'] = None
-
-    _rollback_log    = []
-    _rollback_status = {'running': True, 'complete': False, 'error': False}
+    # ops #2888: a running cleanup would go on deleting from the restored database. The lock
+    # is the one the cleanup takes to start, so the two cannot start together.
+    with _cot_cleanup_lock:
+        if _rollback_status.get('running'):
+            return jsonify({'ok': False, 'error': 'Rollback already running'}), 409
+        if _cot_cleanup_status.get('running'):
+            return jsonify({'ok': False, 'error': 'A data cleanup is running. Restore after it ends.'}), 409
+        _cot_cleanup_status['preview'] = None
+        _rollback_log    = []
+        _rollback_status = {'running': True, 'complete': False, 'error': False}
 
     def _run():
         global _rollback_status

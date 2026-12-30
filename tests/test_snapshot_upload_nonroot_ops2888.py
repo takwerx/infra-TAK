@@ -83,6 +83,14 @@ def test_a_non_root_console_takes_an_uploaded_snapshot(make_box):
     assert cmds.index('chmod 700') < next(i for i, c in enumerate(box.run.calls) if c[0] == 'cp')
 
 
+def test_a_non_root_console_drops_group_and_other_write_bits(make_box):
+    box = make_box()
+    members = [m if m[0] != 'snap1/CoreConfig.xml' else (m[0], m[1], m[2], 0o666) for m in _GOOD]
+    out, code = box.upload(_archive(members))
+    assert code == 200, out
+    assert _mode(box.snaps / 'snap1' / 'CoreConfig.xml') == 0o644
+
+
 def test_a_label_in_use_gets_a_new_folder_on_a_non_root_console(make_box):
     box = make_box()
     old = box.snaps / 'snap1'
