@@ -51,7 +51,8 @@ def _num(v, low, high):
 
 
 def load_track(folder, name):
-    """The flight of a synthetic video: {'unit', 'center', 'seconds', 'rows': [(t, lat, lon, hae, heading)]}.
+    """The flight of a synthetic video: {'unit', 'center', 'seconds', 'rows': [(t, lat, lon, hae, heading, look)]}.
+    `look` is where the camera points before any sweep; a row without it (an older video) looks along the heading.
     None when the video has none (made before ops #2463 wrote it) or when a value in it is not possible."""
     path = asset_file(folder, name)
     path = path and path[:-3] + '.json'
@@ -64,8 +65,8 @@ def load_track(folder, name):
         if not isinstance(d['unit'], str) or not isinstance(rows, list) or not 1 <= len(rows) <= TRACK_MAX_ROWS:
             return None
         lat, lon = d['center']
-        out = [(_num(t, 0, seconds), _num(la, -90, 90), _num(lo, -180, 180), _num(h, -1000, 100000), _num(hd, 0, 360))
-               for t, la, lo, h, hd in rows]
+        out = [(_num(t, 0, seconds), _num(la, -90, 90), _num(lo, -180, 180), _num(h, -1000, 100000), _num(hd, 0, 360),
+                _num(*(look or [hd]), 0, 360)) for t, la, lo, h, hd, *look in rows]
         if out[0][0] != 0 or any(b[0] <= a[0] for a, b in zip(out, out[1:])):
             return None
         return {'unit': d['unit'], 'center': (_num(lat, -90, 90), _num(lon, -180, 180)), 'seconds': seconds, 'rows': out}
@@ -74,7 +75,7 @@ def load_track(folder, name):
 
 
 def track_at(track, t):
-    """(lat, lon, hae, heading, speed) of the camera `t` seconds into the video."""
+    """(lat, lon, hae, heading, speed, look) of the camera `t` seconds into the video."""
     rows = track['rows']
     i = bisect.bisect_right(rows, (t, math.inf)) - 1
     if i >= len(rows) - 1:                                  # the last frame, or a camera that is one row
@@ -83,8 +84,8 @@ def track_at(track, t):
     span = b[0] - a[0]
     f = (t - a[0]) / span if span else 0.0
     lat, lon = geo.gc_interpolate(a[1], a[2], b[1], b[2], f)
-    turn = (b[4] - a[4] + 180.0) % 360.0 - 180.0
-    return lat, lon, a[3] + (b[3] - a[3]) * f, (a[4] + turn * f) % 360.0, geo.gc_distance_m(a[1], a[2], b[1], b[2]) / span if span else 0.0
+    heading, look = ((a[k] + ((b[k] - a[k] + 180.0) % 360.0 - 180.0) * f) % 360.0 for k in (4, 5))
+    return lat, lon, a[3] + (b[3] - a[3]) * f, heading, geo.gc_distance_m(a[1], a[2], b[1], b[2]) / span if span else 0.0, look
 
 
 def login_preset(stream, user='', password=''):

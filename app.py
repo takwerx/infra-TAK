@@ -14461,6 +14461,64 @@ def _diag_section_authentik(settings):
     return out
 
 
+# ops #2951: one SSH call to the database box of a two-server pair. Read-only.
+_DIAG_PAIR_PROBE_CMD = (
+    ". /etc/os-release 2>/dev/null; echo \"OS=${PRETTY_NAME:-unknown}\"; "
+    "echo \"DBVER=$(dpkg-query -W -f '${Version}' takserver-database 2>/dev/null "
+    "|| rpm -q --qf '%{VERSION}-%{RELEASE}' takserver-database 2>/dev/null)\"; true")
+
+
+def _diag_split_pair_lines(tak_cfg, probe=None, core_version='', core_os='', port_open=None):
+    """ops #2951: for a two-server pair, the core and database package versions, the OS of each
+    box, and whether this console can reach the database box (SSH, and its PostgreSQL port).
+    The NC-TAK report named none of these, so a version or OS mismatch was a guess. Never
+    raises; one failed probe is a line in the report. No password or key is printed."""
+    probe = probe or _ssh_probe
+    out = []
+    try:
+        s1 = (tak_cfg or {}).get('server_one', {}) or {}
+        host = (s1.get('host') or '').strip()
+        if (tak_cfg or {}).get('mode') != 'two_server' or not host:
+            return out
+        port = int(((tak_cfg or {}).get('database', {}) or {}).get('port') or 5432)
+        if s1.get('use_localhost') or host in ('127.0.0.1', 'localhost', '::1'):
+            out.append('two-server pair: the database "box" is this box (use_localhost)')
+            return out
+        ok, text = probe(s1, _DIAG_PAIR_PROBE_CMD, timeout=12)
+        text = (text or '').strip()
+        db_os, db_ver = '', ''
+        for line in text.splitlines():
+            if line.startswith('OS='):
+                db_os = line[3:].strip()
+            elif line.startswith('DBVER='):
+                v = line[6:].strip()
+                db_ver = v if v[:1].isdigit() else ''
+        if port_open is None:
+            def port_open(h, p):
+                try:
+                    socket.create_connection((h, p), timeout=5).close()
+                    return True
+                except OSError:
+                    return False
+        out.append(f"two-server pair, core (this box): {core_version or 'not installed / unreadable'}"
+                   f" on {core_os or 'unknown OS'}")
+        if ok:
+            out.append(f"two-server pair, database box {host}: takserver-database "
+                       f"{db_ver or 'NOT INSTALLED / unreadable'} on {db_os or 'unknown OS'}")
+        else:
+            why = text.splitlines()[-1][:160] if text else 'no answer'
+            out.append(f"two-server pair, database box {host}: not read, SSH from this console FAILED: {why}")
+        out.append(f"console to database box: SSH {'ok' if ok else 'FAILED'}; "
+                   f"PostgreSQL port {port} {'open' if port_open(host, port) else 'NOT reachable'}")
+        cv = re.sub(r'^\d+:', '', core_version or '')
+        if ok and db_ver and cv and cv != db_ver:
+            out.append(f"WARNING: core {cv} and database {db_ver} are different releases. "
+                       "A two-server update needs the same release on both.")
+    except Exception as e:
+        out.append(f"two-server pair: could not be read ({type(e).__name__}: {str(e)[:120]})")
+    return out
+
+
 def _diag_section_takserver(settings):
     try:
         method = _tak_install_method()
@@ -14555,6 +14613,24 @@ def _diag_section_takserver(settings):
     _mode = _get_tak_deployment_config(settings).get('mode')
     if _mode in ('two_server', 'external_db'):
         out.append(f"cot database sessions: not shown — the database is not on this box ({_mode})")
+        if _mode == 'two_server':
+            _os_name = ''
+            try:
+                with open('/etc/os-release') as _f:
+                    _m = re.search(r'^PRETTY_NAME="?([^"\n]*)', _f.read(), re.M)
+                    _os_name = _m.group(1) if _m else ''
+            except OSError:
+                pass
+            _core_ver = ''
+            for _pkg in ('takserver-core', 'takserver'):
+                _v = (_diag_cmd(['dpkg-query', '-W', '-f=${Version}', _pkg], priv=False)
+                      if shutil.which('dpkg-query')
+                      else _diag_cmd(['rpm', '-q', '--qf', '%{VERSION}-%{RELEASE}', _pkg], priv=False))
+                if _v[:1].isdigit():
+                    _core_ver = _v
+                    break
+            out.extend(_diag_split_pair_lines(_get_tak_deployment_config(settings),
+                                              core_version=_core_ver, core_os=_os_name))
     else:
         out.extend(_cot_stall_report())
         # ops #306: whether a "failed 5.8 migration" left the database unusable is one number.
@@ -14620,6 +14696,7 @@ def _diag_tak_update_history(tail=150):
     hist = _tak_update_history()
     if not hist:
         out.append('TAK Server updates recorded by this console: none (recording began in v10.2.2)')
+        out.extend(_tak_refusal_lines())   # ops #2951: a refused update never starts a run
         return out
     # 'running' is a checkpoint (v10.2.11). Only the newest can still be live; any other —
     # or the newest when no worker is running — was cut off mid-run.
@@ -14636,6 +14713,7 @@ def _diag_tak_update_history(tail=150):
         out.append(f"log of the latest update that did not succeed or is still running ({bad.get('finished')}, "
                    f"{bad.get('kind')}), last {min(len(lines), tail)} of {bad.get('total_lines', len(lines))} lines:")
         out.extend('    ' + str(l)[:300] for l in lines[-tail:])
+    out.extend(_tak_refusal_lines())   # ops #2951
     return out
 
 
@@ -14798,7 +14876,8 @@ def _diag_section_tak_database(settings):
         out.append(f"  {lbl}  taken {sn.get('taken_at', '?')}  TAK {sn.get('tak_version') or '?'}  "
                    f"{sn.get('size_mb', '?')} MB  db_dump={sn.get('db_dump')}"
                    f"{' (' + str(sn.get('db_dump_bytes') // 1024) + ' KB)' if isinstance(sn.get('db_dump_bytes'), int) else ''}"
-                   f"  on disk: {'yes' if on_disk else 'NO'}")
+                   f"  on disk: {'yes' if on_disk else 'NO'}"
+                   f"{'  no database because: ' + str(sn.get('db_dump_error'))[:300] if sn.get('db_dump') is False and sn.get('db_dump_error') else ''}")
     return out
 
 
@@ -15132,10 +15211,13 @@ def _diag_section_failed_install(settings):
     if not tak_has_tail and deploy_status.get('error') and deploy_log:
         out.append('TAK Server deploy log of this console session (a deploy that failed before it was recorded):')
         out.extend('    ' + l[:240] for l in _mod_log_tail(deploy_log))
+    refused = _tak_refusal_lines()   # ops #2951: refused before any worker started, so no run record exists
     if not shown and not (deploy_status.get('error') and deploy_log):
         out.append('no failed or cut-off install, deploy or update is recorded on this box'
+                   + (' — but the console REFUSED TAK Server update or upload request(s), listed below' if refused else '')
                    + ('' if tak_here else ' — and TAK Server is not installed, so no install attempt reached the '
                       'deploy step on this console'))
+    out.extend(refused)
     return out
 
 
@@ -121429,8 +121511,114 @@ def takserver_uninstall():
         steps.append(f'Caddy regen warning (non-fatal): {caddy_err}')
     return jsonify({'success': True, 'steps': steps})
 
+# ── ops #2951: a refused TAK Server update or package upload leaves a record ─────────────
+# An operator of a two-server box reported that the core package "would not go onto the
+# server". His Diagnostics report said "TAK Server updates recorded by this console: none"
+# and "no failed or cut-off install, deploy or update is recorded on this box". Both were
+# true and no help: the update page and the upload route refuse (HTTP 400/409) BEFORE any
+# worker starts, and only a worker writes a record. The refusal text reached the operator's
+# screen and nowhere else. This keeps the last few refusals and Diagnostics prints them.
+# Recording never changes the answer: a failed write is swallowed.
+TAK_REFUSAL_LOG = os.path.join(CONFIG_DIR, 'takserver_refusals.json')
+_TAK_REFUSAL_KEEP = 10
+_TAK_REFUSAL_LOCK = threading.Lock()
+
+
+def _tak_refusals():
+    """Recorded refusals, newest first ([] when none, unreadable or not a list)."""
+    try:
+        with open(TAK_REFUSAL_LOG) as f:
+            h = json.load(f)
+        return [e for e in h if isinstance(e, dict)] if isinstance(h, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _tak_refusal_record(stage, code, message, files=None):
+    """Save one refusal (console-owned, mode 600). Never raises."""
+    try:
+        entry = {'time': time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime()),
+                 'stage': str(stage), 'code': int(code), 'message': str(message or '')[:600],
+                 'files': [os.path.basename(str(n))[:120] for n in (files or []) if n][:6]}
+        with _TAK_REFUSAL_LOCK:
+            hist = [entry] + _tak_refusals()
+            tmp = TAK_REFUSAL_LOG + '.tmp'
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                json.dump(hist[:_TAK_REFUSAL_KEEP], f)
+            os.replace(tmp, TAK_REFUSAL_LOG)
+    except Exception:
+        pass
+
+
+def _tak_refusal_of(rv):
+    """(status code, message) of what a view returned: Response, (Response, code), dict."""
+    resp, code = rv, None
+    if isinstance(rv, tuple):
+        resp = rv[0] if rv else None
+        code = next((x for x in rv[1:] if isinstance(x, int)), None)
+    if code is None:
+        code = getattr(resp, 'status_code', 200)
+    data = resp if isinstance(resp, dict) else None
+    if data is None and hasattr(resp, 'get_json'):
+        try:
+            data = resp.get_json(silent=True)
+        except Exception:
+            data = None
+    msg = ''
+    if isinstance(data, dict):
+        msg = data.get('error') or data.get('message') or ''
+    return code, msg
+
+
+def _tak_record_refusals(stage):
+    """Decorator (under @login_required): record every answer of 400 or more, and every
+    exception, of a TAK Server update or upload route. The answer itself is not changed."""
+    def deco(fn):
+        @wraps(fn)
+        def wrapper(*a, **kw):
+            def _files():
+                try:
+                    return [x.filename for x in request.files.getlist('files')]
+                except Exception:
+                    return []
+            try:
+                rv = fn(*a, **kw)
+            except Exception as e:
+                code = getattr(e, 'code', None)
+                if not isinstance(code, int):
+                    code = 500
+                _tak_refusal_record(stage, code, getattr(e, 'description', None) or
+                                    '%s: %s' % (type(e).__name__, str(e)[:200]), _files())
+                raise
+            try:
+                code, msg = _tak_refusal_of(rv)
+            except Exception:
+                code, msg = 200, ''
+            if code >= 400:
+                _tak_refusal_record(stage, code, msg, _files() if stage == 'upload' else None)
+            return rv
+        return wrapper
+    return deco
+
+
+def _tak_refusal_lines():
+    """Diagnostics lines for the recorded refusals ([] when there are none)."""
+    hist = _tak_refusals()
+    if not hist:
+        return []
+    out = ['TAK Server %s REFUSED by this console, no worker ran (newest first; this is the text the page showed):'
+           % ('request(s)' if len(hist) > 1 else 'request')]
+    for h in hist:
+        files = ', '.join(h.get('files') or [])
+        out.append(f"  {h.get('time', '?')}  {h.get('stage', '?')}  HTTP {h.get('code', '?')}"
+                   + (f"  files: {files}" if files else '') + f"  {str(h.get('message') or '-')[:400]}")
+    return out
+
+
 @app.route('/api/upload/takserver', methods=['POST'])
 @login_required
+@_tak_record_refusals('upload')
 def upload_takserver_package():
     if 'files' not in request.files:
         return jsonify({'error': 'No files uploaded'}), 400
@@ -124864,8 +125052,38 @@ def _tak_already_on_58():
         return False
 
 
+def _tak_s1_db_package(s1_cfg, files):
+    """ops #2940: the database package must match Server One's OS, which can differ from this
+    host's. Returns (file name, None) or ('', refusal), before anything is changed. `files` is
+    newest first; ('', None) means no database package is uploaded at all."""
+    dbs = [f for f in files if 'database' in f.lower() and f.endswith(('.deb', '.rpm'))]
+    if not dbs:
+        return '', None
+    host = (s1_cfg.get('host') or '').strip()
+    try:
+        ok, out = _ssh_probe(s1_cfg, '. /etc/os-release 2>/dev/null; echo "${ID} ${ID_LIKE}"', timeout=12)
+    except Exception:
+        ok, out = False, ''
+    ids = ((out or '').strip().splitlines() or [''])[-1].lower() if ok else ''
+    if any(t in ids for t in ('rhel', 'rocky', 'almalinux', 'centos', 'fedora')):
+        ext, os_name = '.rpm', 'Rocky/RHEL'
+    elif any(t in ids for t in ('debian', 'ubuntu')):
+        ext, os_name = '.deb', 'Ubuntu/Debian'
+    else:
+        return '', (f'Could not read the operating system of Server One ({host}) over SSH, so the '
+                    'database package type is not known. Check that Server One is on and that SSH '
+                    'works, then try again. Nothing has been changed.')
+    pick = next((f for f in dbs if f.endswith(ext)), '')
+    if not pick:
+        return '', (f'Server One ({host}) runs {os_name}, so it needs the takserver-database {ext} '
+                    f'package. The upload has only {dbs[0]}. Upload the {ext} of the same release, '
+                    'then try again. Nothing has been changed.')
+    return pick, None
+
+
 @app.route('/api/takserver/update', methods=['POST'])
 @login_required
+@_tak_record_refusals('update')
 def takserver_update():
     """Run TAK Server upgrade. Two-server: core first (local), then database (SSH to Server One)."""
     if not os.path.exists('/opt/tak'):
@@ -124997,11 +125215,13 @@ def takserver_update():
             _all = [f for f in os.listdir(UPLOAD_DIR) if f.endswith(_exts)]
             _core = next((f for f in _all if 'core' in f.lower()
                           and (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM), '')
-            # The database package belongs to SERVER ONE's family, which may differ from
-            # this host's (see the upload gate — that is why it is accepted either way).
-            _dbp = next((f for f in os.listdir(UPLOAD_DIR)
-                         if 'database' in f.lower() and f.endswith(('.deb', '.rpm'))
-                         and (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM), '')
+            # ops #2940: the database package belongs to SERVER ONE's family.
+            _dbp, _db_refusal = _tak_s1_db_package(_s1, sorted(
+                [f for f in os.listdir(UPLOAD_DIR)
+                 if (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM],
+                key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True))
+            if _db_refusal:
+                return jsonify({'error': _db_refusal}), 400
             if not _core or not _dbp:
                 return jsonify({'error': _tak_msg_for_release(
                     'Two-server 5.8 upgrade needs BOTH the 5.8 '
@@ -125011,6 +125231,8 @@ def takserver_update():
             _mm = _tak_core_db_mismatch_message(_core, _dbp) or _tak_cross_minor_downgrade_message(_core, _dbp)
             if _mm:
                 return jsonify({'error': _mm}), 400
+            if upgrade_status['running']:  # asking Server One for its OS takes seconds
+                return jsonify({'error': 'Update already in progress'}), 409
             upgrade_log.clear()
             upgrade_status.update({'running': True, 'complete': False, 'error': False})
             threading.Thread(target=_tak_update_job('5.8 migration (two-server)', run_takserver_58_two_server_migration,
@@ -125076,20 +125298,26 @@ def takserver_update():
         # single-server path below, so a split update never touched the DB box.
         if _tak_cfg.get('mode') == 'two_server':
             _core_rpm = next((f for f in _all_rpms if 'core' in f.lower()), '')
-            _db_rpm = next((f for f in _all_rpms if 'database' in f.lower()), '')
-            if not _core_rpm or not _db_rpm:
-                return jsonify({'error': 'Two-server update requires both takserver-core and takserver-database .noarch.rpm packages. Upload both.'}), 400
-            _g = _gate(_core_rpm, _db_rpm) or _tak_core_db_mismatch_message(_core_rpm, _db_rpm)
-            if _g:
-                return jsonify({'error': _g}), 400
             _s1 = _tak_cfg.get('server_one', {})
             if not _s1.get('host'):
                 return jsonify({'error': 'Server One host not configured in deployment settings.'}), 400
+            _db_pkg, _db_refusal = _tak_s1_db_package(_s1, sorted(
+                os.listdir(UPLOAD_DIR),
+                key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True))
+            if _db_refusal:
+                return jsonify({'error': _db_refusal}), 400
+            if not _core_rpm or not _db_pkg:
+                return jsonify({'error': 'Two-server update requires both packages: takserver-core .noarch.rpm for this server, and takserver-database for Server One (.rpm or .deb, to match its OS). Upload both.'}), 400
+            _g = _gate(_core_rpm, _db_pkg) or _tak_core_db_mismatch_message(_core_rpm, _db_pkg)
+            if _g:
+                return jsonify({'error': _g}), 400
+            if upgrade_status['running']:  # asking Server One for its OS takes seconds
+                return jsonify({'error': 'Update already in progress'}), 409
             upgrade_log.clear()
             upgrade_status.update({'running': True, 'complete': False, 'error': False})
             threading.Thread(target=_tak_update_job('upgrade (two-server, rpm)', run_takserver_upgrade_two_server_rhel,
                                                     upgrade_log, upgrade_status), args=(
-                os.path.join(UPLOAD_DIR, _core_rpm), os.path.join(UPLOAD_DIR, _db_rpm), _s1, _tak_cfg,
+                os.path.join(UPLOAD_DIR, _core_rpm), os.path.join(UPLOAD_DIR, _db_pkg), _s1, _tak_cfg,
             ), daemon=True).start()
             return jsonify({'success': True})
         _rpms = sorted([f for f in os.listdir(UPLOAD_DIR)
@@ -125118,15 +125346,21 @@ def takserver_update():
         return jsonify({'error': 'No .deb package found. Upload the new TAK Server .deb from tak.gov first.'}), 400
     if is_two_server:
         core_pkg = next((f for f in pkg_files if 'core' in f.lower()), '')
-        db_pkg = next((f for f in pkg_files if 'database' in f.lower()), '')
-        if not core_pkg or not db_pkg:
-            return jsonify({'error': 'Two-server update requires both takserver-core and takserver-database .deb packages. Upload both.'}), 400
-        _g = _gate(core_pkg, db_pkg) or _tak_core_db_mismatch_message(core_pkg, db_pkg)
-        if _g:
-            return jsonify({'error': _g}), 400
         s1 = tak_cfg.get('server_one', {})
         if not s1.get('host'):
             return jsonify({'error': 'Server One host not configured in deployment settings.'}), 400
+        db_pkg, _db_refusal = _tak_s1_db_package(s1, sorted(
+            os.listdir(UPLOAD_DIR),
+            key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True))
+        if _db_refusal:
+            return jsonify({'error': _db_refusal}), 400
+        if not core_pkg or not db_pkg:
+            return jsonify({'error': 'Two-server update requires both packages: takserver-core .deb for this server, and takserver-database for Server One (.deb or .rpm, to match its OS). Upload both.'}), 400
+        _g = _gate(core_pkg, db_pkg) or _tak_core_db_mismatch_message(core_pkg, db_pkg)
+        if _g:
+            return jsonify({'error': _g}), 400
+        if upgrade_status['running']:  # asking Server One for its OS takes seconds
+            return jsonify({'error': 'Update already in progress'}), 409
         upgrade_log.clear()
         upgrade_status.update({'running': True, 'complete': False, 'error': False})
         threading.Thread(target=_tak_update_job('upgrade (two-server)', run_takserver_upgrade_two_server,
@@ -125641,6 +125875,59 @@ def _cot_db_size_for_dump(tak_cfg, edb=None):
     except Exception:
         return None
 
+# ops #2955: the last step of a split-server or external-DB snapshot copies the dump from
+# the console's temp file into the root-owned snapshot folder through the broker. That
+# copy had a fixed 120 s limit and no broker limit, so a multi-GB dump (NCTAK: 16 GB)
+# timed out in the console, db_dump stayed False, and the broker's own `cp` (600 s
+# default) went on writing a half file nobody removed. The limit now follows the file
+# size, the broker gets the same limit, and a failed copy removes what it wrote.
+_COT_COPY_MIN_S = 120
+_COT_COPY_S_PER_GB = 60
+_COT_COPY_MAX_S = 7200   # the broker's MAX_TIMEOUT: it clamps anything higher
+
+
+def _cot_copy_timeout(size_bytes):
+    """Seconds the copy of a size_bytes dump into the snapshot folder may take."""
+    size = max(int(size_bytes or 0), 0)
+    return min(_COT_COPY_MIN_S + size * _COT_COPY_S_PER_GB // (1 << 30), _COT_COPY_MAX_S)
+
+
+def _snap_dump_error(meta, why):
+    """Keep the FIRST reason a snapshot has no database dump (meta['db_dump_error']), so the
+    snapshot list and the diagnostics report can say why. One line, at most 300 characters."""
+    if not meta.get('db_dump_error'):
+        meta['db_dump_error'] = ' '.join(str(why).split())[:300]
+
+
+def _cot_copy_into_snapshot(src, dst):
+    """Copy the dump src into the snapshot folder as dst, through the broker when the
+    console is not root. Returns (ok, reason). On a failure or a time-out it removes the
+    partial dst, so a failed copy does not leave a huge half file in the snapshot."""
+    try:
+        size = os.path.getsize(src)
+    except OSError:
+        size = 0
+    limit = _cot_copy_timeout(size)
+    reason = ''
+    try:
+        cp = subprocess.run(_sudo_wrap(['cp', src, dst]), capture_output=True,
+                            timeout=limit, env=_broker_env_for(limit))
+        if cp.returncode == 0:
+            return True, ''
+        reason = ('the copy into the snapshot folder failed: '
+                  + (cp.stderr or b'').decode(errors='replace').strip()[:160])
+    except subprocess.TimeoutExpired:
+        reason = ('the copy of the %s dump into the snapshot folder did not finish within %s'
+                  % (_cotdb_fmt_bytes(size), _cot_dump_window_text(limit)))
+    except Exception as e:
+        reason = 'the copy into the snapshot folder failed: %s' % str(e)[:160]
+    try:
+        subprocess.run(_sudo_wrap(['rm', '-f', dst]), capture_output=True, timeout=60)
+    except Exception:
+        pass
+    return False, reason
+
+
 # The cot sessions that can stall a dump: everything waiting on a lock and whatever it is
 # waiting behind, anything holding an exclusive table lock, transactions left idle for over
 # 30 s, and statements running for over a minute. A pg_dump shows up only when it is one of
@@ -125955,16 +126242,20 @@ def _tak59_install_pick():
 
 
 def _tak59_two_server_pick():
-    """(core, database) file names the ordinary two-server Update installs: the newest core file and the newest
-    database file by upload time, as `takserver_update` picks them. (None, None) when either is missing."""
+    """(core, database) file names for the two-server card, either None when missing. The core is this
+    host's package type. Server One may run the other OS, and the page load does not ask it: the database
+    is the newest file of either type that matches the core's release, else the newest of all."""
     try:
         ext = '.rpm' if (_distro_family() == 'rhel' or load_settings().get('pkg_mgr') == 'dnf') else '.deb'
-        names = [f for f in os.listdir(UPLOAD_DIR) if f.endswith(ext)]
-        names.sort(key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True)
+        names = sorted(os.listdir(UPLOAD_DIR), reverse=True,
+                       key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)))
     except OSError:
         return None, None
-    return (next((f for f in names if 'core' in f.lower()), None),
-            next((f for f in names if 'database' in f.lower()), None))
+    core = next((f for f in names if f.endswith(ext) and 'core' in f.lower()), None)
+    dbs = [f for f in names if f.endswith(('.deb', '.rpm')) and 'database' in f.lower()]
+    newest_of_type = [next((f for f in dbs if f.endswith(e)), None) for e in ('.deb', '.rpm')]
+    matching = [f for f in dbs if core and f in newest_of_type and _tak_release_key(f) == _tak_release_key(core)]
+    return core, next(iter(matching or dbs), None)
 
 
 def _tak59_plugin_jars():
@@ -126345,6 +126636,12 @@ def _tak_snapshot(label, plog=None):
     if plog is None:
         plog = lambda m: print(m, flush=True)
 
+    # Every caller's name goes through the snapshot name rule, as in _tak_rollback (ops #2970).
+    ok, label_or_err = _validate_snapshot_label(label)
+    if not ok:
+        return False, f"Invalid snapshot label: {label_or_err}"
+    label = label_or_err
+
     snap_path = os.path.join(SNAPSHOT_DIR, label)
     plog(f"  snapshot [{label}]: creating at {snap_path}")
 
@@ -126456,6 +126753,8 @@ def _tak_snapshot(label, plog=None):
                      "on this box — DB dump skipped (managed-DB automated backups still apply; "
                      "install the postgresql client tools to capture dumps in snapshots)"
                      % (_emaj if _emaj else '?'))
+                _snap_dump_error(meta, "no pg_dump client able to read PostgreSQL %s is installed on this box"
+                                 % (_emaj if _emaj else '?'))
             else:
                 plog(f"  snapshot: external-DB mode — pg_dump over TCP from {_eh}:{_ep}"
                      + (f" (client {_pgdump})" if _emaj else ""))
@@ -126500,17 +126799,23 @@ def _tak_snapshot(label, plog=None):
                         else:
                             plog("  snapshot: no pg_restore able to read PostgreSQL %s — cannot verify the dump"
                                  % (_emaj if _emaj else '?'))
-                        _cp = subprocess.run(_sudo_wrap(['cp', _tmp_dump, pg_dump_path]), capture_output=True, timeout=120) if _toc_n else None
-                        if _toc_n and _cp is not None and _cp.returncode == 0:
+                        _cp_ok, _cp_why = _cot_copy_into_snapshot(_tmp_dump, pg_dump_path) if _toc_n else (False, '')
+                        if _toc_n and _cp_ok:
                             meta['db_dump'] = True
                             meta['db_dump_toc'] = _toc_n
                             meta['db_dump_bytes'] = os.path.getsize(_tmp_dump)
                             plog(f"  snapshot: cot pg_dump (external DB {_eh}) written and verified "
                                  f"({os.path.getsize(_tmp_dump) // 1024} KB, {_toc_n} objects)")
                         elif _toc_n:
-                            plog(f"  snapshot: pg_dump copy into snapshot FAILED: {(_cp.stderr or b'').decode()[:160]}")
+                            plog(f"  snapshot: pg_dump copy into snapshot FAILED: {_cp_why}")
+                            _snap_dump_error(meta, _cp_why)
+                        else:
+                            _snap_dump_error(meta, "the external-database dump did not verify with pg_restore --list")
                     else:
-                        plog(f"  snapshot: external-DB pg_dump FAILED (check network path + client-vs-server version): {(r2.stderr or b'').decode()[:200]}")
+                        _e_err = (r2.stderr or b'').decode(errors='replace')
+                        plog(f"  snapshot: external-DB pg_dump FAILED (check network path + client-vs-server version): {_e_err[:200]}")
+                        _snap_dump_error(meta, "pg_dump from the external database failed (exit %s): %s"
+                                         % (r2.returncode, _e_err.strip()[:200] or 'the dump was empty'))
                 finally:
                     try: os.remove(_tmp_dump)
                     except Exception: pass
@@ -126543,14 +126848,18 @@ def _tak_snapshot(label, plog=None):
                 with open(_tmp_dump, 'wb') as _f:
                     r2 = subprocess.run(_ssh_parts, stdout=_f, stderr=subprocess.PIPE, timeout=_dump_to)
                 if r2.returncode == 0 and os.path.getsize(_tmp_dump) > 0:
-                    _cp = subprocess.run(_sudo_wrap(['cp', _tmp_dump, pg_dump_path]), capture_output=True, timeout=120)
-                    if _cp.returncode == 0:
+                    _cp_ok, _cp_why = _cot_copy_into_snapshot(_tmp_dump, pg_dump_path)
+                    if _cp_ok:
                         meta['db_dump'] = True
                         plog(f"  snapshot: cot pg_dump (remote) written ({os.path.getsize(_tmp_dump) // 1024} KB)")
                     else:
-                        plog(f"  snapshot: pg_dump copy into snapshot FAILED: {(_cp.stderr or b'').decode()[:160]}")
+                        plog(f"  snapshot: pg_dump copy into snapshot FAILED: {_cp_why}")
+                        _snap_dump_error(meta, _cp_why)
                 else:
-                    plog(f"  snapshot: remote pg_dump FAILED: {(r2.stderr or b'').decode()[:200]}")
+                    _r_err = (r2.stderr or b'').decode(errors='replace')
+                    plog(f"  snapshot: remote pg_dump FAILED: {_r_err[:200]}")
+                    _snap_dump_error(meta, "pg_dump on Server One failed (exit %s): %s"
+                                     % (r2.returncode, _r_err.strip()[:200] or 'the dump was empty'))
             finally:
                 try: os.remove(_tmp_dump)
                 except Exception: pass
@@ -126567,8 +126876,10 @@ def _tak_snapshot(label, plog=None):
                     plog(f"  snapshot: cot pg_dump written via broker ({_sz // 1024} KB)")
                 else:
                     plog("  snapshot: broker pg_dump produced an EMPTY dump — db_dump=False (config+certs captured)")
+                    _snap_dump_error(meta, "the broker pg_dump produced an empty dump")
             except Exception as _pg_e:
                 plog(f"  snapshot: broker pg_dump FAILED: {str(_pg_e)[:300]} — db_dump=False (config+certs captured)")
+                _snap_dump_error(meta, "the broker pg_dump failed: %s" % str(_pg_e)[:200])
                 if _cot_dump_lock_gave_up(str(_pg_e)):
                     plog(f"  snapshot: pg_dump waited {_COT_DUMP_LOCK_WAIT} for its table locks and gave "
                          f"up — another session is holding one.")
@@ -126608,6 +126919,7 @@ def _tak_snapshot(label, plog=None):
                         except OSError: _wrote = 0
                         plog(f"  snapshot: pg_dump did not finish within {_dump_win} — it had written "
                              f"{_wrote // 1024} KB. db_dump=False.")
+                        _snap_dump_error(meta, f"pg_dump did not finish within {_dump_win}")
                         for _l in _cot_stall_report():   # before the kill: shows what pg_dump was doing
                             plog('  ' + _l)
                     finally:
@@ -126640,6 +126952,7 @@ def _tak_snapshot(label, plog=None):
                     if r2 is not None:
                         _stderr = (r2.stderr or b'').decode(errors='replace').strip()
                         plog(f"  snapshot: pg_dump FAILED (exit {r2.returncode}): {_stderr[:300]}")
+                        _snap_dump_error(meta, f"pg_dump failed (exit {r2.returncode}): {_stderr[:200] or 'the dump was empty'}")
                         if _cot_dump_lock_gave_up(_stderr):
                             plog(f"  snapshot: pg_dump waited {_COT_DUMP_LOCK_WAIT} for its table locks and "
                                  f"gave up — another session is holding one.")
@@ -126658,6 +126971,11 @@ def _tak_snapshot(label, plog=None):
                 os.close(_dump_dir)
     except Exception as e:
         plog(f"  snapshot: pg_dump exception: {e}")
+        if isinstance(e, subprocess.TimeoutExpired):
+            # str(e) holds the whole command line (ssh host and key path): keep it out of the record.
+            _snap_dump_error(meta, "the database dump did not finish within %s seconds" % int(e.timeout or 0))
+        else:
+            _snap_dump_error(meta, f"{type(e).__name__}: {e}")
 
     # ops #1337: what the dump holds, so a rollback can refuse a dump from a newer PostgreSQL
     # and prove afterwards that the restore really changed the database. Local database only
@@ -128429,8 +128747,16 @@ def takserver_snapshot_run_api():
     if _snapshot_status.get('running'):
         return jsonify({'ok': False, 'error': 'Snapshot already running'}), 409
     data   = request.get_json(force=True) or {}
-    source = data.get('source', 'manual')
+    source = data.get('source') or 'manual'
+    # The snapshot name follows the same rule as restore, download and delete (ops #2970).
+    # It is checked before the status changes, so a refused name starts nothing.
+    if not isinstance(source, str) or not _SNAPSHOT_LABEL_RE.fullmatch(source):
+        return jsonify({'ok': False, 'error': 'source must match [A-Za-z0-9._-]+'}), 400
     label  = data.get('label') or f"{source}-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}"
+    ok, label_or_err = _validate_snapshot_label(label)
+    if not ok:
+        return jsonify({'ok': False, 'error': label_or_err}), 400
+    label = label_or_err
     _snapshot_log = []
     _snapshot_status = {'running': True, 'complete': False, 'error': False}
 
@@ -131152,6 +131478,70 @@ def _tak_start_for_update(start_cmd, ulog, shell=False, timeout=240):
         ulog(f"\u26a0 The start command failed ({type(_e_start).__name__}). Checking TAK Server next.")
 
 
+def _tak_s1_db_install(s1_cfg, db_name, db_port, ulog):
+    """Two-server update: install the takserver-database package on Server One. The package type
+    says which package manager Server One has (ops #2940). False when the database is not there
+    and running after it."""
+    rpm = db_name.endswith('.rpm')
+    if rpm:
+        install_cmd = (f'cd /tmp && sudo dnf -y install ./{shlex.quote(db_name)} '
+                       '--setopt=clean_requirements_on_remove=false 2>&1; echo RC=$?')
+    else:
+        install_cmd = _s1_db_apt_install_cmd(db_name)   # GH #1639: past an apt hold, hold put back
+    ulog(f"Installing {db_name} on Server One{' (dnf)' if rpm else ''}...")
+    ok, install_out = _ssh_probe(s1_cfg, install_cmd, timeout=600)
+    lines = [l for l in (install_out or '').strip().split('\n') if l.strip() and 'NEEDRESTART' not in l]
+    for line in (lines[-12:] if rpm else lines):
+        upgrade_log.append("  " + line)
+    if rpm:
+        # dnf can exit non-zero on a re-install though the package is fine: ask PostgreSQL.
+        # ops #1685: join with '; '. The constant ends in "done; true", so a space made the shell run
+        # `true sudo -u postgres psql ...`: no output, no PG_OK, and a good upgrade was reported as failed.
+        verify_cmd = (_PG_REMOTE_PGSVC_SH + '; '
+                      'sudo -u postgres psql -lqt 2>/dev/null | grep -qw cot && systemctl is-active "$PGSVC" >/dev/null 2>&1 && echo PG_OK')
+        _, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=15)
+        good = 'PG_OK' in (vout or '')
+    elif ok:
+        return True
+    else:
+        # Verify PG is still running (SchemaManager may exit non-zero with warnings)
+        _ssh_probe(s1_cfg, _pg_ctl_cmd('start', db_port) + ' >/dev/null 2>&1; true', timeout=20)
+        verify_cmd = 'sudo -u postgres psql -lqt 2>/dev/null | grep -q cot && ' + _pg_isready_cmd(db_port) + ' && echo PG_OK'
+        vok, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=10)
+        good = bool(vok and 'PG_OK' in (vout or ''))
+        if good:
+            ulog("⚠ Install had warnings but PostgreSQL is running and cot database exists")
+    if not good:
+        ulog("✗ Database upgrade failed on Server One (PostgreSQL/cot check did not pass).")
+    return good
+
+
+def _tak_s1_schema_step(s1_cfg, db_port, db_password, ulog):
+    """The database .rpm does NOT build or upgrade the schema (rhel-split-schema-build), so run
+    SchemaManager on Server One after it. Without this the new core answers 500 on /oauth/token.
+    False means: leave TAK Server stopped."""
+    if not db_password:
+        ulog("⚠ No DB password available — cannot run SchemaManager on Server One. Schema NOT upgraded.")
+        return True
+    schema_cmd, schema_stdin = _schema_manager_upgrade_sh(db_port, db_password, tail=12)
+    _, scout = _ssh_probe(s1_cfg, schema_cmd, timeout=300, stdin_data=schema_stdin)
+    for line in (scout or '').strip().split('\n')[-12:]:
+        if line.strip(): upgrade_log.append("  " + line)
+    _why = _tak_schema_output_failure(scout)                        # 10.5.0 T2
+    if _why:
+        ulog("✗ Server One: " + _why)
+        ulog("  TAK Server is left STOPPED rather than starting a new core on an old schema. "
+             "Fix Java on Server One and run the update again, or roll back from the backup.")
+        return False
+    if 'up to date' in (scout or '') or 'Successfully applied' in (scout or ''):
+        ulog("✓ TAK schema applied on Server One (SchemaManager upgrade)")
+    elif 'NO_SCHEMA_MANAGER' in (scout or ''):
+        ulog("⚠ SchemaManager.jar not found on Server One — schema NOT upgraded; 8446 login may 500 on a breaking jump.")
+    else:
+        ulog("⚠ SchemaManager did not confirm — verify Server One cot tables; 8446 login may 500 on a breaking jump.")
+    return True
+
+
 def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg):
     """Two-server upgrade: core first (local), then database (SSH to Server One)."""
     def ulog(msg):
@@ -131272,36 +131662,21 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
         ok, scp_out = _scp_to_host(s1_cfg, db_pkg_path, '/tmp/', timeout=300)
         if not ok:
             ulog(f"✗ SCP failed: {(scp_out or '')[:300]}")
-            ulog("Core was upgraded but database was NOT. You can manually install the database .deb on Server One.")
+            ulog("Core was upgraded but database was NOT. You can manually install the database package on Server One.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True})
             return
         ulog("✓ Package copied to Server One")
 
-        install_cmd = _s1_db_apt_install_cmd(db_name)   # GH #1639: past an apt hold, hold put back
-        ulog(f"Installing {db_name} on Server One...")
-        ok, install_out = _ssh_probe(s1_cfg, install_cmd, timeout=600)
-        if install_out:
-            for line in (install_out or '').strip().split('\n'):
-                if line.strip() and 'NEEDRESTART' not in line:
-                    upgrade_log.append("  " + line)
-        if not ok:
-            # Verify PG is still running (SchemaManager may exit non-zero with warnings)
-            _ssh_probe(s1_cfg, _pg_ctl_cmd('start', db_port) + ' >/dev/null 2>&1; true', timeout=20)
-            verify_cmd = 'sudo -u postgres psql -lqt 2>/dev/null | grep -q cot && ' + _pg_isready_cmd(db_port) + ' && echo PG_OK'
-            vok, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=10)
-            if vok and 'PG_OK' in (vout or ''):
-                ulog("⚠ Install had warnings but PostgreSQL is running and cot database exists")
-            else:
-                ulog(f"✗ Database upgrade failed on Server One")
-                ulog("Core was upgraded but database upgrade had issues. Check Server One manually.")
-                upgrade_status.update({'running': False, 'complete': False, 'error': True})
-                return
+        if not _tak_s1_db_install(s1_cfg, db_name, db_port, ulog):
+            ulog("Core was upgraded but database upgrade had issues. Check Server One manually.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
         _dm, _dw, _dh = _tak_remote_db_pkg_matches(s1_cfg, db_pkg_path)
         if _dm is False:
             ulog(f"✗ Server One still reports takserver-database {_tak_fmt_release(_dh)}, not "
                  f"{_tak_fmt_release(_dw)}. The core here is already upgraded, so TAK Server is "
                  "left STOPPED instead of starting a new core on an old database.")
-            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the apt lines "
+            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the install lines "
                  "above), then run the update again with the same two packages.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True})
             return
@@ -131334,6 +131709,13 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
                 ulog("✓ DB credential verified after upgrade")
             else:
                 ulog(f"⚠ DB credential check failed after upgrade: {pw_msg}")
+
+        if db_name.endswith('.rpm'):   # ops #2940: Server One is Rocky/RHEL
+            ulog("")
+            ulog("Applying TAK schema on Server One (SchemaManager)...")
+            if not _tak_s1_schema_step(s1_cfg, db_port, db_password, ulog):
+                upgrade_status.update({'running': False, 'complete': False, 'error': True})
+                return
 
         # ops #1570: the database package rewrote postgresql.conf and pg_hba.conf on Server One
         # (TLS, keepalives, the hostssl rule). Put them back before TAK starts.
@@ -131562,33 +131944,22 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         ok, scp_out = _scp_to_host(s1_cfg, db_rpm_path, '/tmp/', timeout=300)
         if not ok:
             ulog(f"✗ SCP failed: {(scp_out or '')[:300]}")
-            ulog("Core was upgraded but database was NOT. You can manually `dnf install` the database .rpm on Server One.")
+            ulog("Core was upgraded but database was NOT. You can manually install the database package on Server One.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
         ulog("✓ Package copied to Server One")
-        install_cmd = f'cd /tmp && sudo dnf -y install ./{db_name} --setopt=clean_requirements_on_remove=false 2>&1; echo RC=$?'
-        ulog(f"Installing {db_name} on Server One (dnf)...")
-        ok, install_out = _ssh_probe(s1_cfg, install_cmd, timeout=600)
-        for line in (install_out or '').strip().split('\n')[-12:]:
-            if line.strip(): upgrade_log.append("  " + line)
-        # dnf can exit non-zero on a re-install though the pkg is fine — verify PG + cot on Server One.
-        # ops #1685: join with '; '. The constant ends in "done; true", so a space made the shell run
-        # `true sudo -u postgres psql ...`: no output, no PG_OK, and a good upgrade was reported as failed.
-        verify_cmd = (_PG_REMOTE_PGSVC_SH + '; '
-                      'sudo -u postgres psql -lqt 2>/dev/null | grep -qw cot && systemctl is-active "$PGSVC" >/dev/null 2>&1 && echo PG_OK')
-        vok, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=15)
+        if not _tak_s1_db_install(s1_cfg, db_name, db_port, ulog):
+            ulog("Core was upgraded but database upgrade had issues. Check Server One manually.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
         _dm, _dw, _dh = _tak_remote_db_pkg_matches(s1_cfg, db_rpm_path)
         if _dm is False:
             ulog(f"✗ Server One still reports takserver-database {_tak_fmt_release(_dh)}, not "
                  f"{_tak_fmt_release(_dw)}. The core here is already upgraded, so TAK Server is "
                  "left STOPPED instead of starting a new core on an old database.")
-            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the dnf lines "
+            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the install lines "
                  "above), then run the update again with the same two packages.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
-        if 'PG_OK' in (vout or ''):
-            ulog("✓ Database package upgraded on Server One (PostgreSQL running, cot present)")
-        else:
-            ulog("✗ Database upgrade failed on Server One (PostgreSQL/cot check did not pass). Check Server One manually.")
-            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+        ulog("✓ Database package upgraded on Server One"
+             + (" (PostgreSQL running, cot present)" if db_name.endswith('.rpm') else ""))
 
         # Re-fetch password from Server One — the DB rpm upgrade may have regenerated it.
         fresh_pw, _pw_err = _fetch_db_password_from_server_one(s1_cfg)
@@ -131613,29 +131984,12 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
             ulog("✓ DB credential verified after upgrade" if pw_ok else f"⚠ DB credential check failed after upgrade: {pw_msg}")
 
         # ━━━ Step 4/5: Build schema on Server One (SchemaManager) ━━━
-        # The .noarch.rpm does NOT build/upgrade the schema (rhel-split-schema-build). Run it
-        # explicitly against the split DB so the new version's deltas land, else the upgraded
-        # core 500s on /oauth/token. Idempotent 'upgrade' (mirrors _setup_server_one_rhel Step 7).
+        # Idempotent 'upgrade' (mirrors _setup_server_one_rhel Step 7). A .deb builds it itself.
         ulog(""); ulog("━━━ Step 4/5: Applying TAK schema on Server One (SchemaManager) ━━━")
-        if db_password:
-            schema_cmd, schema_stdin = _schema_manager_upgrade_sh(db_port, db_password, tail=12)
-            _, scout = _ssh_probe(s1_cfg, schema_cmd, timeout=300, stdin_data=schema_stdin)
-            for line in (scout or '').strip().split('\n')[-12:]:
-                if line.strip(): upgrade_log.append("  " + line)
-            _why = _tak_schema_output_failure(scout)                        # 10.5.0 T2
-            if _why:
-                ulog("✗ Server One: " + _why)
-                ulog("  TAK Server is left STOPPED rather than starting a new core on an old schema. "
-                     "Fix Java on Server One and run the update again, or roll back from the backup.")
-                upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
-            if 'up to date' in (scout or '') or 'Successfully applied' in (scout or ''):
-                ulog("✓ TAK schema applied on Server One (SchemaManager upgrade)")
-            elif 'NO_SCHEMA_MANAGER' in (scout or ''):
-                ulog("⚠ SchemaManager.jar not found on Server One — schema NOT upgraded; 8446 login may 500 on a breaking jump.")
-            else:
-                ulog("⚠ SchemaManager did not confirm — verify Server One cot tables; 8446 login may 500 on a breaking jump.")
-        else:
-            ulog("⚠ No DB password available — cannot run SchemaManager on Server One. Schema NOT upgraded.")
+        if db_name.endswith('.deb'):   # ops #2940: Server One is Ubuntu/Debian
+            ulog("✓ The .deb database package applied the schema")
+        elif not _tak_s1_schema_step(s1_cfg, db_port, db_password, ulog):
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
 
         # ops #1570: the database package rewrote postgresql.conf and pg_hba.conf on Server One
         # (TLS, keepalives, the hostssl rule). Put them back before TAK starts.

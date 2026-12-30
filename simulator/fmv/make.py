@@ -67,10 +67,11 @@ def metadata(pack, poses, fps, width, height, mission, start):
 
 
 def track(poses, fps):
-    """The flight for the engine, two rows a second: [seconds, lat, lon, hae, heading]. The marker on the map follows it."""
+    """The flight for the engine, two rows a second: [seconds, lat, lon, hae, heading, look]. The marker and its cone follow it."""
     step = max(1, round(fps / 2))
     rows = poses[::step] + ([poses[-1]] if (len(poses) - 1) % step else [])
-    return [[round(p['t'], 3), round(p['lat'], 7), round(p['lon'], 7), round(p['hae'], 1), round(p['heading'] % 360.0, 1)] for p in rows]
+    return [[round(p['t'], 3), round(p['lat'], 7), round(p['lon'], 7), round(p['hae'], 1), round(p['heading'] % 360.0, 1),
+             round(p['look'] % 360.0, 1)] for p in rows]
 
 
 def make(doc, unit, pack, out_dir, name, center=None, seconds=None, width=1280, height=720, fps=30, kbps=2500, look='color',

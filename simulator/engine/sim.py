@@ -91,7 +91,8 @@ class Entity:
                  'speed', 'alive', 'next_emit', 'wp_idx', 'wp_pause_until', 'angle', 'walk_area',
                  'walk_center', 'walk_radius', 'start_pos', 'emitted', 'lostlink', 'orbit_entry',
                  'silent', 'detected_type', 'detected_callsign', 'domain', 'trk_n', 'next_look',
-                 'sweep_prev', 'abs_ll', 'abs_hae', 'trk_idx', 'video_t', 'video_free')
+                 'sweep_prev', 'abs_ll', 'abs_hae', 'trk_idx', 'video_t', 'video_look',
+                 'video_free')
 
     def __init__(self, spec, uid, rng, areas):
         self.spec = spec
@@ -149,6 +150,7 @@ class Entity:
         self.angle = 0.0
         self.orbit_entry = None
         self.video_t = None         # ops #2463: seconds into its synthetic video, while it follows one
+        self.video_look = None      # and the bearing its camera looks along there, before any sweep
         self.trk_n = 0              # acquisitions this sensor has made (names its tracks T1, T2, …)
         self.next_look = self.spec['spawn_at_s']
         self.sweep_prev = None      # beam azimuth at the previous tick (sweeping sensor)
@@ -514,21 +516,21 @@ class Run:
             if e.video_t is not None:
                 self._leave_video(e)
             return False
-        t, center, (lat, lon, hae, heading, speed) = cam
+        t, center, (lat, lon, hae, heading, speed, look) = cam
         on_plane = e.spec['path']['kind'] != 'track'
         if on_plane and geo.gc_distance_m(*self.center, *center) > VIDEO_CENTER_M:
             self.log(f'video: {v["asset"]} was made for the center {center[0]:.5f},{center[1]:.5f}; '
                      f'{e.callsign} moves by itself and does not fit the picture')
             e.video_free = True
             return False
-        e.video_t, e.abs_ll, e.abs_hae, e.heading, e.speed = t, (lat, lon), hae, heading, speed
+        e.video_t, e.video_look, e.abs_ll, e.abs_hae, e.heading, e.speed = t, look, (lat, lon), hae, heading, speed
         if on_plane:
             e.pos = self._plane(lat, lon)
         return True
 
     def _leave_video(self, e):
         """The unit goes on by itself from where the video had it, at the same height."""
-        e.video_t = None
+        e.video_t = e.video_look = None
         e.spec['hae_m'] = e.abs_hae
         e.set_path(e.spec['path'])
 
@@ -546,13 +548,34 @@ class Run:
             self._emit_pli(e)
             e.next_emit = self.sim_t + e.spec['interval_s']
 
+    @staticmethod
+    def _center_bearing(e):
+        """The bearing to the orbit's center for `aim: orbit_center` on a unit circling an orbit, else None."""
+        sensor, p = e.spec['sensor'], e.spec['path']
+        if sensor.get('aim') != 'orbit_center' or p['kind'] != 'orbit' or e.orbit_entry is not None:
+            return None
+        c = p['center']
+        return geo.heading_deg(c[0] - e.pos[0], c[1] - e.pos[1])
+
+    @classmethod
+    def _sensor_base(cls, e):
+        """The bearing a sensor cone looks along before any sweep: the unit's heading, or —
+        `aim: orbit_center` on a unit circling an orbit — the bearing to the orbit's center.
+        One function for the drawn cone (_emit_pli) and the detection wedge (_detect), so
+        what a viewer sees is what the sensor detects. While the unit follows a synthetic video
+        it is the bearing the picture was made with (ops #2463)."""
+        if e.video_t is not None:
+            return e.video_look
+        to_center = cls._center_bearing(e)
+        return e.heading if to_center is None else to_center
+
     def _emit_pli(self, e):
         lat, lon = self._ent_latlon(e)
         sensor = e.spec.get('sensor')
         azimuth = None
-        if sensor and sensor.get('sweep_deg_s'):
+        if sensor and (sensor.get('sweep_deg_s') or sensor.get('aim', 'heading') != 'heading'):
             # radar sweep: the cone rotates at sweep_deg_s on top of the heading (W9)
-            azimuth = (e.heading + self._beam_t(e) * sensor['sweep_deg_s']) % 360.0
+            azimuth = (self._sensor_base(e) + self._beam_t(e) * sensor.get('sweep_deg_s', 0)) % 360.0
         xml = cot.pli_event(e.uid, e.type, self._callsign(e.lane, e.callsign), lat, lon,
                             self._ent_hae(e), e.speed, e.heading, e.team, e.role, e.spec['stale_s'],
                             sensor=sensor, video=self._video_url(e),
@@ -634,7 +657,7 @@ class Run:
             det = sensor['detect']
             sweep = sensor['sweep_deg_s']
             if sweep > 0:
-                az_now = (s.heading + self._beam_t(s) * sweep) % 360.0     # same azimuth the PLI's cone shows
+                az_now = (self._sensor_base(s) + self._beam_t(s) * sweep) % 360.0     # same azimuth the PLI's cone shows
                 az_prev, s.sweep_prev = s.sweep_prev, az_now
                 if az_prev is None:
                     continue
@@ -643,7 +666,7 @@ class Run:
                 if self.sim_t < s.next_look:
                     continue
                 s.next_look = self.sim_t + s.spec['interval_s']
-                az_prev, delta, half_fov = s.heading, 0.0, sensor['fov'] / 2.0
+                az_prev, delta, half_fov = self._sensor_base(s), 0.0, sensor['fov'] / 2.0
             if targets is None:
                 targets = self._targets()
             range_m = sensor['range_m']

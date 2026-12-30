@@ -288,6 +288,8 @@ class Fmv:
             if e is ent or (e.get('video') or {}).get('stream') == stream:
                 e['video'] = {'stream': stream, 'asset': name}
         new = f'{prefix}{secrets.token_hex(4)}'
+        if v.get('center'):                    # the copy runs where the video was made, also when the original has another home
+            doc['center'] = {'lat': v['center'][0], 'lon': v['center'][1]}
         doc['name'], doc['title'] = new, f"{doc['title']} + video {name}"[:80]
         raw = json.dumps(doc, separators=(',', ':')).encode()
         self.validate(raw, new)

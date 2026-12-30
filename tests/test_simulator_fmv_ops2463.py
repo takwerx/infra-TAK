@@ -450,10 +450,11 @@ def flown(tmp_path, monkeypatch, doc, pack):
         def __init__(self):
             self.pubs, self.procs, self.logs = _pubs(tmp_path)
             self.poses, self.clock, self.side, self.folder = poses, clock, side, tmp_path
+            self.raw = _doc(asset='sim-uas1')
             self.build()
 
         def build(self, center=pack.center, tempo=1.0, duration=600):
-            d = sc.validate_bytes(_doc(asset='sim-uas1'))
+            d = sc.validate_bytes(self.raw)
             d['duration_s'], d['loop'] = duration, True
             self.lane = _Lane()
             self.run = sim.Run(d, {'center': center, 'tempo': tempo, 'loop': None, 'params': {'max_msgs_per_sec': 50}},
@@ -477,7 +478,7 @@ def flown(tmp_path, monkeypatch, doc, pack):
             t = (clock.now - self.pubs._started['uas1']) % SECONDS
             p = poses[min(len(poses) - 1, int(t * 30))]
             r, e = self.run, self.unit
-            az = e.heading + r._beam_t(e) * e.spec['sensor']['sweep_deg_s']
+            az = r._sensor_base(e) + r._beam_t(e) * e.spec['sensor']['sweep_deg_s']
             return (meters(r._ent_latlon(e), (p['lat'], p['lon'])), abs(r._ent_hae(e) - p['hae']), abs((az - p['azimuth'] + 180) % 360 - 180))
     return Flown()
 
@@ -498,6 +499,38 @@ def test_the_marker_stays_with_the_picture(flown, tempo, duration):
     # and the same on the wire
     lat, lon, hae = (float(re.search(rf' {k}=[\'"]([-\d.]+)', [x for x in flown.lane.out if '-uas1"' in x or "-uas1'" in x][-1]).group(1)) for k in ('lat', 'lon', 'hae'))
     assert min(meters((lat, lon), (p['lat'], p['lon'])) for p in flown.poses) < 5.0 and hae > flown.unit.spec['hae_m'] + 100
+
+
+@pytest.mark.parametrize('sweep,old_video', [(0, False), (6, False), (0, True)])
+def test_the_picture_and_the_cone_look_at_the_orbit_center(flown, pack, sweep, old_video):
+    """PROOF. `aim: orbit_center`: the video looks at the center too, and the cone on the wire is the video's. A video
+    made before the engine knew `aim` looks along the heading, so its cone does the same."""
+    from engine import geo
+    d = json.loads(flown.raw)
+    u = next(e for e in d['entities'] if e['id'] == 'uas1')
+    u['path'] = {'kind': 'orbit', 'center': [50, -30], 'radius_m': 400, 'speed_mps': 20}
+    u['sensor'].update(aim='orbit_center', sweep_deg_s=sweep)
+    flown.raw = json.dumps(d).encode()
+    flown.poses[:] = make.plan(sc.validate_bytes(flown.raw), 'uas1', pack, pack.center, SECONDS, 30, 'ground')
+    mid = geo.to_latlon(pack.center, 50, -30)
+    for p in flown.poses[::50]:
+        to_mid = geo.gc_bearing_deg(p['lat'], p['lon'], *mid)
+        assert abs((p['azimuth'] - sweep * p['t'] - to_mid + 180) % 360 - 180) < 0.5
+    rows = make.track(flown.poses, 30)
+    flown.side['track'] = [r[:5] for r in rows] if old_video else rows
+    (flown.folder / 'sim-uas1.json').write_text(json.dumps(flown.side))
+    flown.build()
+    flown.fly(10)
+    worst = [0.0]
+
+    def check():
+        flown.run._emit_pli(flown.unit)
+        cone = float(re.search(r'<sensor[^>]* azimuth=[\'"]([-\d.]+)', flown.lane.out[-1]).group(1))
+        p = flown.poses[min(len(flown.poses) - 1, int((flown.clock.now - flown.pubs._started['uas1']) % SECONDS * 30))]
+        want = p['heading'] if old_video else p['azimuth']
+        worst[0] = max(worst[0], abs((cone - want + 180) % 360 - 180))
+    flown.fly(50, check)
+    assert worst[0] < 3.0, worst
 
 
 def test_a_pause_and_a_new_publisher_keep_them_together(flown):
@@ -565,11 +598,11 @@ def test_a_wrong_flight_file_is_not_used(tmp_path):
         (tmp_path / 'sim-a.json').write_text(text)
         return pl.load_track(str(tmp_path), 'sim-a')
     t = load(json.dumps(good))
-    lat, lon, hae, heading, speed = pl.track_at(t, 0.5)
-    assert (round(lat, 5), round(lon, 5), hae, heading % 360) == (34.0005, -117.0, 505, 0) and 110 < speed < 112
+    lat, lon, hae, heading, speed, look = pl.track_at(t, 0.5)
+    assert (round(lat, 5), round(lon, 5), hae, heading % 360, look % 360) == (34.0005, -117.0, 505, 0, 0) and 110 < speed < 112
     assert pl.track_at(t, 1.99)[:3] == pytest.approx((34.002, -117, 520)) and pl.track_at(dict(t, rows=t['rows'][:1]), 1.0)[4] == 0
     r = good['track']
-    for bad in ({'track': []}, {'track': None}, {'track': [r[1], r[0]]}, {'track': [r[1]]}, {'track': [r[0], r[0]]}, {'track': [r[0][:4]]}, {'track': [[0, 91, 0, 0, 0]]},
+    for bad in ({'track': []}, {'track': None}, {'track': [r[1], r[0]]}, {'track': [r[1]]}, {'track': [r[0], r[0]]}, {'track': [r[0][:4]]}, {'track': [r[0] + [361]]}, {'track': [r[0] + [None]]}, {'track': [r[0] + [1, 2]]}, {'track': [[0, 91, 0, 0, 0]]},
                 {'track': [[0, float('nan'), 0, 0, 0]]}, {'track': [[0, 1, 1, float('inf'), 0]]}, {'track': [[0, '1', 1, 1, 0]]}, {'track': [[0, True, 1, 1, 0]]},
                 {'track': [r[0], [2.5, 34, -117, 0, 0]]}, {'track': [r[0]] * 10001}, {'seconds': 0}, {'seconds': 1e9}, {'unit': 7}, {'center': [1]}, {'center': 'ab'}):
         assert load(json.dumps({**good, **bad})) is None, bad

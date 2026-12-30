@@ -90,6 +90,8 @@ def hit(pack, lat, lon, hae, direction, step=20.0):
 
 def one_lap(path):
     """Seconds for one lap of a path that repeats, so that the video loops without a jump. None if it does not."""
+    if not path.get('speed_mps'):
+        return None
     if path['kind'] == 'orbit':
         return 2 * math.pi * path['radius_m'] / path['speed_mps']
     if path['kind'] == 'waypoints' and path['loop']:
@@ -100,7 +102,7 @@ def one_lap(path):
 
 def flight(doc, entity_id, center, seconds, fps, seed=0, step=1):
     """One pose for each frame, from the entity's first moment. The heading is the platform's; the
-    camera adds the sensor's sweep. `step`: only frames 0, step, 2*step... are returned."""
+    camera looks along it, or at the orbit's center (`aim`), and adds the sensor's sweep. `step`: only frames 0, step, 2*step... are returned."""
     spec = next((e for e in doc['entities'] if e['id'] == entity_id), None)
     if spec is None:
         raise ValueError(f'no unit with id {entity_id!r}')
@@ -111,15 +113,17 @@ def flight(doc, entity_id, center, seconds, fps, seed=0, step=1):
     s, t0, dt, out, heading = spec['sensor'], spec['spawn_at_s'], 1.0 / fps, [], None
     for n in range(int(round(seconds * fps))):
         lat, lon = ent.abs_ll or geo.to_latlon(center, *ent.pos)
+        to_center = sim.Run._center_bearing(ent)      # from the place of this frame
         ent.advance(dt, t0 + (n + 1) * dt, rng)       # the first step also sets the first heading
         if heading is None:
             heading = ent.heading
         turn = (ent.heading - heading + 180.0) % 360.0 - 180.0
         heading = (heading + max(-TURN_DEG_S * dt, min(TURN_DEG_S * dt, turn))) % 360.0
+        look = heading if to_center is None else to_center
         if n % step == 0:
             out.append({'t': n / fps, 'lat': lat, 'lon': lon,
                         'hae': float(ent.abs_hae if ent.abs_hae is not None else spec['hae_m']),
-                        'heading': heading, 'azimuth': (heading + s['sweep_deg_s'] * n / fps) % 360.0,
+                        'heading': heading, 'look': look, 'azimuth': (look + s['sweep_deg_s'] * n / fps) % 360.0,
                         'elevation': float(s['elevation']), 'hfov': float(s['fov'])})
     return out
 

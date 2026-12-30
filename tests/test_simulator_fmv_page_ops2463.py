@@ -167,11 +167,13 @@ def test_cancel_cleans_up(box):
 
 def test_use_makes_a_copy_the_engine_accepts(box):
     box.video()
-    before = (box.home / 'scenarios/drone-patrol.json').read_bytes()
+    src = box.home / 'scenarios/drone-patrol.json'      # its own home location is not where the video was made
+    src.write_text(json.dumps({**json.loads(src.read_text()), 'center': {'lat': 36.16, 'lon': -86.78}}))
+    before = src.read_bytes()
     r = box.f.use('sim-a', 'drone-patrol', 'upload-')
     doc = sc.validate_bytes((box.home / 'scenarios' / f"{r['saved']}.json").read_bytes(), max_bytes=sc.MAX_STORED_BYTES)
     assert next(e for e in doc['entities'] if e['id'] == 'uas1')['video'] == {'stream': 'uas1', 'asset': 'sim-a'}
-    assert r['center'] == [34.0, -117.0] and 'sim-a' in doc['title'] and (box.home / 'scenarios/drone-patrol.json').read_bytes() == before
+    assert doc['center'] == {'lat': 34.0, 'lon': -117.0} and r['center'] == [34.0, -117.0] and 'sim-a' in doc['title'] and (box.home / 'scenarios/drone-patrol.json').read_bytes() == before
     with pytest.raises(sf.Refused, match='no unit'):
         box.f.use('sim-a', 'load-test', 'upload-')
     with pytest.raises(sf.Refused):
