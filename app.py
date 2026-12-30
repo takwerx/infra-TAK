@@ -20604,9 +20604,12 @@ def _server_one_tls_step(s1, core_ip, db_password, log):
 #
 # Config: external_db.sslmode ('' = as before, or 'verify-full') + external_db.ssl_root_cert_pem
 # (the provider CA bundle: a public certificate, not a secret). With 'verify-full':
-#   - TAK Server: sslEnabled/sslMode/sslRootCert on the CoreConfig <connection> (the documented
-#     attributes, TAK Server Config Guide Appendix D; the split link already uses them) and the CA
-#     on disk at TAK_EXTERNAL_DB_ROOTCERT_PATH.
+#   - TAK Server: `?sslmode=verify-full&sslrootcert=<CA file>` JDBC URL options on the CoreConfig
+#     <connection> and the CA on disk at TAK_EXTERNAL_DB_ROOTCERT_PATH. NOT the sslEnabled/sslMode/
+#     sslRootCert attributes: TAK SchemaManager 5.9 treats sslEnabled="true" as client-certificate
+#     login and drops the CoreConfig password ("The server requested SCRAM-based authentication,
+#     but no password was provided"; reproduced on a local SCRAM server, run db-20261230-153326).
+#     The URL options keep the password and still check the certificate and the host name.
 #   - Console psql / pg_dump / pg_restore: PGSSLMODE + PGSSLROOTCERT from a console-side copy
 #     (Test Connection and Provision run before TAK Server, and /opt/tak, exist).
 # Never `verify=False`, `CERT_NONE` or `-k`. Empty sslmode changes nothing, so an operator's own
@@ -20773,7 +20776,7 @@ def _ensure_db_tls_rootcert(settings=None):
 
     Why it is its own function: the cert steps of a TAK Server deploy and of Rotate CA wipe
     /opt/tak/certs/files, and takdb-root.crt lives in that folder. A TAK Server that starts
-    with sslRootCert pointing at the missing file cannot open its database pool, so 8443
+    with sslrootcert pointing at the missing file cannot open its database pool, so 8443
     never comes up (Rocky 9 two-server fresh install, where CoreConfig is seeded and stamped
     before the cert step; Ubuntu stamps it after, so it never showed there)."""
     try:
@@ -20815,7 +20818,7 @@ def _ensure_external_db_rootcert(settings=None, edb=None):
     Returns 'none' (not external_db mode, or no verify-full: nothing to do), 'ok' (the file already
     holds the CA), 'written' (this call wrote it) or 'failed' (could not write or read it back).
     Never raises. Same reasons as _ensure_db_tls_rootcert: the cert steps of a deploy wipe
-    /opt/tak/certs/files, and a TAK Server whose sslRootCert names a missing file cannot open its
+    /opt/tak/certs/files, and a TAK Server whose sslrootcert names a missing file cannot open its
     database pool. The caller stamps CoreConfig only on 'ok' or 'written'.
     `edb` (the external_db block) may be given by a caller that already holds it, such as the deploy;
     without it the block comes from the saved settings and only in external_db mode."""
@@ -20855,43 +20858,80 @@ def _ensure_external_db_rootcert(settings=None, edb=None):
 
 
 _EXTERNAL_DB_SSL_ATTRS_RE = re.compile(r'\s+ssl(?:Enabled|Mode|RootCert)="[^"]*"')
+_JDBC_OPT_SPLIT_RE = re.compile(r'&amp;|&')
+_CONN_URL_ATTR_RE = re.compile(r'(\burl\s*=\s*")(jdbc:postgresql://[^"?]*)(\?[^"]*)?(")')
+
+
+def _jdbc_option_list(opts):
+    """The options of a CoreConfig JDBC URL (`?a=b&amp;c=d`, XML form) as a list of 'a=b' strings."""
+    return [p for p in _JDBC_OPT_SPLIT_RE.split((opts or '').lstrip('?')) if p]
+
+
+def _jdbc_option_join(parts):
+    return ('?' + '&amp;'.join(parts)) if parts else ''
+
+
+def _jdbc_option_name(part):
+    return part.split('=', 1)[0].strip().lower()
+
+
+def _jdbc_option_value(parts, name):
+    for p in parts:
+        if _jdbc_option_name(p) == name:
+            return p.split('=', 1)[1] if '=' in p else ''
+    return None
+
+
+def _external_db_url_options(opts, want):
+    """ops #3007: the JDBC URL options with our TLS pair set (want) or removed (not want).
+      - want: sslmode and sslrootcert are replaced by `sslmode=verify-full` and `sslrootcert=<our CA file>`.
+        Other options of the operator stay, in their order.
+      - not want: the pair goes only when sslrootcert is OUR file (we put it there). An operator's own
+        ?sslmode=require or own CA path stays exactly as it is (ops #2980)."""
+    parts = _jdbc_option_list(opts)
+    if want:
+        parts = [p for p in parts if _jdbc_option_name(p) not in ('sslmode', 'sslrootcert')]
+        parts += ['sslmode=verify-full', 'sslrootcert=' + TAK_EXTERNAL_DB_ROOTCERT_PATH]
+    elif _jdbc_option_value(parts, 'sslrootcert') == TAK_EXTERNAL_DB_ROOTCERT_PATH:
+        parts = [p for p in parts if _jdbc_option_name(p) not in ('sslmode', 'sslrootcert')]
+    return _jdbc_option_join(parts)
 
 
 def _coreconfig_external_db_tls(cc, cfg, settings=None):
     """ops #3007: CoreConfig for an external database. Pure string transform; never raises.
       - sslmode 'verify-full' and the CA verifiably on disk: the <connection> to the external host
-        gets sslEnabled="true" sslMode="verify-full" sslRootCert="<our CA file>" (the three
-        documented attributes; any older value of those three is replaced).
+        gets `?sslmode=verify-full&amp;sslrootcert=<our CA file>` in its JDBC URL (an older value of
+        those two options is replaced, other options stay). The password attribute is kept and used.
+        The sslEnabled/sslMode/sslRootCert ATTRIBUTES are never written: TAK SchemaManager drops the
+        password when sslEnabled="true" is set. Our own earlier attribute stamp is removed.
       - sslmode 'verify-full' but the CA is not on disk: the input is returned unchanged and the
         reason is logged (the deploy checks for the stamp and stops, so it never goes on unverified).
-      - sslmode empty: nothing changes, except the three attributes WE added earlier (the root cert
-        is our own file) are removed when the operator turned the option off. An operator's own
-        attributes or ?sslmode URL option stay exactly as they are (ops #2980)."""
+      - sslmode empty: nothing changes, except what WE added earlier (the root cert is our own file,
+        as URL option or as attribute) is removed when the operator turned the option off. An
+        operator's own attributes or ?sslmode URL option stay exactly as they are (ops #2980)."""
     try:
         edb = (cfg or {}).get('external_db') or {}
         host = (edb.get('host') or '').strip()
         if not host:
             return cc
         want = (edb.get('sslmode') or '').strip().lower() == 'verify-full'
-        stamp_ok = False
         if want:
-            stamp_ok = _ensure_external_db_rootcert(settings, edb=edb) in ('ok', 'written')
-            if not stamp_ok:
+            if _ensure_external_db_rootcert(settings, edb=edb) not in ('ok', 'written'):
                 print("External DB TLS: the CA file is not on disk, CoreConfig is left unchanged", flush=True)
                 return cc
-        ours = 'sslRootCert="%s"' % TAK_EXTERNAL_DB_ROOTCERT_PATH
+        ours_attr = 'sslRootCert="%s"' % TAK_EXTERNAL_DB_ROOTCERT_PATH
 
         def _stamp(m):
             attrs, close = m.group(1), m.group(2)
             um = re.search(r'jdbc:postgresql://(?:\[([^\]]+)\]|([^:/"?]+))', attrs)
             if not um or (um.group(1) or um.group(2)) != host:
                 return m.group(0)
-            if want:
+            if ours_attr in attrs:  # the first ops #3007 form (attributes): never keep it
                 attrs = _EXTERNAL_DB_SSL_ATTRS_RE.sub('', attrs)
-                return (attrs + ' sslEnabled="true" sslMode="verify-full" ' + ours + close)
-            if ours in attrs:
-                return _EXTERNAL_DB_SSL_ATTRS_RE.sub('', attrs) + close
-            return m.group(0)
+            attrs = _CONN_URL_ATTR_RE.sub(
+                lambda u: u.group(1) + u.group(2) + _external_db_url_options(u.group(3) or '', want) + u.group(4),
+                attrs, count=1)
+            return attrs + close
         return re.sub(r'(<connection\b[^>]*?)(\s*/?>)', _stamp, cc)
     except Exception as e:
         print(f"External DB TLS converge: skipped, CoreConfig unchanged ({e})", flush=True)
@@ -20899,15 +20939,20 @@ def _coreconfig_external_db_tls(cc, cfg, settings=None):
 
 
 def _coreconfig_external_db_stamped(cc, host):
-    """True when the <connection> to `host` in this CoreConfig text carries our three verify-full
-    attributes with our CA file. The deploy uses it to stop instead of starting TAK Server unverified."""
+    """True when the <connection> to `host` in this CoreConfig text checks the server with our CA:
+    the JDBC URL has sslmode=verify-full and sslrootcert=<our CA file>, and the connection has no
+    sslEnabled="true" attribute (that one makes TAK SchemaManager drop the password). The deploy
+    uses it to stop instead of starting TAK Server unverified."""
     try:
         for m in re.finditer(r'<connection\b[^>]*?/?>', cc or ''):
             tag = m.group(0)
             um = re.search(r'jdbc:postgresql://(?:\[([^\]]+)\]|([^:/"?]+))', tag)
             if um and (um.group(1) or um.group(2)) == (host or '').strip():
-                return ('sslEnabled="true"' in tag and 'sslMode="verify-full"' in tag
-                        and 'sslRootCert="%s"' % TAK_EXTERNAL_DB_ROOTCERT_PATH in tag)
+                uo = _CONN_URL_ATTR_RE.search(tag)
+                parts = _jdbc_option_list(uo.group(3) if uo else '')
+                return (_jdbc_option_value(parts, 'sslmode') == 'verify-full'
+                        and _jdbc_option_value(parts, 'sslrootcert') == TAK_EXTERNAL_DB_ROOTCERT_PATH
+                        and 'sslEnabled="true"' not in tag)
     except Exception:
         pass
     return False
@@ -130825,11 +130870,11 @@ def _tak_external_azure_extensions_note(external_db, host, say):
 
 
 def _tak_external_db_tls_restamp(external_db, say):
-    """ops #3007: a TAK Server package can rewrite CoreConfig.xml and drop the database TLS attributes
-    (ops #2980 saw the same for a URL option). Put them back from the saved settings BEFORE
+    """ops #3007: a TAK Server package can rewrite CoreConfig.xml and drop the database TLS URL options
+    (ops #2980 saw the same for other URL options). Put them back from the saved settings BEFORE
     SchemaManager and the restart. None when there is nothing to do or the stamp is in place, else a
     plain reason: with verify-full chosen, the update stops rather than start TAK unverified.
-    An empty sslmode changes nothing (only attributes pointing at our own CA file would be removed)."""
+    An empty sslmode changes nothing (only options pointing at our own CA file would be removed)."""
     host = (external_db.get('host') or '').strip()
     want = (external_db.get('sslmode') or '').strip().lower() == 'verify-full'
     try:

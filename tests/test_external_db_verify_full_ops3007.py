@@ -108,7 +108,7 @@ def ns(tmp_path, monkeypatch):
         '_tak_deployment_defaults', '_normalize_tak_deployment_config', '_external_db_ca_error',
         '_external_db_tls_error', '_external_db_pg_env', '_external_db_connect_problem',
         '_external_db_tls_probe', '_coreconfig_external_db_tls', '_coreconfig_external_db_stamped',
-        '_tak_external_db_tls_restamp',
+        '_tak_external_db_tls_restamp', '_coreconfig_set_jdbc_url', '_coreconfig_db_password',
         CONFIG_DIR=str(cfgdir),
         TAK_EXTERNAL_DB_ROOTCERT_PATH=str(root),
         _read_priv=_read_priv, _write_priv=_write_priv,
@@ -210,9 +210,11 @@ def test_verify_full_stamps_only_the_external_connection(ns, ca_pem):
     assert out != cc
     assert ns['_root'].read_text().strip() == ca_pem.strip()
     root = str(ns['_root'])
-    assert 'sslEnabled="true" sslMode="verify-full" sslRootCert="%s"' % root in out
-    assert out.count('sslMode=') == 1
-    # the other <connection> (127.0.0.1) has no ssl attributes
+    # ops #3007: the JDBC URL options, XML-escaped, and the password attribute kept
+    assert 'url="jdbc:postgresql://%s:5432/cot?sslmode=verify-full&amp;sslrootcert=%s"' % (HOST, root) in out
+    assert 'password="pw"' in out
+    assert out.count('sslmode=') == 1
+    # the other <connection> (127.0.0.1) is not touched
     assert 'jdbc:postgresql://127.0.0.1:5432/other" username="u" />' in out
     assert ns['_coreconfig_external_db_stamped'](out, HOST) is True
     assert ns['_coreconfig_external_db_stamped'](cc, HOST) is False
@@ -220,11 +222,62 @@ def test_verify_full_stamps_only_the_external_connection(ns, ca_pem):
     assert _stamp(ns, out, _edb(ca_pem)) == out
 
 
+def test_never_writes_the_ssl_attributes(ns, ca_pem):
+    """TAK SchemaManager 5.9 drops the CoreConfig password when sslEnabled="true" is set
+    ("The server requested SCRAM-based authentication, but no password was provided",
+    dbtest db-20261230-153326). The stamp must keep the password and write no ssl attribute."""
+    out = _stamp(ns, _BASE_CFG % HOST, _edb(ca_pem))
+    for attr in ('sslEnabled=', 'sslMode=', 'sslRootCert='):
+        assert attr not in out
+    assert 'password="pw"' in out
+
+
+def test_the_stamp_is_valid_xml(ns, ca_pem):
+    import xml.etree.ElementTree as ET
+    out = _stamp(ns, _BASE_CFG % HOST, _edb(ca_pem))
+    conn = ET.fromstring(out).find('repository/connection')
+    assert conn.get('password') == 'pw'
+    assert '&' in conn.get('url') and 'sslmode=verify-full&sslrootcert=' in conn.get('url')
+
+
+def test_first_form_attributes_are_migrated_to_url_options(ns, ca_pem):
+    """A box that got the first ops #3007 form (three attributes with our CA file) is converged."""
+    cc = _BASE_CFG % HOST
+    root = str(ns['_root'])
+    cc = cc.replace('password="pw" />', 'password="pw" sslEnabled="true" sslMode="verify-full" sslRootCert="%s" />' % root)
+    assert ns['_coreconfig_external_db_stamped'](cc, HOST) is False
+    out = _stamp(ns, cc, _edb(ca_pem))
+    assert 'sslEnabled' not in out and 'sslMode=' not in out and 'sslRootCert' not in out
+    assert ns['_coreconfig_external_db_stamped'](out, HOST) is True
+    # and turned off: our old attributes go too
+    assert _stamp(ns, cc, _edb(ca_pem, mode='')) == _BASE_CFG % HOST
+
+
+def test_stamp_needs_the_url_options_not_just_the_attribute(ns, ca_pem):
+    out = _stamp(ns, _BASE_CFG % HOST, _edb(ca_pem))
+    assert ns['_coreconfig_external_db_stamped'](out.replace('password="pw"', 'password="pw" sslEnabled="true"'), HOST) is False
+    assert ns['_coreconfig_external_db_stamped'](out.replace('sslmode=verify-full', 'sslmode=require'), HOST) is False
+    assert ns['_coreconfig_external_db_stamped'](out.replace('sslrootcert=', 'sslrootcert=/other'), HOST) is False
+
+
+def test_stale_options_are_replaced_and_others_kept(ns, ca_pem):
+    cc = (_BASE_CFG % HOST).replace(':5432/cot"', ':5432/cot?connectTimeout=5&amp;sslmode=require&amp;sslrootcert=/old.crt&amp;ApplicationName=tak"')
+    out = _stamp(ns, cc, _edb(ca_pem))
+    assert out.count('sslmode=') == 1 and 'require' not in out and '/old.crt' not in out
+    assert 'connectTimeout=5' in out and 'ApplicationName=tak' in out
+    assert ns['_coreconfig_external_db_stamped'](out, HOST)
+    assert _stamp(ns, out, _edb(ca_pem)) == out
+    # a plain (unescaped) & in a hand-edited file is read as well
+    raw = (_BASE_CFG % HOST).replace(':5432/cot"', ':5432/cot?a=1&sslmode=require"')
+    assert ns['_coreconfig_external_db_stamped'](_stamp(ns, raw, _edb(ca_pem)), HOST)
+
+
 def test_stale_attributes_are_replaced(ns, ca_pem):
     cc = _BASE_CFG % HOST
-    cc = cc.replace('password="pw" />', 'password="pw" sslEnabled="true" sslMode="require" sslRootCert="/old.crt" />')
+    root = str(ns['_root'])
+    cc = cc.replace('password="pw" />', 'password="pw" sslEnabled="true" sslMode="require" sslRootCert="%s" />' % root)
     out = _stamp(ns, cc, _edb(ca_pem))
-    assert out.count('sslMode=') == 1 and 'require' not in out and '/old.crt' not in out
+    assert 'sslMode=' not in out and 'require' not in out
     assert ns['_coreconfig_external_db_stamped'](out, HOST)
 
 
@@ -235,11 +288,14 @@ def test_ca_not_on_disk_leaves_config_unchanged_and_is_not_stamped(ns, ca_pem):
     assert ns['_coreconfig_external_db_stamped'](cc, HOST) is False
 
 
-def test_turning_it_off_removes_only_our_attributes(ns, ca_pem):
+def test_turning_it_off_removes_only_our_options(ns, ca_pem):
     cc = _BASE_CFG % HOST
     on = _stamp(ns, cc, _edb(ca_pem))
     off = _stamp(ns, on, _edb(ca_pem, mode=''))
     assert off == cc
+    # other options stay when ours go
+    opt = cc.replace(':5432/cot"', ':5432/cot?connectTimeout=5"')
+    assert _stamp(ns, _stamp(ns, opt, _edb(ca_pem)), _edb(ca_pem, mode='')) == opt
 
 
 def test_operators_own_attributes_and_url_option_stay(ns, ca_pem):
@@ -248,14 +304,23 @@ def test_operators_own_attributes_and_url_option_stay(ns, ca_pem):
     assert _stamp(ns, own, _edb(ca_pem, mode='')) == own
     url = (_BASE_CFG % HOST).replace(':5432/cot"', ':5432/cot?sslmode=require"')
     assert _stamp(ns, url, _edb(ca_pem, mode='')) == url
-    kept = _stamp(ns, url, _edb(ca_pem))
-    assert '?sslmode=require' in kept  # ops #2980: a hand-made URL option is never cut
+    own_ca = (_BASE_CFG % HOST).replace(':5432/cot"', ':5432/cot?sslmode=verify-full&amp;sslrootcert=/etc/own.crt"')
+    assert _stamp(ns, own_ca, _edb(ca_pem, mode='')) == own_ca
 
 
 def test_ipv6_bracketed_host(ns, ca_pem):
-    cc = '<c><connection url="jdbc:postgresql://[2001:db8::1]:5432/cot" username="u" /></c>'
+    cc = '<c><connection url="jdbc:postgresql://[2001:db8::1]:5432/cot" username="u" password="pw" /></c>'
     out = _stamp(ns, cc, _edb(ca_pem, host='2001:db8::1'))
-    assert 'sslMode="verify-full"' in out
+    assert 'sslmode=verify-full' in out
+    assert ns['_coreconfig_external_db_stamped'](out, '2001:db8::1')
+
+
+def test_jdbc_helpers_keep_the_stamp_through_a_host_change(ns, ca_pem):
+    """The deploy re-asserts host and port with _coreconfig_set_jdbc_url; the options must survive."""
+    out = _stamp(ns, _BASE_CFG % HOST, _edb(ca_pem))
+    moved = ns['_coreconfig_set_jdbc_url'](out, HOST, 5433, count=1)
+    assert ':5433/cot?sslmode=verify-full&amp;sslrootcert=' in moved
+    assert ns['_coreconfig_db_password'](moved) == 'pw'
 
 
 # ---------------------------------------------------------------- psql environment
