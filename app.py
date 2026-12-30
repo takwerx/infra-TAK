@@ -3117,7 +3117,11 @@ CLOUDTAK_MAX_MAJOR = 14
 # ops #1523, Dec 29, 2026 (SECURITY): 14.22.2 -> 14.22.3. 14.22.3 swaps `handlebars` for the hardened
 # `@tak-ps/handlebars` 4.8.0 (a Basemap title template could run code on the server). The ceiling is the whole fix.
 # Whether 14.22.3 builds is shown by the box runs on ops #1523, not by the changelog.
-CLOUDTAK_MAX_VERSION = "14.22.3"
+# ops #1523, Dec 30, 2026 (SECURITY): 14.22.3 -> 14.22.4. A Layer token holding only `mission:read` could read a Mission's
+# features, logs and archive. An Outgoing Layer filter whose query fails on a feature now withholds that feature (it was sent
+# before). The P12 password no longer goes on the `openssl` command line. The ceiling is the whole fix.
+# Whether 14.22.4 builds is shown by the box runs on ops #1523, not by the changelog.
+CLOUDTAK_MAX_VERSION = "14.22.4"
 CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
 # _caddy_save_first_copy). Never read by Caddy or by us; it is there for a person to restore from.
