@@ -88,6 +88,7 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 
 **Source (official):** the project's docs/WEB_GUESTS.md and `web_guest.go` at tag v4.25.0.
 
+- Off by default. An administrator opens it on the console's MeshRelay page (`meshrelay_guest_page` in `settings.json`; only `true` is on). While it is off, or MeshRelay is older than v4.17.0, the site has no guest block and the paths stay behind the sign-on.
 - The guest page (v4.17.0 and later) uses GET `/guest`, `/guest/guest.js`, `/guest/guest-worklet.js`, `/guest/guest.css`, `/guest/logo.png` and one WebSocket, `/ws/guest`. Sign-in with the event's code, audio, push-to-talk and position all go over the socket. It uses no `/api/` route.
 - ✅ verified 2026-12-30 on a workstation (macOS arm64; Caddy 2.11.9, the site block this module writes, the v4.25.0 server built from its tag, a stand-in for Authentik; a test program, not a browser): two guests join an event with its code through `/ws/guest`, and what one says arrives at the other. A wrong code is refused by MeshRelay inside the socket. A plain GET on `/ws/guest` gets MeshRelay's 400. POST on both paths, `/guestx`, `/guest/../api/users`, `/ws/dispatch` and `/api/guest-events` go to the sign-in.
 - ✅ verified 2026-12-30, same setup: Caddy 2.11.9 does not announce WebSockets over HTTP/2 (no SETTINGS_ENABLE_CONNECT_PROTOCOL), so a browser starts this socket with a GET over HTTP/1.1, which is what the matcher names.
