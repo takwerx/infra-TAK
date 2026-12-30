@@ -202,8 +202,9 @@ def _deploy(start_url):
     ns = app_ns.load(**{
         'config': cfg, 'log_step': lambda *a: None,
         'os': types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True)),
+        # The file is 640 tak:tak: a plain `cat` by the non-root console gets nothing.
         'subprocess': types.SimpleNamespace(
-            run=lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=box['cc'])),
+            run=lambda *a, **k: types.SimpleNamespace(returncode=1, stdout='')),
         '_read_coreconfig': lambda *a: box['cc'], '_read_priv': lambda p: box['cc'],
         '_write_priv': write, '_coreconfig_db_tls_converge': lambda cc, s=None: cc,
         'CORECONFIG_EXAMPLE_PATH': '/x', '_tak_coreconfig_give_to_tak': lambda: None,
@@ -243,6 +244,11 @@ def test_two_url_options_stay_in_xml_form():
 def test_a_url_with_no_option_gets_none():
     urls, _ = _deploy('jdbc:postgresql://127.0.0.1:5432/cot')
     assert urls == [f'jdbc:postgresql://{HOST}:5432/cot'] * 3
+
+
+def test_a_second_deploy_does_not_empty_a_config_the_console_cannot_read_directly():
+    _, text = _deploy(f'jdbc:postgresql://{HOST}:5432/cot')
+    assert ET.fromstring(text).find('repository/connection').get('password') == 'pw1'
 
 
 def test_no_console_path_replaces_the_whole_jdbc_url():

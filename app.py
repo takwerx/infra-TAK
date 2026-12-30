@@ -135798,8 +135798,8 @@ def run_takserver_deploy(config):
             if db_host:
                 log_step(f"{mode_label}: ensuring JDBC points to {db_host}:{db_port}...")
                 try:
-                    r = subprocess.run(['cat', '/opt/tak/CoreConfig.xml'], capture_output=True, text=True, timeout=5)
-                    cc = r.stdout or ''
+                    # ops #2980: a plain `cat` of the 640 file returns nothing, and that was written back.
+                    cc = _read_coreconfig()
                     needs_patch = 'jdbc:postgresql://127.0.0.1' in cc or db_host not in cc
                     # Also patch if password in file is empty
                     if not needs_patch and db_pass:
@@ -135895,8 +135895,7 @@ def run_takserver_deploy(config):
             _pw_late = (_edb_late.get('password') or '').strip()
             if _h_late:
                 try:
-                    _cc_late = subprocess.run(['cat', '/opt/tak/CoreConfig.xml'],
-                                              capture_output=True, text=True, timeout=5).stdout or ''
+                    _cc_late = _read_coreconfig()
                     if _cc_late and f'//{_h_late}:{_p_late}/' not in _cc_late:
                         log_step(f"External DB: CoreConfig was rewritten by TAK on shutdown — "
                                  f"re-pointing JDBC at {_h_late}:{_p_late} with the server stopped...")
