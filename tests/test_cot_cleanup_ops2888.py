@@ -3,7 +3,6 @@
 Preview counts first. Delete asks for the console password, takes a safety snapshot, never
 removes a mission item, and refuses a database the console cannot snapshot.
 """
-import ast
 import os
 import re
 import sqlite3
@@ -12,24 +11,11 @@ import time
 
 import pytest
 
+import app_ns
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = open(os.path.join(ROOT, 'app.py'), encoding='utf-8').read()
 HTML = open(os.path.join(ROOT, 'templates', 'takserver.html'), encoding='utf-8').read()
-
-
-def _source():
-    """The cleanup constants, functions and routes from app.py, without the decorators."""
-    out = []
-    for node in ast.parse(APP).body:
-        names = [getattr(t, 'id', '') for t in getattr(node, 'targets', [])]
-        name = getattr(node, 'name', '')
-        if any(n.startswith(('_COT_CLEANUP', '_cot_cleanup')) for n in names) \
-                or name.startswith(('_cot_cleanup', 'takserver_cot_cleanup')):
-            if hasattr(node, 'decorator_list'):
-                node.decorator_list = []
-            out.append(node)
-    assert out, 'app.py has no data cleanup'
-    return compile(ast.Module(body=out, type_ignores=[]), 'app.py', 'exec')
 
 
 class _Db:
@@ -74,7 +60,7 @@ def _ns(db=None, mode='single_server', managed=False, password_ok=True, installe
         return db(*a, **kw)
 
     state = {'body': body or {}}
-    ns = {
+    stubs = {
         'jsonify': lambda d: d, 'secrets': __import__('secrets'), 'time': time,
         'datetime': __import__('datetime').datetime,
         'threading': type('T', (), {'Thread': _Now, 'Lock': threading.Lock}),
@@ -89,7 +75,8 @@ def _ns(db=None, mode='single_server', managed=False, password_ok=True, installe
         '_tak_prune_snapshots': lambda source, keep: events.append(f'prune {source} {keep}'),
         '_rollback_status': {'running': False}, '_snapshot_status': {'running': False},
     }
-    exec(_source(), ns)
+    ns = app_ns.load('_COT_CLEANUP_TYPES', '_cot_cleanup_where', '_cot_cleanup_status', '_cot_cleanup_log',
+                     'takserver_cot_cleanup_preview_api', 'takserver_cot_cleanup_delete_api', **stubs)
     ns['_state'], ns['_events'], ns['_db'] = state, events, db
     return ns
 

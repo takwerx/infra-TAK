@@ -329,7 +329,11 @@ def test_the_deploy_field_shows_the_allowed_characters_and_rotate_has_no_passwor
 @pytest.fixture
 def rot_box(tmp_path):
     import test_rotate_intca_existing_name_ops942 as ops942
-    return ops942.Box(tmp_path)
+    box = ops942.Box(tmp_path)
+    # ops #2816: the real _host_arch back-fills settings['arch'] with save_settings. These tests count the
+    # saves of the rotation itself, so the arch lookup is a plain answer here.
+    box.ns['_host_arch'] = lambda: 'amd64'
+    return box
 
 
 def _post_rotate(box, name, new_pw=None):

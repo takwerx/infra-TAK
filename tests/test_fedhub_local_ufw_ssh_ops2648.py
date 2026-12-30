@@ -213,8 +213,9 @@ def test_deploy_allows_ssh_first_and_enable_is_behind_the_ok_flag():
     enable = code.index('ufw --force enable')
     assert call < gate < enable
     assert code.count('ufw --force enable') == 1
-    for port in ('9101/tcp', '9102/tcp', '9103/tcp'):
-        assert port in code
+    # ops #2844: the 9101-9103 rules come from one helper (per peer address), not a broad `ufw allow` loop
+    assert '_fedhub_federation_ports_step(' in code
+    assert call < code.index('_fedhub_federation_ports_step(') < gate
 
 
 def test_remote_branch_is_unchanged_and_still_allows_ssh_first():
