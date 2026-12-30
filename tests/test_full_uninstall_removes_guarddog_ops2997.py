@@ -30,9 +30,13 @@ PostgreSQL or TAK Server during the teardown).
 import ast
 import os
 import pathlib
+import sys
 import types
 
 import pytest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import app_ns  # noqa: E402
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
@@ -45,13 +49,6 @@ def _func_source(name):
         if isinstance(node, ast.FunctionDef) and node.name == name:
             return ast.get_source_segment(APP, node)
     raise AssertionError(f'{name} not found in app.py')
-
-
-def _top_assign(name):
-    for node in TREE.body:
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
-            return ast.get_source_segment(APP, node)
-    return None
 
 
 class _ReachedMediaMTX(BaseException):
@@ -71,7 +68,9 @@ class FakeBox:
 
 
 def _uninstall_ns(box, remove_all=None):
-    ns = {
+    """The real run_full_uninstall() from app.py, loaded through the shared loader (ops #2816).
+    The stubs are the box (subprocess, os) and the settings; every other helper is the real one."""
+    stubs = {
         'os': types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True, join=os.path.join)),
         'subprocess': types.SimpleNamespace(run=box.run, TimeoutExpired=TimeoutError),
         '_sudo_wrap': lambda a: list(a),
@@ -79,15 +78,9 @@ def _uninstall_ns(box, remove_all=None):
         'load_settings': lambda: {'pkg_mgr': 'apt'},
         'full_uninstall_log': [],
     }
-    always = _top_assign('GUARDDOG_ALWAYS_ON_TIMERS')
-    ns_src = always if always else 'GUARDDOG_ALWAYS_ON_TIMERS = ()'
-    exec(ns_src, ns)
-    exec(_func_source('_guarddog_timer_list'), ns)
-    exec(_func_source('_guarddog_remove_all'), ns) if 'def _guarddog_remove_all' in APP else None
     if remove_all is not None:
-        ns['_guarddog_remove_all'] = remove_all
-    exec(_func_source('run_full_uninstall'), ns)
-    return ns
+        stubs['_guarddog_remove_all'] = remove_all
+    return app_ns.load('run_full_uninstall', '_guarddog_timer_list', '_guarddog_remove_all', **stubs)
 
 
 def _run(box, **kw):
