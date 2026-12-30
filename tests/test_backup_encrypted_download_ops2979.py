@@ -35,6 +35,8 @@ import threading
 
 import pytest
 
+import app_ns
+
 flask = pytest.importorskip('flask')
 GPG = shutil.which('gpg')
 pytestmark = pytest.mark.skipif(not GPG, reason='gpg is not installed')
@@ -261,29 +263,26 @@ class _Harness:
         import sys, types
         # app.py does `import backup_crypto`: hand it the module under test.
         sys.modules['backup_crypto'] = crypto
-        self.ns = {
-            'os': os, 're': re, 'subprocess': subprocess, 'threading': threading, 'datetime': _dt.datetime,
-            'jsonify': flask.jsonify, 'request': flask.request, 'Response': flask.Response,
-            'STACK_BACKUP_DIR': str(self.stack), 'SNAPSHOT_DIR': str(self.snaps),
-            '_SNAPSHOT_LABEL_RE': re.compile(r'^[A-Za-z0-9._-]+$'),
-            '_STACK_BACKUP_LABEL_RE': re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$'),
-            '_sudo_wrap': lambda cmd: ['true'] if list(cmd)[0] == 'chown' else list(cmd),
-            '_broker_should_route': lambda: False, '_broker_available': lambda: False,
-            'load_settings': lambda: self.settings, 'save_settings': lambda s: self.settings.update(s),
-            'load_auth': lambda: auth, 'check_password_hash': werk.check_password_hash,
-            'stored_hash_unusable': lambda h: '',
-            '_pkg_mgr': lambda: 'apt',
-            '_pkg_install': lambda pkgs, **kw: self.installs.append(list(pkgs)) or (True, ''),
-            'audit': lambda ev, detail='', **kw: self.audits.append((ev, detail)),
-        }
-        for name in ('_stack_backup_label_ok', '_validate_snapshot_label', '_registered_snapshot_label',
-                     '_tak58_long_env', '_require_admin_password', '_backup_encryption_prepare',
-                     'console_stack_backup_download_api', 'takserver_snapshot_download_api',
-                     'console_backup_encryption_status_api', 'console_backup_encryption_set_api',
-                     'console_backup_encryption_remove_api'):
-            src = _func(name)
-            if src:
-                exec(compile(src, 'app.py', 'exec'), self.ns)
+        # The shared loader (ops #2816): the route functions come from app.py by name; a helper the
+        # routes use that is not stubbed below is found in app.py when first called.
+        self.ns = app_ns.load(
+            'console_stack_backup_download_api', 'takserver_snapshot_download_api',
+            'console_backup_encryption_status_api', 'console_backup_encryption_set_api',
+            'console_backup_encryption_remove_api',
+            os=os, re=re, subprocess=subprocess, threading=threading, datetime=_dt.datetime,
+            jsonify=flask.jsonify, request=flask.request, Response=flask.Response,
+            STACK_BACKUP_DIR=str(self.stack), SNAPSHOT_DIR=str(self.snaps),
+            _SNAPSHOT_LABEL_RE=re.compile(r'^[A-Za-z0-9._-]+$'),
+            _STACK_BACKUP_LABEL_RE=re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$'),
+            _sudo_wrap=lambda cmd: ['true'] if list(cmd)[0] == 'chown' else list(cmd),
+            _broker_should_route=lambda: False, _broker_available=lambda: False,
+            load_settings=lambda: self.settings, save_settings=lambda s: self.settings.update(s),
+            load_auth=lambda: auth, check_password_hash=werk.check_password_hash,
+            stored_hash_unusable=lambda h: '',
+            _pkg_mgr=lambda: 'apt',
+            _pkg_install=lambda pkgs, **kw: self.installs.append(list(pkgs)) or (True, ''),
+            audit=lambda ev, detail='', **kw: self.audits.append((ev, detail)),
+        )
         app = flask.Flask('ops2979')
         for fn, rule, methods in (
                 ('console_stack_backup_download_api', '/api/console/stack-backup/<label>/download', ['POST']),
