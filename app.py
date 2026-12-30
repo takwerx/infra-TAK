@@ -25168,6 +25168,11 @@ def connectivity_ddns_status():
     out['providers'] = {k: v['name'] for k, v in _ddns.PROVIDERS.items()}
     if cfg.get('hostname'):
         out['resolves_to'] = _ddns.resolve(cfg['hostname'])
+        _s = load_settings()
+        out['is_server_name'] = (str(_s.get('fqdn') or '').strip().lower() == cfg['hostname'])
+        _prev = _s.get(_ddns.ADOPT_KEY)
+        if isinstance(_prev, dict) and _prev.get('hostname') == cfg['hostname']:
+            out['adopted_from'] = {'fqdn': str(_prev.get('fqdn') or ''), 'ssl_mode': str(_prev.get('ssl_mode') or '')}
     return jsonify(out)
 
 
@@ -25256,6 +25261,125 @@ def connectivity_ddns_router_steps():
     out = _ddns.router_steps(local, fp, _conn_verify_ports(load_settings()))
     out['cloud'] = bool(_conn_is_cloud())
     return jsonify(out)
+
+
+def _ddns_adopt_facts(cfg, probe=True):
+    """Gather what modules/ddns.adoption_state() needs, and return (state, settings, facts).
+    The decision is made in the module; this only reads the box. probe=False skips the port 80 check."""
+    settings = load_settings()
+    host = cfg.get('hostname') or ''
+    resolves = _ddns.resolve(host) if host else []
+    public_ip = _ddns_current_public_ip() or ''
+    relay_ip = _relay_public_ip(settings)
+    try:
+        caddy_ok = bool(detect_modules().get('caddy', {}).get('installed'))
+    except Exception:
+        caddy_ok = False
+    port80 = None
+    if probe and host and caddy_ok and (relay_ip or public_ip):
+        res = _conn_verify_tcp(relay_ip or public_ip, _caddy_http_port(settings), timeout=5)
+        port80 = res.get('state')
+        # A box that cannot reach its own public address (no NAT hairpin) says red for a working forward, so in
+        # direct mode a red proves nothing. Behind a relay the probe goes out to the relay: a red is true.
+        if port80 == 'red' and not relay_ip:
+            port80 = 'unverified'
+    state = _ddns.adoption_state(host, resolves, public_ip, relay_ip, settings.get('fqdn'),
+                                 settings.get('ssl_mode'), caddy_ok, port80)
+    state['port80'] = port80
+    state['port'] = _caddy_http_port(settings)
+    state['relay'] = bool(relay_ip)
+    prev = settings.get(_ddns.ADOPT_KEY)
+    if isinstance(prev, dict) and prev.get('hostname') == host and host:
+        state['adopted_from'] = {'fqdn': str(prev.get('fqdn') or ''), 'ssl_mode': str(prev.get('ssl_mode') or '')}
+    return state, settings, resolves
+
+
+@app.route('/api/connectivity/ddns/adopt-preview')
+@login_required
+def connectivity_ddns_adopt_preview():
+    """W5: may the saved name become this server's name? Read only. Never changes anything."""
+    hidden = _ddns_hidden()
+    if hidden:
+        return hidden
+    cfg = _ddns.load(CONFIG_DIR)
+    if not cfg.get('hostname'):
+        return jsonify({'allowed': False, 'reason': 'Save a name first.', 'needs_accept': False, 'already': False})
+    state, _s, _r = _ddns_adopt_facts(cfg)
+    return jsonify(state)
+
+
+@app.route('/api/connectivity/ddns/adopt', methods=['POST'])
+@login_required
+def connectivity_ddns_adopt():
+    """W5: make the saved name this server's name. Declined by default: nothing happens without confirm=true,
+    and saving a name never calls this. The server decides again from the box's own facts; it never trusts the page."""
+    hidden = _ddns_hidden()
+    if hidden:
+        return hidden
+    data = request.get_json(silent=True) or {}
+    if data.get('confirm') is not True:
+        return jsonify({'success': False, 'error': 'Not confirmed. Nothing was changed.'}), 400
+    cfg = _ddns.load(CONFIG_DIR)
+    state, settings, _r = _ddns_adopt_facts(cfg)
+    if not state['allowed']:
+        return jsonify({'success': False, 'error': state['reason'], 'state': state}), 409
+    if state['needs_accept'] and data.get('accept_unverified') is not True:
+        return jsonify({'success': False, 'needs_accept': True, 'state': state,
+                        'error': 'Port 80 could not be checked from this box. Confirm that port 80 reaches this box, then accept.'}), 409
+    host = state['hostname']
+    previous = {'fqdn': state['fqdn'], 'ssl_mode': state['ssl_mode'], 'hostname': host}
+    # The domain change is the same code the Caddy page runs. ssl_mode becomes 'fqdn' (Let's Encrypt) in the same save.
+    resp = _caddy_apply_domain(host, {}, {'ssl_mode': 'fqdn', _ddns.ADOPT_KEY: previous})
+    body = resp[0] if isinstance(resp, tuple) else resp
+    code = resp[1] if isinstance(resp, tuple) else getattr(resp, 'status_code', 200)
+    try:
+        ok = code == 200 and bool(json.loads(body.get_data(as_text=True)).get('success'))
+    except Exception:
+        ok = False
+    _ddns.log('adopt: %s -> %s (%s)' % (previous['fqdn'] or 'no name', host, 'done' if ok else 'refused'),
+              (cfg.get('token') or '',))
+    return resp
+
+
+@app.route('/api/connectivity/ddns/adopt-rollback', methods=['POST'])
+@login_required
+def connectivity_ddns_adopt_rollback():
+    """W5: put back the name and certificate mode the box had before adopt. Same code path as adopt."""
+    hidden = _ddns_hidden()
+    if hidden:
+        return hidden
+    data = request.get_json(silent=True) or {}
+    if data.get('confirm') is not True:
+        return jsonify({'success': False, 'error': 'Not confirmed. Nothing was changed.'}), 400
+    settings = load_settings()
+    prev = settings.get(_ddns.ADOPT_KEY)
+    if not isinstance(prev, dict):
+        return jsonify({'success': False, 'error': 'There is no earlier name to go back to.'}), 409
+    old_fqdn = str(prev.get('fqdn') or '').strip().lower()
+    old_mode = _ddns.normalize_ssl_mode(prev.get('ssl_mode'), old_fqdn)
+    if old_mode not in ('fqdn', 'self-signed', 'custom'):
+        old_mode = 'fqdn'
+    if not old_fqdn:
+        # The box had Caddy but no name (IP only, self-signed). Put that back: no name, no Let's Encrypt.
+        settings['fqdn'] = ''
+        settings['ssl_mode'] = 'self-signed'
+        settings.pop(_ddns.ADOPT_KEY, None)
+        save_settings(settings)
+        generate_caddyfile(settings)
+
+        def _restart_caddy():
+            time.sleep(2)
+            try:
+                subprocess.run(_sudo_wrap(['systemctl', 'restart', 'caddy']), stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, timeout=90)
+            except Exception:
+                pass
+        threading.Thread(target=_restart_caddy, daemon=True).start()
+        _ddns.log('adopt rollback: back to no name (self-signed)')
+        return jsonify({'success': True, 'domain': '', 'output': 'Caddy restart scheduled.'})
+    resp = _caddy_apply_domain(old_fqdn, {'skip_dns_check': True}, {'ssl_mode': old_mode, _ddns.ADOPT_KEY: None})
+    _ddns.log('adopt rollback: back to %s' % old_fqdn)
+    return resp
 
 
 @app.route('/api/connectivity/ddns/log')
@@ -48126,7 +48250,14 @@ def authentik_domain_audit_api():
 def caddy_update_domain():
     """Update domain and regenerate Caddyfile"""
     data = request.get_json()
-    domain = data.get('domain', '').strip().lower()
+    return _caddy_apply_domain(data.get('domain', ''), data)
+
+
+def _caddy_apply_domain(domain, data, extra_settings=None):
+    """The whole domain change, shared by /api/caddy/domain and the DDNS adopt/rollback steps (ops #2555 W5).
+    extra_settings (a dict) is merged into settings.json in the same save, after the DNS pre-check passed,
+    so a refused change writes nothing. Returns the Flask response the route always returned."""
+    domain = (domain or '').strip().lower()
     if not domain:
         return jsonify({'success': False, 'error': 'Domain is required'})
     if not re.match(r'^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$', domain):
@@ -48137,6 +48268,11 @@ def caddy_update_domain():
     blocked, _dns = _dns_precheck_gate(settings, data)   # ops #125 — before anything is saved
     if blocked:
         return blocked
+    for _k, _v in (extra_settings or {}).items():
+        if _v is None:
+            settings.pop(_k, None)
+        else:
+            settings[_k] = _v
     save_settings(settings)
     generate_caddyfile(settings)
     modules = detect_modules(fresh=True)

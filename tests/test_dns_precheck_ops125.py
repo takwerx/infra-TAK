@@ -298,7 +298,9 @@ def _func_src(name):
     return _segment(name)
 
 
-@pytest.mark.parametrize('fn', ['caddy_deploy', 'caddy_update_domain', 'caddy_save_domains'])
+# ops #2555: the body of caddy_update_domain moved into _caddy_apply_domain (the DDNS adopt step runs it too);
+# tests/test_ddns_adopt_ops2555.py pins that the route only calls it.
+@pytest.mark.parametrize('fn', ['caddy_deploy', '_caddy_apply_domain', 'caddy_save_domains'])
 def test_gate_runs_before_anything_is_saved(fn):
     src = _func_src(fn)
     assert '_dns_precheck_gate(' in src

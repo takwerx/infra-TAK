@@ -385,7 +385,8 @@ def _call(routes, path):
 
 
 ALL = ['/api/connectivity/ddns/status', '/api/connectivity/ddns/test', '/api/connectivity/ddns/configure',
-       '/api/connectivity/ddns/disable', '/api/connectivity/ddns/log', '/api/connectivity/ddns/router-steps']
+       '/api/connectivity/ddns/disable', '/api/connectivity/ddns/log', '/api/connectivity/ddns/router-steps',
+       '/api/connectivity/ddns/adopt-preview', '/api/connectivity/ddns/adopt', '/api/connectivity/ddns/adopt-rollback']
 
 
 def test_every_route_exists_in_app_py():
@@ -419,7 +420,8 @@ def test_hidden_module_answers_404_on_every_route(tmp_path):
 
 
 def test_status_never_returns_the_token(tmp_path, on, monkeypatch):
-    routes, _ = _routes(tmp_path)
+    routes, ns = _routes(tmp_path)
+    ns['load_settings'] = lambda: {'fqdn': '', 'ssl_mode': 'self-signed'}   # W5: status says if the name is the server name
     monkeypatch.setattr(ddns, 'resolve', lambda h, resolver=None: IP1)
     ddns.save(str(tmp_path), _cfg(last_ip=IP1))
     r, code = _call(routes, '/api/connectivity/ddns/status')
