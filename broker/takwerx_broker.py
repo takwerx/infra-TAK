@@ -46,6 +46,7 @@ a later step (the thin console is far easier to confine than a root monolith).
 import base64
 import errno
 import fnmatch
+import glob
 import grp
 import hashlib
 import http.client
@@ -634,6 +635,8 @@ PATH_DENY_EXACT |= {ROOT_CODE_DIR, ROOT_CONF_DIR, '/var/lib/takwerx-broker'}
 PATH_DENY_EXACT |= {'/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', '/var/log/sudo.log',
                     '/etc/ssh/sshd_config.d/00-infra-tak-x11.conf',   # ops #2977: X11Forwarding on Rocky 9
                     '/etc/ssh/sshd_config.d/00-infra-tak-keys-only.conf',   # ops #2977: SSH keys only (opt-in)
+                    '/etc/security/faillock.conf', '/etc/security/pwquality.conf.d/99-infra-tak.conf',   # ops #2977: lockout (opt-in)
+                    '/usr/share/pam-configs/infra-tak-faillock-pre', '/usr/share/pam-configs/infra-tak-faillock',
                     '/etc/cron.allow', '/etc/at.allow'}   # wave 3: who may use crontab and at
 
 # ops #645 W0: single files root executes or sources (same reason as above).
@@ -9739,7 +9742,8 @@ ACCESS_SUDO_LOG = '/var/log/sudo.log'
 ACCESS_LOGROTATE = '/etc/logrotate.d/infra-tak-sudo'
 ACCESS_STATE = '/var/lib/takwerx-broker/access-harden.json'
 ACCESS_KEYS_ONLY_ACTIONS = ('ssh_keys_only_check', 'ssh_keys_only_on', 'ssh_keys_only_off')   # ops #2977 item 1
-ACCESS_ACTIONS = ('status', 'apply', 'revert', 'auditd') + ACCESS_KEYS_ONLY_ACTIONS   # auditd: ops #2977 item 2
+ACCESS_PAM_ACTIONS = ('pam_policy_check', 'pam_policy_on', 'pam_policy_off')   # ops #2977 item 3
+ACCESS_ACTIONS = ('status', 'apply', 'revert', 'auditd') + ACCESS_KEYS_ONLY_ACTIONS + ACCESS_PAM_ACTIONS   # auditd: ops #2977 item 2
 # Keys and values from the CIS Ubuntu 22.04 profile (OpenSCAP). Keep this list short and
 # lock-out safe: every line is a value sshd already uses by default or only drops a dead peer.
 # MaxAuthTries is NOT here on purpose: at 4 an operator whose ssh-agent holds 5 keys or more is
@@ -10383,7 +10387,8 @@ def _access_status():
             'cron': cron, 'saved': bool(_access_state_load()),
             'skipped': list(_access_state_load().get('skipped') or []),
             'auditd': _access_auditd_state(),
-            'keys_only': _access_keys_only_state()}
+            'keys_only': _access_keys_only_state(),
+            'pam_policy': _access_pam_state()}
 
 
 def _access_revert_files(st, options=True):
@@ -10416,6 +10421,8 @@ def _access_revert_files(st, options=True):
         ok, text = _access_sshd_reload()
         if not ok:
             problems.append(text)
+    if options:                                    # ops #2977 item 3: the lockout switch goes with Hardened
+        problems.extend(_access_pam_remove_all())
     return problems
 
 
@@ -10826,6 +10833,332 @@ def _access_keys_only_off():
             'notes': ['SSH keys only is off'] if gone else []}
 
 
+# ── Account lockout and password rules (ops #2977 item 3) ─────────────────────────────────────
+# An opt-in switch on top of Hardened. We never hand-edit /etc/pam.d. The OS tool does it:
+#   Debian, Ubuntu  pam-auth-update with two profiles we ship (check before the password, count after)
+#   Rocky, RHEL     authselect enable-feature with-faillock
+# Values go in /etc/security/faillock.conf (a marked block, other lines kept) and
+# /etc/security/pwquality.conf.d/99-infra-tak.conf. Root is never locked (no even_deny_root) and
+# SSH key sign-in does not run the PAM auth stack, so an admin with a key cannot be shut out.
+ACCESS_PAM_FAILLOCK_CONF = '/etc/security/faillock.conf'
+ACCESS_PAM_PWQUALITY = '/etc/security/pwquality.conf.d/99-infra-tak.conf'
+ACCESS_PAM_PROFILE_DIR = '/usr/share/pam-configs'
+ACCESS_PAM_PROFILE_NAMES = ('infra-tak-faillock-pre', 'infra-tak-faillock')    # before the password, after it
+ACCESS_PAM_PROFILES = {
+    'infra-tak-faillock-pre': (
+        'Name: infra-TAK account lockout (check before the password)\n'
+        'Default: no\n'
+        'Priority: 512\n'
+        'Auth-Type: Primary\n'
+        'Auth:\n'
+        '\trequisite\t\t\tpam_faillock.so preauth\n'),
+    'infra-tak-faillock': (
+        'Name: infra-TAK account lockout (count failures)\n'
+        'Default: no\n'
+        'Priority: 0\n'
+        'Auth-Type: Primary\n'
+        'Auth:\n'
+        '\t[default=die]\t\t\tpam_faillock.so authfail\n'
+        'Account-Type: Primary\n'
+        'Account:\n'
+        '\trequired\t\t\tpam_faillock.so\n'),
+}
+ACCESS_PAM_AUTH = {'debian': '/etc/pam.d/common-auth', 'rhel': '/etc/pam.d/system-auth'}
+ACCESS_PAM_ACCOUNT = {'debian': '/etc/pam.d/common-account', 'rhel': '/etc/pam.d/system-auth'}
+ACCESS_PAM_PASSWORD = {'debian': '/etc/pam.d/common-password', 'rhel': '/etc/pam.d/system-auth'}
+ACCESS_PAM_STATE = '/var/lib/takwerx-broker/pam-policy.json'
+ACCESS_PAM_MODULE_GLOBS = ('/lib/*/security/pam_faillock.so', '/usr/lib/*/security/pam_faillock.so',
+                           '/lib*/security/pam_faillock.so', '/usr/lib*/security/pam_faillock.so')
+ACCESS_PAM_DENY = 5            # failed tries before the lock
+ACCESS_PAM_UNLOCK = 900        # seconds locked, and the window the tries count in
+ACCESS_PAM_MINLEN = 12
+ACCESS_PAM_MINCLASS = 3
+ACCESS_PAM_BEGIN = '# BEGIN infra-TAK (ops #2977): written by the Hardened account lockout switch'
+ACCESS_PAM_END = '# END infra-TAK'
+ACCESS_PAM_TOOL_TIMEOUT = 120
+
+
+def _access_pam_family():
+    return _wazuh_family()
+
+
+def _access_read_text(path, limit=1 << 20):
+    """Text of a plain file root owns (no link followed), or None."""
+    fd, st = _access_open(path)
+    if fd is None:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        return None
+    try:
+        with os.fdopen(fd, 'rb') as f:
+            return f.read(limit).decode('utf-8', 'replace')
+    except OSError:
+        return None
+
+
+def _access_pam_conf_lines():
+    return ['deny = %d' % ACCESS_PAM_DENY, 'fail_interval = %d' % ACCESS_PAM_UNLOCK,
+            'unlock_time = %d' % ACCESS_PAM_UNLOCK]
+
+
+def _access_pam_block():
+    return ACCESS_PAM_BEGIN + '\n' + ''.join(ln + '\n' for ln in _access_pam_conf_lines()) + ACCESS_PAM_END + '\n'
+
+
+def _access_pam_strip(text):
+    """The file text without our marked block."""
+    out, skip = [], False
+    for ln in text.splitlines(True):
+        s = ln.strip()
+        if s == ACCESS_PAM_BEGIN:
+            skip = True
+            continue
+        if skip:
+            if s == ACCESS_PAM_END:
+                skip = False
+            continue
+        out.append(ln)
+    return ''.join(out)
+
+
+def _access_pam_pw_text():
+    return ('# Written by infra-TAK (ops #2977). Turn the account lockout switch off in the console to remove.\n'
+            'minlen = %d\nminclass = %d\n' % (ACCESS_PAM_MINLEN, ACCESS_PAM_MINCLASS))
+
+
+def _access_pam_conf_write():
+    old = _access_read_text(ACCESS_PAM_FAILLOCK_CONF)
+    if old is None and os.path.lexists(ACCESS_PAM_FAILLOCK_CONF):
+        raise OSError('%s is not a plain file root owns' % ACCESS_PAM_FAILLOCK_CONF)
+    base = _access_pam_strip(old or '')
+    if base and not base.endswith('\n'):
+        base += '\n'
+    _write_root_file(ACCESS_PAM_FAILLOCK_CONF, (base + _access_pam_block()).encode(), 0o644)
+    _access_restorecon(ACCESS_PAM_FAILLOCK_CONF)
+
+
+def _access_pam_conf_remove():
+    old = _access_read_text(ACCESS_PAM_FAILLOCK_CONF)
+    if old is None or ACCESS_PAM_BEGIN not in old:
+        return
+    rest = _access_pam_strip(old)
+    if rest.strip():
+        _write_root_file(ACCESS_PAM_FAILLOCK_CONF, rest.encode(), 0o644)
+    else:
+        _access_remove(ACCESS_PAM_FAILLOCK_CONF)
+
+
+def _access_pam_state_load():
+    txt = _access_read_text(ACCESS_PAM_STATE, 4096)
+    try:
+        d = json.loads(txt) if txt else {}
+    except ValueError:
+        d = {}
+    return d if isinstance(d, dict) else {}
+
+
+def _access_pam_active_lines(text):
+    return [ln.strip() for ln in (text or '').splitlines() if ln.strip() and not ln.strip().startswith('#')]
+
+
+def _access_pam_stack_ok(auth, account):
+    """Debian: preauth sits before the first pam_unix line, authfail after it, and the account line is there."""
+    lines = _access_pam_active_lines(auth)
+    unix = [i for i, ln in enumerate(lines) if 'pam_unix.so' in ln]
+    pre = [i for i, ln in enumerate(lines) if 'pam_faillock.so' in ln and 'preauth' in ln]
+    fail = [i for i, ln in enumerate(lines) if 'pam_faillock.so' in ln and 'authfail' in ln]
+    if not unix or not pre or not fail or not (pre[0] < unix[0] < fail[0]):
+        return False
+    return any('pam_faillock.so' in ln for ln in _access_pam_active_lines(account))
+
+
+def _access_pam_state():
+    """The switch as it is on the box now. Reads files only; never raises."""
+    try:
+        fam = _access_pam_family()
+        auth = _access_read_text(ACCESS_PAM_AUTH.get(fam, '')) if fam in ACCESS_PAM_AUTH else None
+        in_stack = 'pam_faillock.so' in _access_pam_active_lines_text(auth)
+        if fam == 'debian':
+            ours = all(os.path.exists(os.path.join(ACCESS_PAM_PROFILE_DIR, n)) for n in ACCESS_PAM_PROFILE_NAMES)
+        else:
+            ours = bool(_access_pam_state_load().get('authselect'))
+        conf = ACCESS_PAM_BEGIN in (_access_read_text(ACCESS_PAM_FAILLOCK_CONF) or '')
+        pw = os.path.exists(ACCESS_PAM_PWQUALITY)
+        pwtext = _access_read_text(ACCESS_PAM_PASSWORD.get(fam, '')) if fam in ACCESS_PAM_PASSWORD else None
+        return {'present': bool(ours or conf or pw), 'ours': ours, 'conf': conf, 'password_rules': pw,
+                'in_effect': bool(ours and in_stack and conf), 'lockout_in_stack': in_stack,
+                'pwquality_in_stack': 'pam_pwquality.so' in _access_pam_active_lines_text(pwtext),
+                'deny': ACCESS_PAM_DENY, 'unlock_seconds': ACCESS_PAM_UNLOCK,
+                'minlen': ACCESS_PAM_MINLEN, 'minclass': ACCESS_PAM_MINCLASS}
+    except Exception:
+        return {'present': False, 'ours': False, 'conf': False, 'password_rules': False, 'in_effect': False,
+                'lockout_in_stack': False, 'pwquality_in_stack': False}
+
+
+def _access_pam_active_lines_text(text):
+    return '\n'.join(_access_pam_active_lines(text))
+
+
+def _access_authselect_features(tool):
+    """(ok, set of enabled features, text). ok is False when authselect has no configuration."""
+    rc, out = _access_pkg_run([tool, 'current'], ACCESS_PAM_TOOL_TIMEOUT)
+    if rc != 0 or 'Profile ID' not in out:
+        return False, set(), out[-200:]
+    feats = {ln.strip()[1:].strip() for ln in out.splitlines() if ln.strip().startswith('- ')}
+    return True, feats, out
+
+
+def _access_pam_check():
+    """(allowed, reason or '', names of admin accounts with a usable SSH key). Changes nothing."""
+    fam = _access_pam_family()
+    if fam not in ('debian', 'rhel'):
+        return False, 'this server has no apt-get or dnf: PAM not changed', []
+    allowed, why, who = _access_keys_only_check()
+    if not allowed:
+        return False, ('an admin must be able to sign in with an SSH key first (a key sign-in is never '
+                       'blocked by the lockout): ' + why), []
+    if not any(glob.glob(g) for g in ACCESS_PAM_MODULE_GLOBS):
+        return False, 'pam_faillock.so is not installed on this server: PAM not changed', []
+    ours = _access_pam_state()['ours']
+    if fam == 'debian':
+        if not shutil.which('pam-auth-update', path=BROKER_TRUSTED_PATH) or not os.path.isdir(ACCESS_PAM_PROFILE_DIR):
+            return False, 'pam-auth-update is not on this server: PAM not changed', []
+        auth = _access_read_text(ACCESS_PAM_AUTH['debian'])
+        acct = _access_read_text(ACCESS_PAM_ACCOUNT['debian'])
+        for txt in (auth, acct):
+            if txt is None or 'pam_unix.so' not in txt or '"Primary" block' not in txt:
+                return False, ('the PAM files are not the ones pam-auth-update writes (set up by hand?): '
+                               'PAM not changed'), []
+        if 'pam_faillock.so' in _access_pam_active_lines_text(auth) and not ours:
+            return False, 'the server already has an account lockout set up outside Hardened: PAM not changed', []
+    else:
+        tool = shutil.which('authselect', path=BROKER_TRUSTED_PATH)
+        if not tool:
+            return False, 'authselect is not on this server: PAM not changed', []
+        ok, feats, text = _access_authselect_features(tool)
+        if not ok:
+            return False, 'authselect has no active profile (%s): PAM not changed' % text[:120], []
+        rc, out = _access_pkg_run([tool, 'check'], ACCESS_PAM_TOOL_TIMEOUT)
+        if rc != 0:
+            return False, 'authselect check fails (%s): PAM not changed' % out[-120:].replace('\n', ' '), []
+        auth = _access_read_text(ACCESS_PAM_AUTH['rhel'])
+        if ('with-faillock' in feats or 'pam_faillock.so' in _access_pam_active_lines_text(auth)) and not ours:
+            return False, 'the server already has an account lockout set up outside Hardened: PAM not changed', []
+    return True, '', who
+
+
+def _access_pam_remove_all():
+    """Take everything back. Returns a list of problems (empty when clean). A no-op when we never turned it on."""
+    problems = []
+    fam = _access_pam_family()
+    if fam == 'debian':
+        have = [n for n in ACCESS_PAM_PROFILE_NAMES if os.path.exists(os.path.join(ACCESS_PAM_PROFILE_DIR, n))]
+        if have:
+            tool = shutil.which('pam-auth-update', path=BROKER_TRUSTED_PATH)
+            if not tool:
+                problems.append('pam-auth-update is missing: the lockout profiles stay')
+            else:
+                for n in have:
+                    rc, out = _access_pkg_run([tool, '--remove', n], ACCESS_PAM_TOOL_TIMEOUT)
+                    if rc != 0 and 'pam_faillock.so' in _access_pam_active_lines_text(
+                            _access_read_text(ACCESS_PAM_AUTH['debian'])):
+                        problems.append('pam-auth-update --remove %s: %s' % (n, out[-120:].replace('\n', ' ')))
+            if not problems:
+                for n in have:
+                    try:
+                        _access_remove(os.path.join(ACCESS_PAM_PROFILE_DIR, n))
+                    except OSError as e:
+                        problems.append('%s: %s' % (n, e))
+    elif fam == 'rhel' and _access_pam_state_load().get('authselect'):
+        tool = shutil.which('authselect', path=BROKER_TRUSTED_PATH)
+        if not tool:
+            problems.append('authselect is missing: the lockout feature stays')
+        else:
+            ok, feats, text = _access_authselect_features(tool)
+            if ok and 'with-faillock' in feats:
+                rc, out = _access_pkg_run([tool, 'disable-feature', 'with-faillock'], ACCESS_PAM_TOOL_TIMEOUT)
+                if rc != 0:
+                    problems.append('authselect disable-feature: %s' % out[-120:].replace('\n', ' '))
+            if not problems:
+                try:
+                    _access_remove(ACCESS_PAM_STATE)
+                except OSError as e:
+                    problems.append('%s: %s' % (ACCESS_PAM_STATE, e))
+    if problems:               # the stack may still call pam_faillock: keep our values in place
+        return problems
+    for fn in (_access_pam_conf_remove, lambda: _access_remove(ACCESS_PAM_PWQUALITY)):
+        try:
+            fn()
+        except OSError as e:
+            problems.append(str(e)[:120])
+    return problems
+
+
+def _access_pam_take_back(why):
+    problems = _access_pam_remove_all()
+    if problems:
+        return why + ' | NOT ALL PUT BACK: ' + '; '.join(problems)[:300]
+    return why
+
+
+def _access_pam_on():
+    stt = _access_pam_state()
+    if stt['ours'] and stt['in_effect']:
+        return {'ok': True, 'pam_policy': stt, 'notes': ['Account lockout and password rules were already on']}
+    allowed, why, who = _access_pam_check()
+    if not allowed:
+        return {'ok': False, 'refused': True, 'error': why[:600]}
+    fam = _access_pam_family()
+    try:
+        _access_pam_conf_write()
+        _write_root_file(ACCESS_PAM_PWQUALITY, _access_pam_pw_text().encode(), 0o644)
+        _access_restorecon(ACCESS_PAM_PWQUALITY)
+        if fam == 'debian':
+            tool = shutil.which('pam-auth-update', path=BROKER_TRUSTED_PATH)
+            for n in ACCESS_PAM_PROFILE_NAMES:
+                _write_root_file(os.path.join(ACCESS_PAM_PROFILE_DIR, n), ACCESS_PAM_PROFILES[n].encode(), 0o644)
+                _access_restorecon(os.path.join(ACCESS_PAM_PROFILE_DIR, n))
+            for n in ACCESS_PAM_PROFILE_NAMES:
+                rc, out = _access_pkg_run([tool, '--enable', n], ACCESS_PAM_TOOL_TIMEOUT)
+                if rc != 0:
+                    return {'ok': False, 'error': _access_pam_take_back(
+                        'pam-auth-update --enable %s failed: %s' % (n, out[-200:].replace('\n', ' ')))[:900]}
+            if not _access_pam_stack_ok(_access_read_text(ACCESS_PAM_AUTH['debian']),
+                                        _access_read_text(ACCESS_PAM_ACCOUNT['debian'])):
+                return {'ok': False, 'error': _access_pam_take_back(
+                    'the PAM files do not look right after the change (local edits kept pam-auth-update out?)')[:900]}
+        else:
+            tool = shutil.which('authselect', path=BROKER_TRUSTED_PATH)
+            _write_root_file(ACCESS_PAM_STATE, json.dumps({'authselect': True}).encode(), 0o600)
+            rc, out = _access_pkg_run([tool, 'enable-feature', 'with-faillock'], ACCESS_PAM_TOOL_TIMEOUT)
+            if rc != 0:
+                return {'ok': False, 'error': _access_pam_take_back(
+                    'authselect enable-feature with-faillock failed: ' + out[-200:].replace('\n', ' '))[:900]}
+            rc, out = _access_pkg_run([tool, 'check'], ACCESS_PAM_TOOL_TIMEOUT)
+            auth = _access_read_text(ACCESS_PAM_AUTH['rhel'])
+            if rc != 0 or 'pam_faillock.so' not in _access_pam_active_lines_text(auth):
+                return {'ok': False, 'error': _access_pam_take_back(
+                    'authselect check fails or pam_faillock is not in the stack after the change')[:900]}
+    except Exception as e:                       # a timeout or an OSError part-way is a failed step too
+        return {'ok': False, 'error': _access_pam_take_back('%s: %s' % (type(e).__name__, str(e)[:200]))[:900]}
+    stt = _access_pam_state()
+    notes = ['Account lockout is on: %d failed tries lock a password sign-in for %d minutes (root is never '
+             'locked; SSH key sign-in is not blocked). Password rules: at least %d characters, %d kinds.'
+             % (ACCESS_PAM_DENY, ACCESS_PAM_UNLOCK // 60, ACCESS_PAM_MINLEN, ACCESS_PAM_MINCLASS)]
+    if not stt['pwquality_in_stack']:
+        notes.append('pam_pwquality is not in the password stack of this server: the password rules do not apply')
+    return {'ok': True, 'pam_policy': stt, 'notes': notes}
+
+
+def _access_pam_off():
+    problems = _access_pam_remove_all()
+    if problems:
+        return {'ok': False, 'error': '; '.join(problems)[:600]}
+    return {'ok': True, 'pam_policy': _access_pam_state(), 'notes': ['Account lockout and password rules are off']}
+
+
+
 # ── auditd (ops #2977 item 2): Hardened installs auditd and turns it on where the OS has not ──
 # Fixed argv only. No package name, path or option comes from a request. Revert leaves auditd
 # alone (you do not un-audit; on Rocky and RHEL systemd refuses to stop auditd anyway).
@@ -10942,6 +11275,14 @@ def _do_access_harden(req):
             return _access_keys_only_on()
         if action == 'ssh_keys_only_off':
             return _access_keys_only_off()
+        if action == 'pam_policy_check':
+            allowed, why, who = _access_pam_check()
+            return {'ok': True, 'allowed': allowed, 'reason': why[:600], 'accounts': who,
+                    'pam_policy': _access_pam_state()}
+        if action == 'pam_policy_on':
+            return _access_pam_on()
+        if action == 'pam_policy_off':
+            return _access_pam_off()
         problems = _access_revert_files(_access_state_load())
         if not problems:
             _access_remove(ACCESS_STATE)

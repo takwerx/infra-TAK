@@ -134,35 +134,49 @@ function renderStatus(d){
 function loadStatus(){
   fetch('/api/hardening/status').then(function(r){return r.json();}).then(renderStatus).catch(function(){document.getElementById('controls').textContent='Failed to load status.';});
 }
-function renderOptions(d){
-  var k=d.ssh_keys_only||{};
-  var el=document.getElementById('options');
+function optRow(btnId,fn,k,title,desc,onText,offDetail){
   var on=!!k.on;
   var detail;
-  if(on){detail=k.in_effect?'ON — password sign-in is refused; only SSH keys work.':'The switch is on, but sshd still allows passwords: another sshd setting wins. Turn it off and ask your administrator.';}
-  else if(k.available){detail='OFF — keys found for: '+esc((k.accounts||[]).join(', '));}
+  if(on){detail=k.in_effect?onText:'The switch is on, but the server does not show it in effect. Turn it off and ask your administrator.';}
+  else if(k.available){detail=offDetail;}
   else{detail='OFF — cannot be turned on: '+esc(k.reason||k.error||'unknown');}
   var btn;
-  if(on){btn='<button class="btn btn-ghost" id="keys-only-btn" onclick="setKeysOnly(false)">Turn off</button>';}
-  else{btn='<button class="btn btn-primary" id="keys-only-btn" onclick="setKeysOnly(true)"'+(k.available?'':' disabled')+'>Turn on</button>';}
-  el.innerHTML='<div class="ctl-row"><div class="ctl-health '+(on&&k.in_effect?'pass':'off')+'"></div>'+
-    '<div class="ctl-body"><div class="ctl-title">SSH keys only (no password sign-in)</div>'+
-    '<div class="ctl-desc">Turns off password sign-in for SSH. Only SSH keys work. It will not turn on unless an administrator account on this server already has a working key. Sessions that are open stay open. You can turn it off here, or on the server with the console on port 5001.</div>'+
+  if(on){btn='<button class="btn btn-ghost" id="'+btnId+'" onclick="'+fn+'(false)">Turn off</button>';}
+  else{btn='<button class="btn btn-primary" id="'+btnId+'" onclick="'+fn+'(true)"'+(k.available?'':' disabled')+'>Turn on</button>';}
+  return '<div class="ctl-row"><div class="ctl-health '+(on&&k.in_effect?'pass':'off')+'"></div>'+
+    '<div class="ctl-body"><div class="ctl-title">'+title+'</div><div class="ctl-desc">'+desc+'</div>'+
     '<div class="ctl-detail">'+detail+'</div></div><div>'+btn+'</div></div>';
+}
+function renderOptions(d){
+  var k=d.ssh_keys_only||{};
+  var p=d.pam_policy||{};
+  var el=document.getElementById('options');
+  el.innerHTML=optRow('keys-only-btn','setKeysOnly',k,'SSH keys only (no password sign-in)',
+    'Turns off password sign-in for SSH. Only SSH keys work. It will not turn on unless an administrator account on this server already has a working key. Sessions that are open stay open. You can turn it off here, or on the server with the console on port 5001.',
+    'ON — password sign-in is refused; only SSH keys work.','OFF — keys found for: '+esc((k.accounts||[]).join(', ')))+
+  optRow('pam-policy-btn','setPamPolicy',p,'Account lockout and password rules',
+    'Locks an account for '+esc(String(Math.round((p.unlock_seconds||900)/60)))+' minutes after '+esc(String(p.deny||5))+' wrong password tries, and asks for passwords of at least '+esc(String(p.minlen||12))+' characters when a password is changed. It never locks root, and it never blocks an SSH key sign-in. It will not turn on unless an administrator account already has a working SSH key. You can turn it off here, or on the server with the console on port 5001.',
+    'ON — wrong password tries lock the account for a short time.'+(p.password_rules_apply===false?' Password rules do not apply: this server does not check password strength.':''),
+    'OFF — an administrator can sign in with a key: '+esc((p.accounts||[]).join(', ')));
 }
 function loadOptions(){
   fetch('/api/hardening/options').then(function(r){return r.json();}).then(renderOptions).catch(function(){document.getElementById('options').textContent='Failed to load optional controls.';});
 }
-function setKeysOnly(enabled){
-  var m=enabled?'Turn on SSH keys only? Password sign-in to SSH stops working. Before you do this, open a second terminal and check that you can sign in with your key. Your open session stays open.':'Turn off SSH keys only? Password sign-in to SSH works again.';
-  if(!confirm(m))return;
-  var b=document.getElementById('keys-only-btn');if(b)b.disabled=true;
+function setOption(opt,btnId,label,enabled,confirmOn,confirmOff){
+  if(!confirm(enabled?confirmOn:confirmOff))return;
+  var b=document.getElementById(btnId);if(b)b.disabled=true;
   var msg=document.getElementById('action-msg');msg.textContent='Working…';msg.style.color='var(--text-dim)';
-  fetch('/api/hardening/option',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({option:'ssh_keys_only',enabled:enabled})}).then(function(r){return r.json();}).then(function(d){
-    msg.textContent=d.success?('Done — SSH keys only is '+(enabled?'on':'off')):('Not changed: '+(d.error||'failed'));
+  fetch('/api/hardening/option',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({option:opt,enabled:enabled})}).then(function(r){return r.json();}).then(function(d){
+    msg.textContent=d.success?('Done — '+label+' is '+(enabled?'on':'off')):('Not changed: '+(d.error||'failed'));
     msg.style.color=d.success?'var(--green)':'var(--red)';
     loadOptions();loadAudit();
   }).catch(function(){msg.textContent='Request failed';msg.style.color='var(--red)';loadOptions();});
+}
+function setKeysOnly(enabled){
+  setOption('ssh_keys_only','keys-only-btn','SSH keys only',enabled,'Turn on SSH keys only? Password sign-in to SSH stops working. Before you do this, open a second terminal and check that you can sign in with your key. Your open session stays open.','Turn off SSH keys only? Password sign-in to SSH works again.');
+}
+function setPamPolicy(enabled){
+  setOption('pam_policy','pam-policy-btn','Account lockout and password rules',enabled,'Turn on account lockout and password rules? Wrong password tries will lock an account for a short time. Root is not locked and SSH keys still work. Before you do this, check that you can sign in with your SSH key.','Turn off account lockout and password rules?');
 }
 function loadAssertions(){
   fetch('/api/hardening/assertions').then(function(r){return r.json();}).then(function(d){

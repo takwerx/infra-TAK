@@ -578,7 +578,7 @@ def test_the_apply_rollback_passes_options_false():
 
 # ── the console side ─────────────────────────────────────────────────────────────────────────
 
-_FUNCS = ('_ac_call', '_ho_ssh_keys_only_state', 'hardening_options_get', 'hardening_option_post')
+_FUNCS = ('_ac_call', '_ho_option_state', '_ho_ssh_keys_only_state', 'hardening_options_get', 'hardening_option_post')
 
 
 class Console:

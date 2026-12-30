@@ -12987,7 +12987,7 @@ def _ac_call(action, timeout=120):
     if not _sys.platform.startswith('linux'):
         return True, {'ok': True, 'skipped': 'not Linux'}
     if action not in ('status', 'apply', 'revert', 'auditd', 'ssh_keys_only_check', 'ssh_keys_only_on',
-                      'ssh_keys_only_off'):
+                      'ssh_keys_only_off', 'pam_policy_check', 'pam_policy_on', 'pam_policy_off'):
         return False, 'bad action %r' % (action,)
     if _broker_should_route() and _broker_available():
         try:
@@ -13305,30 +13305,44 @@ def hardening_revert():
 # it on, needs Hardened on, and is removed by Hardened off. The console sends the action name and
 # nothing else; the broker owns the file text.
 _HARDENING_OPTIONS = {'ssh_keys_only': {'on': 'ssh_keys_only_on', 'off': 'ssh_keys_only_off',
-                                        'check': 'ssh_keys_only_check'}}
+                                        'check': 'ssh_keys_only_check', 'key': 'keys_only'},
+                      'pam_policy': {'on': 'pam_policy_on', 'off': 'pam_policy_off',
+                                     'check': 'pam_policy_check', 'key': 'pam_policy'}}
 
 
-def _ho_ssh_keys_only_state():
-    """State of the SSH keys only switch for the page. Never raises."""
+def _ho_option_state(opt):
+    """State of one opt-in switch for the page. Never raises."""
+    spec = _HARDENING_OPTIONS[opt]
     if not is_hardened():
         return {'on': False, 'in_effect': False, 'available': False,
                 'reason': 'Turn Hardened on first.'}
-    ok, r = _ac_call('ssh_keys_only_check')
+    ok, r = _ac_call(spec['check'])
     if not ok:
         return {'on': False, 'in_effect': False, 'available': False, 'error': str(r)[:300],
                 'retry': 'broker too old' in str(r), 'reason': str(r)[:300]}
     if not isinstance(r, dict) or r.get('skipped'):
         return {'on': False, 'in_effect': False, 'available': False, 'reason': 'Not applicable on this server.'}
-    ko = r.get('keys_only') if isinstance(r.get('keys_only'), dict) else {}
-    return {'on': bool(ko.get('present')), 'in_effect': bool(ko.get('in_effect')),
-            'available': bool(r.get('allowed')), 'reason': str(r.get('reason') or '')[:600],
-            'accounts': [str(a)[:64] for a in (r.get('accounts') or [])][:20]}
+    st = r.get(spec['key']) if isinstance(r.get(spec['key']), dict) else {}
+    out = {'on': bool(st.get('present')), 'in_effect': bool(st.get('in_effect')),
+           'available': bool(r.get('allowed')), 'reason': str(r.get('reason') or '')[:600],
+           'accounts': [str(a)[:64] for a in (r.get('accounts') or [])][:20]}
+    if opt == 'pam_policy':
+        out['password_rules_apply'] = bool(st.get('pwquality_in_stack'))
+        for k in ('deny', 'unlock_seconds', 'minlen', 'minclass'):
+            if isinstance(st.get(k), int) and not isinstance(st.get(k), bool):
+                out[k] = st[k]
+    return out
+
+
+def _ho_ssh_keys_only_state():
+    return _ho_option_state('ssh_keys_only')
 
 
 @app.route('/api/hardening/options', methods=['GET'])
 @login_required
 def hardening_options_get():
-    return jsonify({'hardened': is_hardened(), 'ssh_keys_only': _ho_ssh_keys_only_state()})
+    return jsonify({'hardened': is_hardened(), 'ssh_keys_only': _ho_ssh_keys_only_state(),
+                    'pam_policy': _ho_option_state('pam_policy')})
 
 
 @app.route('/api/hardening/option', methods=['POST'])
