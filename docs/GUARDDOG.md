@@ -10,7 +10,7 @@ Guard Dog is TAK Server health monitoring and auto-recovery: nine monitors plus 
 | **Process**   | 1 min  | Verifies all 5 TAK Server Java processes (messaging, api, config, plugins, retention) | Auto-restart after 3 consecutive failures |
 | **Network**   | 1 min  | Pings 1.1.1.1 and 8.8.8.8 | Alert only (no restart) — helps tell network vs server issues |
 | **PostgreSQL**| 5 min  | Checks PostgreSQL is running | Attempts restart and sends alert |
-| **CoT database size** | 6 hr | Monitors the TAK Server CoT (Cursor on Target) database size | Alert when over 25GB (warning) or 40GB (critical). Retention deletes rows but PostgreSQL does not free disk until **VACUUM**; alert includes tips (retention, tak-db-cleanup.service, VACUUM). |
+| **CoT database size** | 6 hr | Monitors the TAK Server CoT (Cursor on Target) database size | Alert when over 25GB (warning) or 40GB (critical). The critical email repeats once a day while the database stays at 40GB or more. Retention deletes rows but PostgreSQL does not free disk until **VACUUM**; alert includes tips (retention, tak-db-cleanup.service, VACUUM). |
 
 **How to run VACUUM:** On the **TAK Server** page in the console, use **Database maintenance (CoT)** → **Run VACUUM ANALYZE** (safe while TAK is running). For maximum space reclaim, use **VACUUM FULL** during a maintenance window (it locks tables).
 
@@ -46,7 +46,7 @@ Guard Dog is designed so that **a restart does not trigger another monitor to re
   All TAK Guard Dog scripts share a single restart counter (`tak_restart_count_24h`). After 3 restarts in 24 hours, Guard Dog logs `SKIP … manual intervention required` and stops. Prevents infinite loops from destroying the system.
 
 - **Clean restart**  
-  Instead of `systemctl restart takserver` (which orphans Java processes on TAK's LSB init script), Guard Dog does: `stop → pkill -9 -u tak → rm -rf /opt/tak/work → start`. This kills orphan Java processes and clears the Ignite cache.
+  Instead of `systemctl restart takserver` (which orphans Java processes on TAK's LSB init script), Guard Dog does: `stop → pkill -9 -u tak → rm -rf /opt/tak/work → start`. This kills orphan Java processes and clears the Ignite cache. The `rm` step, and the log rotation of the OOM watch, run as the account that owns `/opt/tak`, not as root.
 
 - **Boot sequencer (staggered start)**  
   When Guard Dog is deployed, it installs two systemd hooks that orchestrate the full boot sequence:
@@ -88,11 +88,15 @@ Then point DNS for `health.tntak.net` at your server and use `https://health.tnt
 
 In **two-server** mode, Guard Dog deploys a small **health agent** on Server One (the DB server) that listens on **port 8080** and serves `/health`. The **Health Agent** monitor (under Remote Database in the UI) is **green** when the console can reach `http://<Server One IP>:8080/health` and it returns 200.
 
+**Sign-in.** The console makes a random token, keeps it in its `.config/` folder (readable by the console only) and installs it on Server One with the agent (`/opt/tak-guarddog/db-health-agent.conf`, readable by root only). The console sends the token with each check. A caller from the network that does not send the right token gets `401` and no health data. A caller on Server One itself (`curl http://127.0.0.1:8080/health`) needs no token. Where the console knows the address of Server One, the agent listens on `127.0.0.1` and on that address only. Keep the firewall rule that limits port 8080 to the console address: the token is a second lock, not a replacement. The token travels in clear text between the two servers, like the health data, so use a private network between them.
+
+**Yellow dot.** The monitor is **yellow**, not red, when the database answers but the agent on Server One needs an update: an agent from an older infra-TAK version (no sign-in), or an agent with a different token (for example after a console restore). The console updates the agent by itself at its next start when it has an SSH key to Server One. To do it now, click **Deploy health agent to Server One**. If the agent does not accept the console's token and the console also cannot check over SSH, the monitor is red and a line below it says so; the same button repairs it.
+
 **Why it might be red:**
 
 - **Agent not deployed** — The agent is installed automatically during **two-server step 4 (Deploy Server One)** when an SSH key to Server One is set, so a fresh two-server install gets the agent before Guard Dog is deployed. Guard Dog also deploys the agent when you deploy Guard Dog (if two-server + SSH are configured). If you set up two-server after installing Guard Dog, or SSH failed during step 4 or Guard Dog deploy, the agent may not be there. **Fix:** Use **Deploy health agent to Server One** on the Guard Dog page, or re-deploy Guard Dog.
 - **Agent not running on Server One** — On Server One run `systemctl status tak-db-health`. If it’s inactive, run `sudo systemctl start tak-db-health` and `sudo systemctl enable tak-db-health`.
-- **Port 8080 not reachable** — Server Two (the console host) must be able to reach Server One:8080. On Server One run `sudo ufw allow 8080/tcp` (or allow from Server Two’s IP only) and ensure nothing else is blocking 8080.
+- **Port 8080 not reachable** — Server Two (the console host) must be able to reach Server One:8080. **Deploy health agent to Server One** adds a firewall rule on Server One that allows port 8080 from the console address only. If you add the rule by hand, allow Server Two’s IP only (`sudo ufw allow from <Server Two IP> to any port 8080 proto tcp`); do not open 8080 to every address. Ensure nothing else is blocking 8080.
 - **Agent returns 503** — The agent returns 200 only when PostgreSQL is ready, the `cot` database exists, and disk usage is under 90%. If any of those fail, it returns 503 and the monitor shows red. Fix PG, the database, or disk on Server One.
 
 **TCP + SSH** (the other Remote Database check) only verifies port 5432 and SSH; it does not run the agent. So TCP + SSH can be green while Health Agent is red if the agent isn’t installed or 8080 isn’t open.
@@ -107,7 +111,7 @@ In **two-server** mode, Guard Dog deploys a small **health agent** on Server One
 
 Configure an alert email in the Guard Dog **Notifications** section. **All Guard Dog email alerts** (monitors, updates, cert expiry, etc.) are sent through the **Email Relay** you set up (e.g. Brevo SMTP): the watch scripts call the console, which sends via the same path as the "Send test email" button. No system `mail` command is used. Optional SMS (Twilio or Brevo) can be set for critical alerts.
 
-**Which server?** Every alert includes the server identity so you can tell which host sent it when monitoring multiple infra-TAK servers. In **Guard Dog → Notifications** you can set an optional **Server nickname** (e.g. Production, Staging). Alerts then show the nickname plus IP/FQDN (e.g. `Production (63.250.55.132)`). Without a nickname, the subject and body use your configured FQDN and IP from **Settings**, or the OS hostname if neither is set. Use **Save email & nickname** to apply the nickname without redeploying; re-deploy or **Update** after changing server IP or FQDN to refresh the identifier.
+**Which server?** Every alert includes the server identity so you can tell which host sent it when monitoring multiple infra-TAK servers. In **Guard Dog → Notifications** you can set an optional **Server nickname** (e.g. Production, Staging). Alerts then show the nickname plus IP/FQDN (e.g. `Production (203.0.113.10)`). Without a nickname, the subject and body use your configured FQDN and IP from **Settings**, or the OS hostname if neither is set. Use **Save email & nickname** to apply the nickname without redeploying; re-deploy or **Update** after changing server IP or FQDN to refresh the identifier.
 
 ### Update notifications (infra-TAK, Authentik, MediaMTX, CloudTAK, TAK Portal)
 
@@ -158,6 +162,12 @@ With no script, write the end time yourself: `echo $(( $(date +%s) + 4*3600 )) |
 ## Scope
 
 Guard Dog monitors **TAK Server** (port 8089, processes, PostgreSQL, CoT DB size, OOM, disk, network, certificate, Root CA / Intermediate CA). When installed, Guard Dog also monitors Authentik, MediaMTX, Node-RED, and CloudTAK (alert and restart on failure). For those, use each module's page for status and the **health endpoint + Uptime Robot** for outside-in checks. Re-deploy Guard Dog to add monitors for services you install later.
+
+**TAK Server run by another tool:** while a trusted `/etc/infratak/tak-managed-externally` is there (see [CONSOLE-ACTIONS.md](CONSOLE-ACTIONS.md#tak-server-run-by-another-tool)), the jobs that restart TAK Server, alert on it or change its database stand down: process, OOM, JVM, client sessions, the remote database watch and its password resync, the local database watch (which would restart PostgreSQL), auto-VACUUM, the weekly repack and the retention guard. Their alerts stop with them. Each job writes one line to `restarts.log` when it stands down and one when the file goes. The port 8089 watch stands down without a line.
+
+The post-start orchestrator still waits for TAK Server and still opens the 8089 client gate, but neither restarts messaging nor recycles client sessions. Its unit still pulls `takserver.service` up at boot (`Wants=`), and TAK Server's boot sequencer still runs; a tool that decides when TAK Server starts should stop it with an `ExecCondition` drop-in or mask the unit, not only disable it.
+
+`/health` reports `"tak": "managed externally"` instead of the TAK Server checks, without the tool's name, since it needs no sign-in; on a two-server install it still checks the remote database, and `healthy` follows that. So `healthy` can be true while TAK Server is down: watch TAK Server itself with the outside tool, or point an uptime monitor at port 8089. The CoT database size and retention alerts, the reboot detector, host checks (disk, network, certificates) and the other modules carry on as before.
 
 ## Certificate Rotation Workflow
 

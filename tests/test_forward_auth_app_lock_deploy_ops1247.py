@@ -212,8 +212,9 @@ def test_the_tak_portal_deploy_asks_authentik_again_and_ends_with_the_compare():
     build = src.index('generate_caddyfile(settings)', reset)
     apply_ = src.index("_caddy_apply_and_verify(plog, 'TAK Portal'", build)
     end = src.index('_caddy_app_lock_after_deploy(plog)', apply_)
-    # the application is made above; the build asks Authentik again; the step comes last
-    assert src.index("'slug': 'tak-portal'") < reset < build < apply_ < end
+    # the application is made above (ops #2924: by _ak_ensure_takportal_app); the build asks
+    # Authentik again; the step comes last
+    assert src.index('_ak_ensure_takportal_app(') < reset < build < apply_ < end
 
 
 def test_the_authentik_deploy_asks_again_before_it_builds_the_caddyfile():
