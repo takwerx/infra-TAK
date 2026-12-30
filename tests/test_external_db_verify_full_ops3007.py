@@ -29,6 +29,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import tempfile
 import time
 
 import pytest
@@ -53,14 +54,32 @@ def _sh(*a, cwd=None):
     return r
 
 
+def _sign_in_the_past(d, name, csr, crt, ext, signkey, cacrt=None, selfsign=False):
+    # `openssl x509 -req` only takes -not_before/-not_after from OpenSSL 3.4 on (CI has 3.0), and
+    # `openssl ca -startdate/-enddate` works on every version, so an expired certificate is made with it.
+    d = pathlib.Path(d)
+    (d / (name + '.idx')).write_text('')
+    (d / (name + '.srl')).write_text('01\n')
+    cnf = d / (name + '.ca.cnf')
+    cnf.write_text('[ca]\ndefault_ca=x\n[x]\ndatabase=%s\nnew_certs_dir=%s\nserial=%s\ndefault_md=sha256\n'
+                   'unique_subject=no\npolicy=p\n[p]\ncommonName=supplied\n'
+                   % (d / (name + '.idx'), d, d / (name + '.srl')))
+    who = ['-selfsign', '-keyfile', str(signkey)] if selfsign else ['-cert', str(cacrt), '-keyfile', str(signkey)]
+    _sh('openssl', 'ca', '-batch', '-config', str(cnf), '-notext', '-in', str(csr), '-out', str(crt),
+        '-startdate', '20200101000000Z', '-enddate', '20200102000000Z', '-extfile', str(ext), *who)
+
+
 def _make_ca(d, name, expired=False):
     d = pathlib.Path(d)
     key, crt, csr, ext = d / (name + '.key'), d / (name + '.crt'), d / (name + '.csr'), d / (name + '.ext')
     _sh('openssl', 'req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
         '-subj', '/CN=' + name, '-keyout', str(key), '-out', str(csr))
     ext.write_text('basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n')
-    dates = ['-not_before', '20200101000000Z', '-not_after', '20200102000000Z'] if expired else ['-days', '30']
-    _sh('openssl', 'x509', '-req', '-in', str(csr), '-signkey', str(key), '-out', str(crt), '-extfile', str(ext), *dates)
+    if expired:
+        _sign_in_the_past(d, name, csr, crt, ext, key, selfsign=True)
+    else:
+        _sh('openssl', 'x509', '-req', '-in', str(csr), '-signkey', str(key), '-out', str(crt),
+            '-extfile', str(ext), '-days', '30')
     return key, crt
 
 
@@ -71,9 +90,11 @@ def _make_server(d, name, ca, san, expired=False):
     _sh('openssl', 'req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
         '-subj', '/CN=server', '-keyout', str(key), '-out', str(csr))
     ext.write_text('basicConstraints=CA:FALSE\nsubjectAltName=%s\n' % san)
-    dates = ['-not_before', '20200101000000Z', '-not_after', '20200102000000Z'] if expired else ['-days', '30']
-    _sh('openssl', 'x509', '-req', '-in', str(csr), '-CA', str(cacrt), '-CAkey', str(cakey), '-CAcreateserial',
-        '-out', str(crt), '-extfile', str(ext), *dates)
+    if expired:
+        _sign_in_the_past(d, name, csr, crt, ext, cakey, cacrt=cacrt)
+    else:
+        _sh('openssl', 'x509', '-req', '-in', str(csr), '-CA', str(cacrt), '-CAkey', str(cakey),
+            '-CAcreateserial', '-out', str(crt), '-extfile', str(ext), '-days', '30')
     return key, crt
 
 
@@ -425,8 +446,8 @@ def pg(tmp_path_factory):
     data = base / 'data'
     _sh(initdb, '-D', str(data), '-U', 'martiuser', '--auth=trust', '-E', 'UTF8')
     port = _free_port()
-    sockdir = base / 'sock'
-    sockdir.mkdir()
+    # a Unix socket path holds 103 bytes at most on macOS: keep it out of the long pytest temp path
+    sockdir = pathlib.Path(tempfile.mkdtemp(prefix='pg3007s', dir='/tmp'))
     (data / 'postgresql.auto.conf').write_text(
         "ssl = on\nssl_cert_file = '%s'\nssl_key_file = '%s'\nlisten_addresses = '127.0.0.1'\nport = %d\n"
         "unix_socket_directories = '%s'\n" % (base / 'srv.crt', base / 'srv.key', port, sockdir))
@@ -462,6 +483,7 @@ def pg(tmp_path_factory):
     yield o
     if state['cur']:
         subprocess.run([pgctl, '-D', str(data), '-m', 'immediate', 'stop'], capture_output=True)
+    shutil.rmtree(str(sockdir), ignore_errors=True)
 
 
 def _probe(ns, pg, pem, host='localhost'):
