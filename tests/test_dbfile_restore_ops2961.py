@@ -232,6 +232,25 @@ def test_script_skips_sequences_that_do_not_exist_live(tmp_path):
     assert 'setval' in dr.build_script(plan, '/opt/tak/s/j', None)
 
 
+def test_script_moves_sequences_only_after_the_row_counts_matched(tmp_path):
+    """A sequence is not rolled back, so a failed count check must not leave one moved (review of ops #2961)."""
+    plan, job = do_scan(tmp_path, GOOD)
+    script = dr.build_script(plan, '/opt/tak/s/j', None)
+    assert script.index('END $infratak$;') < script.index('setval') < script.index('COMMIT;')
+
+
+def test_scan_refuses_a_huge_schema_version_block(tmp_path, monkeypatch):
+    monkeypatch.setattr(dr, 'MAX_SV_BYTES', 200)
+    rows = ''.join('%d\tt\n' % i for i in range(100))
+    refused(tmp_path, GOOD.replace('10\tt\n12\tt\n13\tf\n', rows), 'schema_version')
+
+
+def test_scan_refuses_too_many_setval_lines(tmp_path, monkeypatch):
+    monkeypatch.setattr(dr, 'MAX_SETVALS', 3)
+    lines = ''.join("SELECT pg_catalog.setval('public.s%d_seq', 1, true);\n" % i for i in range(5))
+    refused(tmp_path, GOOD + lines, 'too_many')
+
+
 @pytest.mark.parametrize('bad', ['relative/dir', '/opt/tak/a b', "/opt/tak/a'b", '/opt/tak/../x', '/opt/tak/a;b', '/opt/tak/a\nb', '/opt/tak/$x'])
 def test_script_refuses_odd_job_dir(tmp_path, bad):
     plan, job = do_scan(tmp_path, GOOD)

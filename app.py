@@ -129951,9 +129951,9 @@ def takserver_dbfile_status_api():
 @login_required
 def takserver_dbfile_discard_api():
     """Delete the staged (checked) file without restoring it."""
-    if _dbfile_status.get('running'):
-        return jsonify({'ok': False, 'error': 'A restore is running.'}), 409
     with _dbf_lock:
+        if _dbfile_status.get('running'):
+            return jsonify({'ok': False, 'error': 'A restore is running.'}), 409
         _dbf_drop_staged()
     return jsonify({'ok': True})
 

@@ -629,3 +629,9 @@ def test_the_script_is_built_by_the_console_and_run_with_f(tmp_path):
     assert loads[-1][1].startswith('-tA -f')
     assert (pathlib.Path(j.stage['dir']) / 'restore.sql').read_text() == 'BEGIN;\nCOMMIT;\n'
     assert oct((pathlib.Path(j.stage['dir']) / 'restore.sql').stat().st_mode & 0o777) == '0o600'
+
+
+def test_discard_checks_for_a_running_restore_inside_the_lock():
+    """A restore could start between the check and the delete (review of ops #2961)."""
+    src = _src('takserver_dbfile_discard_api')
+    assert src.index('with _dbf_lock') < src.index("_dbfile_status.get('running')") < src.index('_dbf_drop_staged()')

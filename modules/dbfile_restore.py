@@ -43,6 +43,8 @@ import unicodedata
 
 MAX_LINE = 16 * 1024 * 1024          # one line of the file (a COPY row can be large: bytea, geometry)
 MAX_BLOCKS = 20000                   # COPY blocks in one file
+MAX_SV_BYTES = 1024 * 1024           # schema_version rows are kept in memory: 1 MiB at most
+MAX_SETVALS = 50000                  # setval lines in one file (each one stays in memory)
 MAX_FILE = 2 * 1024 * 1024 * 1024    # same as the console's request cap
 TICKET_TTL = 120                     # seconds a password ticket is valid
 STAGED_TTL = 3600                    # seconds an uploaded file is kept
@@ -196,8 +198,9 @@ def scan(src_path, job_dir):
                     raise DumpRefused('encoding', 'Line %d is not valid UTF-8.' % lineno)
                 cur['rows'] += 1
                 if cur['sv'] is not None:
-                    if cur['rows'] > 100000:
-                        raise DumpRefused('schema_version', 'The schema_version table in the file has too many rows.')
+                    cur['sv_bytes'] = cur.get('sv_bytes', 0) + len(line)
+                    if cur['rows'] > 100000 or cur['sv_bytes'] > MAX_SV_BYTES:
+                        raise DumpRefused('schema_version', 'The schema_version table in the file is too big.')
                     cur['sv'].append(line)
                 if out is not None:
                     out.write(line + b'\n')
@@ -245,6 +248,8 @@ def scan(src_path, job_dir):
                 continue
             m = _SETVAL_RE.fullmatch(line.decode('ascii', 'replace')) if line.startswith(b'SELECT pg_catalog.setval(') else None
             if m:
+                if len(plan.setvals) >= MAX_SETVALS:
+                    raise DumpRefused('too_many', 'The file has more than %d sequence lines.' % MAX_SETVALS)
                 plan.setvals.append({'schema': _ident(m.group('sch'), 'of a schema'),
                                      'seq': _ident(m.group('seq'), 'of a sequence'),
                                      'value': int(m.group('val')), 'called': m.group('called') == 'true'})
@@ -308,17 +313,18 @@ def build_script(plan, job_dir, live_sequences=None):
             raise DumpRefused('path', 'internal: bad data file name')
         L.append('\\copy %s.%s (%s) FROM \'%s/%s\''
                  % (_q(t['schema']), _q(t['name']), ', '.join(_q(c) for c in t['columns']), job_dir, t['file']))
-    for s in plan.setvals:
-        if live_sequences is not None and (s['schema'], s['seq']) not in live_sequences:
-            continue
-        L.append("SELECT pg_catalog.setval('%s.%s'::pg_catalog.regclass, %d, %s);"
-                 % (_q(s['schema']), _q(s['seq']), int(s['value']), 'true' if s['called'] else 'false'))
     L.append('DO $infratak$ BEGIN')
     for t in plan.tables:
         L.append("IF (SELECT pg_catalog.count(*) FROM ONLY %s.%s) <> %d THEN "
                  "RAISE EXCEPTION 'row count differs in table %s'; END IF;"
                  % (_q(t['schema']), _q(t['name']), int(t['rows']), t['name']))
     L.append('END $infratak$;')
+    # sequences are not rolled back, so they move only after every row count matched
+    for s in plan.setvals:
+        if live_sequences is not None and (s['schema'], s['seq']) not in live_sequences:
+            continue
+        L.append("SELECT pg_catalog.setval('%s.%s'::pg_catalog.regclass, %d, %s);"
+                 % (_q(s['schema']), _q(s['seq']), int(s['value']), 'true' if s['called'] else 'false'))
     L.append('COMMIT;')
     return '\n'.join(L) + '\n'
 
