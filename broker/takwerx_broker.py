@@ -45,6 +45,7 @@ a later step (the thin console is far easier to confine than a root monolith).
 
 import base64
 import errno
+import fnmatch
 import grp
 import hashlib
 import http.client
@@ -632,6 +633,7 @@ PATH_DENY_EXACT |= {ROOT_CODE_DIR, ROOT_CONF_DIR, '/var/lib/takwerx-broker'}
 # file the console planted there must not be followed).
 PATH_DENY_EXACT |= {'/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', '/var/log/sudo.log',
                     '/etc/ssh/sshd_config.d/00-infra-tak-x11.conf',   # ops #2977: X11Forwarding on Rocky 9
+                    '/etc/ssh/sshd_config.d/00-infra-tak-keys-only.conf',   # ops #2977: SSH keys only (opt-in)
                     '/etc/cron.allow', '/etc/at.allow'}   # wave 3: who may use crontab and at
 
 # ops #645 W0: single files root executes or sources (same reason as above).
@@ -9727,11 +9729,17 @@ ACCESS_SSHD_DROPIN = ACCESS_SSHD_DIR + '/99-infra-tak-hardened.conf'
 # a value an operator's file sets, and never for any other key: the 99- file stays behind operator files.
 ACCESS_SSHD_X11 = ACCESS_SSHD_DIR + '/00-infra-tak-x11.conf'
 ACCESS_X11_DISTRO_FILES = ('50-redhat.conf',)
+# ops #2977 item 1: opt-in SSH keys only. A third drop-in, written only when the admin turns the
+# switch on and only after at least one admin account is shown to have a usable key. It sorts
+# first because sshd keeps the first value and cloud images ship PasswordAuthentication yes in
+# 50-cloud-init.conf. Revert (Hardened off) removes it. The state of the switch is the file.
+ACCESS_SSHD_KEYS_ONLY = ACCESS_SSHD_DIR + '/00-infra-tak-keys-only.conf'
 ACCESS_SUDOERS = '/etc/sudoers.d/99-infra-tak-hardened'
 ACCESS_SUDO_LOG = '/var/log/sudo.log'
 ACCESS_LOGROTATE = '/etc/logrotate.d/infra-tak-sudo'
 ACCESS_STATE = '/var/lib/takwerx-broker/access-harden.json'
-ACCESS_ACTIONS = ('status', 'apply', 'revert', 'auditd')   # auditd: ops #2977 item 2
+ACCESS_KEYS_ONLY_ACTIONS = ('ssh_keys_only_check', 'ssh_keys_only_on', 'ssh_keys_only_off')   # ops #2977 item 1
+ACCESS_ACTIONS = ('status', 'apply', 'revert', 'auditd') + ACCESS_KEYS_ONLY_ACTIONS   # auditd: ops #2977 item 2
 # Keys and values from the CIS Ubuntu 22.04 profile (OpenSCAP). Keep this list short and
 # lock-out safe: every line is a value sshd already uses by default or only drops a dead peer.
 # MaxAuthTries is NOT here on purpose: at 4 an operator whose ssh-agent holds 5 keys or more is
@@ -10374,10 +10382,11 @@ def _access_status():
                      'logrotate': os.path.exists(ACCESS_LOGROTATE)},
             'cron': cron, 'saved': bool(_access_state_load()),
             'skipped': list(_access_state_load().get('skipped') or []),
-            'auditd': _access_auditd_state()}
+            'auditd': _access_auditd_state(),
+            'keys_only': _access_keys_only_state()}
 
 
-def _access_revert_files(st):
+def _access_revert_files(st, options=True):
     """Put everything back. Returns a list of problems (empty when clean)."""
     problems = []
     for p in (ACCESS_SUDOERS, ACCESS_SUDOERS + '.new', ACCESS_LOGROTATE):
@@ -10398,7 +10407,7 @@ def _access_revert_files(st):
         except OSError as e:
             problems.append(f'{p}: {e}')
     gone = False
-    for p in (ACCESS_SSHD_X11, ACCESS_SSHD_DROPIN):
+    for p in (ACCESS_SSHD_X11, ACCESS_SSHD_DROPIN) + ((ACCESS_SSHD_KEYS_ONLY,) if options else ()):
         try:
             gone = _access_remove(p) or gone
         except OSError as e:
@@ -10438,7 +10447,7 @@ def _access_apply():
     except Exception as e:                  # a timeout or an OSError part-way is a failed step too
         err = f'{type(e).__name__}: {str(e)[:200]}'
     if err:                                 # all or nothing: take back whatever was written
-        problems = _access_revert_files(st)
+        problems = _access_revert_files(st, options=False)   # a failed W9 re-apply must not undo the opt-in switch
         err += _access_sshd_after_rollback()
         if problems:
             err += ' | not put back: ' + '; '.join(problems)[:300]
@@ -10448,6 +10457,373 @@ def _access_apply():
     out = _access_status()
     out['notes'] = notes
     return out
+
+
+# ── SSH keys only (ops #2977 item 1) ─────────────────────────────────────────────────────────
+ACCESS_ADMIN_GROUPS = ('sudo', 'wheel', 'admin')
+ACCESS_NO_LOGIN_SHELLS = ('nologin', 'false', 'sync', 'shutdown', 'halt', 'true')
+ACCESS_KEY_TYPES = ('ssh-ed25519', 'ssh-rsa', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384',
+                    'ecdsa-sha2-nistp521', 'sk-ssh-ed25519@openssh.com',
+                    'sk-ecdsa-sha2-nistp256@openssh.com')
+ACCESS_KEYFILE_MAX = 1 << 20
+_ACCESS_KEY_BAD_OPTIONS = ('command=', 'restrict', 'no-pty', 'cert-authority')
+
+
+def _access_keys_only_text(kbd='KbdInteractiveAuthentication'):
+    return ('# Written by infra-TAK (ops #2977, Hardened posture, switch "SSH keys only").\n'
+            '# Turn the switch off, or Hardened off, in the console to remove this file. sshd uses the\n'
+            '# first value it reads, so this file sorts before 50-cloud-init.conf and 50-redhat.conf.\n'
+            'PasswordAuthentication no\n'
+            + kbd + ' no\n')
+
+
+def _access_sshd_all_values():
+    """`sshd -T` as key -> list of values (allowusers and its kin are printed one per line)."""
+    sshd = _access_sshd_bin()
+    if not sshd:
+        return {}, 'no root-owned sshd on this server'
+    try:
+        rc, out = _access_run([sshd, '-T'], timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {}, f'sshd -T could not be run: {e}'
+    if rc != 0:
+        return {}, 'sshd -T failed: ' + out[-300:]
+    vals = {}
+    for ln in out.splitlines():
+        k, _, v = ln.partition(' ')
+        vals.setdefault(k, []).append(v.strip())
+    return vals, ''
+
+
+def _access_split_options(line):
+    """(options text, key type, blob) of one authorized_keys line, or None. Quotes in the options
+    are honoured, so a key type inside command="..." is not mistaken for the key."""
+    toks, cur, q = [], '', False
+    for ch in line.strip():
+        if ch == '"':
+            q = not q
+        if ch in ' \t' and not q:
+            if cur:
+                toks.append(cur)
+            cur = ''
+        else:
+            cur += ch
+    if cur:
+        toks.append(cur)
+    for i, t in enumerate(toks[:-1]):
+        if t in ACCESS_KEY_TYPES:
+            return ' '.join(toks[:i]), t, toks[i + 1]
+    return None
+
+
+def _access_key_blob_ok(ktype, blob):
+    try:
+        raw = base64.b64decode(blob, validate=True)
+    except (ValueError, TypeError):
+        return False
+    n = struct.pack('>I', len(ktype)) + ktype.encode()
+    return len(raw) > len(n) + 4 and raw.startswith(n)
+
+
+def _access_usable_key_lines(text):
+    """How many lines of an authorized_keys text hold a key a person can sign in with."""
+    n = 0
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith('#'):
+            continue
+        parts = _access_split_options(ln)
+        if not parts:
+            continue
+        opts, ktype, blob = parts
+        low = opts.lower()
+        if any(b in low for b in _ACCESS_KEY_BAD_OPTIONS):
+            continue                     # a forced command or a key with no shell is not a way in
+        if _access_key_blob_ok(ktype, blob):
+            n += 1
+    return n
+
+
+def _access_keyfile_paths(patterns, acct):
+    name, uid, _gid, home, _shell = acct
+    out = []
+    for pat in patterns:
+        if pat == 'none':
+            continue
+        p = re.sub(r'%(.)', lambda m: {'h': home, 'u': name, 'U': str(uid), '%': '%'}.get(m.group(1), m.group(0)), pat)
+        if '%' in p:
+            continue                     # a token we cannot expand: do not guess
+        out.append(p if os.path.isabs(p) else os.path.join(home, p))
+    return out
+
+
+def _access_path_modes_ok(path, uid, home):
+    """sshd StrictModes: the key file, its folder and the home folder belong to the user or root
+    and nobody else can write them."""
+    for p in (path, os.path.dirname(path), home):
+        try:
+            s = os.stat(p)
+        except OSError:
+            return False
+        if s.st_uid not in (uid, 0) or s.st_mode & 0o022:
+            return False
+    return True
+
+
+def _access_account_keys(acct, patterns, strict):
+    """Number of usable keys this account can sign in with. 0 when none or when the file would
+    be refused by sshd."""
+    name, uid, _gid, home, _shell = acct
+    total = 0
+    for path in _access_keyfile_paths(patterns, acct):
+        if strict and not _access_path_modes_ok(path, uid, home):
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY)
+        except OSError:
+            continue
+        try:
+            s = os.fstat(fd)
+            if not stat.S_ISREG(s.st_mode) or s.st_size > ACCESS_KEYFILE_MAX:
+                continue
+            with os.fdopen(os.dup(fd), errors='replace') as f:
+                total += _access_usable_key_lines(f.read())
+        finally:
+            os.close(fd)
+    return total
+
+
+def _access_admin_accounts(root_ok):
+    """(name, uid, gid, home, shell) of root (when sshd lets root in by a key) and of every member
+    of sudo, wheel or admin with a real login shell."""
+    seen, out = set(), []
+
+    def add(pw):
+        if pw.pw_name in seen or os.path.basename(pw.pw_shell or '') in ACCESS_NO_LOGIN_SHELLS or not pw.pw_shell:
+            return
+        seen.add(pw.pw_name)
+        out.append((pw.pw_name, pw.pw_uid, pw.pw_gid, pw.pw_dir, pw.pw_shell))
+
+    if root_ok:
+        try:
+            add(pwd.getpwuid(0))
+        except KeyError:
+            pass
+    for g in ACCESS_ADMIN_GROUPS:
+        try:
+            gr = grp.getgrnam(g)
+        except KeyError:
+            continue
+        for m in gr.gr_mem:
+            try:
+                add(pwd.getpwnam(m))
+            except KeyError:
+                pass
+        for pw in pwd.getpwall():
+            if pw.pw_gid == gr.gr_gid:
+                add(pw)
+    return out
+
+
+def _access_account_groups(acct):
+    try:
+        gids = os.getgrouplist(acct[0], acct[2])
+    except OSError:
+        return []
+    names = []
+    for g in gids:
+        try:
+            names.append(grp.getgrgid(g).gr_name)
+        except KeyError:
+            pass                         # a group id with no name (a primary group often has none)
+    return names
+
+
+def _access_sshd_lets_in(acct, vals):
+    """False when AllowUsers, AllowGroups, DenyUsers or DenyGroups keep this account out. A pattern
+    with a host part (user@host) cannot be judged here: it counts as a deny and never as an allow."""
+    name = acct[0]
+    groups = _access_account_groups(acct)
+
+    def hit(pats, who, deny):
+        for pat in pats:
+            if '@' in pat:
+                if deny:
+                    return True
+                continue
+            if any(fnmatch.fnmatchcase(w, pat) for w in who):
+                return True
+        return False
+
+    def flat(key):
+        return [x for v in vals.get(key, []) for x in v.split() if x != 'none']
+
+    if hit(flat('denyusers'), [name], True) or hit(flat('denygroups'), groups, True):
+        return False
+    au, ag = flat('allowusers'), flat('allowgroups')
+    if au and not hit(au, [name], False) and not (ag and hit(ag, groups, False)):
+        return False
+    if ag and not hit(ag, groups, False) and not (au and hit(au, [name], False)):
+        return False
+    return True
+
+
+def _access_match_blocks_allow_password():
+    """Names of sshd files whose Match block turns password or keyboard-interactive sign-in on for
+    some users. They stay in force after our global lines, so the operator is told."""
+    files, hits = [ACCESS_SSHD_MAIN], []
+    try:
+        files += [os.path.join(ACCESS_SSHD_DIR, n) for n in sorted(os.listdir(ACCESS_SSHD_DIR)) if n.endswith('.conf')]
+    except OSError:
+        pass
+    for path in files:
+        if path == ACCESS_SSHD_KEYS_ONLY:
+            continue
+        try:
+            with open(path, errors='replace') as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        in_match = False
+        for ln in lines:
+            ln = ln.strip()
+            if _ACCESS_MATCH_LINE.match(ln):
+                in_match = True
+            elif in_match and re.match(r'(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication)'
+                                       r'(\s+|\s*=\s*)yes\b', ln, re.I):
+                hits.append(os.path.basename(path))
+                break
+    return hits
+
+
+def _access_keys_only_check():
+    """(allowed, reason or '', names of accounts with a usable key). Changes nothing."""
+    if not os.path.exists(ACCESS_SSHD_DROPIN):
+        return False, 'Hardened is not on, or sshd was not changed by it: turn Hardened on first', []
+    vals, err = _access_sshd_all_values()
+    if err:
+        return False, err, []
+    one = {k: v[0].lower() for k, v in vals.items()}
+    if one.get('pubkeyauthentication', 'yes') != 'yes':
+        return False, 'PubkeyAuthentication is not yes in the sshd config, so keys cannot work', []
+    ak_cmd = one.get('authorizedkeyscommand', 'none')
+    if ak_cmd not in ('none', ''):
+        return False, 'AuthorizedKeysCommand is set (keys come from a program): keys cannot be checked here', []
+    if one.get('authenticationmethods', 'any') != 'any':
+        return False, 'AuthenticationMethods is set in the sshd config: it needs a person to review it', []
+    patterns = [t for v in vals.get('authorizedkeysfile', ['.ssh/authorized_keys .ssh/authorized_keys2'])
+                for t in v.split()]
+    strict = one.get('strictmodes', 'yes') != 'no'
+    root_ok = one.get('permitrootlogin', 'prohibit-password') in ('yes', 'prohibit-password', 'without-password')
+    found = []
+    for acct in _access_admin_accounts(root_ok):
+        if not _access_sshd_lets_in(acct, vals):
+            continue
+        if _access_account_keys(acct, patterns, strict) > 0:
+            found.append(acct[0])
+    if not found:
+        return False, ('no admin account has a usable SSH key: root (when sshd lets root in by key) and the '
+                       'members of sudo, wheel or admin were checked. Add a public key to ~/.ssh/authorized_keys '
+                       '(owned by that user, not writable by group or others) first'), []
+    return True, '', found
+
+
+def _access_kbd_key(eff):
+    """(option name to write, live value). OpenSSH before 8.7 knows only ChallengeResponseAuthentication
+    and prints that name in `sshd -T`."""
+    if 'kbdinteractiveauthentication' in eff or 'challengeresponseauthentication' not in eff:
+        return 'KbdInteractiveAuthentication', eff.get('kbdinteractiveauthentication', '').lower()
+    return 'ChallengeResponseAuthentication', eff.get('challengeresponseauthentication', '').lower()
+
+
+def _access_keys_only_state():
+    """The switch as it is on the box now. The file is the truth."""
+    try:
+        with open(ACCESS_SSHD_KEYS_ONLY) as f:
+            body = f.read()
+        present, matches = True, body in (_access_keys_only_text(), _access_keys_only_text('ChallengeResponseAuthentication'))
+    except OSError:
+        present = matches = False
+    in_effect = None
+    if present:
+        eff, _l, err = _access_sshd_effective()
+        in_effect = (not err and eff.get('passwordauthentication', '').lower() == 'no'
+                     and _access_kbd_key(eff)[1] == 'no')
+    return {'present': present, 'matches': matches, 'in_effect': in_effect}
+
+
+def _access_keys_only_take_back(why):
+    """Remove the file, reload, and say what happened. The text goes into the error."""
+    try:
+        gone = _access_remove(ACCESS_SSHD_KEYS_ONLY)
+    except OSError as e:
+        return f'{why} | AND THE FILE COULD NOT BE REMOVED: {e}'
+    note = ''
+    if gone:
+        ok, text = _access_sshd_reload()
+        if not ok:
+            note = ' | reload after the removal failed: ' + text
+    return why + note + _access_sshd_after_rollback()
+
+
+def _access_keys_only_on():
+    if _access_keys_only_state()['present']:
+        st = _access_keys_only_state()
+        if st['matches'] and st['in_effect']:
+            return {'ok': True, 'keys_only': st, 'notes': ['SSH keys only was already on']}
+    allowed, why, who = _access_keys_only_check()
+    if not allowed:
+        return {'ok': False, 'refused': True, 'error': why[:600]}
+    sshd = _access_sshd_bin()
+    _eff0, listen0, err0 = _access_sshd_effective()
+    if err0:
+        return {'ok': False, 'refused': True, 'error': err0[:300]}
+    if _access_sshd_unit() is not None and not _access_probe_targets(listen0):
+        return {'ok': False, 'refused': True,
+                'error': 'sshd listens on no address of this box that can be probed: sshd not changed'}
+    kbd = _access_kbd_key(_eff0)[0]
+    try:
+        _write_root_file(ACCESS_SSHD_KEYS_ONLY, _access_keys_only_text(kbd).encode(), 0o600)
+        _access_restorecon(ACCESS_SSHD_KEYS_ONLY)
+        rc, out = _access_run([sshd, '-t'])
+        if rc != 0:
+            return {'ok': False, 'error': _access_keys_only_take_back('sshd -t rejected the file: ' + out[-300:])[:900]}
+        eff, listen, err = _access_sshd_effective()
+        if err:
+            return {'ok': False, 'error': _access_keys_only_take_back(err)[:900]}
+        bad = [k for k in ('passwordauthentication', kbd.lower())
+               if eff.get(k, '').lower() != 'no']
+        if bad:
+            return {'ok': False, 'refused': True, 'error': _access_keys_only_take_back(
+                'an earlier setting wins, so password sign-in would stay on (%s is %s)' % (
+                    bad[0], eff.get(bad[0], 'not set')))[:900]}
+        ok, text = _access_sshd_reload()
+        if not ok:
+            return {'ok': False, 'error': _access_keys_only_take_back(text)[:900]}
+        ok, text = _access_sshd_probe(listen)
+        if not ok:
+            return {'ok': False, 'error': _access_keys_only_take_back(
+                'sshd does not answer after the reload (' + text + ')')[:900]}
+    except Exception as e:                       # a timeout or an OSError part-way is a failed step too
+        return {'ok': False, 'error': _access_keys_only_take_back(f'{type(e).__name__}: {str(e)[:200]}')[:900]}
+    notes = ['SSH keys only is on; keys found for: ' + ', '.join(who)]
+    mb = _access_match_blocks_allow_password()
+    if mb:
+        notes.append('a Match block in %s still lets some users sign in with a password' % ', '.join(sorted(set(mb))))
+    return {'ok': True, 'keys_only': _access_keys_only_state(), 'notes': notes}
+
+
+def _access_keys_only_off():
+    try:
+        gone = _access_remove(ACCESS_SSHD_KEYS_ONLY)
+    except OSError as e:
+        return {'ok': False, 'error': f'{ACCESS_SSHD_KEYS_ONLY}: {e}'}
+    if gone:
+        ok, text = _access_sshd_reload()
+        if not ok:
+            return {'ok': False, 'error': text[:300]}
+    return {'ok': True, 'keys_only': _access_keys_only_state(),
+            'notes': ['SSH keys only is off'] if gone else []}
 
 
 # ── auditd (ops #2977 item 2): Hardened installs auditd and turns it on where the OS has not ──
@@ -10558,6 +10934,14 @@ def _do_access_harden(req):
             return _access_apply()
         if action == 'auditd':
             return _access_auditd_apply()
+        if action == 'ssh_keys_only_check':
+            allowed, why, who = _access_keys_only_check()
+            return {'ok': True, 'allowed': allowed, 'reason': why[:600], 'accounts': who,
+                    'keys_only': _access_keys_only_state()}
+        if action == 'ssh_keys_only_on':
+            return _access_keys_only_on()
+        if action == 'ssh_keys_only_off':
+            return _access_keys_only_off()
         problems = _access_revert_files(_access_state_load())
         if not problems:
             _access_remove(ACCESS_STATE)

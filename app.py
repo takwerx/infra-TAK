@@ -12986,7 +12986,8 @@ def _ac_call(action, timeout=120):
     the broker restarts at Update Now and the next console start tries again."""
     if not _sys.platform.startswith('linux'):
         return True, {'ok': True, 'skipped': 'not Linux'}
-    if action not in ('status', 'apply', 'revert', 'auditd'):
+    if action not in ('status', 'apply', 'revert', 'auditd', 'ssh_keys_only_check', 'ssh_keys_only_on',
+                      'ssh_keys_only_off'):
         return False, 'bad action %r' % (action,)
     if _broker_should_route() and _broker_available():
         try:
@@ -13299,6 +13300,65 @@ def hardening_revert():
     save_hardening(h)
     audit('hardening:revert', 'posture=standard', force=True)
     return jsonify({'success': True, 'posture': 'standard', 'log': log_lines})
+
+# ops #2977 item 1: opt-in switches that sit on top of Hardened. Each is off until an operator turns
+# it on, needs Hardened on, and is removed by Hardened off. The console sends the action name and
+# nothing else; the broker owns the file text.
+_HARDENING_OPTIONS = {'ssh_keys_only': {'on': 'ssh_keys_only_on', 'off': 'ssh_keys_only_off',
+                                        'check': 'ssh_keys_only_check'}}
+
+
+def _ho_ssh_keys_only_state():
+    """State of the SSH keys only switch for the page. Never raises."""
+    if not is_hardened():
+        return {'on': False, 'in_effect': False, 'available': False,
+                'reason': 'Turn Hardened on first.'}
+    ok, r = _ac_call('ssh_keys_only_check')
+    if not ok:
+        return {'on': False, 'in_effect': False, 'available': False, 'error': str(r)[:300],
+                'retry': 'broker too old' in str(r), 'reason': str(r)[:300]}
+    if not isinstance(r, dict) or r.get('skipped'):
+        return {'on': False, 'in_effect': False, 'available': False, 'reason': 'Not applicable on this server.'}
+    ko = r.get('keys_only') if isinstance(r.get('keys_only'), dict) else {}
+    return {'on': bool(ko.get('present')), 'in_effect': bool(ko.get('in_effect')),
+            'available': bool(r.get('allowed')), 'reason': str(r.get('reason') or '')[:600],
+            'accounts': [str(a)[:64] for a in (r.get('accounts') or [])][:20]}
+
+
+@app.route('/api/hardening/options', methods=['GET'])
+@login_required
+def hardening_options_get():
+    return jsonify({'hardened': is_hardened(), 'ssh_keys_only': _ho_ssh_keys_only_state()})
+
+
+@app.route('/api/hardening/option', methods=['POST'])
+@login_required
+def hardening_option_post():
+    """Turn an optional Hardened control on or off. Body: {"option": "ssh_keys_only", "enabled": true|false}."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'error': 'Bad request'}), 400
+    opt, enabled = data.get('option'), data.get('enabled')
+    if not isinstance(opt, str) or opt not in _HARDENING_OPTIONS:
+        return jsonify({'success': False, 'error': 'Unknown option'}), 400
+    if not isinstance(enabled, bool):
+        return jsonify({'success': False, 'error': 'enabled must be true or false'}), 400
+    if enabled and not is_hardened():
+        return jsonify({'success': False, 'error': 'Turn Hardened on first.'}), 409
+    action = _HARDENING_OPTIONS[opt]['on' if enabled else 'off']
+    ok, r = _ac_call(action)
+    h = load_hardening()
+    if not ok:
+        _hardening_history(h, 'option-%s' % opt, 'refused: %s' % str(r)[:120])
+        save_hardening(h)
+        audit('hardening:option', '%s enabled=%s refused' % (opt, enabled), force=True)
+        return jsonify({'success': False, 'error': str(r)[:600]}), (409 if 'broker too old' not in str(r) else 503)
+    _hardening_history(h, 'option-%s' % opt, 'on' if enabled else 'off')
+    save_hardening(h)
+    audit('hardening:option', '%s enabled=%s' % (opt, enabled), force=True)
+    return jsonify({'success': True, 'option': opt, 'enabled': enabled,
+                    'notes': [str(n)[:300] for n in ((r.get('notes') if isinstance(r, dict) else None) or [])][:10]})
+
 
 def _hardening_tls_posture(settings):
     """Honest TLS line for the report. self-deploy boxes vary; never claim FIPS."""
