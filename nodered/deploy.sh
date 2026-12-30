@@ -93,7 +93,8 @@ _cp_into() {   # $1 = host file   $2 = absolute dest path inside container
 # read it: the merge kept no user flows and the passphrase seed dropped every saved password.
 _cp_private_into() {   # $1 = host file   $2 = absolute dest path inside container
   # /tmp is sticky: only root can remove the root-owned copy an earlier run left there.
-  docker exec --user root "$CONTAINER" rm -f "$2" 2>/dev/null || true
+  # Not for /data: there the mv replaces the file in one step, so it is never missing.
+  case "$2" in /tmp/*) docker exec --user root "$CONTAINER" rm -f "$2" 2>/dev/null || true ;; esac
   docker exec -i "$CONTAINER" sh -c 'umask 077; rm -f "$1.new"; cat > "$1.new" && mv -f "$1.new" "$1"' sh "$2" < "$1"
 }
 _cp_outof() {  # $1 = absolute path inside container   $2 = host dest file
