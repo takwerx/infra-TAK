@@ -26,7 +26,8 @@
    scheduled, manual, stack) is inside the rule.
 
 The route and the helpers run for real (Flask test client); only the console's other
-helpers are stubbed.
+helpers are stubbed. The pieces of the console come from the shared loader (tests/app_ns.py,
+ops #2816): a new helper call in them needs no change here.
 """
 
 import ast
@@ -34,11 +35,15 @@ import datetime as _dt
 import os
 import pathlib
 import re
+import sys
 import time
 
 import pytest
 
 flask = pytest.importorskip('flask')
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import app_ns  # noqa: E402
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
@@ -53,12 +58,24 @@ def _func(name):
     return None
 
 
+def _from_console(*names, **stubs):
+    """A namespace with these console names, from the shared loader. A stub always wins."""
+    try:
+        return app_ns.load(*names, **stubs)
+    except (KeyError, NameError) as exc:
+        raise AssertionError(f'{names}: one was renamed or removed ({exc})')
+
+
 def _regex(name):
-    """The compiled value of a module-level `NAME = re.compile(...)` line in app.py."""
-    for n in TREE.body:
-        if isinstance(n, ast.Assign) and any(getattr(t, 'id', None) == name for t in n.targets):
-            return eval(compile(ast.Expression(n.value), 'app.py', 'eval'), {'re': re})
-    raise AssertionError(f'{name} was renamed or removed')
+    """The compiled value of a module-level `NAME = re.compile(...)` line of the console."""
+    return _from_console(name, re=re)[name]
+
+
+class _NoCommand:
+    """subprocess stand-in: no test here may reach a real command."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f'subprocess.{name} was reached')
 
 
 class _InlineThread:
@@ -98,40 +115,30 @@ class _Harness:
             self.priv.append(list(cmd))
             return ['true']
 
-        self.ns = {
+        self.stubs = {
             'os': os, 're': re, 'jsonify': flask.jsonify, 'request': flask.request,
-            'datetime': _dt.datetime,
+            'datetime': _dt.datetime, 'subprocess': _NoCommand(),
             'threading': type('threading', (), {'Thread': thread}),
             'SNAPSHOT_DIR': str(self.snapshots),
-            '_SNAPSHOT_LABEL_RE': _regex('_SNAPSHOT_LABEL_RE'),
             '_snapshot_status': {}, '_snapshot_log': ['earlier line'],
             'load_settings': lambda: self.settings,
             'save_settings': lambda s: self.saved.append([dict(x) for x in s['tak_snapshots']]),
             '_makedirs_priv': _makedirs_priv, '_sudo_wrap': _sudo_wrap,
         }
-        self._load('_validate_snapshot_label', 'takserver_snapshot_run_api')
-        self.real_tak_snapshot = None
+        # The route, the name rule and its pattern are the console's own; _tak_snapshot is a stand-in.
+        self.ns = _from_console('_validate_snapshot_label', 'takserver_snapshot_run_api',
+                                '_SNAPSHOT_LABEL_RE', _tak_snapshot=_tak_snapshot, **self.stubs)
         app = flask.Flask('ops2970')
         app.add_url_rule('/api/takserver/snapshot/run',
                          view_func=self.ns['takserver_snapshot_run_api'], methods=['POST'])
         self.client = app.test_client()
-        self.ns['_tak_snapshot'] = _tak_snapshot
-
-    def _load(self, *names):
-        for name in names:
-            src = _func(name)
-            assert src, f'{name} was renamed or removed'
-            exec(compile(src, 'app.py', 'exec'), self.ns)
 
     def run(self, **body):
         return self.client.post('/api/takserver/snapshot/run', json=body)
 
     def helper(self, label):
         """The real _tak_snapshot, up to the point where it makes the snapshot folder."""
-        ns = dict(self.ns)
-        src = _func('_tak_snapshot')
-        assert src, '_tak_snapshot was renamed or removed'
-        exec(compile(src, 'app.py', 'exec'), ns)
+        ns = _from_console('_tak_snapshot', '_validate_snapshot_label', '_SNAPSHOT_LABEL_RE', **self.stubs)
         return ns['_tak_snapshot'](label, plog=lambda m: None)
 
     def nothing_started(self):
