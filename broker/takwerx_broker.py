@@ -8873,16 +8873,16 @@ def _vpg_rules(req):
     return {k: v for k, v in out.items() if v[0] or v[2]}
 
 
-def _vpg_chain_lines(tool, chain, closed, allow, deny, final):
+def _vpg_chain_lines(tool, chain, closed, allow, deny, refuse):
     lines = [f'{tool} -N {chain} 2>/dev/null || {tool} -F {chain} || exit 1']
     lines += [f'{tool} -A {chain} -s {ip} -j DROP || exit 1' for ip in deny]
     if closed:
         lines += [f'{tool} -A {chain} -s {ip} -j RETURN || exit 1' for ip in allow]
         # A br-* that is not Docker's (an operator's LAN bridge) is outside traffic; containers are not.
-        lines.append(f'for i in $NOTDOCKER; do {tool} -A {chain} -i "$i" -j {final} || exit 1; done')
+        lines.append(f'for i in $NOTDOCKER; do {tool} -A {chain} -i "$i" {refuse} || exit 1; done')
         lines.append(f'{tool} -A {chain} -i docker0 -j RETURN || exit 1')
         lines.append(f'{tool} -A {chain} -i br-+ -j RETURN || exit 1')
-        lines.append(f'{tool} -A {chain} -j {final} || exit 1')
+        lines.append(f'{tool} -A {chain} {refuse} || exit 1')
     return lines
 
 
@@ -8930,19 +8930,20 @@ def _vpg_files(rules):
         allow4, allow6 = ([ip for v, ip in allow if v == fam] for fam in (4, 6))
         deny4, deny6 = ([ip for v, ip in deny if v == fam] for fam in (4, 6))
         if closed or deny4:
-            lines += _vpg_chain_lines(v4, chain, closed, allow4, deny4, 'DROP')
+            lines += _vpg_chain_lines(v4, chain, closed, allow4, deny4, '-j DROP')
             lines.append(_vpg_jump(v4, 'DOCKER-USER', fwd))
             lines.append('if [ -n "$RAW" ]; then')
-            lines += _vpg_chain_lines(raw, f'{chain}-RAW', closed, allow4, deny4, 'DROP')
+            lines += _vpg_chain_lines(raw, f'{chain}-RAW', closed, allow4, deny4, '-j DROP')
             lines.append(_vpg_jump(raw, 'PREROUTING', pre))
             lines.append('fi')
         else:
             lines += _vpg_unjump(v4, 'DOCKER-USER', fwd) + _vpg_drop_chain(v4, chain)
             lines += _vpg_unjump(raw, 'PREROUTING', pre) + _vpg_drop_chain(raw, f'{chain}-RAW')
         if closed or deny6:
-            final = 'REJECT --reject-with tcp-reset' if proto == 'tcp' else 'DROP'
+            # The kernel takes a TCP reset only on a rule that also matches TCP.
+            refuse = '-p tcp -j REJECT --reject-with tcp-reset' if proto == 'tcp' else '-j DROP'
             lines.append('if [ -n "$V6" ]; then')
-            body = _vpg_chain_lines(v6, chain, closed, allow6, deny6, final)
+            body = _vpg_chain_lines(v6, chain, closed, allow6, deny6, refuse)
             lines += [body[0], f'{v6} -A {chain} -i lo -j RETURN || exit 1'] + body[1:]
             lines.append(_vpg_jump(v6, 'INPUT', inp))
             lines.append(f'if {v6} -S DOCKER-USER >/dev/null 2>&1; then')

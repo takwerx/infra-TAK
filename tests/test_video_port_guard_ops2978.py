@@ -252,6 +252,8 @@ if op == '-N':
     state.setdefault(key, [])
 elif key not in state and not builtin:
     rc = 1
+elif op in ('-A', '-I') and 'tcp-reset' in rule and '-p tcp' not in rule:
+    rc = 4                  # the kernel refuses a TCP reset on a rule that does not match TCP
 elif op == '-F':
     state[key] = []
 elif op == '-X':
@@ -314,6 +316,13 @@ def test_guard_script_closes_then_reopens(tmp_path):
     state = _run_script(tmp_path, [])
     assert not [k for k in state if 'INFRATAK' in k]
     assert not [r for rules_ in state.values() for r in rules_ if 'INFRATAK' in r]
+
+
+def test_guard_script_closes_a_tcp_port_on_both_families(tmp_path):
+    state = _run_script(tmp_path, [_rule(8189, 'tcp'), _rule(18890, 'udp')])
+    assert state['ip6tables filter INFRATAK-V8189T'][-1] == '-p tcp -j REJECT --reject-with tcp-reset'
+    assert state['ip6tables filter INFRATAK-V18890U'][-1] == '-j DROP'   # the ports after a TCP one are set too
+    assert state['iptables filter INFRATAK-V8189T'][-1] == '-j DROP'
 
 
 class _Run:
