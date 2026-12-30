@@ -28548,7 +28548,7 @@ def guarddog_page():
     if is_two_server and s1_host:
         guarddog_services.append({'id': 'remotedb', 'name': f'Remote Database ({s1_host})', 'monitored': gd.get('installed'), 'monitors': [
             {'name': 'TCP + SSH', 'id': 'remotedb_tcp', 'interval': '2 min', 'desc': f'Checks port 5432 on Server One / remote server ({s1_host}) is reachable and PostgreSQL cluster is up. Auto-restarts PG via SSH after 3 consecutive failures. Alerts on persistent failure.'},
-            {'name': 'Health Agent', 'id': 'remotedb_agent', 'interval': 'Always', 'desc': f'Lightweight health endpoint on Server One / remote server ({s1_host}:8080/health) — checks PG ready, cot database, disk usage. If red, click "Deploy health agent to Server One / remote server" below.'},
+            {'name': 'Health Agent', 'id': 'remotedb_agent', 'interval': 'Always', 'desc': f'Lightweight health endpoint on Server One / remote server ({s1_host}:8080/health) — checks PG ready, cot database, disk usage. If red or yellow, click "Deploy health agent to Server One / remote server" below.'},
             {'name': 'DB Auth', 'id': 'remotedb_auth', 'interval': '2 min', 'desc': f'Validates martiuser password from CoreConfig.xml against PostgreSQL on Server One / remote server ({s1_host}). Red means credential drift — Guard Dog auto-resyncs and notifies you.'},
         ]})
     fh_cfg = _get_fedhub_deployment_config(settings)
@@ -28945,17 +28945,119 @@ def _s1_stage_health_agent(s1_cfg, agent_src):
     return stage_cfg, stage, ''
 
 
+# ── Guard Dog health agent on Server One: sign-in ────────────────────────────
+# The agent answers a caller from the network only when it sends the token below. The console
+# makes the token, keeps it in .config (mode 600) and installs it next to the agent, in a file
+# only root reads. It travels on the standard input of the SSH command: never in a command
+# line (other accounts read those with `ps`), never in a log, never in settings.json.
+_GD_AGENT_TOKEN_RE = re.compile(r'^[A-Za-z0-9_-]{32,128}$')
+_gd_agent_token_lock = threading.Lock()
+_gd_agent_install_lock = threading.Lock()     # one install at a time (console start and a button)
+_gd_agent_note = {'note': ''}                 # the last Health Agent check: '', 'old', 'token', 'refused'
+
+
+def _gd_agent_token(create=False):
+    """The token this console shows to the Guard Dog health agent on Server One.
+    '' when none is saved and `create` is False. A saved value that is not a token of ours
+    (empty file, cut short, edited) counts as none."""
+    path = os.path.join(CONFIG_DIR, 'guarddog-agent-token')
+    with _gd_agent_token_lock:
+        try:
+            with open(path, encoding='utf-8') as f:
+                token = f.read().strip()
+        except (OSError, ValueError):
+            token = ''
+        if _GD_AGENT_TOKEN_RE.match(token):
+            return token
+        if not create:
+            return ''
+        token = secrets.token_urlsafe(32)
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp = path + '.new'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(token + '\n')
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return token
+
+
+def _gd_agent_conf_text(token, addresses=()):
+    """The one line of /opt/tak-guarddog/db-health-agent.conf on Server One: the token and the
+    addresses the agent listens on beside 127.0.0.1. Only plain IPv4 addresses are kept; with
+    none the agent listens on every address, as it did before."""
+    bind = []
+    for item in addresses or ():
+        try:
+            address = ipaddress.IPv4Address(str(item or '').strip())
+        except ValueError:
+            continue
+        if address.is_unspecified or address.is_loopback or address.is_multicast:
+            continue
+        if str(address) not in bind:
+            bind.append(str(address))
+    return json.dumps({'bind': bind, 'token': token}, sort_keys=True, separators=(',', ':'))
+
+
+def _gd_agent_conf_install_sh():
+    """Shell for Server One, after `IFS= read -r GDCONF`: write that line to the agent's file,
+    readable by root only. printf is a shell builtin, so the token is in no argument list."""
+    conf = '/opt/tak-guarddog/db-health-agent.conf'
+    return ('[ -n "$GDCONF" ] && sudo mkdir -p /opt/tak-guarddog && '
+            'printf \'%s\\n\' "$GDCONF" | sudo sh -c \'umask 077; cat > ' + conf + '.new && '
+            'chown 0:0 ' + conf + '.new && mv -f ' + conf + '.new ' + conf + '\' && ')
+
+
+def _s1_health_agent_state(s1_cfg):
+    """One SSH call: what Server One holds now. Returns (ok, state, output). state has
+    'installed', 'agent_sha', 'conf_sha' (a checksum; the token itself is never printed) and
+    'address' (the address of Server One that this SSH session arrived at)."""
+    dest = '/opt/tak-guarddog/tak-db-health-agent.py'
+    conf = '/opt/tak-guarddog/db-health-agent.conf'
+    ok, out = _ssh_probe(s1_cfg, (
+        'sha256sum ' + dest + ' 2>/dev/null || echo NOT_INSTALLED; '
+        'echo "CONF_SHA=$(sudo sha256sum ' + conf + ' 2>/dev/null | awk \'{print $1}\')"; '
+        'echo "S1_ADDR=$(echo "$SSH_CONNECTION" | awk \'{print $3}\')"'), timeout=15)
+    out = (out or '').strip()
+    state = {'installed': False, 'agent_sha': '', 'conf_sha': '', 'address': ''}
+    if not ok:
+        return False, state, out
+    for line in out.splitlines():
+        line = line.strip()
+        first = line.split()[0] if line.split() else ''
+        if line.startswith('CONF_SHA='):
+            state['conf_sha'] = line[len('CONF_SHA='):].strip()
+        elif line.startswith('S1_ADDR='):
+            state['address'] = line[len('S1_ADDR='):].strip()
+        elif not state['agent_sha'] and len(first) == 64:
+            state['agent_sha'] = first
+    state['installed'] = 'NOT_INSTALLED' not in out
+    return True, state, out
+
+
+def _gd_agent_conf_for(s1_cfg, state, token):
+    """The file text for this Server One: the token, and the address the console reaches it at."""
+    return _gd_agent_conf_text(token, [state.get('address'), (s1_cfg.get('host') or '').strip()])
+
+
 def _deploy_health_agent_to_server_one(s1_cfg):
     """Deploy Guard Dog health agent to Server One (SCP + systemd + 8080). Returns (ok, message).
 
     v0.9.12 hardening: host firewall for port 8080 is source-scoped to the console's
     source IP and explicitly denied otherwise. The health endpoint exposes Postgres state —
     it was publicly reachable pre-v0.9.12. Falls back to public-allow only when no source IP.
+
+    The deploy also installs the agent's sign-in token (see _gd_agent_token). Every deploy
+    path calls this one function (the Guard Dog deploy had its own copy of these steps).
     """
     scripts_dir = os.path.join(BASE_DIR, 'scripts', 'guarddog')
     agent_src = os.path.join(scripts_dir, 'tak-db-health-agent.py')
     if not os.path.isfile(agent_src):
         return False, 'tak-db-health-agent.py not found'
+    try:
+        token = _gd_agent_token(create=True)
+    except OSError as e:
+        return False, f'could not save the health agent token on the console ({type(e).__name__})'
     # v10.0.5: land in /tmp, not /opt — Server One's SSH user (e.g. rocky) is NOT root and
     # scp can't sudo, so a direct scp to the root-owned /opt failed with "Permission denied".
     # setup_cmd then `sudo mv`s it from /tmp into /opt/tak-guarddog.
@@ -28977,41 +29079,50 @@ def _deploy_health_agent_to_server_one(s1_cfg):
     # Backend-aware (firewalld on RHEL/Rocky, ufw on Debian). $SRC is computed in setup_cmd
     # below (the console IP Server One sees via $SSH_CLIENT), unioned with _src_ip.
     _fw_step = _remote_healthagent_fw_step(_db_port, _src_ip)
-    _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
-    if not stage:
-        return False, _stage_err
-    setup_cmd = (
-        'SRC=$(echo "$SSH_CLIENT" | awk \'{print $1}\'); '
-        'sudo mkdir -p /opt/tak-guarddog && '
-        'sudo mv ' + stage + '/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
-        'sudo chmod 644 /opt/tak-guarddog/tak-db-health-agent.py && '
-        'cat > ' + stage + "/tak-db-health.service << 'UNIT'\n"
-        '[Unit]\n'
-        'Description=TAK Database Health Endpoint\n'
-        'After=network.target postgresql.service\n\n'
-        '[Service]\n'
-        'Type=simple\n'
-        'ExecStart=/usr/bin/python3 /opt/tak-guarddog/tak-db-health-agent.py\n'
-        'Restart=always\n'
-        'RestartSec=10\n\n'
-        '[Install]\n'
-        'WantedBy=multi-user.target\n'
-        "UNIT\n"
-        'sudo mv ' + stage + '/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
-        # RHEL/SELinux: a unit mv'd in from /tmp keeps the tmp context → systemd (init_t) gets
-        # "Failed to open …: Permission denied" and the service never starts. restorecon fixes the
-        # unit + agent dir contexts; no-op on Ubuntu (no restorecon). `; true` keeps the && chain.
-        '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog /etc/systemd/system/tak-db-health.service 2>/dev/null; true; } && '
-        'sudo systemctl daemon-reload && '
-        'sudo systemctl enable tak-db-health.service && '
-        'sudo systemctl restart tak-db-health.service && '
-        + _fw_step +
-        'echo AGENT_OK'
-    )
-    try:
-        ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30)
-    finally:
-        _module_stage_release(_stage_cfg)
+    with _gd_agent_install_lock:
+        _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
+        if not stage:
+            return False, _stage_err
+        setup_cmd = (
+            'IFS= read -r GDCONF; '
+            'SRC=$(echo "$SSH_CLIENT" | awk \'{print $1}\'); '
+            'sudo mkdir -p /opt/tak-guarddog && '
+            + _gd_agent_conf_install_sh() +
+            'sudo mv ' + stage + '/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
+            'sudo chmod 644 /opt/tak-guarddog/tak-db-health-agent.py && '
+            'cat > ' + stage + "/tak-db-health.service << 'UNIT'\n"
+            '[Unit]\n'
+            'Description=TAK Database Health Endpoint\n'
+            'After=network.target postgresql.service\n\n'
+            '[Service]\n'
+            'Type=simple\n'
+            'ExecStart=/usr/bin/python3 /opt/tak-guarddog/tak-db-health-agent.py\n'
+            'Restart=always\n'
+            'RestartSec=10\n\n'
+            '[Install]\n'
+            'WantedBy=multi-user.target\n'
+            "UNIT\n"
+            'sudo mv ' + stage + '/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
+            # RHEL/SELinux: a unit mv'd in from /tmp keeps the tmp context → systemd (init_t) gets
+            # "Failed to open …: Permission denied" and the service never starts. restorecon fixes the
+            # unit + agent dir contexts; no-op on Ubuntu (no restorecon). `; true` keeps the && chain.
+            '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog /etc/systemd/system/tak-db-health.service 2>/dev/null; true; } && '
+            'sudo systemctl daemon-reload && '
+            'sudo systemctl enable tak-db-health.service && '
+            # AGENT_OK only when every step up to the restart worked. The firewall step ends
+            # with `fi; `, so a bare `echo` after it ran even after a failed step.
+            'sudo systemctl restart tak-db-health.service && { '
+            + _fw_step +
+            'echo AGENT_OK; }'
+        )
+        try:
+            _st_ok, _state, _st_out = _s1_health_agent_state(s1_cfg)
+            if not _st_ok:
+                return False, f'Setup failed: {_st_out[:150]}'
+            ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30,
+                                 stdin_data=_gd_agent_conf_for(s1_cfg, _state, token) + '\n')
+        finally:
+            _module_stage_release(_stage_cfg)
     if not ok or 'AGENT_OK' not in (out or ''):
         return False, f'Setup failed: {(out or "")[:150]}'
     _fw_warn = _fw_warn_text(out)
@@ -29027,35 +29138,147 @@ def _refresh_health_agent_on_server_one(s1_cfg):
     v10.2.25 (ops #132): only a full deploy or the agent's own button ever copied the agent, so
     a fix to it (here: pg_isready logging `role "root" does not exist` on every poll) never
     reached a split box on Update. Not installed -> nothing to do. No firewall changes: the
-    deploy already scoped 8080, and an Update click is not the place to re-converge it."""
+    deploy already scoped 8080, and an Update click is not the place to re-converge it.
+
+    The agent's sign-in file is part of "current". An agent whose code is current but whose
+    file is missing, or holds another token or address, gets the file and a restart."""
     agent_src = os.path.join(BASE_DIR, 'scripts', 'guarddog', 'tak-db-health-agent.py')
     if not os.path.isfile(agent_src):
         return False, 'tak-db-health-agent.py not found'
     with open(agent_src, 'rb') as f:
         want = hashlib.sha256(f.read()).hexdigest()
     dest = '/opt/tak-guarddog/tak-db-health-agent.py'
-    ok, out = _ssh_probe(s1_cfg, f'sha256sum {dest} 2>/dev/null || echo NOT_INSTALLED', timeout=15)
-    out = (out or '').strip()
-    if not ok:
-        return False, f'could not check the agent on Server One: {out[:150]}'
-    if 'NOT_INSTALLED' in out:
-        return False, 'not installed on Server One'
-    if out.split()[0:1] == [want]:
-        return False, 'already current'
-    # ops #1882: a private folder made with mktemp -d, not the fixed name /tmp/tak-db-health-agent.py
-    _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
-    if not stage:
-        return False, _stage_err
-    try:
-        ok, out = _ssh_probe(s1_cfg, (
-            f'sudo mv {stage}/tak-db-health-agent.py {dest} && sudo chmod 644 {dest} && '
-            '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -F ' + dest + ' 2>/dev/null; true; } && '
-            'sudo systemctl restart tak-db-health.service && echo AGENT_OK'), timeout=30)
-    finally:
-        _module_stage_release(_stage_cfg)
+    with _gd_agent_install_lock:
+        ok, state, out = _s1_health_agent_state(s1_cfg)
+        if not ok:
+            return False, f'could not check the agent on Server One: {out[:150]}'
+        if not state['installed']:
+            return False, 'not installed on Server One'
+        try:
+            conf = _gd_agent_conf_for(s1_cfg, state, _gd_agent_token(create=True))
+        except OSError as e:
+            return False, f'could not save the health agent token on the console ({type(e).__name__})'
+        agent_stale = state['agent_sha'] != want
+        conf_stale = state['conf_sha'] != hashlib.sha256((conf + '\n').encode('utf-8')).hexdigest()
+        if not agent_stale and not conf_stale:
+            return False, 'already current'
+        cmd = 'IFS= read -r GDCONF; ' + _gd_agent_conf_install_sh()
+        _stage_cfg = None
+        if agent_stale:
+            # ops #1882: a private folder made with mktemp -d, not the fixed name /tmp/tak-db-health-agent.py
+            _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
+            if not stage:
+                return False, _stage_err
+            cmd += f'sudo mv {stage}/tak-db-health-agent.py {dest} && sudo chmod 644 {dest} && '
+        cmd += ('{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog 2>/dev/null; true; } && '
+                'sudo systemctl restart tak-db-health.service && echo AGENT_OK')
+        try:
+            ok, out = _ssh_probe(s1_cfg, cmd, timeout=30, stdin_data=conf + '\n')
+        finally:
+            if _stage_cfg is not None:
+                _module_stage_release(_stage_cfg)
     if not ok or 'AGENT_OK' not in (out or ''):
         return False, f'restart failed: {(out or "")[:150]}'
+    if not agent_stale:
+        return True, 'health agent sign-in updated on Server One'
     return True, 'health agent updated on Server One'
+
+
+def _gd_agent_direct_probe(host, token='', timeout=4):
+    """Ask the Server One health agent over the network, with the token when we hold one.
+    Returns (status, answer): the HTTP status (None when nothing answered) and the JSON
+    answer ({} when there is none)."""
+    try:
+        req = urllib.request.Request(f'http://{host}:8080/health', method='GET',
+                                     headers={'X-Guarddog-Token': token} if token else {})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status, raw = resp.status, resp.read(65536)
+    except urllib.error.HTTPError as e:
+        status = e.code
+        try:
+            raw = e.read(65536)
+        except Exception:
+            raw = b''
+    except Exception:
+        return None, {}
+    try:
+        answer = json.loads(raw.decode('utf-8', 'replace'))
+    except ValueError:
+        answer = {}
+    return status, answer if isinstance(answer, dict) else {}
+
+
+def _gd_agent_local_probe(s1_cfg):
+    """Ask the agent from Server One itself, over the SSH channel we already have (the agent
+    answers its own box with no token). Returns (status, answer) as _gd_agent_direct_probe."""
+    if not (s1_cfg or {}).get('host'):
+        return None, {}
+    ok, out = _ssh_probe(s1_cfg, 'curl -s -m4 -w "\\n%{http_code}" http://127.0.0.1:8080/health', timeout=12)
+    if not ok:
+        return None, {}
+    body, _, code = (out or '').strip().rpartition('\n')
+    if not code.strip().isdigit():
+        return None, {}
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        answer = {}
+    return int(code.strip()), answer if isinstance(answer, dict) else {}
+
+
+def _gd_agent_check(db_host, s1_cfg):
+    """The Health Agent check of the Remote Database card. Returns (healthy, note).
+
+    healthy: True or False. note says why the operator should click "Deploy health agent".
+    With True (the database is fine, the dot is yellow):
+      'old'   the agent is from an older version: it has no sign-in at all
+      'token' the agent has no token, or not this console's token
+    An agent that needs an update is not a database that is down, so neither turns the dot red.
+    With False (the dot is red, with the reason):
+      'refused' the agent did not take our token and we cannot ask from the box itself, so
+                this console cannot see the database at all"""
+    status, answer = _gd_agent_direct_probe(db_host, _gd_agent_token())
+    if status == 200:
+        # No mark: an old agent. 'unset': the agent has no token (this caller is on its own box).
+        mark = answer.get('agent_auth')
+        return True, '' if mark == 'token' else ('token' if mark else 'old')
+    # Fallback: poll /health over the SSH channel we ALREADY have to Server One. On cloud
+    # boxes Server One often has NO host firewall, so 8080 is governed by the provider security
+    # group (allows 22/5432 but not 8080) — the direct hit can't reach it even though the agent
+    # is healthy and SSH is open (TCP+SSH green). This also means 8080 never needs to be
+    # network-exposed (the endpoint exposes PG state), so the monitor works AND stays private.
+    refused = status == 401
+    try:
+        local_status, local = _gd_agent_local_probe(s1_cfg)
+    except Exception:
+        local_status, local = None, {}
+    if local_status is None:
+        # The agent is up but did not take our token, and we cannot ask from the box.
+        return False, 'refused' if refused else ''
+    if local_status != 200:
+        return False, ''
+    mark = local.get('agent_auth')
+    return True, 'old' if not mark else ('token' if (mark != 'token' or refused) else '')
+
+
+def _gd_agent_monitor_check():
+    """Guard Dog page, Health Agent dot: (healthy, note) as _gd_agent_check, and (None, '')
+    when this box has no remote database."""
+    db_host, _dbp = _remotedb_host_port_from_tak_settings()
+    if not db_host:
+        conf_path = '/opt/tak-guarddog/guarddog.conf'
+        if not os.path.isfile(conf_path):
+            return None, ''
+        with open(conf_path) as f:
+            conf = json.load(f)
+        db_host = conf.get('db_host', '')
+    if not db_host:
+        return None, ''
+    try:
+        s1 = _get_tak_deployment_config(load_settings()).get('server_one', {})
+    except Exception:
+        s1 = {}
+    return _gd_agent_check(db_host, s1)
 
 
 def _find_ssh_key_for_server_one(s1_cfg):
@@ -37325,38 +37548,15 @@ def _monitor_health_check(monitor_id):
             except (OSError, socket.timeout):
                 return False
         if monitor_id == 'remotedb_agent':
-            db_host, _dbp = _remotedb_host_port_from_tak_settings()
-            if not db_host:
-                conf_path = '/opt/tak-guarddog/guarddog.conf'
-                if not os.path.isfile(conf_path):
-                    return None
-                with open(conf_path) as f:
-                    conf = json.load(f)
-                db_host = conf.get('db_host', '')
-            if not db_host:
-                return None
-            # 1) Direct HTTP — works when 8080 is reachable from the console (host-firewall-scoped boxes).
+            # The agent wants the console's token from a network caller. The check (direct with
+            # the token, then from Server One itself over SSH) is _gd_agent_monitor_check; the
+            # note makes the page say "update the agent" for an agent with no sign-in.
+            _healthy, _note = None, ''
             try:
-                req = urllib.request.Request(f'http://{db_host}:8080/health', method='GET')
-                with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
-                        return True
-            except Exception:
-                pass
-            # 2) Fallback: poll /health over the SSH channel we ALREADY have to Server One. On cloud
-            # boxes Server One often has NO host firewall, so 8080 is governed by the provider security
-            # group (allows 22/5432 but not 8080) — the direct hit can't reach it even though the agent
-            # is healthy and SSH is open (TCP+SSH green). This also means 8080 never needs to be
-            # network-exposed (the endpoint exposes PG state), so the monitor works AND stays private.
-            try:
-                _s1 = _get_tak_deployment_config(load_settings()).get('server_one', {})
-                if _s1.get('host'):
-                    ok, out = _ssh_probe(_s1, 'curl -s -m4 -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/health', timeout=12)
-                    if ok and (out or '').strip().endswith('200'):
-                        return True
-            except Exception:
-                pass
-            return False
+                _healthy, _note = _gd_agent_monitor_check()
+            finally:
+                _gd_agent_note['note'] = _note
+            return _healthy
         if monitor_id == 'remotedb_auth':
             settings = load_settings()
             tak_cfg = _get_tak_deployment_config(settings)
@@ -37553,6 +37753,18 @@ def _monitor_health_check(monitor_id):
     return None
 
 
+def _gd_monitor_health_notes(subset):
+    """Beside a monitor's True/False, the reason to show with it ("<id>__note"). Only the Health
+    Agent check has one: the agent on Server One needs an update (yellow dot), or it refused
+    this console's sign-in and the console has no other way to ask ('refused', red dot)."""
+    note = _gd_agent_note.get('note') or ''
+    # The value can come from an older run than the note: show a note only with its own colour.
+    if note and 'remotedb_agent' in subset and \
+            (subset['remotedb_agent'] is False) == (note == 'refused'):
+        subset['remotedb_agent__note'] = note
+    return subset
+
+
 @app.route('/api/guarddog/monitor-health')
 @login_required
 def guarddog_monitor_health_api():
@@ -37562,13 +37774,13 @@ def guarddog_monitor_health_api():
     # If cache has all requested ids, return subset immediately
     if cached and monitor_ids and all(mid in cached for mid in monitor_ids):
         subset = {mid: cached[mid] for mid in monitor_ids}
-        return jsonify(subset)
+        return jsonify(_gd_monitor_health_notes(subset))
     # Cold or partial: ensure full cache then return subset
     if not cached or not all(mid in cached for mid in monitor_ids):
         _guarddog_refresh_page_cache()
         cached = _guarddog_page_cache['monitor_result'] or {}
     subset = {mid: cached[mid] for mid in monitor_ids if mid in cached}
-    return jsonify(subset)
+    return jsonify(_gd_monitor_health_notes(subset))
 
 
 @app.route('/api/guarddog/activity-log')
@@ -42883,66 +43095,15 @@ def run_guarddog_deploy(alert_email, keep_off=False):
         # Two-server: deploy health agent to Server One via SSH/SCP
         if is_two_server and s1_host and os.path.exists(ssh_key_path):
             plog(f"Deploying health agent to Server One / remote server ({s1_host})...")
-            s1_cfg = tak_cfg.get('server_one', {})
-            agent_src = os.path.join(scripts_dir, 'tak-db-health-agent.py')
-            if os.path.isfile(agent_src):
-                # v10.0.5: land in /tmp — Server One's SSH user (e.g. rocky) isn't root and
-                # scp can't sudo, so a scp to root-owned /opt failed ("Permission denied").
-                # ops #1882: a private folder made with mktemp -d, not the fixed names
-                # /tmp/tak-db-health-agent.py and /tmp/tak-db-health.service (installed as root).
-                _gd_stage_cfg, stage, scp_out = _s1_stage_health_agent(s1_cfg, agent_src)
-                scp_ok = bool(stage)
-                if scp_ok:
-                    # Open port 8080 on Server One — backend-aware (firewalld on RHEL, ufw on
-                    # Debian; the old `sudo ufw` hard-code silently no-op'd on a Rocky Server One).
-                    _gd_src_ip = _fedhub_caddy_source_ip(settings)
-                    try:
-                        _gd_dbh, _gd_dbp = _remotedb_host_port_from_tak_settings()
-                        _gd_db_port = int(_gd_dbp or 5432)
-                    except Exception:
-                        _gd_db_port = 5432
-                    _gd_fw_step = _remote_healthagent_fw_step(_gd_db_port, _gd_src_ip)
-                    setup_cmd = (
-                        'SRC=$(echo "$SSH_CLIENT" | awk \'{print $1}\'); '
-                        'sudo mkdir -p /opt/tak-guarddog && '
-                        'sudo mv ' + stage + '/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
-                        'sudo chmod 644 /opt/tak-guarddog/tak-db-health-agent.py && '
-                        'cat > ' + stage + '/tak-db-health.service << \'UNIT\'\n'
-                        '[Unit]\n'
-                        'Description=TAK Database Health Endpoint\n'
-                        'After=network.target postgresql.service\n\n'
-                        '[Service]\n'
-                        'Type=simple\n'
-                        'ExecStart=/usr/bin/python3 /opt/tak-guarddog/tak-db-health-agent.py\n'
-                        'Restart=always\n'
-                        'RestartSec=10\n\n'
-                        '[Install]\n'
-                        'WantedBy=multi-user.target\n'
-                        'UNIT\n'
-                        'sudo mv ' + stage + '/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
-                        # RHEL/SELinux: restore the unit + agent contexts (mv from /tmp keeps tmp_t →
-                        # systemd can't open the unit). No-op on Ubuntu; `; true` keeps the && chain.
-                        '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog /etc/systemd/system/tak-db-health.service 2>/dev/null; true; } && '
-                        'sudo systemctl daemon-reload && '
-                        'sudo systemctl enable tak-db-health.service && '
-                        'sudo systemctl restart tak-db-health.service && '
-                        + _gd_fw_step +
-                        'echo AGENT_OK'
-                    )
-                    try:
-                        ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30)
-                    finally:
-                        _module_stage_release(_gd_stage_cfg)
-                    if ok and 'AGENT_OK' in (out or ''):
-                        plog(f"✓ Health agent running on Server One — http://{s1_host}:8080/health")
-                        if _fw_warn_text(out):
-                            plog(f"⚠ Server One firewall: {_fw_warn_text(out)}")
-                    else:
-                        plog(f"⚠ Health agent install on Server One had issues: {(out or '')[:200]}")
-                else:
-                    plog(f"⚠ Could not SCP health agent to Server One: {(scp_out or '')[:200]}")
+            # One deploy for this path, the Deploy button and the database move. This was a second
+            # copy of the same steps; a second copy is where a new step gets lost.
+            _gd_ha_ok, _gd_ha_msg = _deploy_health_agent_to_server_one(tak_cfg.get('server_one', {}))
+            if _gd_ha_ok:
+                plog(f"✓ Health agent running on Server One — http://{s1_host}:8080/health")
+                if '⚠' in (_gd_ha_msg or ''):
+                    plog(f"⚠ Server One firewall: {_gd_ha_msg.split('⚠', 1)[1].strip()}")
             else:
-                plog("⚠ tak-db-health-agent.py not found in scripts — skipping Server One agent")
+                plog(f"⚠ Health agent install on Server One had issues: {(_gd_ha_msg or '')[:200]}")
         elif is_two_server and s1_host:
             plog("⚠ SSH key not found — skipping Server One health agent deploy")
 
@@ -150361,6 +150522,29 @@ def _startup_coreconfig_remote_private():
     _coreconfig_remote_keep_private(lambda m: print(f"Startup migration: {m}", flush=True))
 
 threading.Thread(target=_startup_coreconfig_remote_private, daemon=True).start()
+
+
+def _startup_refresh_server_one_health_agent():
+    """On every console boot (Update Now restarts it), a two-server install's database server
+    gets this console's Guard Dog health agent and its sign-in token. Until then an agent from
+    an older version has no sign-in, and the page says so. Only an agent that is already
+    installed is touched; no firewall change. Daemon thread: an unreachable database server
+    never blocks boot."""
+    try:
+        if not os.path.isdir('/opt/tak-guarddog'):
+            return
+        cfg = _get_tak_deployment_config(load_settings())
+        s1 = cfg.get('server_one', {})
+        key = (s1.get('ssh_key_path') or '').strip()
+        if not (cfg.get('mode') == 'two_server' and (s1.get('host') or '').strip()
+                and key and os.path.exists(os.path.expanduser(key))):
+            return
+        _changed, msg = _refresh_health_agent_on_server_one(s1)
+        print(f"Startup migration: Server One health agent: {msg}", flush=True)
+    except Exception as _e:
+        print(f"Startup migration: Server One health agent error (non-fatal): {type(_e).__name__}", flush=True)
+
+threading.Thread(target=_startup_refresh_server_one_health_agent, daemon=True).start()
 
 
 def _startup_ensure_metrics_collector():
