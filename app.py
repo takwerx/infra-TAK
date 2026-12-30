@@ -29529,7 +29529,7 @@ def _tak_db_topology(settings=None):
     """v10.1.1 (F7): ground truth for WHERE TAK's CoT database actually lives —
     read from CoreConfig.xml's `<connection url="jdbc:postgresql://HOST:PORT/cot">`
     (what TAK Server itself connects to), NOT from settings alone. NE-TAK is a
-    split box whose CoreConfig points at a remote DB (172.93.50.224) but whose
+    split box whose CoreConfig points at a remote DB (203.0.113.224) but whose
     console settings never recorded two-server mode, so the GD monitors checked a
     nonexistent LOCAL postgres and showed permanent false-red — while a REAL
     remote-DB outage was invisible.
@@ -31091,7 +31091,7 @@ def _f2b_own_addresses():
     """The box's OWN addresses — never bannable. A machine must not ban itself.
 
     Hit for real on test8, 2026-07-27: five failed logins driven from the box itself
-    made the Authentik jail ban 63.250.55.132 — the box's own public IP — and ufw
+    made the Authentik jail ban the box's own public IP — and ufw
     duly installed rules dropping it on EVERY port. Anything that reaches the box via
     its own public address is then severed: a service dialling its own FQDN, a
     health check, a loopback-through-the-edge path. Nothing in the ignore list
@@ -33885,7 +33885,7 @@ def _f2b_tak_ban_details(ips, bantime, jail='takserver', lines=None):
 # v10.3.4 W5 — "Devices TAK is refusing" (help-desk view). TAK names a device when it
 # subscribes, never when it's refused, so the refused address is tied back to the last
 # subscription seen from it:
-#   ... Set client for subscription: tls:9 to TAKWERX-S22 (ANDROID-54a5195bbd8830c2) source=98.97.143.175:48746
+#   ... Set client for subscription: tls:9 to TAKWERX-S22 (ANDROID-54a5195bbd8830c2) source=203.0.113.175:48746
 # The callsign and UID are set by the DEVICE: they're shown escaped and never enter SQL.
 _F2B_TAK_TS_RE = re.compile(r'^(\d{4}-\d{2}-\d{2}-\d{2}:\d{2}:\d{2})')
 _F2B_TAK_SUB_RE = re.compile(r'Set client for subscription: \S+ to (?P<callsign>.*) \((?P<uid>[^()\s]+)\) '
@@ -130930,7 +130930,7 @@ def _tak58_db_tls_expected():
 def _tak58_s1_carry_db_tls(s1, say):
     """Carry infra-TAK's database TLS from the OLD cluster onto the freshly upgraded one.
 
-    WHY THIS EXISTS (measured on test8 / Server One 190.102.110.222, 2026-09-27).
+    WHY THIS EXISTS (measured on a two-server test box, 2026-09-27).
     `_enable_server_one_db_tls()` puts four managed lines marked `# infra-TAK-dbtls` into
     Server One's postgresql.conf, keeps the cert/key INSIDE that cluster's data directory,
     and adds a `hostssl` rule to pg_hba.conf. `pg_upgradecluster` builds the new cluster with

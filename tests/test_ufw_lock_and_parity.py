@@ -449,9 +449,9 @@ STATUS = """Status: active
 
 To                         Action      From
 --                         ------      ----
-Anywhere                   REJECT      109.160.32.157             # by Fail2Ban after 3 attempts against recidive
+Anywhere                   REJECT      203.0.113.157             # by Fail2Ban after 3 attempts against recidive
 22/tcp                     ALLOW       Anywhere
-8080/tcp                   ALLOW       190.0.2.10
+8080/tcp                   ALLOW       192.0.2.10
 5001/tcp                   ALLOW       Anywhere
 8765/tcp                   DENY        Anywhere
 22/tcp (v6)                ALLOW       Anywhere (v6)
