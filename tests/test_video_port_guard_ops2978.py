@@ -1,6 +1,5 @@
 """ops #2978: Docker publishes CloudTAK's video ports past ufw and firewalld, so closing or limiting one on
 the Firewall page must also be applied in DOCKER-USER, and a deploy must not open a closed port again."""
-import ast
 import importlib.util
 import ipaddress
 import json
@@ -11,19 +10,17 @@ import sys
 import textwrap
 import types
 
+import app_ns
 import pytest
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 APP = (REPO / 'app.py').read_text()
-_TREE = ast.parse(APP)
 
-_APP_NAMES = {
-    'CLOUDTAK_FW_STREAM', 'CLOUDTAK_FW_WEBRTC', 'CLOUDTAK_FW_WEBRTC_ALT', '_VIDEO_LIMITS_KEY', '_VIDEO_ERROR_KEY',
-    '_video_docker_ports', '_video_port_limits', '_video_ports_closed', '_video_guard_call', '_video_port_apply',
-    '_video_port_reply', '_video_source_change', '_video_rule_parse', '_video_port_limits_clear',
-    '_video_port_lines', 'firewall_open_port_api', 'firewall_close_port_api', 'firewall_restrict_source_api',
-    'firewall_delete_rule_api', '_cloudtak_open_stream_ports', '_UFW_STATUS_ROW_RE', '_ufw_ipv4_parity_heal',
-}
+_ENTRY_POINTS = (
+    '_video_docker_ports', '_video_port_limits_clear', '_video_port_lines', 'firewall_open_port_api',
+    'firewall_close_port_api', 'firewall_restrict_source_api', 'firewall_delete_rule_api',
+    '_cloudtak_open_stream_ports', '_ufw_ipv4_parity_heal',
+)
 
 
 class Box:
@@ -52,16 +49,7 @@ class Box:
             '_cloudtak_webrtc_wanted': lambda s: True, '_cloudtak_webrtc_remote_video': lambda s: False,
             '_cloudtak_webrtc_ice_port': lambda: 8189, 'CLOUDTAK_WEBRTC_ICE_PORT': 8189,
         }
-        for node in _TREE.body:
-            if isinstance(node, ast.FunctionDef):
-                name = node.name
-            elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
-                name = node.targets[0].id
-            else:
-                continue
-            if name in _APP_NAMES:
-                exec(ast.get_source_segment(APP, node), ns)   # decorators are not included
-        self.ns = ns
+        self.ns = app_ns.load(*_ENTRY_POINTS, **ns)
 
     def _broker(self, req, timeout=None):
         self.sent.append(json.loads(json.dumps(req)))
