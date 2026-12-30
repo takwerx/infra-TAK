@@ -29680,7 +29680,8 @@ def _video_port_reply(message, port, proto, res, st2):
     note, warning = '', False
     if res is not None:
         e = res['entry']
-        allowed, denied = ', '.join(e['allow']), ', '.join(e['deny'])
+        allowed, denied = ', '.join(a for a in e['allow'] if a not in e['deny']), ', '.join(e['deny'])
+        both = ', '.join(a for a in e['allow'] if a in e['deny'])
         if not res['ok']:
             warning = True
             if e['closed'] or e['deny']:
@@ -29691,6 +29692,8 @@ def _video_port_reply(message, port, proto, res, st2):
         elif e['closed']:
             note = (f'Docker\'s video port is closed to all addresses except {allowed}.' if allowed
                     else 'Docker\'s video port is closed too.')
+            if both:
+                note += f' {both} stays refused until you delete its Deny rule.'
         elif e['deny']:
             note = f'Docker\'s video port now refuses {denied}.'
         elif e['allow']:
@@ -29705,14 +29708,15 @@ def _video_port_reply(message, port, proto, res, st2):
     return jsonify(body)
 
 
-def _video_source_change(source, action):
-    """The edit for Restrict Source: the address goes on one list and off the other."""
+def _video_source_change(source, action, backend):
+    """The edit for Restrict Source. ufw replaces the address's other rule. firewalld keeps both, and
+    the refusal wins there as it does in the guard."""
     mine, other = ('allow', 'deny') if action == 'allow' else ('deny', 'allow')
 
     def change(entry):
         if source not in entry[mine]:
             entry[mine].append(source)
-        if source in entry[other]:
+        if backend != 'firewalld' and source in entry[other]:
             entry[other].remove(source)
     return change
 
@@ -29761,7 +29765,8 @@ def _video_port_lines(settings):
     lines = []
     for (port, proto), e in sorted(_video_port_limits(settings).items()):
         if e['closed']:
-            text = 'closed' + (f' except {", ".join(e["allow"])}' if e['allow'] else '')
+            allowed = [a for a in e['allow'] if a not in e['deny']]
+            text = 'closed' + (f' except {", ".join(allowed)}' if allowed else '')
         elif e['deny']:
             text = f'refuses {", ".join(e["deny"])}'
         else:
@@ -29878,7 +29883,7 @@ def firewall_restrict_source_api():
                            capture_output=True, text=True, timeout=12)
         st2 = _firewall_status_local()
         res = _video_port_apply(port, proto, _video_source_change(
-            str(ipaddress.ip_network(source, strict=False)), action))
+            str(ipaddress.ip_network(source, strict=False)), action, be))
         return _video_port_reply(f'{action.upper()} from {source} to {port}/{proto}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500

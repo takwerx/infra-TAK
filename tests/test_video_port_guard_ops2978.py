@@ -29,7 +29,7 @@ _APP_NAMES = {
 class Box:
     """A server with a local CloudTAK: the real route functions over an in-memory firewall and broker."""
 
-    def __init__(self, installed=True, target='local', reply=None, rows=()):
+    def __init__(self, installed=True, target='local', reply=None, rows=(), backend='ufw'):
         self.settings, self.sent, self.allowed = {}, [], []
         self.reply = reply or {'ok': True}
         self.rows = list(rows)
@@ -47,7 +47,7 @@ class Box:
             '_firewall_status_local': lambda: {'supported': True, 'rules_numbered': list(self.rows)},
             '_fw_allow': lambda port, proto, **kw: (self.allowed.append((port, proto)) or True, ''),
             '_fw_remove': lambda port, proto: (True, ''),
-            '_fw_backend': lambda: 'ufw', '_sudo_wrap': lambda a: a,
+            '_fw_backend': lambda: backend, '_sudo_wrap': lambda a: a,
             'subprocess': types.SimpleNamespace(run=lambda *a, **k: None),
             '_cloudtak_webrtc_wanted': lambda s: True, '_cloudtak_webrtc_remote_video': lambda s: False,
             '_cloudtak_webrtc_ice_port': lambda: 8189, 'CLOUDTAK_WEBRTC_ICE_PORT': 8189,
@@ -135,6 +135,22 @@ def test_deny_then_allow_moves_the_address():
     assert box.rules() == {(8189, 'udp'): (False, [], ['198.51.100.9/32'])}
     box.restrict('198.51.100.9', 'allow')
     assert box.rules()[(8189, 'udp')] == (False, ['198.51.100.9/32'], [])
+
+
+def test_firewalld_keeps_the_allow_rule_under_a_deny_rule():
+    box = Box(backend='firewalld')
+    box.close()
+    box.restrict('203.0.113.7')
+    reply = box.restrict('203.0.113.7', 'deny')
+    assert box.rules() == {(8189, 'udp'): (True, ['203.0.113.7/32'], ['203.0.113.7/32'])}
+    assert 'stays refused' in reply['message'] and 'except' not in reply['message']
+    assert box.ns['_video_port_lines'](box.settings) == ['8189/udp  closed']
+    box.rows = ['[ 1] 8189/udp                   DENY IN     203.0.113.7']
+    box.ns['_firewall_status_local'] = lambda: {'supported': True, 'rules_numbered': list(box.rows),
+                                                'rules_meta': [{'kind': 'rich', 'value': 'rule'}]}
+    reply = box.post('firewall_delete_rule_api', number=1)
+    assert box.rules() == {(8189, 'udp'): (True, ['203.0.113.7/32'], [])}
+    assert 'except 203.0.113.7/32' in reply['message']
 
 
 def test_deleting_the_open_rule_closes_the_port():
