@@ -4,13 +4,13 @@
 The hub asks every visitor of port 9100 for a client certificate. Caddy has none, so a saved web port
 9100 gave a 502 on the public page. The console reads a saved 9100 as 8080, the hub's plain web port.
 
-app.py cannot be imported in a test, so the two helpers and the lines of generate_caddyfile that
-write the hub's upstream are cut out of it and run: the code under test is the shipped text.
+app.py cannot be imported in a test, so the config helper and the lines of generate_caddyfile that
+write the hub's upstream are run from its text: the code under test is the shipped text.
 """
-import ast
 import pathlib
 import textwrap
 
+import app_ns
 import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -20,11 +20,7 @@ HOST = '203.0.113.7'
 
 
 def _config(saved):
-    ns = {'_takserver_installed_local': lambda: False}
-    for node in ast.parse(APP).body:
-        if isinstance(node, ast.FunctionDef) and node.name in (
-                '_normalize_module_deployment_config', '_get_fedhub_deployment_config'):
-            exec(compile(ast.get_source_segment(APP, node), 'app.py', 'exec'), ns)
+    ns = app_ns.load('_get_fedhub_deployment_config', _takserver_installed_local=lambda: False)
     deployment = {'target_mode': 'remote', 'deployed': True, 'remote': {'host': HOST}}
     deployment.update(saved)
     return ns['_get_fedhub_deployment_config']({'fedhub_deployment': deployment})
@@ -35,8 +31,7 @@ def _reverse_proxy(saved):
     start = APP.rindex('\n', 0, APP.index("fh_port = int(fhcfg.get('web_ui_port')")) + 1
     end = APP.index('# Fed Hub: Caddy forward_auth', start)
     end = APP.rindex('\n', 0, end) + 1
-    ns = {'fhcfg': _config(saved), 'fh_remote': HOST, 'settings': {},
-          'CADDY_HTTPS_PORT_DEFAULT': 443, '_caddy_https_port': lambda s: 443}
+    ns = app_ns.load(fhcfg=_config(saved), fh_remote=HOST, settings={})
     exec(compile(textwrap.dedent(APP[start:end]), 'app.py', 'exec'), ns)
     return '\n'.join(ns['fh_rp_block'])
 
