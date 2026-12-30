@@ -214,7 +214,9 @@ def test_a_database_that_does_not_answer_is_refused_before_anything_changes(tmp_
 def test_a_snapshot_that_points_tak_at_another_database_is_refused(tmp_path):
     ns, sub, events, did = _ext(tmp_path, cc=_cc(host='127.0.0.1'))
     (ok, err), lines = _go(ns)
-    assert ok is False and '127.0.0.1' in err and 'db.example.net' in err
+    assert ok is False
+    assert 'connects TAK Server to 127.0.0.1:5432/cot' in err
+    assert 'uses the managed database db.example.net:5432/cot' in err
     assert _untouched(events, did), (events, did)
 
 

@@ -125198,7 +125198,8 @@ def _tak_rollback_external_db(target, dump_path, plog):
         if _broker_should_route() and _broker_available():
             # the dump is root-only; give the console a copy it can read
             readable = os.path.join(os.path.dirname(dump_path), '.cot.pgdump.staged')
-            subprocess.run(_sudo_wrap(['cp', dump_path, readable]), capture_output=True, check=True, timeout=1800)
+            subprocess.run(_sudo_wrap(['cp', dump_path, readable]), capture_output=True, check=True, timeout=1800,
+                           env=_tak58_long_env())
             subprocess.run(_sudo_wrap(['chown', f'{os.getuid()}:{os.getgid()}', readable]),
                            capture_output=True, check=True, timeout=30)
         oid_before = _tak_external_cot_table_oid(edb)
