@@ -29529,7 +29529,7 @@ def _tak_db_topology(settings=None):
     """v10.1.1 (F7): ground truth for WHERE TAK's CoT database actually lives —
     read from CoreConfig.xml's `<connection url="jdbc:postgresql://HOST:PORT/cot">`
     (what TAK Server itself connects to), NOT from settings alone. NE-TAK is a
-    split box whose CoreConfig points at a remote DB (172.93.50.224) but whose
+    split box whose CoreConfig points at a remote DB (203.0.113.224) but whose
     console settings never recorded two-server mode, so the GD monitors checked a
     nonexistent LOCAL postgres and showed permanent false-red — while a REAL
     remote-DB outage was invisible.
@@ -30594,11 +30594,195 @@ def firewall_preflight_api(module_key):
                     'clear': not conflicts})
 
 
+# ── CloudTAK video ports that Docker publishes (ops #2978) ──
+# Docker's own NAT and FORWARD rules take these ports past ufw and firewalld, so a closed or limited
+# port is also saved here and sent to the broker's `video_port_guard`. Nothing saved = nothing changes.
+_VIDEO_LIMITS_KEY = 'cloudtak_video_port_limits'
+_VIDEO_ERROR_KEY = 'cloudtak_video_port_guard_error'
+
+
+def _video_docker_ports():
+    return CLOUDTAK_FW_STREAM + CLOUDTAK_FW_WEBRTC + CLOUDTAK_FW_WEBRTC_ALT
+
+
+def _video_port_limits(settings):
+    """{(port, proto): {'closed', 'allow', 'deny'}} as saved."""
+    raw = settings.get(_VIDEO_LIMITS_KEY)
+    out = {}
+    for port, proto in _video_docker_ports():
+        v = raw.get(f'{port}/{proto}') if isinstance(raw, dict) else None
+        if isinstance(v, dict):
+            out[(port, proto)] = {'closed': v.get('closed') is True,
+                                  'allow': [str(a) for a in (v.get('allow') or [])],
+                                  'deny': [str(a) for a in (v.get('deny') or [])]}
+    return out
+
+
+def _video_ports_closed(settings):
+    return {k for k, v in _video_port_limits(settings).items() if v['closed']}
+
+
+def _video_guard_call(limits):
+    """Send the whole saved choice to the root broker. Returns (ok, text). Never raises."""
+    req = {'op': 'video_port_guard',
+           'rules': [{'port': p, 'proto': pr, **v} for (p, pr), v in sorted(limits.items())]}
+    try:
+        if _broker_should_route() and _broker_available():
+            r = _broker_request(req, timeout=180)
+        elif os.getuid() == 0:
+            m = _broker_module()
+            m._check_video_port_guard(req)
+            r = m._do_video_port_guard(req)
+        else:
+            return False, 'the privileged broker is not running'
+    except Exception as e:
+        print(f'video port guard: {str(e)[:300]}', flush=True)
+        return False, 'the privileged broker did not answer'
+    if r.get('ok'):
+        return True, ''
+    err = str(r.get('error') or 'the broker refused the request')[:200]
+    if 'unknown op' in err:
+        err = 'the privileged broker is older than this console: restart the server, then try again'
+    return False, err
+
+
+def _video_port_apply(port, proto, change):
+    """Edit one port's saved choice and set the Docker guard to match. None when this is not a port
+    Docker publishes for a CloudTAK on this server."""
+    if (port, proto) not in _video_docker_ports():
+        return None
+    s = load_settings()
+    if _get_cloudtak_deployment_config(s).get('target_mode') == 'remote':
+        return None
+    if not detect_modules().get('cloudtak', {}).get('installed'):
+        return None
+    limits = _video_port_limits(s)
+    entry = limits.get((port, proto)) or {'closed': False, 'allow': [], 'deny': []}
+    had_limit = bool(entry['closed'] or entry['deny'])
+    change(entry)
+    if entry['closed'] or entry['allow'] or entry['deny']:
+        limits[(port, proto)] = entry
+    else:
+        limits.pop((port, proto), None)
+    s[_VIDEO_LIMITS_KEY] = {f'{p}/{pr}': v for (p, pr), v in limits.items()}
+    save_settings(s)
+    ok, text = _video_guard_call(limits)
+    if not ok and not had_limit and not (entry['closed'] or entry['deny']):
+        ok, text = True, ''     # this port never had a limit at Docker, so there is nothing to warn about
+    s = load_settings()
+    s[_VIDEO_ERROR_KEY] = '' if ok else text
+    save_settings(s)
+    return {'ok': ok, 'error': text, 'entry': entry, 'had_limit': had_limit}
+
+
+def _video_port_reply(message, port, proto, res, st2):
+    """The route's answer, with what happened at Docker added to the message."""
+    note, warning = '', False
+    if res is not None:
+        e = res['entry']
+        allowed, denied = ', '.join(a for a in e['allow'] if a not in e['deny']), ', '.join(e['deny'])
+        both = ', '.join(a for a in e['allow'] if a in e['deny'])
+        if not res['ok']:
+            warning = True
+            if e['closed'] or e['deny']:
+                note = (f'But {port}/{proto} STAYS OPEN: Docker publishes this port and the guard could not be '
+                        f'set ({res["error"]}).')
+            else:
+                note = f'But an earlier limit on Docker\'s video port may still apply ({res["error"]}).'
+        elif e['closed']:
+            note = (f'Docker\'s video port is closed to all addresses except {allowed}.' if allowed
+                    else 'Docker\'s video port is closed too.')
+            if both:
+                note += f' {both} stays refused until you delete its Deny rule.'
+        elif e['deny']:
+            note = f'Docker\'s video port now refuses {denied}.'
+        elif res['had_limit']:
+            note = 'Docker\'s video port is open again.'
+        elif e['allow']:
+            warning = True
+            note = ('This video port is still open to every address. Close it first, then the allowed '
+                    'addresses are the only ones that can use it.')
+    body = {'success': True, 'message': f'{message}. {note}' if note else message, 'status': st2}
+    if warning:
+        body['warning'] = True
+    return jsonify(body)
+
+
+def _video_source_change(source, action, backend):
+    """The edit for Restrict Source. ufw replaces the address's other rule. firewalld keeps both, and
+    the refusal wins there as it does in the guard."""
+    mine, other = ('allow', 'deny') if action == 'allow' else ('deny', 'allow')
+
+    def change(entry):
+        if source not in entry[mine]:
+            entry[mine].append(source)
+        if backend != 'firewalld' and source in entry[other]:
+            entry[other].remove(source)
+    return change
+
+
+def _video_rule_parse(line):
+    """(port, proto, change) for a numbered rule row the operator deletes, or None. Both backends print
+    '[ N] 8189/udp  ALLOW IN  Anywhere'. An IPv6 copy '(v6)' is left alone."""
+    import ipaddress
+    import re
+    m = re.match(r'^\[\s*\d+\]\s+(\d+)/(tcp|udp)\s+(ALLOW|DENY|REJECT) IN\s+(\S+)', str(line or '').strip())
+    if not m:
+        return None
+    port, proto, action, source = int(m.group(1)), m.group(2), m.group(3), m.group(4)
+    everyone = str(ipaddress.ip_network((0, 0)))
+    try:
+        source = everyone if source == 'Anywhere' else str(ipaddress.ip_network(source, strict=False))
+    except ValueError:
+        return None
+
+    def change(entry):
+        if action == 'ALLOW' and source == everyone:
+            entry['closed'] = True          # the rule that opened the port to everyone is gone
+            return
+        key = 'allow' if action == 'ALLOW' else 'deny'
+        if source in entry[key]:
+            entry[key].remove(source)
+    return port, proto, change
+
+
+def _video_port_limits_clear(log):
+    """CloudTAK uninstall: forget the saved choice and remove the guard."""
+    s = load_settings()
+    if not s.get(_VIDEO_LIMITS_KEY):
+        return
+    s[_VIDEO_LIMITS_KEY] = {}
+    s[_VIDEO_ERROR_KEY] = ''
+    save_settings(s)
+    ok, text = _video_guard_call({})
+    log('cloudtak uninstall: video port guard removed' if ok
+        else f'cloudtak uninstall: ⚠ video port guard not removed: {text}')
+
+
+def _video_port_lines(settings):
+    """What the Firewall page lists for ports held at Docker."""
+    failed = settings.get(_VIDEO_ERROR_KEY) or ''
+    lines = []
+    for (port, proto), e in sorted(_video_port_limits(settings).items()):
+        if e['closed']:
+            allowed = [a for a in e['allow'] if a not in e['deny']]
+            text = 'closed' + (f' except {", ".join(allowed)}' if allowed else '')
+        elif e['deny']:
+            text = f'refuses {", ".join(e["deny"])}'
+        else:
+            continue
+        lines.append(f'{port}/{proto}  {text}')
+    if failed:
+        lines.append(f'WARNING: the last change was not applied at Docker: {failed}')
+    return lines
+
+
 @app.route('/api/firewall/status')
 @login_required
 def firewall_status_api():
     st = _firewall_status_local()
     st['labels'] = _fw_labels_load()   # ops #2175: operator labels, shown next to each rule
+    st['video_ports'] = _video_port_lines(load_settings())   # ops #2978
     return jsonify(st)
 
 
@@ -30625,7 +30809,8 @@ def firewall_open_port_api():
             return jsonify({'success': False, 'error': (msg or 'firewall command failed')[:160], 'status': st2}), 500
         if comment:
             _fw_label_set(port, proto, comment)
-        return jsonify({'success': True, 'message': f'Opened {port}/{proto}', 'status': st2})
+        res = _video_port_apply(port, proto, lambda e: e.update(closed=False))
+        return _video_port_reply(f'Opened {port}/{proto}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -30649,7 +30834,8 @@ def firewall_close_port_api():
         if not ok:
             return jsonify({'success': False, 'error': (msg or 'firewall command failed')[:160], 'status': st2}), 500
         _fw_labels_prune(st2)
-        return jsonify({'success': True, 'message': f'Closed {port}/{proto}', 'status': st2})
+        res = _video_port_apply(port, proto, lambda e: e.update(closed=True))
+        return _video_port_reply(f'Closed {port}/{proto}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -30696,7 +30882,9 @@ def firewall_restrict_source_api():
             subprocess.run(_sudo_wrap(['ufw', action, 'from', source, 'to', 'any', 'port', str(port), 'proto', proto]),
                            capture_output=True, text=True, timeout=12)
         st2 = _firewall_status_local()
-        return jsonify({'success': True, 'message': f'{action.upper()} from {source} to {port}/{proto}', 'status': st2})
+        res = _video_port_apply(port, proto, _video_source_change(
+            str(ipaddress.ip_network(source, strict=False)), action, be))
+        return _video_port_reply(f'{action.upper()} from {source} to {port}/{proto}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -30713,6 +30901,9 @@ def firewall_delete_rule_api():
         return jsonify({'success': False, 'error': st.get('error') or 'No supported firewall (UFW/firewalld) available'}), 400
     try:
         be = _fw_backend()
+        rows = st.get('rules_numbered') or []       # read before the delete: the numbers move
+        video = next((_video_rule_parse(r) for r in rows
+                      if str(r).replace(' ', '').startswith(f'[{number}]')), None)
         if be == 'firewalld':
             # firewalld has no rule numbering — map the displayed [ N] to the Nth entry
             # of rules_meta (same order as the rendered rows) and remove the precise
@@ -30736,7 +30927,9 @@ def firewall_delete_rule_api():
             subprocess.run(_sudo_wrap(['ufw', '--force', 'delete', str(number)]), capture_output=True, text=True, timeout=12)
         st2 = _firewall_status_local()
         _fw_labels_prune(st2)
-        return jsonify({'success': True, 'message': f'Deleted rule #{number}', 'status': st2})
+        res = _video_port_apply(*video) if video else None
+        port, proto = video[:2] if video else (None, None)
+        return _video_port_reply(f'Deleted rule #{number}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -31091,7 +31284,7 @@ def _f2b_own_addresses():
     """The box's OWN addresses — never bannable. A machine must not ban itself.
 
     Hit for real on test8, 2026-07-27: five failed logins driven from the box itself
-    made the Authentik jail ban 63.250.55.132 — the box's own public IP — and ufw
+    made the Authentik jail ban the box's own public IP — and ufw
     duly installed rules dropping it on EVERY port. Anything that reaches the box via
     its own public address is then severed: a service dialling its own FQDN, a
     health check, a loopback-through-the-edge path. Nothing in the ignore list
@@ -31835,8 +32028,13 @@ def _ufw_ipv4_parity_heal(plog=None):
                 v6.add(key)
         elif not m.group('src').endswith('(v6)'):
             v4.append(key)
+    try:
+        # ops #2978: Delete rule removes one family only, so a closed video port can keep its (v6) row.
+        closed = {('allow', f'{p}/{pr}') for p, pr in _video_ports_closed(load_settings())}
+    except Exception:
+        closed = set()
     added = []
-    for action, to in sorted(v6 - set(v4)):
+    for action, to in sorted(v6 - set(v4) - closed):
         rr = subprocess.run(_sudo_wrap(['ufw', action, to]), capture_output=True, text=True, timeout=120)
         if rr.returncode == 0:
             added.append(f'{action} {to}')
@@ -33885,7 +34083,7 @@ def _f2b_tak_ban_details(ips, bantime, jail='takserver', lines=None):
 # v10.3.4 W5 — "Devices TAK is refusing" (help-desk view). TAK names a device when it
 # subscribes, never when it's refused, so the refused address is tied back to the last
 # subscription seen from it:
-#   ... Set client for subscription: tls:9 to TAKWERX-S22 (ANDROID-54a5195bbd8830c2) source=98.97.143.175:48746
+#   ... Set client for subscription: tls:9 to TAKWERX-S22 (ANDROID-54a5195bbd8830c2) source=203.0.113.175:48746
 # The callsign and UID are set by the DEVICE: they're shown escaped and never enter SQL.
 _F2B_TAK_TS_RE = re.compile(r'^(\d{4}-\d{2}-\d{2}-\d{2}:\d{2}:\d{2})')
 _F2B_TAK_SUB_RE = re.compile(r'Set client for subscription: \S+ to (?P<callsign>.*) \((?P<uid>[^()\s]+)\) '
@@ -45054,6 +45252,7 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
         if proxy_app_failed:
             plog("✗ Federation Hub runs, but the Authentik application 'Federation Hub' was not made, so the site answers 404.")
             plog('  Run Deploy again when Authentik is healthy.')
+        _fedhub_ui_tls_refresh(cfg, plog)
         status_dict.update({'running': False, 'complete': True, 'error': proxy_app_failed})
         _caddy_regenerate_if_fqdn()
     except Exception as e:
@@ -45633,6 +45832,8 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
         save_settings(settings)
 
         plog('✓ federation-hub is active')
+        _fedhub_ui_tls_refresh(cfg, plog)
+        _caddy_regenerate_if_fqdn()
         plog('━━━ Rotation complete ━━━')
         plog('Import the new webadmin-fed.p12 in your browser before next login.')
         fedhub_rotate_status.update({'running': False, 'complete': True, 'error': False})
@@ -55452,6 +55653,94 @@ def _nodered_no_sso_lines(nodered_up, login):
             '    }']
 
 
+# ops #3006: Caddy checks the Federation Hub certificate on the HTTPS web ports. The hub has its
+# own CA, and its certificate names the host name the hub had at deploy time, so the console reads
+# the CA chain and that name over its SSH link to the hub.
+_FEDHUB_UI_HTTPS_PORTS = (9100, 8446)
+# The content hash in the name changes the Caddyfile text, so Caddy reloads a new CA.
+_FEDHUB_UI_CA_PATH = '/etc/caddy/infratak-fedhub-ca-{}.pem'
+_fedhub_ui_tls_missed = {}
+
+
+def _fedhub_ui_served_chain(cfg, port):
+    """The PEM certificates the hub serves on `port`, leaf first, read on the hub itself."""
+    _, out = _module_run(
+        cfg, f'timeout 10 openssl s_client -connect 127.0.0.1:{int(port)} -showcerts </dev/null 2>/dev/null',
+        timeout=25)
+    return re.findall(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', out or '', re.S)
+
+
+def _fedhub_ui_cert_name(leaf_pem):
+    """The first usable name in the certificate's subjectAltName, or ''."""
+    r = subprocess.run(['openssl', 'x509', '-noout', '-ext', 'subjectAltName'],
+                       input=leaf_pem, capture_output=True, text=True, timeout=10)
+    for name in re.findall(r'(?:DNS|IP Address):([^,\n]*)', r.stdout or ''):
+        name = name.strip()
+        # The name goes into the Caddyfile: a host name or an address, nothing else.
+        if re.fullmatch(r'[A-Za-z0-9._:-]+', name):
+            return name
+    return ''
+
+
+def _fedhub_ui_tls_pin(cfg, refresh=False, wait=0):
+    """{'host', 'port', 'name', 'ca_path'} for Caddy's check of the hub's HTTPS web port, or None.
+
+    The stored value is used until the hub's address or port changes. `refresh` reads the hub
+    again; `wait` gives a restarted hub that many seconds to answer. A failed read keeps the
+    stored value. Never raises."""
+    try:
+        host = (cfg.get('remote', {}).get('host') or '').strip()
+        port = int(cfg.get('web_ui_port') or 8080)
+        if cfg.get('target_mode') != 'remote' or not host or port not in _FEDHUB_UI_HTTPS_PORTS:
+            return None
+        state_path = os.path.join(CONFIG_DIR, 'fedhub_ui_tls.json')
+        pin = None
+        try:
+            with open(state_path) as f:
+                stored = json.load(f)
+            if (stored['host'], stored['port']) == (host, port) and os.path.exists(stored['ca_path']):
+                pin = stored
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        if pin and not refresh:
+            return pin
+        if not refresh and time.time() - _fedhub_ui_tls_missed.get((host, port), 0) < 60:
+            return None
+        deadline = time.time() + wait
+        chain = _fedhub_ui_served_chain(cfg, port)
+        while not chain and time.time() < deadline:
+            time.sleep(5)
+            chain = _fedhub_ui_served_chain(cfg, port)
+        name = _fedhub_ui_cert_name(chain[0]) if chain else ''
+        if not name:
+            _fedhub_ui_tls_missed[(host, port)] = time.time()
+            why = 'its certificate has no usable name' if chain else 'no certificate came back'
+            print(f'Federation Hub web certificate on port {port}: {why}', flush=True)
+            return pin
+        ca = '\n'.join(chain[1:] or chain) + '\n'
+        ca_path = _FEDHUB_UI_CA_PATH.format(hashlib.sha256(ca.encode()).hexdigest()[:12])
+        _write_priv(ca_path, ca, perm=0o644)
+        pin = {'host': host, 'port': port, 'name': name, 'ca_path': ca_path}
+        with open(state_path, 'w') as f:
+            json.dump(pin, f)
+        _fedhub_ui_tls_missed.pop((host, port), None)
+        return pin
+    except Exception as e:
+        print(f'Federation Hub web certificate could not be read: {e}', flush=True)
+        return None
+
+
+def _fedhub_ui_tls_refresh(cfg, plog):
+    """After a step that restarted the hub, read its certificate again for Caddy."""
+    if cfg.get('target_mode') != 'remote' or int(cfg.get('web_ui_port') or 8080) not in _FEDHUB_UI_HTTPS_PORTS:
+        return
+    if _fedhub_ui_tls_pin(cfg, refresh=True, wait=120):
+        plog('✓ Caddy checks the Federation Hub web certificate')
+    else:
+        plog('⚠ Could not read the Federation Hub web certificate. The public Fed Hub page stays '
+             'closed until it can; restart the console to try again.')
+
+
 def _caddy_save_first_copy(prev_text):
     """Keep the Caddyfile an operator had before infra-TAK first replaced it (ops #1343).
 
@@ -56023,7 +56312,12 @@ def generate_caddyfile(settings=None):
             fh_rp_block.append(f"    transport http {{")
             if fh_upstream_scheme == 'https':
                 fh_rp_block.append(f"        tls")
-                fh_rp_block.append(f"        tls_insecure_skip_verify")
+                # ops #3006: with no pin Caddy checks against the system CAs and refuses the hub.
+                fh_tls = _fedhub_ui_tls_pin(fhcfg)
+                if fh_tls:
+                    fh_trust = 'tls_trust_pool file' if _caddy_supports_trust_pool() else 'tls_trusted_ca_certs'
+                    fh_rp_block.append(f"        tls_server_name {fh_tls['name']}")
+                    fh_rp_block.append(f"        {fh_trust} {fh_tls['ca_path']}")
             fh_rp_block.append(f"        read_timeout 120s")
             fh_rp_block.append(f"        write_timeout 120s")
             fh_rp_block.append(f"    }}")
@@ -71637,6 +71931,11 @@ def _cloudtak_close_firewall(cfg, log=None):
                                capture_output=True, text=True, timeout=20)
             except Exception:
                 pass
+    if cfg.get('target_mode') != 'remote':
+        try:
+            _video_port_limits_clear(_log)      # ops #2978
+        except Exception as e:
+            _log(f"cloudtak uninstall: ⚠ video port guard not removed: {str(e)[:100]}")
     if closed:
         _log(f"cloudtak uninstall: firewall closed {', '.join(closed)}")
     if failed:
@@ -71662,6 +71961,12 @@ def _cloudtak_open_stream_ports(log=None):
         if _cloudtak_webrtc_wanted(_s) and not _cloudtak_webrtc_remote_video(_s):
             ports += list(CLOUDTAK_FW_WEBRTC_ALT if _cloudtak_webrtc_ice_port() != CLOUDTAK_WEBRTC_ICE_PORT
                           else CLOUDTAK_FW_WEBRTC)
+    except Exception:
+        pass
+    try:
+        # ops #2978: a port the operator closed is not opened again by a deploy or an update.
+        _closed = _video_ports_closed(load_settings())
+        ports = [p for p in ports if p not in _closed]
     except Exception:
         pass
     for port, proto in ports:
@@ -128299,6 +128604,102 @@ def console_stack_backup_status_api():
                     'result': j.get('ok'), 'error': j.get('error') or '', 'log': (j.get('log') or [])[-200:]})
 
 
+# ── Encrypted backup downloads (ops #2979) ─────────────────────────────────────────────────
+# The console keeps only a PUBLIC GPG key. A backup or TAK snapshot that leaves the box is
+# encrypted to it, so only the operator, who holds the secret key, can read the copy. Copies
+# that stay on the box (root-only, same disk as the live secrets) are not changed: the
+# pre-update backup, the OS-upgrade backup and same-box restore work as before.
+def _backup_encryption_prepare():
+    """(cfg, None): encrypt the download to cfg. (None, None): no key saved, download as before.
+    (None, message): refuse the download. There is no plain-text fallback once a key is saved."""
+    cfg = load_settings().get('backup_encryption') or {}
+    if not cfg.get('enabled'):
+        return None, None
+    try:
+        import backup_crypto
+        if not backup_crypto.ensure_gpg(lambda: _pkg_install(['gnupg2'] if _pkg_mgr() == 'dnf' else ['gnupg'],
+                                                             timeout=300)):
+            return None, backup_crypto.ERR_NO_GPG
+        ok, why = backup_crypto.check_encrypt(cfg.get('public_key') or '', cfg.get('fingerprint') or '')
+        if not ok:
+            return None, why + ' The download is refused so that no plain-text copy leaves the box.'
+    except Exception:
+        return None, 'The backup encryption check failed. The download is refused so that no plain-text copy leaves the box.'
+    return cfg, None
+
+
+@app.route('/api/console/backup-encryption', methods=['GET'])
+@login_required
+def console_backup_encryption_status_api():
+    cfg = load_settings().get('backup_encryption') or {}
+    try:
+        import backup_crypto
+        gpg_ok = backup_crypto.gpg_available()
+    except Exception:
+        gpg_ok = False
+    on = bool(cfg.get('enabled'))
+    return jsonify({'ok': True, 'enabled': on, 'gpg': gpg_ok,
+                    'fingerprint': cfg.get('fingerprint') or '' if on else '',
+                    'uid': cfg.get('uid') or '' if on else '',
+                    'set_at': cfg.get('set_at') or '' if on else ''})
+
+
+@app.route('/api/console/backup-encryption', methods=['POST'])
+@login_required
+def console_backup_encryption_set_api():
+    """Save the PUBLIC key that downloaded backups are encrypted to. Console password required.
+    A secret key, a revoked or expired key and a key that cannot encrypt are refused."""
+    data = request.get_json(silent=True) or {}
+    denied = _require_admin_password({'password': data.get('admin_password') or data.get('password') or ''})
+    if denied:
+        return denied
+    try:
+        import backup_crypto
+        if not backup_crypto.ensure_gpg(lambda: _pkg_install(['gnupg2'] if _pkg_mgr() == 'dnf' else ['gnupg'],
+                                                             timeout=300)):
+            return jsonify({'ok': False, 'error': backup_crypto.ERR_NO_GPG}), 503
+        armored = data.get('public_key')
+        if not isinstance(armored, str):
+            return jsonify({'ok': False, 'error': backup_crypto.ERR_NOT_ARMORED}), 400
+        v = backup_crypto.inspect_public_key(armored)
+        if not v.get('ok'):
+            return jsonify({'ok': False, 'error': v.get('error') or 'That key is refused.'}), 400
+        ok, why = backup_crypto.check_encrypt(armored.strip(), v['fingerprint'])
+        if not ok:
+            return jsonify({'ok': False, 'error': why}), 400
+    except Exception:
+        return jsonify({'ok': False, 'error': 'The key check failed. See the console log.'}), 500
+    s = load_settings()
+    s['backup_encryption'] = {'enabled': True, 'public_key': armored.strip() + '\n',
+                              'fingerprint': v['fingerprint'], 'uid': v.get('uid') or '',
+                              'set_at': datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}
+    save_settings(s)
+    try:
+        audit('backup-encryption:set', 'fingerprint=' + v['fingerprint'])
+    except Exception:
+        pass
+    return jsonify({'ok': True, 'fingerprint': v['fingerprint'], 'uid': v.get('uid') or ''})
+
+
+@app.route('/api/console/backup-encryption', methods=['DELETE'])
+@login_required
+def console_backup_encryption_remove_api():
+    """Stop encrypting downloads. Console password required: it lets plain-text copies leave the box."""
+    data = request.get_json(silent=True) or {}
+    denied = _require_admin_password({'password': data.get('admin_password') or data.get('password') or ''})
+    if denied:
+        return denied
+    s = load_settings()
+    old = s.get('backup_encryption') or {}
+    s.pop('backup_encryption', None)
+    save_settings(s)
+    try:
+        audit('backup-encryption:remove', 'fingerprint=' + (old.get('fingerprint') or ''))
+    except Exception:
+        pass
+    return jsonify({'ok': True})
+
+
 @app.route('/api/console/stack-backup/<label>/download', methods=['POST'])
 @login_required
 def console_stack_backup_download_api(label):
@@ -128314,6 +128715,15 @@ def console_stack_backup_download_api(label):
         return denied
     if not any(b.get('label') == label for b in (load_settings().get('stack_backups') or [])):
         return jsonify({'error': 'backup not found'}), 404
+    # ops #2979: with a backup key saved, the download is encrypted to it. Checked before the bundle is
+    # staged, so a broken gpg or key fails in a second and never ends as a plain-text download.
+    enc, enc_err = _backup_encryption_prepare()
+    if enc_err:
+        return jsonify({'error': enc_err}), 503
+    if request.form.get('check') == '1':
+        # The page asks this first (password and key are good), so a refusal shows on the page and the
+        # real form post, which the browser turns into the file download, never navigates away.
+        return jsonify({'ok': True, 'encrypted': True} if enc else {'ok': True})
     src = os.path.join(STACK_BACKUP_DIR, label)
     tak = os.path.join(SNAPSHOT_DIR, label)
     # '.dl-' cannot collide with a backup label (labels start alphanumeric), and the
@@ -128339,7 +128749,20 @@ def console_stack_backup_download_api(label):
             pass
         return jsonify({'error': f'could not stage the backup for download: {str(e)[:200]}'}), 500
 
+    def _drop_staging():
+        try:
+            subprocess.run(_sudo_wrap(['rm', '-rf', staging]), capture_output=True, timeout=120)
+        except Exception:
+            pass
+
     def _stream():
+        if enc:
+            # ops #2979: tar | gpg. A gpg failure raises, so the download ends broken, never as plain text.
+            import backup_crypto
+            yield from backup_crypto.encrypted_stream(staging, label,
+                                                      enc['public_key'], enc['fingerprint'],
+                                                      on_done=_drop_staging)
+            return
         proc = subprocess.Popen(['tar', '-czf', '-', '-C', staging, label],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
@@ -128357,10 +128780,13 @@ def console_stack_backup_download_api(label):
                 pass
 
     try:
-        audit('stack-backup:download', label)
+        audit('stack-backup:download', label + (' (encrypted to ' + enc['fingerprint'] + ')' if enc else ''))
     except Exception:
         pass
     from flask import Response
+    if enc:
+        return Response(_stream(), headers={'Content-Disposition': f'attachment; filename="{label}.tar.gz.gpg"',
+                                            'Content-Type': 'application/octet-stream'})
     return Response(_stream(), headers={'Content-Disposition': f'attachment; filename="{label}.tar.gz"',
                                         'Content-Type': 'application/gzip'})
 
@@ -129168,10 +129594,14 @@ def takserver_snapshot_download_api(label):
     snap_path = os.path.join(SNAPSHOT_DIR, safe_label)
     if not os.path.isdir(snap_path):
         return jsonify({'error': 'Snapshot not found'}), 404
+    # ops #2979: with a backup key saved, the download is encrypted to it (see the stack-backup download).
+    enc, enc_err = _backup_encryption_prepare()
+    if enc_err:
+        return jsonify({'error': enc_err}), 503
     if request.form.get('check') == '1':
         # The page asks this first, so a wrong password shows in its dialog and the real
         # form post (which the browser turns into the file download) never navigates away.
-        return jsonify({'ok': True})
+        return jsonify({'ok': True, 'encrypted': True} if enc else {'ok': True})
 
     # v10.0.5 non-root: the snapshot tree under /opt/tak/snapshots is root-owned
     # (config/keystores often 0600). tar run as takwerx would SILENTLY skip the
@@ -129204,7 +129634,19 @@ def takserver_snapshot_download_api(label):
             return jsonify({'error': 'Could not stage snapshot for download. '
                                      'See the console log for the reason.'}), 500
 
+    def _drop_staging():
+        if staging:
+            try: subprocess.run(_sudo_wrap(['rm', '-rf', staging]), capture_output=True, timeout=60)
+            except Exception: pass
+
     def _stream():
+        if enc:
+            # ops #2979: tar | gpg. A gpg failure raises, so the download ends broken, never as plain text.
+            import backup_crypto
+            yield from backup_crypto.encrypted_stream(src_dir, safe_label,
+                                                      enc['public_key'], enc['fingerprint'],
+                                                      on_done=_drop_staging)
+            return
         # Stream tar directly from disk — no in-memory buffering.
         # ops #2610: '--' ends the options, so a snapshot named '-I...' is a folder name to
         # tar, never an option (the label rule allows a leading '-').
@@ -129227,10 +129669,13 @@ def takserver_snapshot_download_api(label):
                 except Exception: pass
 
     try:
-        audit('tak_snapshot_download', f'label={safe_label}')
+        audit('tak_snapshot_download', f'label={safe_label}' + (f' encrypted={enc["fingerprint"]}' if enc else ''))
     except Exception:
         pass
     from flask import Response
+    if enc:
+        return Response(_stream(), headers={'Content-Disposition': f'attachment; filename="{safe_label}.tar.gz.gpg"',
+                                            'Content-Type': 'application/octet-stream'})
     return Response(
         _stream(),
         headers={
@@ -131155,7 +131600,7 @@ def _tak58_db_tls_expected():
 def _tak58_s1_carry_db_tls(s1, say):
     """Carry infra-TAK's database TLS from the OLD cluster onto the freshly upgraded one.
 
-    WHY THIS EXISTS (measured on test8 / Server One 190.102.110.222, 2026-09-27).
+    WHY THIS EXISTS (measured on a two-server test box, 2026-09-27).
     `_enable_server_one_db_tls()` puts four managed lines marked `# infra-TAK-dbtls` into
     Server One's postgresql.conf, keeps the cert/key INSIDE that cluster's data directory,
     and adds a `hostssl` rule to pg_hba.conf. `pg_upgradecluster` builds the new cluster with
@@ -147120,13 +147565,11 @@ def _startup_converge_mediamtx_moq():
         print('Startup migration: mediamtx MoQ converge warning (non-fatal): %s' % _e)
 
 
-# ops #2877: Caddy proxies `/hls-proxy/*` to MediaMTX's HLS server on 127.0.0.1:8888, so every outside
-# viewer reaches MediaMTX as 127.0.0.1. The stock user `any` (ips 127.0.0.1, ::1) may read, publish and
-# use the API without a password. Only `hlsTrustedProxies: ['127.0.0.1']` makes MediaMTX take the
-# viewer's address from Caddy's X-Forwarded-For (Caddy overwrites it) instead of the socket address.
+# ops #2877: Caddy proxies `/hls-proxy/*` to MediaMTX's HLS server on 127.0.0.1:8888, so Caddy's address
+# (127.0.0.1) is a trusted proxy. `hlsTrustedProxies: ['127.0.0.1']` makes MediaMTX take the client's
+# address from Caddy's X-Forwarded-For (Caddy overwrites it) instead of the socket address.
 # The templates have written the key since Feb 2026, but a file from before that, or from another
-# installer, has no key, and no update step added it: an outside request with no sign-in got 200 (read
-# only; box test Dec 28, 2026: no key = 200, key = 401).
+# installer, has no key, and no update step added it. Test results are in the private notes.
 _MTX_HLS_TRUSTED_KEY = 'hlsTrustedProxies'
 _MTX_HLS_TRUSTED_LINE = "hlsTrustedProxies: ['127.0.0.1']"
 
@@ -147140,8 +147583,7 @@ def _mediamtx_hls_trusted_proxy_patch(text):
         return text
     return (text.rstrip('\n') + '\n\n'
             '# infra-TAK (ops #2877): Caddy is the only thing that reaches this HLS server, so its\n'
-            "# address (127.0.0.1) is a trusted proxy. Without this line every outside viewer looks like\n"
-            '# localhost and the stock `any` user reads without a login.\n'
+            "# address (127.0.0.1) is a trusted proxy.\n"
             + _MTX_HLS_TRUSTED_LINE + '\n')
 
 
@@ -147166,7 +147608,7 @@ def _mediamtx_binary_knows_key(path, key):
 
 def _startup_converge_mediamtx_hls_trusted_proxy():
     """ops #2877: add `hlsTrustedProxies: ['127.0.0.1']` to an existing mediamtx.yml that has none, so
-    an outside request through Caddy is not taken for localhost (see the note above the patch).
+    Caddy's address is a trusted proxy (see the note above the patch).
     Skipped, with one log line, when the installed MediaMTX does not know the key. Restarts MediaMTX
     only when the file changed and the operator has not stopped it. Idempotent."""
     try:
@@ -147179,8 +147621,8 @@ def _startup_converge_mediamtx_hls_trusted_proxy():
         if patched == cur:
             return
         if not _mediamtx_binary_knows_key(binary, _MTX_HLS_TRUSTED_KEY):
-            print('Startup migration: ⚠ MediaMTX is too old to know hlsTrustedProxies, so an outside HLS '
-                  'viewer still looks like localhost. Update MediaMTX, then restart the console (ops #2877)')
+            print('Startup migration: ⚠ MediaMTX is too old to know hlsTrustedProxies, so the key was not '
+                  'added. Update MediaMTX, then restart the console (ops #2877)')
             return
         _write_priv(cfg_path, patched)
         st = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mediamtx']),
@@ -147188,8 +147630,8 @@ def _startup_converge_mediamtx_hls_trusted_proxy():
         if (st.stdout or '').strip() != 'inactive':
             subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']),
                            capture_output=True, timeout=60)
-        print('Startup migration: ✓ MediaMTX: added hlsTrustedProxies 127.0.0.1, so an outside HLS viewer '
-              'through Caddy must sign in (ops #2877)')
+        print('Startup migration: ✓ MediaMTX: added hlsTrustedProxies 127.0.0.1 (Caddy is a trusted '
+              'proxy) (ops #2877)')
     except PermissionError:
         pass
     except Exception as _e:
@@ -154997,9 +155439,8 @@ def _startup_migrations():
         except Exception as _mtx_moq_e:
             print(f"Startup migration: mediamtx MoQ converge error (non-fatal): {_mtx_moq_e}", flush=True)
 
-        # ops #2877 — an old mediamtx.yml with no hlsTrustedProxies lets an outside viewer through Caddy
-        # read without signing in (Caddy is localhost to MediaMTX). Right after the MoQ converge: both
-        # edit the file and both may restart mediamtx, before the SSL converge below judges the restart.
+        # ops #2877 — add hlsTrustedProxies (Caddy's address) to an older mediamtx.yml that lacks it.
+        # Right after the MoQ converge: both edit the file and both may restart mediamtx, before the SSL converge below judges the restart.
         try:
             _startup_converge_mediamtx_hls_trusted_proxy()
         except Exception as _mtx_hlstp_e:
@@ -155264,6 +155705,7 @@ def _startup_migrations():
 
             # Always regenerate Caddyfile when Fed Hub is deployed (port fixes, Fed Hub vhost, etc.)
             if fh_cfg.get('deployed') and (s.get('fqdn') or '').strip():
+                _fedhub_ui_tls_pin(fh_cfg, refresh=True)   # ops #3006: a changed hub certificate
                 generate_caddyfile(s)
                 _caddy_reload()
                 print("Startup migration: Caddyfile regenerated + Caddy reloaded")

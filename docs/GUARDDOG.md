@@ -63,7 +63,7 @@ Guard Dog is designed so that **a restart does not trigger another monitor to re
 
 ## Health endpoint
 
-Guard Dog runs a small HTTP service on **port 8080**. The path `/health` returns 200 when TAK Server is considered healthy (port 8089 and processes). infra-TAK's Caddy config also exposes this as `https://<infratak-host>/health`, so Uptime Robot can check over normal HTTPS/443 without opening 8080 publicly. **Use that URL as-is (no port)** in Uptime Robot.
+Guard Dog runs a small HTTP service on **port 8080**. The path `/health` returns 200 when TAK Server is considered healthy (port 8089 and processes; only port 8089 when [another tool runs TAK Server](#scope)). infra-TAK's Caddy config also exposes this as `https://<infratak-host>/health`, so Uptime Robot can check over normal HTTPS/443 without opening 8080 publicly. **Use that URL as-is (no port)** in Uptime Robot.
 
 ### Dedicated health domain (e.g. health.example.com)
 
@@ -111,7 +111,7 @@ In **two-server** mode, Guard Dog deploys a small **health agent** on Server One
 
 Configure an alert email in the Guard Dog **Notifications** section. **All Guard Dog email alerts** (monitors, updates, cert expiry, etc.) are sent through the **Email Relay** you set up (e.g. Brevo SMTP): the watch scripts call the console, which sends via the same path as the "Send test email" button. No system `mail` command is used. Optional SMS (Twilio or Brevo) can be set for critical alerts.
 
-**Which server?** Every alert includes the server identity so you can tell which host sent it when monitoring multiple infra-TAK servers. In **Guard Dog → Notifications** you can set an optional **Server nickname** (e.g. Production, Staging). Alerts then show the nickname plus IP/FQDN (e.g. `Production (63.250.55.132)`). Without a nickname, the subject and body use your configured FQDN and IP from **Settings**, or the OS hostname if neither is set. Use **Save email & nickname** to apply the nickname without redeploying; re-deploy or **Update** after changing server IP or FQDN to refresh the identifier.
+**Which server?** Every alert includes the server identity so you can tell which host sent it when monitoring multiple infra-TAK servers. In **Guard Dog → Notifications** you can set an optional **Server nickname** (e.g. Production, Staging). Alerts then show the nickname plus IP/FQDN (e.g. `Production (203.0.113.10)`). Without a nickname, the subject and body use your configured FQDN and IP from **Settings**, or the OS hostname if neither is set. Use **Save email & nickname** to apply the nickname without redeploying; re-deploy or **Update** after changing server IP or FQDN to refresh the identifier.
 
 ### Update notifications (infra-TAK, Authentik, MediaMTX, CloudTAK, TAK Portal)
 
@@ -167,7 +167,7 @@ Guard Dog monitors **TAK Server** (port 8089, processes, PostgreSQL, CoT DB size
 
 The post-start orchestrator still waits for TAK Server and still opens the 8089 client gate, but neither restarts messaging nor recycles client sessions. Its unit still pulls `takserver.service` up at boot (`Wants=`), and TAK Server's boot sequencer still runs; a tool that decides when TAK Server starts should stop it with an `ExecCondition` drop-in or mask the unit, not only disable it.
 
-`/health` reports `"tak": "managed externally"` instead of the TAK Server checks, without the tool's name, since it needs no sign-in; on a two-server install it still checks the remote database, and `healthy` follows that. So `healthy` can be true while TAK Server is down: watch TAK Server itself with the outside tool, or point an uptime monitor at port 8089. The CoT database size and retention alerts, the reboot detector, host checks (disk, network, certificates) and the other modules carry on as before.
+`/health` then checks TAK Server only by whether something listens on port 8089 on this host: with nothing there it returns 503, during a planned stop by the outside tool too. It does not check `takserver.service` or the messaging and API processes, since the tool may run TAK Server its own way, so it can say healthy while the API is down. A container's published port or a proxy on this host can keep 8089 listening while TAK Server is down, and a Kubernetes `hostPort` or Service can forward 8089 with no listener on the host, where `/health` stays 503: there, watch TAK Server with the outside tool. It adds `"tak": "managed externally"`, without the tool's name, since it needs no sign-in; on a two-server install it still checks the remote database. The CoT database size and retention alerts, the reboot detector, host checks (disk, network, certificates) and the other modules carry on as before.
 
 ## Certificate Rotation Workflow
 

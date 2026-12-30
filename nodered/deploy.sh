@@ -1266,8 +1266,12 @@ if [ "$NR_READY" = "true" ] && [ -f "$NR_CTX_GLOBAL" ]; then
   # v10.1.6: exec-pipe transport (RO-cert boxes fail docker-cp-into-running-container).
   # ops #2548 (Security): the file holds the Skydio token and viewer password, so it is mode 600
   # inside the container too. Pipe it in as the node-red user (never docker cp: that makes a
-  # root-owned 600 file the in-container curl, also node-red, could not read). rm first so a
-  # leftover file of another owner cannot block the write.
+  # root-owned 600 file the in-container curl, also node-red, could not read).
+  # ops #3013: 10.5.1 pushed this same name with docker cp, so an update from 10.5.1 finds a
+  # root-owned (and 644) file. Container /tmp is sticky and the container drops all caps, so
+  # node-red cannot rm or overwrite it; `set -e` then stopped this script and skipped the restore
+  # and the latest.json snapshot. Remove it as root first (root owns it, so the sticky bit allows it).
+  docker exec --user root "$CONTAINER" rm -f /tmp/ctx_deploy_restore.json 2>/dev/null || true
   docker exec -i "$CONTAINER" sh -c 'umask 077; rm -f /tmp/ctx_deploy_restore.json; cat > /tmp/ctx_deploy_restore.json' < "$NR_CTX_GLOBAL"
   _RESTORE_RESP=$(docker exec "$CONTAINER" curl -sf --max-time 15 \
     -X POST http://localhost:1880/config/deploy-restore \
