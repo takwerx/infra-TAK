@@ -1827,7 +1827,7 @@ def _mode_lets_go_write(mode):
     return False
 
 
-def _check_docker(argv, cwd=None):
+def _check_docker(argv, cwd=None, input_b64=None):
     """docker is inherently root-equivalent (run -v /:/host, --privileged, the
     docker.sock). We can't make it least-privilege in one pass — that's flagged
     in PLAN-v10.0.5 as core follow-on work. This first cut blocks the most
@@ -1874,12 +1874,13 @@ def _check_docker(argv, cwd=None):
         _check_docker_container_flags(argv[2:], f'docker {sub}')
     elif sub == 'exec':
         _check_docker_exec_flags(argv[2:], 'docker exec')
+        _check_docker_exec_pg(argv[2:], 'docker exec', input_b64)       # ops #2982
     elif sub == 'cp':
         _check_docker_cp(argv)
     elif sub == 'volume':
         _check_docker_volume(argv)
     elif sub == 'compose':
-        _check_docker_compose(argv)
+        _check_docker_compose(argv, input_b64)
     elif sub in ('save', 'build', 'buildx'):
         _check_docker_build_save(argv)
     if sub in ('run', 'create', 'start', 'restart', 'compose'):
@@ -2000,12 +2001,13 @@ def _docker_walk_flags(args, value_flags, bool_flags, what):
     service or container name). value is None for a boolean flag without `=`.
     Unknown flags are refused (fail-closed). Handles `--f=v`, `--f v`, `-v x`,
     `-v/x` (attached) and bundled booleans `-it`; a bundle that holds a value flag
-    (`-dv /:/host`) is refused."""
+    (`-dv /:/host`) is refused. The generator returns the index of that first
+    positional (or of a `--` before it), for `_docker_exec_split`."""
     i = 0
     while i < len(args):
         tok = args[i]
         if tok == '--' or not tok.startswith('-') or tok == '-':
-            return
+            return i
         k, v = _flag_split(tok)
         if not tok.startswith('--') and len(tok) > 2:
             if '-' + tok[1] in value_flags and tok[1] in _DOCKER_SHORT_VALUE:
@@ -2027,6 +2029,7 @@ def _docker_walk_flags(args, value_flags, bool_flags, what):
             raise Denied(f'{what}: flag not allowed: {k}')
         yield k, v
         i += 1
+    return i
 
 
 def _check_docker_container_flags(args, what, compose=False):
@@ -2060,6 +2063,315 @@ def _check_docker_exec_flags(args, what):
             raise Denied(f'{what} --privileged denied: gives the process full host access')
         if k == '--env-file':
             raise Denied(f'{what} {k} denied: makes root read a host file')
+
+
+# ---------------------------------------------------------------------------
+# ops #2982: commands inside the console's own database containers.
+#
+# For the three database containers below, `docker exec` passes only the shapes the
+# console sends, the way `_check_runuser` checks the tools it starts as `postgres` on
+# the host. The list comes from every call in app.py and modules/, this version and
+# 10.0.8 to 10.5.1 (an old console runs with the new broker during an update).
+# Defence in depth. Other containers are not in this rule.
+#
+# When you add a `docker exec` call to one of these containers, add its shape here and
+# to tests/test_broker_container_pg_ops2982.py.
+# ---------------------------------------------------------------------------
+_PGX_NAMES = (
+    (re.compile(r'takserver-db'), 'tak'),
+    (re.compile(r'authentik[-_]postgresql[-_][0-9]+'), 'authentik'),
+    (re.compile(r'cloudtak[-_]postgis[-_][0-9]+'), 'cloudtak'),
+)
+_PGX_SERVICES = {'postgresql': 'authentik', 'postgis': 'cloudtak'}   # `docker compose exec`
+
+# The two folders a PostgreSQL image keeps its tools in (_TAK58_PG_BIN_LAYOUTS in app.py).
+_PGX_BIN = r'/usr/(?:pgsql-[0-9]{1,2}|lib/postgresql/[0-9]{1,2})/bin'
+_PGX_DUMP = '/tmp/cot_dbrefresh.pgdump'      # database refresh: its backup
+_PGX_DATA = '/tmp/cot_data.sql'              # 5.7 to 5.8 migration: the exported rows
+
+# The long scripts, by the sha256 of their text. The test reads them from app.py. When you
+# change a script there, ADD the new hash and keep the old one.
+_PGX_SCRIPT_SHA256 = {
+    'tak': {'9dfcca51de7b261edfee4f91d7d1e680fe3db6af018dcd58aca167fc6bd995bb'},       # _TAK_DB_STALE_LOCK_PROBE
+    'cloudtak': {'320be0339a70445dc848beea656edf3fc13e584f15db07da8817b10cb0dda333',   # _CT_POSTGIS_EXT_UPGRADE_SH
+                 'fba9251951b35c2363c85cd5d1a6447418098202d7f27711474e9ddb87dae505'},  # _CT_DB_LOGIN_SH
+}
+
+_PGX_READ_PW = 'IFS= read -r PGPASSWORD; export PGPASSWORD; '
+_PGX_TAK_WRAPPER = _PGX_READ_PW + 'exec "$0" "$@"'
+_PGX_TAK_PSQL = ('-h', 'localhost', '-U', 'martiuser', '-d', 'cot', '-tAX', '-c')
+_PGX_TAK_CHOWN = f'chown postgres:0 {_PGX_DATA} && chmod 640 {_PGX_DATA}'
+_PGX_TAK_SCRIPTS = tuple(re.compile(p) for p in (
+    _PGX_BIN + re.escape(f'/pg_restore --list {_PGX_DUMP} | grep -vc "^;"; wc -c < {_PGX_DUMP}'),
+    r'umask 077; cat > /tmp/cot_(?:dbrefresh|export|import)\.pw',
+    re.escape("grep -c 'ERROR' /tmp/cot_import.err; grep 'ERROR' /tmp/cot_import.err "
+              "| cut -c1-150 | sort | uniq -c | sort -rn | head -8"),
+))
+
+
+def _pgx_detached(tag, cmd):
+    """The script `_tak58_container_run_detached` starts with -d: read the password file
+    (from 10.4.0; before that the password came with -e), run ONE tool, write its exit code."""
+    return re.compile(
+        '(?:' + re.escape(f'PGPASSWORD="$(cat /tmp/{tag}.pw)"; rm -f /tmp/{tag}.pw; export PGPASSWORD; ')
+        + ')?' + _PGX_BIN + re.escape(f'{cmd}; echo $? > /tmp/{tag}.rc'))
+
+
+_PGX_TAK_DETACHED = (
+    _pgx_detached('cot_dbrefresh', f'/pg_dump -h localhost -U martiuser -d cot -Fc -f {_PGX_DUMP} '
+                                   '2>/tmp/cot_dbrefresh.err'),
+    _pgx_detached('cot_export', '/pg_dump -h localhost -U martiuser -d cot --data-only --column-inserts '
+                                '--rows-per-insert=500 --on-conflict-do-nothing --disable-triggers '
+                                f'-f {_PGX_DATA} 2>/tmp/cot_export.err'),
+    _pgx_detached('cot_import', '/psql -h localhost -U martiuser -d cot -q -v ON_ERROR_STOP=0 '
+                                f'-c "set synchronous_commit = off" -f {_PGX_DATA} '
+                                '>/tmp/cot_import.out 2>/tmp/cot_import.err'),
+)
+_PGX_CLOUDTAK_SCRIPTS = frozenset((
+    'pg_isready -h "$(hostname -i)" -U docker -q',
+    'psql -h "$(hostname -i)" -U docker -d gis -tAc "SELECT 1"',                    # 10.1.85 to 10.3.0
+    _PGX_READ_PW + 'psql -h "$(hostname -i)" -U docker -d gis -tAc "SELECT 1"',
+))
+
+# Plain commands: one pattern for each word, each must match the whole word.
+_PGX_COMMANDS = {
+    'any': (            # sent to a container found by its image, whatever its name
+        ('postgres', '--version'),
+        ('pg_isready', '-q'),
+    ),
+    'tak': (
+        (_PGX_BIN + '/postgres', '--version'),
+        (_PGX_BIN + '/pg_isready', '-q'),
+        ('test', '-x', _PGX_BIN + '/psql'),
+        ('df', '-P', '-B1', r'/[A-Za-z0-9_./-]*'),
+        ('head', '-c', '300', r'/tmp/cot_(?:dbrefresh|export)\.err'),
+        ('wc', '-c', re.escape(_PGX_DATA)),
+        ('grep', '-c', re.escape('^INSERT INTO'), re.escape(_PGX_DATA)),
+        ('cat', r'/tmp/cot_(?:dbrefresh|export|import)\.rc'),
+        ('rm', '-f', r'/tmp/cot_(?:dbrefresh|export|import)\.(?:rc|pw)'),
+        ('rm', '-f', re.escape(_PGX_DATA)),
+        ('rm', '-f', re.escape(_PGX_DUMP), r'/tmp/cot_dbrefresh\.err'),
+    ),
+    'authentik': (
+        ('pg_isready',),
+        ('pg_isready', '-U', 'authentik'),
+        ('pg_isready', '-d', 'authentik', '-U', 'authentik'),
+    ),
+    'cloudtak': (),
+}
+
+# CloudTAK's own `cloudtak.sh update` (the console's Update button): its backup and its
+# count of tables. Its `restore` and `connect` read SQL from standard input: not allowed.
+_PGX_CT_URL = re.compile(r'postgres(?:ql)?://[^\s/?#]+@localhost:5432/[A-Za-z_][A-Za-z0-9_]{0,62}')
+_PGX_CT_COUNT = "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public';"
+
+# The one psql that reads standard input: the console sets the database password again
+# after a CloudTAK redeploy. The input must be this one statement.
+_PGX_CT_PW_PSQL = ['psql', '-U', 'docker', '-d', 'gis', '-v', 'ON_ERROR_STOP=1']
+_PGX_CT_PW_SQL = re.compile(rb"ALTER USER docker WITH PASSWORD '[^'\r\n\x00]{1,512}';\n?")
+
+_PGX_PGOPT = r'-c (?:statement_timeout|lock_timeout)=[0-9]{1,9}'
+_PGX_ENV = {
+    'tak': re.compile(r'PGPASSWORD=.*', re.S),
+    'authentik': re.compile(rf'PGOPTIONS={_PGX_PGOPT}(?: {_PGX_PGOPT})*'),
+    'cloudtak': re.compile(r'PGPASSWORD=.*', re.S),
+}
+
+# SQL that reads or writes a file, starts a program or loads code in the container. The
+# console sends none of it. Searches only, no nested repeats: the text is the caller's.
+_PGX_SQL_FORBIDDEN = re.compile(
+    r'\blo_(?:import|export)\b|\bpg_read_(?:binary_)?file\b|\bpg_ls_dir\b'
+    r'|\bpg_(?:read|write)_server_files\b|\bpg_execute_server_program\b'
+    r'|\bplpython|\bplperlu\b|\blanguage\s+[\'"]?c\b|\balter\s+system\s+set\b'
+    r'|\bu&"', re.I)                # U&"..." can spell any of these names in escapes
+_PGX_SQL_COPY = re.compile(r'\bcopy\b', re.I)
+_PGX_SQL_COPY_FILE = re.compile(r"\bprogram\b|\b(?:to|from)\s*(?:e|u&)?['$]|/\*|--", re.I)
+
+
+def _pgx_sql_denied(sql):
+    """True for SQL text no console call sends (defence in depth, not an SQL parser)."""
+    if _PGX_SQL_FORBIDDEN.search(sql):
+        return True
+    m = _PGX_SQL_COPY.search(sql)       # COPY ... PROGRAM / TO 'file' / FROM 'file'; a
+    return bool(m and _PGX_SQL_COPY_FILE.search(sql, m.end()))      # comment can hide the quote
+
+
+def _docker_exec_split(args, what):
+    """The words after `docker exec` -> ([(flag, value), ...], [container, command, ...])."""
+    walk, flags = _docker_walk_flags(args, _DOCKER_EXEC_VALUE_FLAGS, _DOCKER_EXEC_BOOL_FLAGS, what), []
+    while True:
+        try:
+            flags.append(next(walk))
+        except StopIteration as e:
+            i = e.value
+            break
+    if args[i:i + 1] == ['--']:
+        i += 1
+    return flags, list(args[i:])
+
+
+def _pgx_kind(ref, what):
+    """'tak' / 'authentik' / 'cloudtak' for a database container of the console, else None.
+    Docker takes a name (with or without its leading slash) or any prefix of an ID."""
+    name = ref.lstrip('/')
+    if not name:
+        return None                 # docker refuses an empty name itself
+    if not _docker_ref_ok(name):
+        raise Denied(f'{what}: container name not allowed: {ref[:60]!r}')
+    for pat, kind in _PGX_NAMES:
+        if pat.fullmatch(name):
+            return kind
+    if not re.fullmatch(r'[0-9a-f]{1,64}', name):
+        return None
+    try:
+        info = _docker_get('/containers/' + name + '/json')
+    except Denied:
+        raise Denied(f'{what}: could not read the name of container {name[:12]}') from None
+    real = str((info or {}).get('Name') or '').lstrip('/')
+    for pat, kind in _PGX_NAMES:
+        if pat.fullmatch(real):
+            return kind
+    return None
+
+
+def _check_pgx_psql(args, kind, what):
+    """Walk the words after `psql` like getopt does. Only the console's flags, and -c is
+    required: with it psql reads no commands from standard input. No long options, because
+    getopt_long takes any unique prefix of one. The user must be the console's own."""
+    want = {'authentik': 'authentik', 'cloudtak': 'docker'}.get(kind)      # tak: the OS user, no -U
+    seen, names, i = [], [], 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a.startswith('--') or a == '-':
+            raise Denied(f'{what}: psql option not allowed: {a[:40]!r}')
+        if not a.startswith('-'):
+            names.append(a)
+            continue
+        j = 1
+        while j < len(a):
+            ch = a[j]
+            j += 1
+            if ch in 'tAXq':
+                continue
+            if ch not in 'cdFp' and not (want and ch == 'U') and not (kind == 'cloudtak' and ch == 'v'):
+                raise Denied(f'{what}: psql option not allowed: -{ch}')
+            if j < len(a):
+                v = a[j:]
+            elif i < len(args):
+                v = args[i]
+                i += 1
+            else:
+                raise Denied(f'{what}: psql -{ch} needs a value')
+            seen.append(ch)
+            if ch == 'c':
+                if v.lstrip().startswith('\\'):
+                    raise Denied(f'{what}: psql meta-command denied')
+                if _pgx_sql_denied(v):
+                    raise Denied(f'{what}: psql SQL that uses a server file or program denied')
+            elif (ch == 'd' and not _PSQL_NAME_RE.fullmatch(v)
+                  or ch == 'p' and not re.fullmatch(r'[0-9]{1,5}', v)
+                  or ch == 'F' and len(v) > 4
+                  or ch == 'U' and v != want
+                  or ch == 'v' and v != 'ON_ERROR_STOP=1'):
+                raise Denied(f'{what}: psql -{ch} value not allowed')
+            break
+    # `psql cot -c ...` as postgres: one plain database name. Nowhere else.
+    if len(names) > (1 if kind == 'tak' else 0) or not all(_PSQL_NAME_RE.fullmatch(n) for n in names):
+        raise Denied(f'{what}: psql argument not allowed')
+    if want and 'U' not in seen:
+        raise Denied(f'{what}: psql needs -U {want}')
+    if 'c' not in seen:
+        raise Denied(f'{what}: psql needs -c (inline SQL only)')
+
+
+def _pgx_password_input_ok(input_b64):
+    """True when the request's standard input is the one ALTER USER statement."""
+    try:
+        data = base64.b64decode(input_b64) if input_b64 else b''        # as _do_exec reads it
+    except (ValueError, TypeError):
+        return False
+    return bool(_PGX_CT_PW_SQL.fullmatch(data))
+
+
+def _pgx_script_ok(kind, script, patterns=()):
+    """True when `script` is one of the console's own `sh -c` texts for this database."""
+    return (any(p.fullmatch(script) for p in patterns)
+            or hashlib.sha256(script.encode('utf-8', 'surrogatepass')).hexdigest()
+            in _PGX_SCRIPT_SHA256.get(kind, ()))
+
+
+def _check_docker_exec_pg(args, what, input_b64=None, compose=False):
+    """`docker exec` / `docker compose exec` into one of the console's database
+    containers: only the commands the console sends (see the note above)."""
+    flags, words = _docker_exec_split(args, what)
+    if not words:
+        return                      # no container: docker prints its usage text
+    kind = _PGX_SERVICES.get(words[0]) if compose else _pgx_kind(words[0], what)
+    if kind is None:
+        return
+    what = f'{what} ({kind} database)'
+    user, detached = None, False
+    for k, v in flags:
+        if k in ('-i', '--interactive', '-T', '--no-TTY') and v is None:
+            continue
+        if k in ('-d', '--detach') and v is None and kind == 'tak':
+            detached = True
+        elif k in ('-u', '--user') and kind == 'tak' and user is None and v in ('postgres', '0'):
+            user = v
+        elif k in ('-e', '--env') and _PGX_ENV[kind].fullmatch(v):
+            continue
+        else:
+            raise Denied(f'{what}: option not allowed: {k}')
+    cmd = words[1:]
+    denied = Denied(f'{what}: command not allowed: {(cmd[0] if cmd else "")[:40]!r}')
+    script = cmd[2] if len(cmd) == 3 and cmd[:2] == ['sh', '-c'] else None
+
+    if detached:
+        if user is None and script is not None and any(p.fullmatch(script) for p in _PGX_TAK_DETACHED):
+            return
+        raise denied
+    if user == '0':
+        if script == _PGX_TAK_CHOWN:
+            return
+        raise denied
+    if user == 'postgres':
+        if cmd[:1] == ['psql']:
+            _check_pgx_psql(cmd[1:], kind, what)
+            return
+        if cmd == ['createdb', '--owner=martiuser', 'cot']:
+            return
+        raise denied
+
+    for shape in _PGX_COMMANDS['any'] + _PGX_COMMANDS[kind]:
+        if len(shape) == len(cmd) and all(re.fullmatch(p, w) for p, w in zip(shape, cmd)):
+            return
+    if kind == 'tak':
+        if script is not None and _pgx_script_ok(kind, script, _PGX_TAK_SCRIPTS):
+            return
+        if cmd[:3] == ['sh', '-c', _PGX_TAK_WRAPPER]:
+            cmd = cmd[3:]           # sh runs "$0" "$@": the words after the script
+        if (len(cmd) == 10 and re.fullmatch(_PGX_BIN + '/psql', cmd[0])
+                and tuple(cmd[1:9]) == _PGX_TAK_PSQL):
+            _check_pgx_psql(['-c', cmd[9]], kind, what)
+            return
+        raise denied
+    if kind == 'cloudtak':
+        if script is not None and (script in _PGX_CLOUDTAK_SCRIPTS or _pgx_script_ok(kind, script)):
+            return
+        if cmd == _PGX_CT_PW_PSQL:
+            if _pgx_password_input_ok(input_b64):
+                return
+            raise Denied(f'{what}: psql standard input is not the one password statement')
+        if len(cmd) == 3 and cmd[:2] == ['pg_dump', '-d'] and _PGX_CT_URL.fullmatch(cmd[2]):
+            return
+        if (len(cmd) == 6 and cmd[:2] == ['psql', '-d'] and _PGX_CT_URL.fullmatch(cmd[2])
+                and cmd[3:] == ['-t', '-c', _PGX_CT_COUNT]):
+            return
+    if cmd[:1] == ['psql']:
+        _check_pgx_psql(cmd[1:], kind, what)
+        return
+    raise denied
 
 
 # ops #933: the ONE driver-option volume the console may create. A new ATLAS
@@ -2459,7 +2771,7 @@ def _docker_compose_split(argv):
     return None, []
 
 
-def _check_docker_compose(argv):
+def _check_docker_compose(argv, input_b64=None):
     """`docker compose run` takes the same host-power flags as `docker run`
     (-v /:/host, --cap-add …), and `compose exec` takes --privileged. W0 checks
     those flags. The compose FILE itself is not validated yet (W3)."""
@@ -2468,6 +2780,7 @@ def _check_docker_compose(argv):
         _check_docker_container_flags(rest, 'docker compose run', compose=True)
     elif sub == 'exec':
         _check_docker_exec_flags(rest, 'docker compose exec')
+        _check_docker_exec_pg(rest, 'docker compose exec', input_b64, compose=True)     # ops #2982
     elif sub == 'cp':
         raise Denied('docker compose cp denied (use docker cp, which is path-checked)')
 
@@ -2754,13 +3067,14 @@ def _bind_spec_realpath(spec, mount_flag):
     return os.path.realpath(src) + ':' + rest
 
 
-def check_exec(argv, cwd=None, has_stdin=False):
+def check_exec(argv, cwd=None, has_stdin=False, input_b64=None):
     """Validate an exec request against the rulebook. Returns the argv to run or
     raises Denied. argv must be a non-empty list of strings. `cwd` is the
     request's working directory — path-checked coreutils resolve their path
     args against it so a relative arg + cwd=/etc cannot escape the allowlist.
     `has_stdin` says the request carries standard input for the process
-    (`input_b64`): a rule that reads the argv text for content can refuse it."""
+    (`input_b64`): a rule that reads the argv text for content can refuse it.
+    `input_b64` is that input itself, for the one rule that reads it (ops #2982)."""
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
         raise Denied('argv must be a non-empty list of strings')
     base = os.path.basename(argv[0])
@@ -2795,7 +3109,7 @@ def check_exec(argv, cwd=None, has_stdin=False):
     elif base == 'systemd-run':
         _check_systemd_run(argv)
     elif base == 'docker':
-        _check_docker(argv, cwd)
+        _check_docker(argv, cwd, input_b64)
     elif base in ('apt', 'apt-get', 'dnf', 'yum'):
         _check_pkgmgr(argv)
     elif base == 'semanage':
@@ -12821,7 +13135,8 @@ def _evaluate(req):
     try:
         if op == 'exec':
             # has_stdin uses the same test as _do_exec (`if inp`): keep the two the same.
-            check_exec(req.get('argv') or [], req.get('cwd'), has_stdin=bool(req.get('input_b64')))
+            check_exec(req.get('argv') or [], req.get('cwd'), has_stdin=bool(req.get('input_b64')),
+                       input_b64=req.get('input_b64'))
         elif op == 'write' and _abs(req.get('path')) == _OPENSSL_CNF:
             _check_openssl_cnf_write(req)      # exact-patch gate, not a blanket allow
         elif op in ('write', 'read'):
