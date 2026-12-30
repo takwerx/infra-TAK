@@ -29696,12 +29696,12 @@ def _video_port_reply(message, port, proto, res, st2):
                 note += f' {both} stays refused until you delete its Deny rule.'
         elif e['deny']:
             note = f'Docker\'s video port now refuses {denied}.'
+        elif res['had_limit']:
+            note = 'Docker\'s video port is open again.'
         elif e['allow']:
             warning = True
             note = ('This video port is still open to every address. Close it first, then the allowed '
                     'addresses are the only ones that can use it.')
-        elif res['had_limit']:
-            note = 'Docker\'s video port is open again.'
     body = {'success': True, 'message': f'{message}. {note}' if note else message, 'status': st2}
     if warning:
         body['warning'] = True

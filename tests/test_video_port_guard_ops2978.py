@@ -141,6 +141,14 @@ def test_allowed_addresses_on_a_closed_port():
     assert 'except 203.0.113.7/32' in reply['message']
 
 
+def test_open_after_an_allowed_address_says_open_again():
+    box = Box()
+    box.close()
+    box.restrict('203.0.113.7')
+    reply = box.open()
+    assert 'open again' in reply['message'] and 'warning' not in reply
+
+
 def test_allow_on_an_open_port_says_it_is_still_open():
     reply = Box().restrict('203.0.113.7')
     assert reply['warning'] and 'still open to every address' in reply['message']
