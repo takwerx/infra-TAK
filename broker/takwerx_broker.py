@@ -15811,13 +15811,13 @@ def _epel_sections(text):
     lines = text.splitlines(keepends=True)
     out, cur = [], None
     for i, ln in enumerate(lines):
-        m = _EPEL_SECTION_RE.match(ln.rstrip('\r\n'))
+        m = _EPEL_SECTION_RE.fullmatch(ln.rstrip('\r\n'))
         if m:
             cur = [m.group(1), True, i, None]
             out.append(cur)
             continue
         if cur is not None:
-            m = _EPEL_ENABLED_RE.match(ln.rstrip('\r\n'))
+            m = _EPEL_ENABLED_RE.fullmatch(ln.rstrip('\r\n'))
             if m:
                 cur[1] = m.group(2).strip().lower() in ('1', 'true', 'yes', 'on')
                 cur[3] = i
@@ -15835,7 +15835,7 @@ def _epel_set(text, ids, value):
         if idx is None:
             inserts[hdr] = 'enabled=%d%s' % (value, nl)
         else:
-            m = _EPEL_ENABLED_RE.match(lines[idx].rstrip('\r\n'))
+            m = _EPEL_ENABLED_RE.fullmatch(lines[idx].rstrip('\r\n'))
             end = lines[idx][len(lines[idx].rstrip('\r\n')):]
             lines[idx] = '%s%d%s%s' % (m.group(1), value, m.group(3), end)
     out = []
@@ -15855,7 +15855,7 @@ def _epel_files(repo_dir=None):
     except OSError:
         return []
     return [os.path.join(d, n) for n in names
-            if _EPEL_FILE_RE.match(n) and os.path.isfile(os.path.join(d, n))
+            if _EPEL_FILE_RE.fullmatch(n) and os.path.isfile(os.path.join(d, n))
             and not os.path.islink(os.path.join(d, n))]
 
 
@@ -15867,8 +15867,8 @@ def _epel_read_state(state=None):
         return {}
     out = {}
     for name, ids in (data.get('files') or {}).items() if isinstance(data, dict) else ():
-        if _EPEL_FILE_RE.match(str(name)) and isinstance(ids, list):
-            ok = [i for i in ids if isinstance(i, str) and _EPEL_ID_RE.match(i)]
+        if _EPEL_FILE_RE.fullmatch(str(name)) and isinstance(ids, list):
+            ok = [i for i in ids if isinstance(i, str) and _EPEL_ID_RE.fullmatch(i)]
             if ok:
                 out[name] = ok
     return out

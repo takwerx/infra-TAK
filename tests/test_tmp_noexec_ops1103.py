@@ -28,6 +28,8 @@ import types
 
 import pytest
 
+import app_ns
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
@@ -240,14 +242,12 @@ class Console:
         def save(h):
             me.saved += 1
 
-        ns = {'_sys': types.SimpleNamespace(platform=me.platform), 'os': os,
+        stubs = {'_sys': types.SimpleNamespace(platform=me.platform), 'os': os,
               '_broker_should_route': lambda: True, '_broker_available': lambda: True,
               '_broker_request': request, 'BrokerError': BrokerError,
               'is_hardened': lambda: me.hardened, 'load_hardening': lambda: me.h,
               'save_hardening': save}
-        for node in TREE.body:
-            if isinstance(node, ast.FunctionDef) and node.name in _FUNCS:
-                exec(ast.get_source_segment(APP, node), ns)
+        ns = app_ns.load(*_FUNCS, **stubs)
         missing = [n for n in _FUNCS if n not in ns]
         assert not missing, f'ops #1103 W10 helpers missing from app.py: {missing}'
         return ns
