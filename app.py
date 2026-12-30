@@ -12960,6 +12960,9 @@ def _ensure_host_hardening(plog=None):
 # action and nothing else: the broker owns the file text, runs `sshd -t` and `visudo -c`,
 # reloads sshd and probes it, and takes everything back when a step fails). What it writes:
 #   /etc/ssh/sshd_config.d/99-infra-tak-hardened.conf   12 keys, none of them a way in or out
+#   /etc/ssh/sshd_config.d/00-infra-tak-x11.conf        only on Rocky 9 (ops #2977): `X11Forwarding no`,
+#                                                       because 50-redhat.conf sets yes and sshd keeps
+#                                                       the first value. Never over an operator's file.
 #   /etc/sudoers.d/99-infra-tak-hardened                `Defaults logfile`, `timestamp_timeout`
 #   /etc/logrotate.d/infra-tak-sudo                     rotates that log
 #   /etc/cron.* and /etc/crontab                        modes narrowed (0700 and 0600)
@@ -13051,6 +13054,12 @@ def _ac_verify(h):
             problems.append('sshd drop-in missing')
         elif not ssh.get('dropin_matches'):
             problems.append('sshd drop-in differs')
+        # ops #2977: Rocky 9's own file sets X11Forwarding yes ahead of ours. An older broker sends
+        # none of these keys: not a fault, the next start checks again.
+        if ssh.get('x11_fixable'):
+            problems.append('sshd X11 drop-in missing')
+        elif ssh.get('x11_dropin_present') and not ssh.get('x11_dropin_matches'):
+            problems.append('sshd X11 drop-in differs')
     if 'sudo' not in skipped:
         if not sudo.get('present'):
             problems.append('sudo drop-in missing')
