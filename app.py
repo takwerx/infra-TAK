@@ -29720,18 +29720,20 @@ def _video_source_change(source, action):
 def _video_rule_parse(line):
     """(port, proto, change) for a numbered rule row the operator deletes, or None. Both backends print
     '[ N] 8189/udp  ALLOW IN  Anywhere'. An IPv6 copy '(v6)' is left alone."""
+    import ipaddress
     import re
     m = re.match(r'^\[\s*\d+\]\s+(\d+)/(tcp|udp)\s+(ALLOW|DENY|REJECT) IN\s+(\S+)', str(line or '').strip())
     if not m:
         return None
     port, proto, action, source = int(m.group(1)), m.group(2), m.group(3), m.group(4)
+    everyone = str(ipaddress.ip_network((0, 0)))
     try:
-        source = '0.0.0.0/0' if source == 'Anywhere' else str(ipaddress.ip_network(source, strict=False))
+        source = everyone if source == 'Anywhere' else str(ipaddress.ip_network(source, strict=False))
     except ValueError:
         return None
 
     def change(entry):
-        if action == 'ALLOW' and source == '0.0.0.0/0':
+        if action == 'ALLOW' and source == everyone:
             entry['closed'] = True          # the rule that opened the port to everyone is gone
             return
         key = 'allow' if action == 'ALLOW' else 'deny'
