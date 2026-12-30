@@ -47,7 +47,8 @@ APP = (REPO / 'app.py').read_text(encoding='utf-8')
 TOP = ast.parse(APP).body
 
 PGREP_PID, JVM_PID = '1187', '221445'          # wrapped counter: the pgrep sorts first
-J17 = 'openjdk version "17.0.11" 2024-04-16\nOpenJDK Runtime Environment (build 17.0.11+9)\n'
+# ops #2981: the watcher now also checks the patch level, so the right-major samples use the fixed build
+J17 = 'openjdk version "17.0.21.1" 2026-10-21\nOpenJDK Runtime Environment (build 17.0.21.1+2)\n'
 J21 = 'openjdk version "21.0.2" 2024-01-16\nOpenJDK Runtime Environment (build 21.0.2+13)\n'
 PGREP_OUT = "/usr/bin/pgrep: invalid option -- 'e'\nUsage:\n pgrep [options] <pattern>\n"
 
@@ -112,7 +113,7 @@ def test_ops191_other_pgrep_listed_first_is_skipped_and_the_jvm_recorded(box):
     mail, kv = box([PGREP_PID, JVM_PID], {PGREP_PID: 'pgrep', JVM_PID: 'java'})
     assert mail == ''
     assert kv['pid'] == JVM_PID and kv['exe'] == box.java
-    assert 'version "17.0.11"' in kv['version']
+    assert 'version "17.0.21.1"' in kv['version']
     assert not box.alert_sent.exists()
 
 
@@ -137,7 +138,7 @@ def test_ops191_no_java_version_string_is_unknown_not_wrong(box):
 def test_java_tool_options_banner_first_is_not_an_alert(box):
     out = 'Picked up JAVA_TOOL_OPTIONS: -Xss2m\n' + J17
     mail, kv = box([JVM_PID], {JVM_PID: 'java'}, java_out=out)
-    assert mail == '' and 'version "17.0.11"' in kv['version']
+    assert mail == '' and 'version "17.0.21.1"' in kv['version']
 
 
 def test_a_real_wrong_jvm_still_alerts_with_the_jvm_pid(box):
