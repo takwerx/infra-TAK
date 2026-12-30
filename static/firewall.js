@@ -80,7 +80,7 @@ function fwApi(url, opts){
   });
 }
 
-function fwRefresh(){
+function fwRefresh(keepMsg){
   var box=document.getElementById('fw-rules');
   if(box) box.textContent='Loading firewall status...';
   fwApi('/api/firewall/status')
@@ -109,8 +109,13 @@ function fwRefresh(){
       }else{
         lines.push('(none)');
       }
+      if(d.video_ports&&d.video_ports.length){
+        lines.push('');
+        lines.push('CloudTAK video ports held at Docker:');
+        lines.push(d.video_ports.join(String.fromCharCode(10)));
+      }
       box.textContent=lines.join(String.fromCharCode(10));
-      fwSetMsg('');
+      if(!keepMsg) fwSetMsg('');
     })
     .catch(function(e){
       if(box) box.textContent='Failed to load firewall status';
@@ -139,8 +144,8 @@ function fwOpenPort(){
       if(btn) btn.disabled=false;
       if(!d.success){fwSetMsg(d.error||'Failed','var(--red)');return;}
       if(cbox) cbox.value='';
-      fwSetMsg(d.message||'Opened','var(--green)');
-      fwRefresh();
+      fwSetMsg(d.message||'Opened',d.warning?'var(--yellow)':'var(--green)');
+      fwRefresh(true);
     })
     .catch(function(e){
       if(btn) btn.disabled=false;
@@ -163,8 +168,8 @@ function fwClosePort(){
     .then(function(d){
       if(btn) btn.disabled=false;
       if(!d.success){fwSetMsg(d.error||'Failed','var(--red)');return;}
-      fwSetMsg(d.message||'Closed','var(--green)');
-      fwRefresh();
+      fwSetMsg(d.message||'Closed',d.warning?'var(--yellow)':'var(--green)');
+      fwRefresh(true);
     })
     .catch(function(e){
       if(btn) btn.disabled=false;
@@ -191,8 +196,8 @@ function fwRestrictSource(){
     .then(function(d){
       if(btn) btn.disabled=false;
       if(!d.success){fwSetMsg(d.error||'Failed','var(--red)');return;}
-      fwSetMsg(d.message||'Applied','var(--green)');
-      fwRefresh();
+      fwSetMsg(d.message||'Applied',d.warning?'var(--yellow)':'var(--green)');
+      fwRefresh(true);
     })
     .catch(function(e){
       if(btn) btn.disabled=false;
@@ -213,8 +218,8 @@ function fwDeleteRule(){
     .then(function(d){
       if(btn) btn.disabled=false;
       if(!d.success){fwSetMsg(d.error||'Failed','var(--red)');return;}
-      fwSetMsg(d.message||'Deleted','var(--green)');
-      fwRefresh();
+      fwSetMsg(d.message||'Deleted',d.warning?'var(--yellow)':'var(--green)');
+      fwRefresh(true);
     })
     .catch(function(e){
       if(btn) btn.disabled=false;
