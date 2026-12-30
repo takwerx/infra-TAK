@@ -221,7 +221,7 @@ def _collect(files, extra=None):
         '_console_pending_update': lambda s: None, '_module_update_items': lambda u: [],
         '_takserver_tested_items': lambda u: [], '_os_security_items': lambda seen, u: [],
         '_postgres_security_items': lambda u: [], '_java_restart_items': lambda u: [],
-        '_java_image_items': lambda u: [], '_tak_db_refresh_items': lambda: [],
+        '_java_image_items': lambda u: [], '_java_floor_items': lambda u: [], '_tak_db_refresh_items': lambda: [],
         '_postgres_remote_security_items': lambda u: [], '_node_container_versions': lambda: {},
         '_node_security_items': lambda v: [], 'NODE_MODULE_CONTAINERS': {},
         '_detect_cloudtak_plugins': lambda: [],
