@@ -173,6 +173,13 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-02 on a fresh-install two-VM pair (AWS Ubuntu 22.04, TAK 5.7-RELEASE43 core and database; Server One's SSH user a non-root user with `NOPASSWD: ALL`): the console's Update TAK Server with the 5.8-RELEASE105 core and database packages took the guided two-server migration; the new PostgreSQL 18 cluster ended with `ssl = on` and TAK Server held 4 TLS connections to it.
 - Not tested: the RHEL layout (`/var/lib/pgsql/N/data`), which uses `pg_upgrade` directly and the same file modes.
 
+## TAK Server's database link: how to recognise it, and URL options (ops #2980)
+
+**Source (official):** https://jdbc.postgresql.org/documentation/use/ (connection parameters; the default `sslmode` is `prefer`).
+
+- ✅ verified 2026-12-30 (two-server pair on Ubuntu 22.04, AWS RDS, Azure PostgreSQL): TAK Server's sessions show `application_name` = `PostgreSQL JDBC Driver` in `pg_stat_activity`, and `pg_stat_ssl.ssl` is true for them when the link uses TLS.
+- ✅ verified 2026-12-30 (AWS RDS, Azure PostgreSQL): with `?sslmode=require` added to the `connection url` in `CoreConfig.xml`, TAK Server connects with TLS. The option stays through a second deploy and a TAK Server restart.
+
 ## TAK Server 5.9: needs Java 25 (ops #1816)
 
 **Source (official):** the TAK Server 5.9-RELEASE24 packages (`takserver-core_5.9-RELEASE24_all.deb`, `takserver-5.9-RELEASE24.noarch.rpm`, the hardened Docker zip) and `TAK_Server_Configuration_Guide_5.9.pdf` (pp. 7-11, 21-23), from tak.gov.
