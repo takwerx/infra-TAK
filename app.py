@@ -2371,7 +2371,7 @@ def _coreconfig_jdbc_options(cc):
 
 def _coreconfig_set_jdbc_url(cc, host, port, db='cot', options='', count=0):
     """Point the JDBC URL in `cc` at host:port/db and keep its options. `options` is used only
-    when the URL has none: TAK Server drops them when it writes the file back at shutdown."""
+    when the URL has none: the copy TAK Server writes back at shutdown can lack them."""
     url = f'jdbc:postgresql://{host}:{port}/{db}'
     return _JDBC_URL_RE.sub(lambda m: url + (m.group(1) or options), cc, count=count)
 
