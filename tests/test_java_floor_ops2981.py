@@ -39,6 +39,8 @@ import types
 
 import pytest
 
+import app_ns
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 CONSOLE = (REPO / 'templates' / 'console.html').read_text(encoding='utf-8')
@@ -51,17 +53,13 @@ def _cut(name):
     return re.search(rf'^def {name}\(.*?(?=^\S)', APP, re.S | re.M).group(0)
 
 
-def _const(name):
-    return re.search(rf'^{name} = .*?\n(?=\n)', APP, re.S | re.M).group(0)
-
-
 def _ns(funcs, consts=(), extra=None):
-    n = {'re': re, 'os': os, 'shutil': shutil, 'time': time, 'subprocess': _real_subprocess,
-         'print': lambda *a, **k: None}
-    src = '\n'.join([_const(c) for c in consts] + [_cut(f) for f in funcs])
-    exec(compile(src, 'app.py', 'exec'), n)
-    n.update(extra or {})
-    return n
+    # The shared loader (ops #2816): every other app.py name is found by name on first use. A stub in
+    # `extra` always wins, and a stub that app.py also defines is not loaded.
+    stubs = {'re': re, 'os': os, 'shutil': shutil, 'time': time, 'subprocess': _real_subprocess,
+             'print': lambda *a, **k: None}
+    stubs.update(extra or {})
+    return app_ns.load(*consts, *funcs, **stubs)
 
 
 FLOOR_FUNCS = ('_java_version_tuple', '_java_below_floor', '_temurin_fixed_tag')
