@@ -126,7 +126,7 @@ def test_nothing_in_the_new_code_runs_a_shell_with_file_content():
     for name in ('_dbf_receive', 'takserver_dbfile_upload_api', '_dbfile_restore_steps',
                  'takserver_dbfile_restore_api', '_dbf_target'):
         src = _src(name)
-        assert 'shell=True' not in src.replace("_tak_systemctl('start'), shell=True", ''), name
+        assert 'shell=True' not in src, name
         assert 'os.system' not in src and 'eval(' not in src, name
 
 
@@ -635,3 +635,18 @@ def test_discard_checks_for_a_running_restore_inside_the_lock():
     """A restore could start between the check and the delete (review of ops #2961)."""
     src = _src('takserver_dbfile_discard_api')
     assert src.index('with _dbf_lock') < src.index("_dbfile_status.get('running')") < src.index('_dbf_drop_staged()')
+
+
+@pytest.mark.parametrize('container, expect', [(False, ['systemctl', 'start', 'takserver']), (True, ['docker', 'start', 'tak'])])
+def test_start_tak_runs_a_command_list_without_a_shell(container, expect):
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append((cmd, kw))
+        return types.SimpleNamespace(returncode=0)
+    ns = {'subprocess': types.SimpleNamespace(run=run), 'shlex': __import__('shlex'), 'time': time,
+          '_tak_systemctl': lambda a: ('docker start tak' if container else 'systemctl %s takserver' % a),
+          '_tcp_accepts': lambda port: True}
+    _load(ns, '_dbf_start_tak')
+    assert ns['_dbf_start_tak'](lambda m: None) is True
+    assert calls[0][0] == expect and not calls[0][1].get('shell')

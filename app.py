@@ -129700,7 +129700,7 @@ def takserver_dbfile_upload_api():
 def _dbf_start_tak(plog):
     """Start TAK Server and wait a short while for a port. Returns True when the start command worked."""
     try:
-        r = subprocess.run(_tak_systemctl('start'), shell=True, capture_output=True, timeout=180)
+        r = subprocess.run(shlex.split(_tak_systemctl('start')), capture_output=True, timeout=180)   # fixed text, no shell
         ok = (r.returncode == 0)
     except Exception as e:
         plog('could not start TAK Server: %s' % str(e)[:160])
