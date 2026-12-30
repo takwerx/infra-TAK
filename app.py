@@ -13648,6 +13648,116 @@ def _ensure_epel_off(plog=None):
         return False
 
 
+# ============================================================================
+# ops #1103 STIG plan — W12: the console home folder is mode 750 (Hardened posture only).
+# The broker's fixed-shape op `home_mode` (an action and nothing else) clears group-write and
+# every "other" bit on /home/takwerx and keeps the old mode in a root-owned file; revert puts
+# that mode back. A home that is already 750 or tighter, and a root install, are left alone.
+# Audit (Rocky 9 with Authentik, CloudTAK, Node-RED, TAK Portal, Caddy): nothing under another
+# user reads the home; Docker bind mounts are resolved by dockerd (root) at container start.
+# ============================================================================
+def _hm_call(action):
+    """Run the home_mode op. Returns (ok, result dict or error text). A broker older than this
+    console answers `unknown op`: not a fault, the next console start tries again."""
+    if not _sys.platform.startswith('linux'):
+        return True, {'ok': True, 'applicable': False, 'reason': 'not Linux'}
+    if action not in ('status', 'apply', 'revert'):
+        return False, 'bad action %r' % (action,)
+    if _broker_should_route() and _broker_available():
+        try:
+            r = _broker_request({'op': 'home_mode', 'action': action}, timeout=60)
+        except BrokerError as e:
+            return False, 'broker unreachable: %s' % e
+        except Exception as e:
+            return False, 'broker request failed: %s' % str(e)[:200]
+        if not r.get('ok'):
+            err = (r.get('error') or 'broker refused the request')[:300]
+            if 'unknown op' in err:
+                return False, 'broker too old, restart pending (%s)' % err
+            return False, err
+        return True, r
+    if os.getuid() != 0:
+        return False, 'console is neither root nor broker-routed: cannot change the home mode'
+    try:
+        m = _broker_module()
+        m._check_home_mode({'action': action})
+        r = m._do_home_mode({'action': action})
+    except Exception as e:
+        return False, str(e)[:300]
+    if not r.get('ok'):
+        return False, (r.get('error') or 'home mode change failed')[:300]
+    return True, r
+
+
+def _hm_apply(h, log):
+    """Home folder to 750 or tighter. Idempotent. False on any error."""
+    ok, r = _hm_call('apply')
+    if not ok:
+        log('W12: failed (%s)' % r)
+        return False
+    na = isinstance(r, dict) and r.get('applicable') is False
+    h.setdefault('applied', {})['W12_home_mode'] = {'applicable': not na}
+    log('W12: %s' % (('not needed (%s)' % str(r.get('reason', ''))[:80]) if na
+                     else 'home folder %s is mode %s' % (r.get('path', ''), r.get('mode', '?'))))
+    return True
+
+
+def _hm_revert(h, log):
+    """Put the old home mode back. Safe on a box that never had W12."""
+    (h.get('applied') or {}).pop('W12_home_mode', None)
+    ok, r = _hm_call('revert')
+    if not ok:
+        log('W12: revert problem (%s)' % r)
+        return True
+    log('W12: reverted%s' % ((' (%s)' % r['note']) if isinstance(r, dict) and r.get('note') else ''))
+    return True
+
+
+def _hm_verify(h):
+    if 'W12_home_mode' not in (h.get('applied') or {}):
+        return (False, 'home folder mode not applied')
+    ok, r = _hm_call('status')
+    if not ok:
+        return (False, str(r)[:200])
+    if not isinstance(r, dict) or r.get('applicable') is False:
+        return (True, 'not applicable on this host')
+    if not r.get('tight'):
+        return (False, 'home folder is mode %s' % r.get('mode', '?'))
+    return (True, 'home folder is mode %s' % r.get('mode', '?'))
+
+
+def _hardening_control_w12():
+    """W12 — the console home folder is mode 750."""
+    return {'key': 'W12_home_mode', 'title': 'The console home folder is private (mode 750)',
+            'desc': 'The home folder of the console account stops being readable by other accounts '
+                    'on the host (group write and all "other" access are removed). Turning Hardened '
+                    'off puts the old mode back.',
+            'apply': _hm_apply, 'verify': _hm_verify, 'revert': _hm_revert}
+
+
+def _ensure_home_mode(plog=None):
+    """Update Now: a box that is already Hardened gets W12 at console start. Standard: nothing.
+    Idempotent. Best effort: never raises. An old broker is logged and tried at the next start."""
+    log = plog or (lambda m: print(m, flush=True))
+    try:
+        if not is_hardened():
+            return False
+        h = load_hardening()
+        verdict = _hm_verify(h)
+        if verdict[0]:
+            return False
+        lines = ['was: %s' % verdict[1]]
+        done = _hm_apply(h, lines.append)
+        if done:
+            save_hardening(h)
+        log('Startup migration: home folder mode %s (ops #1103): %s' % (
+            'applied' if done else 'NOT applied', '; '.join(lines)[:300]))
+        return bool(done)
+    except Exception as e:
+        log('Startup migration: home folder mode skipped (non-fatal): %s' % str(e)[:160])
+        return False
+
+
 def _hardening_registry():
     """Ordered control list. Apply runs in order; revert runs in reverse.
     W1 (the risky auth flip) is always LAST so a working revert exists before it."""
@@ -13661,6 +13771,7 @@ def _hardening_registry():
         _hardening_control_w9(),
         _hardening_control_w10(),
         _hardening_control_w11(),
+        _hardening_control_w12(),
         _hardening_control_w1(),
     ]
 
@@ -157592,6 +157703,12 @@ def _startup_migrations():
             _ensure_epel_off()
         except Exception as _ep_err:
             print(f"Startup migration: EPEL off error (non-fatal): {_ep_err}")
+
+        # ops #1103 STIG plan: and the console home folder at mode 750.
+        try:
+            _ensure_home_mode()
+        except Exception as _hm_err:
+            print(f"Startup migration: home folder mode error (non-fatal): {_hm_err}")
 
         # v0.9.24 Item 3 + v0.9.26-alpha hotfix #3: Bump PgBouncer pool sizing
         # on existing installs. v0.9.23 shipped 25/5 (30-conn ceiling); v0.9.24

@@ -210,7 +210,7 @@ def test_the_console_cannot_write_the_state_file():
 
 def test_the_op_is_in_the_audited_list_and_dispatched():
     src = (REPO / 'broker' / 'takwerx_broker.py').read_text(encoding='utf-8')
-    assert "'epel_repos', 'wazuh_agent'" in src and 'return _do_epel_repos(req)' in src
+    assert "'epel_repos', 'home_mode', 'wazuh_agent'" in src and 'return _do_epel_repos(req)' in src
 
 
 # ── the console side ─────────────────────────────────────────────────────────

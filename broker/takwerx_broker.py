@@ -13719,6 +13719,8 @@ def _evaluate(req):
             _check_tmp_noexec(req)          # ops #1103 STIG
         elif op == 'epel_repos':
             _check_epel_repos(req)          # ops #1103 STIG
+        elif op == 'home_mode':
+            _check_home_mode(req)           # ops #1103 STIG W12
         else:
             return ('DENY', f'unknown op: {op}')
         return ('ALLOW', '')
@@ -13832,7 +13834,7 @@ def _dispatch(req, peer):
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
               'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_check_coreconfig', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
               'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
-              'relay_return_routes', 'access_harden', 'tmp_noexec', 'epel_repos', 'wazuh_agent', 'wazuh_server', 'unload_tls',
+              'relay_return_routes', 'access_harden', 'tmp_noexec', 'epel_repos', 'home_mode', 'wazuh_agent', 'wazuh_server', 'unload_tls',
               'video_port_guard'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
@@ -13888,7 +13890,7 @@ def _dispatch(req, peer):
             summary = f"action={str(req.get('action'))[:20]} server={str(req.get('server', '-'))[:80]} addresses={_n}"
         elif op == 'access_harden':
             summary = f"action={req.get('action')}"
-        elif op in ('tmp_noexec', 'epel_repos'):
+        elif op in ('tmp_noexec', 'epel_repos', 'home_mode'):
             summary = f"action={req.get('action')}"
         else:
             summary = _summary(req)
@@ -13956,6 +13958,8 @@ def _dispatch(req, peer):
             return _do_tmp_noexec(req)
         if op == 'epel_repos':
             return _do_epel_repos(req)
+        if op == 'home_mode':
+            return _do_home_mode(req)
         return _do_pgminer_scan(req)
     if op == 'etl':
         # The console reaches the same verb on the main socket (status, uninstall
@@ -15773,6 +15777,145 @@ def _do_tmp_noexec(req):
         if action == 'apply':
             return _tmp_noexec_apply()
         return _tmp_noexec_revert()
+
+
+# ---------------------------------------------------------------------------
+# ops #1103 W12: the console home folder is mode 750 in the Hardened posture. The op
+# `home_mode` has fixed actions and takes no path: the target is always the home of the
+# `takwerx` account (BROKER_USER), and only when that home is a plain folder directly under
+# /home that the account owns. `apply` clears group-write and all "other" bits and writes the
+# old mode to a root-owned state file (under a denied prefix, so the console cannot write it).
+# `revert` puts the old mode back, but only while the folder still has the mode `apply` set:
+# a mode the operator changed afterwards is left alone. A home that is 750 or tighter is never
+# changed and leaves no state. A root install (no such account) has no target.
+# ---------------------------------------------------------------------------
+HOME_MODE_STATE = '/var/lib/takwerx-broker/home-mode.json'
+HOME_MODE_ACTIONS = ('status', 'apply', 'revert')
+HOME_MODE_CLEAR = 0o027          # group write, and every "other" bit
+_HOME_MODE_LOCK = threading.Lock()
+
+
+def _check_home_mode(req):
+    if set(req) - {'op', 'timeout', 'action'}:
+        raise Denied('home_mode: takes only an action')
+    if req.get('action') not in HOME_MODE_ACTIONS:
+        raise Denied(f'home_mode: action must be one of {HOME_MODE_ACTIONS}')
+
+
+def _home_mode_target(name=None, getpw=None, home_root='/home'):
+    """(home path, '') for the console account, or ('', why) when there is no safe target."""
+    try:
+        pw = (getpw or pwd.getpwnam)(name or BROKER_USER)
+    except KeyError:
+        return '', 'no %s account (root install)' % (name or BROKER_USER)
+    home = pw.pw_dir
+    if os.path.dirname(home) != home_root or os.path.normpath(home) != home:
+        return '', 'home %s is not directly under %s' % (home, home_root)
+    try:
+        st = os.lstat(home)
+    except OSError:
+        return '', 'home folder missing'
+    if not stat.S_ISDIR(st.st_mode):
+        return '', 'home is not a plain folder'
+    if st.st_uid != pw.pw_uid:
+        return '', 'home is not owned by %s' % pw.pw_name
+    return home, ''
+
+
+def _home_mode_read_state(state=None):
+    try:
+        with open(state or HOME_MODE_STATE) as f:
+            d = json.load(f)
+        if isinstance(d, dict) and isinstance(d.get('path'), str) \
+                and isinstance(d.get('old'), int) and isinstance(d.get('new'), int):
+            return d
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _home_mode_open(home):
+    """Open the folder without following a link, and check the owner on the open handle."""
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(errno.ENOTDIR, 'not a folder')
+        return fd, st
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _home_mode_status(state=None, target=None):
+    home, why = target if target is not None else _home_mode_target()
+    if not home:
+        return {'ok': True, 'applicable': False, 'reason': why}
+    mode = stat.S_IMODE(os.lstat(home).st_mode)
+    return {'ok': True, 'applicable': True, 'path': home, 'mode': '%o' % mode,
+            'tight': (mode & HOME_MODE_CLEAR) == 0,
+            'changed': _home_mode_read_state(state) is not None}
+
+
+def _home_mode_apply(state=None, target=None):
+    state = state or HOME_MODE_STATE
+    home, why = target if target is not None else _home_mode_target()
+    if not home:
+        return {'ok': True, 'applicable': False, 'reason': why}
+    fd, st = _home_mode_open(home)
+    try:
+        old = stat.S_IMODE(st.st_mode)
+        new = old & ~HOME_MODE_CLEAR
+        if new != old:
+            os.makedirs(os.path.dirname(state), mode=0o700, exist_ok=True)
+            tmp = state + '.tmp'
+            with open(tmp, 'w') as f:
+                json.dump({'path': home, 'old': old, 'new': new}, f)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, state)
+            os.fchmod(fd, new)
+    finally:
+        os.close(fd)
+    out = _home_mode_status(state, (home, ''))
+    if not out['tight']:
+        out['ok'] = False
+        out['error'] = 'home is not 750 or tighter'
+    return out
+
+
+def _home_mode_revert(state=None, target=None):
+    state = state or HOME_MODE_STATE
+    rec = _home_mode_read_state(state)
+    home, why = target if target is not None else _home_mode_target()
+    note = ''
+    if rec and home and rec['path'] == home:
+        fd, st = _home_mode_open(home)
+        try:
+            if stat.S_IMODE(st.st_mode) == rec['new']:
+                os.fchmod(fd, rec['old'] & 0o7777)
+            else:
+                note = 'mode was changed by hand since apply: left as it is'
+        finally:
+            os.close(fd)
+    try:
+        os.remove(state)
+    except FileNotFoundError:
+        pass
+    out = _home_mode_status(state, (home, why))
+    out['reverted'] = True
+    if note:
+        out['note'] = note
+    return out
+
+
+def _do_home_mode(req):
+    action = req.get('action')
+    with _HOME_MODE_LOCK:
+        if action == 'status':
+            return _home_mode_status()
+        if action == 'apply':
+            return _home_mode_apply()
+        return _home_mode_revert()
 
 
 # ---------------------------------------------------------------------------
