@@ -43890,6 +43890,7 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
         if is_remote:
             plog('Note: unattended-upgrades remains disabled after deploy/update; re-enable from Console > Unattended Upgrades when ready.')
         plog('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
+        _fedhub_ui_tls_refresh(cfg, plog)
         status_dict.update({'running': False, 'complete': True, 'error': False})
         _caddy_regenerate_if_fqdn()
     except Exception as e:
@@ -44429,6 +44430,8 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
         save_settings(settings)
 
         plog('✓ federation-hub is active')
+        _fedhub_ui_tls_refresh(cfg, plog)
+        _caddy_regenerate_if_fqdn()
         plog('━━━ Rotation complete ━━━')
         plog('Import the new webadmin-fed.p12 in your browser before next login.')
         fedhub_rotate_status.update({'running': False, 'complete': True, 'error': False})
@@ -54002,6 +54005,94 @@ def _nodered_no_sso_lines(nodered_up, login):
             '    }']
 
 
+# ops #3006: Caddy checks the Federation Hub certificate on the HTTPS web ports. The hub has its
+# own CA, and its certificate names the host name the hub had at deploy time, so the console reads
+# the CA chain and that name over its SSH link to the hub.
+_FEDHUB_UI_HTTPS_PORTS = (9100, 8446)
+# The content hash in the name changes the Caddyfile text, so Caddy reloads a new CA.
+_FEDHUB_UI_CA_PATH = '/etc/caddy/infratak-fedhub-ca-{}.pem'
+_fedhub_ui_tls_missed = {}
+
+
+def _fedhub_ui_served_chain(cfg, port):
+    """The PEM certificates the hub serves on `port`, leaf first, read on the hub itself."""
+    _, out = _module_run(
+        cfg, f'timeout 10 openssl s_client -connect 127.0.0.1:{int(port)} -showcerts </dev/null 2>/dev/null',
+        timeout=25)
+    return re.findall(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', out or '', re.S)
+
+
+def _fedhub_ui_cert_name(leaf_pem):
+    """The first usable name in the certificate's subjectAltName, or ''."""
+    r = subprocess.run(['openssl', 'x509', '-noout', '-ext', 'subjectAltName'],
+                       input=leaf_pem, capture_output=True, text=True, timeout=10)
+    for name in re.findall(r'(?:DNS|IP Address):([^,\n]*)', r.stdout or ''):
+        name = name.strip()
+        # The name goes into the Caddyfile: a host name or an address, nothing else.
+        if re.fullmatch(r'[A-Za-z0-9._:-]+', name):
+            return name
+    return ''
+
+
+def _fedhub_ui_tls_pin(cfg, refresh=False, wait=0):
+    """{'host', 'port', 'name', 'ca_path'} for Caddy's check of the hub's HTTPS web port, or None.
+
+    The stored value is used until the hub's address or port changes. `refresh` reads the hub
+    again; `wait` gives a restarted hub that many seconds to answer. A failed read keeps the
+    stored value. Never raises."""
+    try:
+        host = (cfg.get('remote', {}).get('host') or '').strip()
+        port = int(cfg.get('web_ui_port') or 8080)
+        if cfg.get('target_mode') != 'remote' or not host or port not in _FEDHUB_UI_HTTPS_PORTS:
+            return None
+        state_path = os.path.join(CONFIG_DIR, 'fedhub_ui_tls.json')
+        pin = None
+        try:
+            with open(state_path) as f:
+                stored = json.load(f)
+            if (stored['host'], stored['port']) == (host, port) and os.path.exists(stored['ca_path']):
+                pin = stored
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        if pin and not refresh:
+            return pin
+        if not refresh and time.time() - _fedhub_ui_tls_missed.get((host, port), 0) < 60:
+            return None
+        deadline = time.time() + wait
+        chain = _fedhub_ui_served_chain(cfg, port)
+        while not chain and time.time() < deadline:
+            time.sleep(5)
+            chain = _fedhub_ui_served_chain(cfg, port)
+        name = _fedhub_ui_cert_name(chain[0]) if chain else ''
+        if not name:
+            _fedhub_ui_tls_missed[(host, port)] = time.time()
+            why = 'its certificate has no usable name' if chain else 'no certificate came back'
+            print(f'Federation Hub web certificate on port {port}: {why}', flush=True)
+            return pin
+        ca = '\n'.join(chain[1:] or chain) + '\n'
+        ca_path = _FEDHUB_UI_CA_PATH.format(hashlib.sha256(ca.encode()).hexdigest()[:12])
+        _write_priv(ca_path, ca, perm=0o644)
+        pin = {'host': host, 'port': port, 'name': name, 'ca_path': ca_path}
+        with open(state_path, 'w') as f:
+            json.dump(pin, f)
+        _fedhub_ui_tls_missed.pop((host, port), None)
+        return pin
+    except Exception as e:
+        print(f'Federation Hub web certificate could not be read: {e}', flush=True)
+        return None
+
+
+def _fedhub_ui_tls_refresh(cfg, plog):
+    """After a step that restarted the hub, read its certificate again for Caddy."""
+    if cfg.get('target_mode') != 'remote' or int(cfg.get('web_ui_port') or 8080) not in _FEDHUB_UI_HTTPS_PORTS:
+        return
+    if _fedhub_ui_tls_pin(cfg, refresh=True, wait=120):
+        plog('✓ Caddy checks the Federation Hub web certificate')
+    else:
+        plog('⚠ Could not read the Federation Hub web certificate. The public Fed Hub page stays '
+             'closed until it can; restart the console to try again.')
+
+
 def _caddy_save_first_copy(prev_text):
     """Keep the Caddyfile an operator had before infra-TAK first replaced it (ops #1343).
 
@@ -54573,7 +54664,12 @@ def generate_caddyfile(settings=None):
             fh_rp_block.append(f"    transport http {{")
             if fh_upstream_scheme == 'https':
                 fh_rp_block.append(f"        tls")
-                fh_rp_block.append(f"        tls_insecure_skip_verify")
+                # ops #3006: with no pin Caddy checks against the system CAs and refuses the hub.
+                fh_tls = _fedhub_ui_tls_pin(fhcfg)
+                if fh_tls:
+                    fh_trust = 'tls_trust_pool file' if _caddy_supports_trust_pool() else 'tls_trusted_ca_certs'
+                    fh_rp_block.append(f"        tls_server_name {fh_tls['name']}")
+                    fh_rp_block.append(f"        {fh_trust} {fh_tls['ca_path']}")
             fh_rp_block.append(f"        read_timeout 120s")
             fh_rp_block.append(f"        write_timeout 120s")
             fh_rp_block.append(f"    }}")
@@ -152573,6 +152669,7 @@ def _startup_migrations():
 
             # Always regenerate Caddyfile when Fed Hub is deployed (port fixes, Fed Hub vhost, etc.)
             if fh_cfg.get('deployed') and (s.get('fqdn') or '').strip():
+                _fedhub_ui_tls_pin(fh_cfg, refresh=True)   # ops #3006: a changed hub certificate
                 generate_caddyfile(s)
                 _caddy_reload()
                 print("Startup migration: Caddyfile regenerated + Caddy reloaded")
