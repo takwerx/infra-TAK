@@ -115,7 +115,18 @@
     <div id="stackbk-err" style="font-size:11px;color:var(--red);margin-top:6px"></div>
     <pre id="stackbk-log" style="display:none;margin-top:10px;background:#0a0e1a;border:1px solid rgba(59,130,246,0.15);border-radius:6px;padding:10px;font-size:10px;color:var(--text-secondary);max-height:220px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-family:'JetBrains Mono',monospace"></pre>
     <div id="stackbk-list" style="margin-top:10px;font-size:11px"></div>
-    <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:11px;color:var(--text-dim)"><label for="stackbk-pw">Console password (to download, restore or delete):</label><input id="stackbk-pw" type="password" autocomplete="current-password" style="background:#0a0e1a;border:1px solid var(--border);border-radius:6px;padding:4px 8px;color:var(--text-primary);font-size:11px;font-family:inherit" placeholder="password"></div>
+    <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:11px;color:var(--text-dim)"><label for="stackbk-pw">Console password (to download, restore, delete or change the key):</label><input id="stackbk-pw" type="password" autocomplete="current-password" style="background:#0a0e1a;border:1px solid var(--border);border-radius:6px;padding:4px 8px;color:var(--text-primary);font-size:11px;font-family:inherit" placeholder="password"></div>
+    <!-- ops #2979: encrypted downloads. The console keeps a PUBLIC key only. -->
+    <div id="stackbk-enc" style="margin-top:12px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.05);font-size:11px;color:var(--text-dim)">
+      <div style="color:var(--text-primary);font-weight:600;margin-bottom:4px">Encrypt downloaded backups</div>
+      <div id="stackbk-enc-status" style="margin-bottom:6px">Checking&hellip;</div>
+      <div id="stackbk-enc-form">
+        <textarea id="stackbk-enc-key" rows="4" spellcheck="false" placeholder="-----BEGIN PGP PUBLIC KEY BLOCK-----" style="width:100%;box-sizing:border-box;background:#0a0e1a;border:1px solid var(--border);border-radius:6px;padding:6px 8px;color:var(--text-primary);font-size:10px;font-family:'JetBrains Mono',monospace"></textarea>
+        <div style="margin-top:4px;color:var(--text-dim)">Paste your PUBLIC key only (<code>gpg --armor --export KEYID</code>). Keep the secret key off this box. Downloads then end in <code>.tar.gz.gpg</code>. To open one: <code>gpg --decrypt FILE.tar.gz.gpg | tar xz</code>. Copies saved on this box stay as they are, so the pre-update backup and Update Now are not slower.</div>
+        <button type="button" id="stackbk-enc-save" onclick="stackbkEncSave()" style="margin-top:6px;padding:4px 10px;background:none;border:1px solid rgba(59,130,246,0.3);color:var(--text-secondary);border-radius:6px;font-family:inherit;font-size:11px;cursor:pointer">Save key</button>
+      </div>
+      <button type="button" id="stackbk-enc-remove" onclick="stackbkEncRemove()" style="display:none;margin-top:6px;padding:4px 10px;background:none;border:1px solid rgba(239,68,68,0.35);color:var(--red);border-radius:6px;font-family:inherit;font-size:11px;cursor:pointer">Stop encrypting downloads</button>
+    </div>
     </div>
   </div>
   <script>
@@ -164,9 +175,50 @@ window.stackbkDownload=function(label){
     var e=document.getElementById('stackbk-err'),pi=document.getElementById('stackbk-pw'),pw=pi?pi.value:'';
     if(!pw){if(e)e.textContent='Enter the console password below to download a backup';if(pi)pi.focus();return;}
     if(e)e.textContent='';
-    var f=document.createElement('form');f.method='POST';f.action='/api/console/stack-backup/'+encodeURIComponent(label)+'/download';f.style.display='none';
-    var i=document.createElement('input');i.type='hidden';i.name='admin_password';i.value=pw;f.appendChild(i);
-    document.body.appendChild(f);f.submit();document.body.removeChild(f);if(pi)pi.value='';
+    var url='/api/console/stack-backup/'+encodeURIComponent(label)+'/download';
+    // ops #2979: check the password and the backup key first (check=1 streams nothing), so a refusal shows
+    // on this page and the real form post, which the browser turns into the download, never navigates away.
+    fetch(url,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+               body:'check=1&admin_password='+encodeURIComponent(pw)})
+      .then(function(r){return r.json().then(function(d){return {ok:r.ok,d:d};},function(){return {ok:false,d:{error:'Download refused ('+r.status+')'}};});})
+      .then(function(x){
+        if(!x.ok||!x.d.ok){if(e)e.textContent=String(x.d.error||x.d.message||'Download refused').slice(0,300);return;}
+        var f=document.createElement('form');f.method='POST';f.action=url;f.style.display='none';
+        var i=document.createElement('input');i.type='hidden';i.name='admin_password';i.value=pw;f.appendChild(i);
+        document.body.appendChild(f);f.submit();document.body.removeChild(f);if(pi)pi.value='';
+      }).catch(function(){if(e)e.textContent='Network error';});
+};
+async function encLoad(){
+    var st=document.getElementById('stackbk-enc-status'),fm=document.getElementById('stackbk-enc-form'),rm=document.getElementById('stackbk-enc-remove');
+    if(!st)return;
+    try{
+        var r=await fetch('/api/console/backup-encryption',{credentials:'same-origin',cache:'no-store'});var d=await r.json();
+        if(d.enabled){
+            st.innerHTML='<span style="color:var(--green)">&#10003; On.</span> Downloads are encrypted to key <code>'+esc(d.fingerprint)+'</code>'+(d.uid?' ('+esc(d.uid)+')':'')+(d.set_at?' &middot; set '+esc(d.set_at):'')+'.';
+            if(fm)fm.style.display='none';if(rm)rm.style.display='';
+        }else{
+            st.innerHTML='<span style="color:var(--yellow)">Off.</span> A downloaded backup is a plain file that holds every secret on this box.';
+            if(fm)fm.style.display='';if(rm)rm.style.display='none';
+        }
+    }catch(x){st.textContent='Could not read the encryption status.';}
+}
+window.stackbkEncSave=async function(){
+    var e=document.getElementById('stackbk-err'),pi=document.getElementById('stackbk-pw'),pw=pi?pi.value:'',k=document.getElementById('stackbk-enc-key');
+    if(!pw){if(e)e.textContent='Enter the console password below to save the key';if(pi)pi.focus();return;}
+    if(!k||!k.value.trim()){if(e)e.textContent='Paste your PGP public key first';return;}
+    try{var r=await fetch('/api/console/backup-encryption',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({admin_password:pw,public_key:k.value})});var d=await r.json();
+        if(!r.ok||!d.ok){if(e)e.textContent=d.error||('could not save the key ('+r.status+')');return;}
+        if(e)e.textContent='';k.value='';if(pi)pi.value='';encLoad();
+    }catch(x){if(e)e.textContent='could not save the key: '+x.message;}
+};
+window.stackbkEncRemove=async function(){
+    var e=document.getElementById('stackbk-err'),pi=document.getElementById('stackbk-pw'),pw=pi?pi.value:'';
+    if(!pw){if(e)e.textContent='Enter the console password below to stop encrypting';if(pi)pi.focus();return;}
+    if(!confirm('Stop encrypting downloaded backups? New downloads will be plain files.'))return;
+    try{var r=await fetch('/api/console/backup-encryption',{method:'DELETE',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({admin_password:pw})});var d=await r.json();
+        if(!r.ok||!d.ok){if(e)e.textContent=d.error||('could not remove the key ('+r.status+')');return;}
+        if(e)e.textContent='';if(pi)pi.value='';encLoad();
+    }catch(x){if(e)e.textContent='could not remove the key: '+x.message;}
 };
 window.stackbkRestore=async function(label){
     var e=document.getElementById('stackbk-err'),pi=document.getElementById('stackbk-pw'),pw=pi?pi.value:'';
@@ -192,7 +244,7 @@ window.stackbkDelete=async function(label){
         load();
     }catch(x){if(e)e.textContent='delete failed: '+x.message;}
 };
-load();
+load();encLoad();
 })();
 </script>
 

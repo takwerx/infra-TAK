@@ -125875,6 +125875,102 @@ def console_stack_backup_status_api():
                     'result': j.get('ok'), 'error': j.get('error') or '', 'log': (j.get('log') or [])[-200:]})
 
 
+# ── Encrypted backup downloads (ops #2979) ─────────────────────────────────────────────────
+# The console keeps only a PUBLIC GPG key. A backup or TAK snapshot that leaves the box is
+# encrypted to it, so only the operator, who holds the secret key, can read the copy. Copies
+# that stay on the box (root-only, same disk as the live secrets) are not changed: the
+# pre-update backup, the OS-upgrade backup and same-box restore work as before.
+def _backup_encryption_prepare():
+    """(cfg, None): encrypt the download to cfg. (None, None): no key saved, download as before.
+    (None, message): refuse the download. There is no plain-text fallback once a key is saved."""
+    cfg = load_settings().get('backup_encryption') or {}
+    if not cfg.get('enabled'):
+        return None, None
+    try:
+        import backup_crypto
+        if not backup_crypto.ensure_gpg(lambda: _pkg_install(['gnupg2'] if _pkg_mgr() == 'dnf' else ['gnupg'],
+                                                             timeout=300)):
+            return None, backup_crypto.ERR_NO_GPG
+        ok, why = backup_crypto.check_encrypt(cfg.get('public_key') or '', cfg.get('fingerprint') or '')
+        if not ok:
+            return None, why + ' The download is refused so that no plain-text copy leaves the box.'
+    except Exception:
+        return None, 'The backup encryption check failed. The download is refused so that no plain-text copy leaves the box.'
+    return cfg, None
+
+
+@app.route('/api/console/backup-encryption', methods=['GET'])
+@login_required
+def console_backup_encryption_status_api():
+    cfg = load_settings().get('backup_encryption') or {}
+    try:
+        import backup_crypto
+        gpg_ok = backup_crypto.gpg_available()
+    except Exception:
+        gpg_ok = False
+    on = bool(cfg.get('enabled'))
+    return jsonify({'ok': True, 'enabled': on, 'gpg': gpg_ok,
+                    'fingerprint': cfg.get('fingerprint') or '' if on else '',
+                    'uid': cfg.get('uid') or '' if on else '',
+                    'set_at': cfg.get('set_at') or '' if on else ''})
+
+
+@app.route('/api/console/backup-encryption', methods=['POST'])
+@login_required
+def console_backup_encryption_set_api():
+    """Save the PUBLIC key that downloaded backups are encrypted to. Console password required.
+    A secret key, a revoked or expired key and a key that cannot encrypt are refused."""
+    data = request.get_json(silent=True) or {}
+    denied = _require_admin_password({'password': data.get('admin_password') or data.get('password') or ''})
+    if denied:
+        return denied
+    try:
+        import backup_crypto
+        if not backup_crypto.ensure_gpg(lambda: _pkg_install(['gnupg2'] if _pkg_mgr() == 'dnf' else ['gnupg'],
+                                                             timeout=300)):
+            return jsonify({'ok': False, 'error': backup_crypto.ERR_NO_GPG}), 503
+        armored = data.get('public_key')
+        if not isinstance(armored, str):
+            return jsonify({'ok': False, 'error': backup_crypto.ERR_NOT_ARMORED}), 400
+        v = backup_crypto.inspect_public_key(armored)
+        if not v.get('ok'):
+            return jsonify({'ok': False, 'error': v.get('error') or 'That key is refused.'}), 400
+        ok, why = backup_crypto.check_encrypt(armored.strip(), v['fingerprint'])
+        if not ok:
+            return jsonify({'ok': False, 'error': why}), 400
+    except Exception:
+        return jsonify({'ok': False, 'error': 'The key check failed. See the console log.'}), 500
+    s = load_settings()
+    s['backup_encryption'] = {'enabled': True, 'public_key': armored.strip() + '\n',
+                              'fingerprint': v['fingerprint'], 'uid': v.get('uid') or '',
+                              'set_at': datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}
+    save_settings(s)
+    try:
+        audit('backup-encryption:set', 'fingerprint=' + v['fingerprint'])
+    except Exception:
+        pass
+    return jsonify({'ok': True, 'fingerprint': v['fingerprint'], 'uid': v.get('uid') or ''})
+
+
+@app.route('/api/console/backup-encryption', methods=['DELETE'])
+@login_required
+def console_backup_encryption_remove_api():
+    """Stop encrypting downloads. Console password required: it lets plain-text copies leave the box."""
+    data = request.get_json(silent=True) or {}
+    denied = _require_admin_password({'password': data.get('admin_password') or data.get('password') or ''})
+    if denied:
+        return denied
+    s = load_settings()
+    old = s.get('backup_encryption') or {}
+    s.pop('backup_encryption', None)
+    save_settings(s)
+    try:
+        audit('backup-encryption:remove', 'fingerprint=' + (old.get('fingerprint') or ''))
+    except Exception:
+        pass
+    return jsonify({'ok': True})
+
+
 @app.route('/api/console/stack-backup/<label>/download', methods=['POST'])
 @login_required
 def console_stack_backup_download_api(label):
@@ -125890,6 +125986,15 @@ def console_stack_backup_download_api(label):
         return denied
     if not any(b.get('label') == label for b in (load_settings().get('stack_backups') or [])):
         return jsonify({'error': 'backup not found'}), 404
+    # ops #2979: with a backup key saved, the download is encrypted to it. Checked before the bundle is
+    # staged, so a broken gpg or key fails in a second and never ends as a plain-text download.
+    enc, enc_err = _backup_encryption_prepare()
+    if enc_err:
+        return jsonify({'error': enc_err}), 503
+    if request.form.get('check') == '1':
+        # The page asks this first (password and key are good), so a refusal shows on the page and the
+        # real form post, which the browser turns into the file download, never navigates away.
+        return jsonify({'ok': True, 'encrypted': True} if enc else {'ok': True})
     src = os.path.join(STACK_BACKUP_DIR, label)
     tak = os.path.join(SNAPSHOT_DIR, label)
     # '.dl-' cannot collide with a backup label (labels start alphanumeric), and the
@@ -125915,7 +126020,20 @@ def console_stack_backup_download_api(label):
             pass
         return jsonify({'error': f'could not stage the backup for download: {str(e)[:200]}'}), 500
 
+    def _drop_staging():
+        try:
+            subprocess.run(_sudo_wrap(['rm', '-rf', staging]), capture_output=True, timeout=120)
+        except Exception:
+            pass
+
     def _stream():
+        if enc:
+            # ops #2979: tar | gpg. A gpg failure raises, so the download ends broken, never as plain text.
+            import backup_crypto
+            yield from backup_crypto.encrypted_stream(['tar', '-czf', '-', '-C', staging, label],
+                                                      enc['public_key'], enc['fingerprint'],
+                                                      on_done=_drop_staging)
+            return
         proc = subprocess.Popen(['tar', '-czf', '-', '-C', staging, label],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
@@ -125933,10 +126051,13 @@ def console_stack_backup_download_api(label):
                 pass
 
     try:
-        audit('stack-backup:download', label)
+        audit('stack-backup:download', label + (' (encrypted to ' + enc['fingerprint'] + ')' if enc else ''))
     except Exception:
         pass
     from flask import Response
+    if enc:
+        return Response(_stream(), headers={'Content-Disposition': f'attachment; filename="{label}.tar.gz.gpg"',
+                                            'Content-Type': 'application/octet-stream'})
     return Response(_stream(), headers={'Content-Disposition': f'attachment; filename="{label}.tar.gz"',
                                         'Content-Type': 'application/gzip'})
 
@@ -126736,10 +126857,14 @@ def takserver_snapshot_download_api(label):
     snap_path = os.path.join(SNAPSHOT_DIR, safe_label)
     if not os.path.isdir(snap_path):
         return jsonify({'error': 'Snapshot not found'}), 404
+    # ops #2979: with a backup key saved, the download is encrypted to it (see the stack-backup download).
+    enc, enc_err = _backup_encryption_prepare()
+    if enc_err:
+        return jsonify({'error': enc_err}), 503
     if request.form.get('check') == '1':
         # The page asks this first, so a wrong password shows in its dialog and the real
         # form post (which the browser turns into the file download) never navigates away.
-        return jsonify({'ok': True})
+        return jsonify({'ok': True, 'encrypted': True} if enc else {'ok': True})
 
     # v10.0.5 non-root: the snapshot tree under /opt/tak/snapshots is root-owned
     # (config/keystores often 0600). tar run as takwerx would SILENTLY skip the
@@ -126772,7 +126897,19 @@ def takserver_snapshot_download_api(label):
             return jsonify({'error': 'Could not stage snapshot for download. '
                                      'See the console log for the reason.'}), 500
 
+    def _drop_staging():
+        if staging:
+            try: subprocess.run(_sudo_wrap(['rm', '-rf', staging]), capture_output=True, timeout=60)
+            except Exception: pass
+
     def _stream():
+        if enc:
+            # ops #2979: tar | gpg. A gpg failure raises, so the download ends broken, never as plain text.
+            import backup_crypto
+            yield from backup_crypto.encrypted_stream(['tar', '-czf', '-', '-C', src_dir, '--', safe_label],
+                                                      enc['public_key'], enc['fingerprint'],
+                                                      on_done=_drop_staging)
+            return
         # Stream tar directly from disk — no in-memory buffering.
         # ops #2610: '--' ends the options, so a snapshot named '-I...' is a folder name to
         # tar, never an option (the label rule allows a leading '-').
@@ -126795,10 +126932,13 @@ def takserver_snapshot_download_api(label):
                 except Exception: pass
 
     try:
-        audit('tak_snapshot_download', f'label={safe_label}')
+        audit('tak_snapshot_download', f'label={safe_label}' + (f' encrypted={enc["fingerprint"]}' if enc else ''))
     except Exception:
         pass
     from flask import Response
+    if enc:
+        return Response(_stream(), headers={'Content-Disposition': f'attachment; filename="{safe_label}.tar.gz.gpg"',
+                                            'Content-Type': 'application/octet-stream'})
     return Response(
         _stream(),
         headers={
