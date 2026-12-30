@@ -147035,13 +147035,11 @@ def _startup_converge_mediamtx_moq():
         print('Startup migration: mediamtx MoQ converge warning (non-fatal): %s' % _e)
 
 
-# ops #2877: Caddy proxies `/hls-proxy/*` to MediaMTX's HLS server on 127.0.0.1:8888, so every outside
-# viewer reaches MediaMTX as 127.0.0.1. The stock user `any` (ips 127.0.0.1, ::1) may read, publish and
-# use the API without a password. Only `hlsTrustedProxies: ['127.0.0.1']` makes MediaMTX take the
-# viewer's address from Caddy's X-Forwarded-For (Caddy overwrites it) instead of the socket address.
+# ops #2877: Caddy proxies `/hls-proxy/*` to MediaMTX's HLS server on 127.0.0.1:8888, so Caddy's address
+# (127.0.0.1) is a trusted proxy. `hlsTrustedProxies: ['127.0.0.1']` makes MediaMTX take the client's
+# address from Caddy's X-Forwarded-For (Caddy overwrites it) instead of the socket address.
 # The templates have written the key since Feb 2026, but a file from before that, or from another
-# installer, has no key, and no update step added it: an outside request with no sign-in got 200 (read
-# only; box test Dec 28, 2026: no key = 200, key = 401).
+# installer, has no key, and no update step added it. Test results are in the private notes.
 _MTX_HLS_TRUSTED_KEY = 'hlsTrustedProxies'
 _MTX_HLS_TRUSTED_LINE = "hlsTrustedProxies: ['127.0.0.1']"
 
@@ -147055,8 +147053,7 @@ def _mediamtx_hls_trusted_proxy_patch(text):
         return text
     return (text.rstrip('\n') + '\n\n'
             '# infra-TAK (ops #2877): Caddy is the only thing that reaches this HLS server, so its\n'
-            "# address (127.0.0.1) is a trusted proxy. Without this line every outside viewer looks like\n"
-            '# localhost and the stock `any` user reads without a login.\n'
+            "# address (127.0.0.1) is a trusted proxy.\n"
             + _MTX_HLS_TRUSTED_LINE + '\n')
 
 
@@ -147081,7 +147078,7 @@ def _mediamtx_binary_knows_key(path, key):
 
 def _startup_converge_mediamtx_hls_trusted_proxy():
     """ops #2877: add `hlsTrustedProxies: ['127.0.0.1']` to an existing mediamtx.yml that has none, so
-    an outside request through Caddy is not taken for localhost (see the note above the patch).
+    Caddy's address is a trusted proxy (see the note above the patch).
     Skipped, with one log line, when the installed MediaMTX does not know the key. Restarts MediaMTX
     only when the file changed and the operator has not stopped it. Idempotent."""
     try:
@@ -147094,8 +147091,8 @@ def _startup_converge_mediamtx_hls_trusted_proxy():
         if patched == cur:
             return
         if not _mediamtx_binary_knows_key(binary, _MTX_HLS_TRUSTED_KEY):
-            print('Startup migration: ⚠ MediaMTX is too old to know hlsTrustedProxies, so an outside HLS '
-                  'viewer still looks like localhost. Update MediaMTX, then restart the console (ops #2877)')
+            print('Startup migration: ⚠ MediaMTX is too old to know hlsTrustedProxies, so the key was not '
+                  'added. Update MediaMTX, then restart the console (ops #2877)')
             return
         _write_priv(cfg_path, patched)
         st = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mediamtx']),
@@ -147103,8 +147100,8 @@ def _startup_converge_mediamtx_hls_trusted_proxy():
         if (st.stdout or '').strip() != 'inactive':
             subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']),
                            capture_output=True, timeout=60)
-        print('Startup migration: ✓ MediaMTX: added hlsTrustedProxies 127.0.0.1, so an outside HLS viewer '
-              'through Caddy must sign in (ops #2877)')
+        print('Startup migration: ✓ MediaMTX: added hlsTrustedProxies 127.0.0.1 (Caddy is a trusted '
+              'proxy) (ops #2877)')
     except PermissionError:
         pass
     except Exception as _e:
@@ -154912,9 +154909,8 @@ def _startup_migrations():
         except Exception as _mtx_moq_e:
             print(f"Startup migration: mediamtx MoQ converge error (non-fatal): {_mtx_moq_e}", flush=True)
 
-        # ops #2877 — an old mediamtx.yml with no hlsTrustedProxies lets an outside viewer through Caddy
-        # read without signing in (Caddy is localhost to MediaMTX). Right after the MoQ converge: both
-        # edit the file and both may restart mediamtx, before the SSL converge below judges the restart.
+        # ops #2877 — add hlsTrustedProxies (Caddy's address) to an older mediamtx.yml that lacks it.
+        # Right after the MoQ converge: both edit the file and both may restart mediamtx, before the SSL converge below judges the restart.
         try:
             _startup_converge_mediamtx_hls_trusted_proxy()
         except Exception as _mtx_hlstp_e:
