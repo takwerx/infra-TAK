@@ -29594,11 +29594,188 @@ def firewall_preflight_api(module_key):
                     'clear': not conflicts})
 
 
+# ── CloudTAK video ports that Docker publishes (ops #2978) ──
+# Docker's own NAT and FORWARD rules take these ports past ufw and firewalld, so a closed or limited
+# port is also saved here and sent to the broker's `video_port_guard`. Nothing saved = nothing changes.
+_VIDEO_LIMITS_KEY = 'cloudtak_video_port_limits'
+_VIDEO_ERROR_KEY = 'cloudtak_video_port_guard_error'
+
+
+def _video_docker_ports():
+    return CLOUDTAK_FW_STREAM + CLOUDTAK_FW_WEBRTC + CLOUDTAK_FW_WEBRTC_ALT
+
+
+def _video_port_limits(settings):
+    """{(port, proto): {'closed', 'allow', 'deny'}} as saved."""
+    raw = settings.get(_VIDEO_LIMITS_KEY)
+    out = {}
+    for port, proto in _video_docker_ports():
+        v = raw.get(f'{port}/{proto}') if isinstance(raw, dict) else None
+        if isinstance(v, dict):
+            out[(port, proto)] = {'closed': v.get('closed') is True,
+                                  'allow': [str(a) for a in (v.get('allow') or [])],
+                                  'deny': [str(a) for a in (v.get('deny') or [])]}
+    return out
+
+
+def _video_ports_closed(settings):
+    return {k for k, v in _video_port_limits(settings).items() if v['closed']}
+
+
+def _video_guard_call(limits):
+    """Send the whole saved choice to the root broker. Returns (ok, text). Never raises."""
+    req = {'op': 'video_port_guard',
+           'rules': [{'port': p, 'proto': pr, **v} for (p, pr), v in sorted(limits.items())]}
+    try:
+        if _broker_should_route() and _broker_available():
+            r = _broker_request(req, timeout=180)
+        elif os.getuid() == 0:
+            m = _broker_module()
+            m._check_video_port_guard(req)
+            r = m._do_video_port_guard(req)
+        else:
+            return False, 'the privileged broker is not running'
+    except Exception as e:
+        print(f'video port guard: {str(e)[:300]}', flush=True)
+        return False, 'the privileged broker did not answer'
+    if r.get('ok'):
+        return True, ''
+    err = str(r.get('error') or 'the broker refused the request')[:200]
+    if 'unknown op' in err:
+        err = 'the privileged broker is older than this console: restart the server, then try again'
+    return False, err
+
+
+def _video_port_apply(port, proto, change):
+    """Edit one port's saved choice and set the Docker guard to match. None when this is not a port
+    Docker publishes for a CloudTAK on this server."""
+    if (port, proto) not in _video_docker_ports():
+        return None
+    s = load_settings()
+    if _get_cloudtak_deployment_config(s).get('target_mode') == 'remote':
+        return None
+    if not detect_modules().get('cloudtak', {}).get('installed'):
+        return None
+    limits = _video_port_limits(s)
+    entry = limits.get((port, proto)) or {'closed': False, 'allow': [], 'deny': []}
+    had_limit = bool(entry['closed'] or entry['deny'])
+    change(entry)
+    if entry['closed'] or entry['allow'] or entry['deny']:
+        limits[(port, proto)] = entry
+    else:
+        limits.pop((port, proto), None)
+    s[_VIDEO_LIMITS_KEY] = {f'{p}/{pr}': v for (p, pr), v in limits.items()}
+    save_settings(s)
+    ok, text = _video_guard_call(limits)
+    if not ok and not had_limit and not (entry['closed'] or entry['deny']):
+        ok, text = True, ''     # this port never had a limit at Docker, so there is nothing to warn about
+    s = load_settings()
+    s[_VIDEO_ERROR_KEY] = '' if ok else text
+    save_settings(s)
+    return {'ok': ok, 'error': text, 'entry': entry, 'had_limit': had_limit}
+
+
+def _video_port_reply(message, port, proto, res, st2):
+    """The route's answer, with what happened at Docker added to the message."""
+    note, warning = '', False
+    if res is not None:
+        e = res['entry']
+        allowed, denied = ', '.join(e['allow']), ', '.join(e['deny'])
+        if not res['ok']:
+            warning = True
+            if e['closed'] or e['deny']:
+                note = (f'But {port}/{proto} STAYS OPEN: Docker publishes this port and the guard could not be '
+                        f'set ({res["error"]}).')
+            else:
+                note = f'But an earlier limit on Docker\'s video port may still apply ({res["error"]}).'
+        elif e['closed']:
+            note = (f'Docker\'s video port is closed to all addresses except {allowed}.' if allowed
+                    else 'Docker\'s video port is closed too.')
+        elif e['deny']:
+            note = f'Docker\'s video port now refuses {denied}.'
+        elif e['allow']:
+            warning = True
+            note = ('This video port is still open to every address. Close it first, then the allowed '
+                    'addresses are the only ones that can use it.')
+        elif res['had_limit']:
+            note = 'Docker\'s video port is open again.'
+    body = {'success': True, 'message': f'{message}. {note}' if note else message, 'status': st2}
+    if warning:
+        body['warning'] = True
+    return jsonify(body)
+
+
+def _video_source_change(source, action):
+    """The edit for Restrict Source: the address goes on one list and off the other."""
+    mine, other = ('allow', 'deny') if action == 'allow' else ('deny', 'allow')
+
+    def change(entry):
+        if source not in entry[mine]:
+            entry[mine].append(source)
+        if source in entry[other]:
+            entry[other].remove(source)
+    return change
+
+
+def _video_rule_parse(line):
+    """(port, proto, change) for a numbered rule row the operator deletes, or None. Both backends print
+    '[ N] 8189/udp  ALLOW IN  Anywhere'. An IPv6 copy '(v6)' is left alone."""
+    import re
+    m = re.match(r'^\[\s*\d+\]\s+(\d+)/(tcp|udp)\s+(ALLOW|DENY|REJECT) IN\s+(\S+)', str(line or '').strip())
+    if not m:
+        return None
+    port, proto, action, source = int(m.group(1)), m.group(2), m.group(3), m.group(4)
+    try:
+        source = '0.0.0.0/0' if source == 'Anywhere' else str(ipaddress.ip_network(source, strict=False))
+    except ValueError:
+        return None
+
+    def change(entry):
+        if action == 'ALLOW' and source == '0.0.0.0/0':
+            entry['closed'] = True          # the rule that opened the port to everyone is gone
+            return
+        key = 'allow' if action == 'ALLOW' else 'deny'
+        if source in entry[key]:
+            entry[key].remove(source)
+    return port, proto, change
+
+
+def _video_port_limits_clear(log):
+    """CloudTAK uninstall: forget the saved choice and remove the guard."""
+    s = load_settings()
+    if not s.get(_VIDEO_LIMITS_KEY):
+        return
+    s[_VIDEO_LIMITS_KEY] = {}
+    s[_VIDEO_ERROR_KEY] = ''
+    save_settings(s)
+    ok, text = _video_guard_call({})
+    log('cloudtak uninstall: video port guard removed' if ok
+        else f'cloudtak uninstall: ⚠ video port guard not removed: {text}')
+
+
+def _video_port_lines(settings):
+    """What the Firewall page lists for ports held at Docker."""
+    failed = settings.get(_VIDEO_ERROR_KEY) or ''
+    lines = []
+    for (port, proto), e in sorted(_video_port_limits(settings).items()):
+        if e['closed']:
+            text = 'closed' + (f' except {", ".join(e["allow"])}' if e['allow'] else '')
+        elif e['deny']:
+            text = f'refuses {", ".join(e["deny"])}'
+        else:
+            continue
+        lines.append(f'{port}/{proto}  {text}')
+    if failed:
+        lines.append(f'WARNING: the last change was not applied at Docker: {failed}')
+    return lines
+
+
 @app.route('/api/firewall/status')
 @login_required
 def firewall_status_api():
     st = _firewall_status_local()
     st['labels'] = _fw_labels_load()   # ops #2175: operator labels, shown next to each rule
+    st['video_ports'] = _video_port_lines(load_settings())   # ops #2978
     return jsonify(st)
 
 
@@ -29625,7 +29802,8 @@ def firewall_open_port_api():
             return jsonify({'success': False, 'error': (msg or 'firewall command failed')[:160], 'status': st2}), 500
         if comment:
             _fw_label_set(port, proto, comment)
-        return jsonify({'success': True, 'message': f'Opened {port}/{proto}', 'status': st2})
+        res = _video_port_apply(port, proto, lambda e: e.update(closed=False))
+        return _video_port_reply(f'Opened {port}/{proto}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -29649,7 +29827,8 @@ def firewall_close_port_api():
         if not ok:
             return jsonify({'success': False, 'error': (msg or 'firewall command failed')[:160], 'status': st2}), 500
         _fw_labels_prune(st2)
-        return jsonify({'success': True, 'message': f'Closed {port}/{proto}', 'status': st2})
+        res = _video_port_apply(port, proto, lambda e: e.update(closed=True))
+        return _video_port_reply(f'Closed {port}/{proto}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -29696,7 +29875,9 @@ def firewall_restrict_source_api():
             subprocess.run(_sudo_wrap(['ufw', action, 'from', source, 'to', 'any', 'port', str(port), 'proto', proto]),
                            capture_output=True, text=True, timeout=12)
         st2 = _firewall_status_local()
-        return jsonify({'success': True, 'message': f'{action.upper()} from {source} to {port}/{proto}', 'status': st2})
+        res = _video_port_apply(port, proto, _video_source_change(
+            str(ipaddress.ip_network(source, strict=False)), action))
+        return _video_port_reply(f'{action.upper()} from {source} to {port}/{proto}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -29713,6 +29894,9 @@ def firewall_delete_rule_api():
         return jsonify({'success': False, 'error': st.get('error') or 'No supported firewall (UFW/firewalld) available'}), 400
     try:
         be = _fw_backend()
+        rows = st.get('rules_numbered') or []       # read before the delete: the numbers move
+        video = next((_video_rule_parse(r) for r in rows
+                      if str(r).replace(' ', '').startswith(f'[{number}]')), None)
         if be == 'firewalld':
             # firewalld has no rule numbering — map the displayed [ N] to the Nth entry
             # of rules_meta (same order as the rendered rows) and remove the precise
@@ -29736,7 +29920,9 @@ def firewall_delete_rule_api():
             subprocess.run(_sudo_wrap(['ufw', '--force', 'delete', str(number)]), capture_output=True, text=True, timeout=12)
         st2 = _firewall_status_local()
         _fw_labels_prune(st2)
-        return jsonify({'success': True, 'message': f'Deleted rule #{number}', 'status': st2})
+        res = _video_port_apply(*video) if video else None
+        port, proto = video[:2] if video else (None, None)
+        return _video_port_reply(f'Deleted rule #{number}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -70185,6 +70371,11 @@ def _cloudtak_close_firewall(cfg, log=None):
                                capture_output=True, text=True, timeout=20)
             except Exception:
                 pass
+    if cfg.get('target_mode') != 'remote':
+        try:
+            _video_port_limits_clear(_log)      # ops #2978
+        except Exception as e:
+            _log(f"cloudtak uninstall: ⚠ video port guard not removed: {str(e)[:100]}")
     if closed:
         _log(f"cloudtak uninstall: firewall closed {', '.join(closed)}")
     if failed:
@@ -70210,6 +70401,12 @@ def _cloudtak_open_stream_ports(log=None):
         if _cloudtak_webrtc_wanted(_s) and not _cloudtak_webrtc_remote_video(_s):
             ports += list(CLOUDTAK_FW_WEBRTC_ALT if _cloudtak_webrtc_ice_port() != CLOUDTAK_WEBRTC_ICE_PORT
                           else CLOUDTAK_FW_WEBRTC)
+    except Exception:
+        pass
+    try:
+        # ops #2978: a port the operator closed is not opened again by a deploy or an update.
+        _closed = _video_ports_closed(load_settings())
+        ports = [p for p in ports if p not in _closed]
     except Exception:
         pass
     for port, proto in ports:
