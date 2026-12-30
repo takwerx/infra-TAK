@@ -922,6 +922,26 @@ window.takDbRefreshStart=function(){
 <div id="snap-table-container">
   <div style="color:var(--text-dim);font-size:13px">Loading snapshots…</div>
 </div>
+<div id="dbf-box" style="margin-top:20px;padding-top:16px;border-top:1px solid var(--border)">
+  <div style="font-size:13px;font-weight:600;color:var(--text-primary)">Restore data from a SQL file</div>
+  <div style="font-size:12px;color:var(--text-dim);margin-top:4px">Load the table data from a plain <code>pg_dump</code> file (.sql) into the TAK Server database. The console reads only the table data. It does not run any other SQL from the file. The file must come from the same TAK Server version. The console saves a safety snapshot first and stops TAK Server during the restore.</div>
+  <div style="font-size:12px;color:var(--yellow);margin-top:6px">Rows from a file you did not make yourself are not trusted. They can add users, certificates or groups.</div>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px">
+    <input type="file" id="dbf-file" accept=".sql" style="font-size:12px;color:var(--text-dim)">
+    <input type="password" id="dbf-pw" placeholder="Admin password" autocomplete="off" style="padding:7px 10px;font-size:12px;background:transparent;color:var(--text-primary);border:1px solid var(--border);border-radius:8px">
+    <button id="dbf-check-btn" onclick="dbfCheck()" style="padding:8px 16px;background:rgba(234,179,8,0.08);color:var(--yellow);border:1px solid rgba(234,179,8,0.3);border-radius:8px;font-size:12px;font-family:JetBrains Mono,monospace;cursor:pointer">Check file</button>
+  </div>
+  <div id="dbf-msg" style="font-size:12px;color:var(--text-dim);margin-top:8px;white-space:pre-wrap"></div>
+  <div id="dbf-confirm" style="display:none;margin-top:10px">
+    <div style="font-size:12px;color:var(--text-primary)">Type <b>RESTORE</b> to replace the data of these tables:</div>
+    <div style="display:flex;gap:8px;align-items:center;margin-top:6px">
+      <input type="text" id="dbf-word" autocomplete="off" style="padding:7px 10px;font-size:12px;background:transparent;color:var(--text-primary);border:1px solid var(--border);border-radius:8px;width:140px">
+      <button id="dbf-go-btn" onclick="dbfRestore()" style="padding:8px 16px;background:rgba(239,68,68,0.1);color:var(--red);border:1px solid rgba(239,68,68,0.3);border-radius:8px;font-size:12px;font-family:JetBrains Mono,monospace;cursor:pointer">Restore</button>
+      <button onclick="dbfDiscard()" style="padding:8px 16px;background:transparent;color:var(--text-dim);border:1px solid var(--border);border-radius:8px;font-size:12px;cursor:pointer">Discard</button>
+    </div>
+  </div>
+  <pre id="dbf-log" style="display:none;font-family:JetBrains Mono,monospace;font-size:11px;color:var(--cyan);max-height:220px;overflow:auto;margin-top:8px"></pre>
+</div>
 </div>
 
 <div style="margin-top:20px;padding-top:20px;border-top:1px solid var(--border)">
@@ -1146,6 +1166,86 @@ function deleteSnapshot(label){
       if(d.ok)loadSnapshots();
       else alert('Delete failed: '+(d.error||'unknown'));
     });
+}
+
+// ops #2961: restore the table data from a plain pg_dump file. All text from the server is set
+// with textContent, never innerHTML.
+var _dbfStage=null;
+function _dbfSay(t,color){var m=document.getElementById('dbf-msg');m.style.color=color||'var(--text-dim)';m.textContent=t;}
+function _dbfJson(url,body){
+  return fetch(url,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})})
+    .then(function(r){return r.json().then(function(d){d._status=r.status;return d;});});
+}
+function dbfCheck(){
+  var file=document.getElementById('dbf-file').files[0];
+  var pw=document.getElementById('dbf-pw').value;
+  var btn=document.getElementById('dbf-check-btn');
+  document.getElementById('dbf-confirm').style.display='none';
+  _dbfStage=null;
+  if(!file){_dbfSay('Choose a .sql file first.','var(--red)');return;}
+  if(!pw){_dbfSay('Enter the admin password.','var(--red)');return;}
+  btn.disabled=true;
+  _dbfSay('Asking for permission…');
+  _dbfJson('/api/takserver/dbfile/ticket',{password:pw}).then(function(d){
+    document.getElementById('dbf-pw').value='';
+    if(!d.ok){btn.disabled=false;_dbfSay(d.error||'The console said no.','var(--red)');return;}
+    var xhr=new XMLHttpRequest();
+    xhr.open('POST','/api/takserver/dbfile/upload',true);
+    xhr.withCredentials=true;
+    xhr.setRequestHeader('Content-Type','application/octet-stream');
+    xhr.setRequestHeader('X-Dbfile-Ticket',d.ticket);
+    xhr.upload.onprogress=function(e){
+      if(e.lengthComputable)_dbfSay('Uploading… '+Math.round(e.loaded/e.total*100)+'%');
+    };
+    xhr.upload.onload=function(){_dbfSay('Checking the file…');};
+    xhr.onerror=function(){btn.disabled=false;_dbfSay('The upload failed.','var(--red)');};
+    xhr.onload=function(){
+      btn.disabled=false;
+      var r={};try{r=JSON.parse(xhr.responseText);}catch(e){}
+      if(xhr.status!==200||!r.ok){_dbfSay((r&&r.error)||('The upload failed ('+xhr.status+').'),'var(--red)');return;}
+      _dbfStage=r.stage_id;
+      var s=r.summary||{};
+      var lines=['File checked (sha256 '+r.sha+'…). Nothing is changed yet.',
+        'Tables: '+(s.tables||[]).length+', rows: '+s.rows+', sequences: '+s.sequences+
+        (s.dump_schema_version!=null?', schema version: '+s.dump_schema_version:'')+
+        (s.pg_dump_version?', pg_dump '+s.pg_dump_version:'')];
+      (s.tables||[]).forEach(function(t){lines.push('  '+t.name+': '+t.rows+' rows');});
+      if(s.skipped&&s.skipped.length)lines.push('Skipped on purpose: '+s.skipped.map(String).join(', '));
+      var ig=s.ignored||{};
+      var igs=Object.keys(ig).map(function(k){return k+' '+ig[k];});
+      if(igs.length)lines.push('Lines ignored (not data): '+igs.join(', '));
+      _dbfSay(lines.join('\n'),'var(--text-primary)');
+      document.getElementById('dbf-word').value='';
+      document.getElementById('dbf-confirm').style.display='block';
+    };
+    xhr.send(file);
+  }).catch(function(){btn.disabled=false;_dbfSay('The console did not answer.','var(--red)');});
+}
+function dbfDiscard(){
+  _dbfJson('/api/takserver/dbfile/discard',{}).then(function(){
+    _dbfStage=null;document.getElementById('dbf-confirm').style.display='none';_dbfSay('The checked file is deleted.');
+  });
+}
+function dbfRestore(){
+  var w=document.getElementById('dbf-word').value;
+  if(!_dbfStage){_dbfSay('Check a file first.','var(--red)');return;}
+  if(w!=='RESTORE'){_dbfSay('Type RESTORE (capital letters) to confirm.','var(--red)');return;}
+  document.getElementById('dbf-go-btn').disabled=true;
+  _dbfJson('/api/takserver/dbfile/restore',{stage_id:_dbfStage,confirm:w}).then(function(d){
+    if(!d.ok){document.getElementById('dbf-go-btn').disabled=false;_dbfSay(d.error||'The restore did not start.','var(--red)');return;}
+    document.getElementById('dbf-confirm').style.display='none';
+    _dbfStage=null;
+    _dbfSay('Restore is running. Do not close this page.');
+    var logEl=document.getElementById('dbf-log');logEl.style.display='block';
+    (function poll(){
+      fetch('/api/takserver/dbfile/status',{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(s){
+        logEl.textContent=(s.log||[]).join('\n');logEl.scrollTop=logEl.scrollHeight;
+        if(s.running){setTimeout(poll,3000);return;}
+        document.getElementById('dbf-go-btn').disabled=false;
+        _dbfSay(s.message||'Done.',s.complete?'var(--green)':'var(--red)');
+      }).catch(function(){setTimeout(poll,5000);});
+    })();
+  }).catch(function(){document.getElementById('dbf-go-btn').disabled=false;_dbfSay('The console did not answer.','var(--red)');});
 }
 
 function uploadSnapshot(input){

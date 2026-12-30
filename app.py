@@ -105,6 +105,7 @@ from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
 from modules import ddns as _ddns   # ops #2555: Dynamic DNS (hidden until every phase is done)
 from modules import guarddog_maintenance as _gdm   # ops #2276: Guard Dog maintenance switch with an end time
 from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
+from modules import dbfile_restore as _dbf   # ops #2961: restore TAK data from a plain pg_dump file
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
@@ -129438,6 +129439,529 @@ def takserver_rollback_log_api():
         'error':    _rollback_status.get('error', False),
         'log':      _rollback_log[-200:],
     })
+
+
+# ── ops #2961: restore TAK data from a plain pg_dump file ─────────────────────────────────────
+# The console reads the TABLE DATA (COPY blocks) out of a plain pg_dump file and loads it into
+# the live TAK tables. No SQL text from the file is ever run: modules/dbfile_restore.py scans the
+# bytes, writes its own data files, and builds its own script from checked names and numbers.
+# Flow: password -> one-use ticket -> upload + scan (one request) -> typed "RESTORE" -> job.
+# ONE-WORKER ASSUMPTION: the tickets and the staged file live in this process's memory. The console
+# runs gunicorn with --workers 1 (start.sh and the exec lines near the top of this file);
+# tests/test_dbfile_restore_routes_ops2961.py fails if one of them says anything else.
+_DBF_BASE = os.path.join(CONFIG_DIR, 'dbfile-work')
+_DBF_TICKETS = _dbf.Registry(_dbf.TICKET_TTL)
+_dbf_lock = threading.Lock()          # one upload or one change of the staged file at a time
+_dbf_staged = {}                      # stage_id, dir, plan, sha, size, hashes, nonce, user, at
+_dbfile_status = {'running': False, 'complete': False, 'error': False, 'outcome': '', 'message': ''}
+_dbfile_log = []
+_DBF_MIN_RATE = 64 * 1024             # bytes per second the upload must keep up, per 10 s window
+
+
+class _DbfError(Exception):
+    def __init__(self, code, msg):
+        Exception.__init__(self, msg)
+        self.code = code
+        self.msg = msg
+
+
+def _dbf_fail(msg, code):
+    """Error reply that also closes the connection: the request body may be unread."""
+    resp = jsonify({'ok': False, 'error': msg})
+    resp.status_code = code
+    resp.headers['Connection'] = 'close'
+    return resp
+
+
+def _dbf_session_nonce():
+    n = session.get('dbfile_nonce')
+    if not isinstance(n, str) or not re.fullmatch(r'[0-9a-f]{32}', n):
+        n = secrets.token_hex(16)
+        session['dbfile_nonce'] = n
+    return n
+
+
+def _dbf_who():
+    """Who and from where, cut down to plain characters so it is safe in an audit line."""
+    u = re.sub(r'[^A-Za-z0-9_.@-]', '?', str(session.get('authentik_username') or 'console-admin'))[:64]
+    ip = re.sub(r'[^0-9A-Fa-f:.]', '?', str(_client_ip()))[:45]
+    return {'user': u, 'ip': ip}
+
+
+def _dbf_audit(event, who, **kw):
+    """Never the file name, the content or the password: user, address, sizes and reason codes."""
+    bits = ['user=%s' % who['user'], 'ip=%s' % who['ip']] + ['%s=%s' % (k, v) for k, v in kw.items()]
+    audit(event, ' '.join(bits)[:400], force=True)
+
+
+def _dbf_busy():
+    """Plain sentence when another job is running, else ''."""
+    if _dbfile_status.get('running'):
+        return 'A restore from a file is already running.'
+    if _rollback_status.get('running'):
+        return 'A rollback is running. Wait until it ends.'
+    if _snapshot_status.get('running'):
+        return 'A snapshot is running. Wait until it ends.'
+    jobs = _modules_running_jobs()
+    if jobs is None:
+        return 'The console cannot tell whether another job is running. Try again in a minute.'
+    if jobs - {'_dbfile_status'}:
+        return 'Another job is running (%s). Wait until it ends.' % ', '.join(sorted(jobs - {'_dbfile_status'}))[:120]
+    return ''
+
+
+def _dbf_drop_staged():
+    d = _dbf_staged.get('dir')
+    _dbf_staged.clear()
+    if d and os.path.dirname(d) == _DBF_BASE and os.path.basename(d).startswith('infratak-dbfile-'):
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _dbf_free(path):
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return None
+
+
+def _dbf_sha_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _dbf_target(install=False):
+    """(ok, why, conn, psql): where the TAK database is and whether this box can restore into it."""
+    try:
+        mode = _tak_db_topology()[0]
+    except Exception:
+        mode = ''
+    if _tak_is_container() or mode == 'container':
+        return False, ('TAK Server runs in Docker on this box. The console cannot reach its database, '
+                       'so a restore from a file is not available here.'), None, ''
+    host, port, db, user, pw = _cot_conn_params()
+    if not host or not pw:
+        return False, 'The console cannot find the TAK database host or password in CoreConfig.xml.', None, ''
+    if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,252}', host)
+            or not re.fullmatch(r'[A-Za-z0-9_]{1,63}', db or '')
+            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.@-]{0,62}', user or '')):
+        return False, 'The TAK database host, name or user has characters this restore does not accept.', None, ''
+    psql = _psql_client_bin()
+    if not psql and install:
+        psql = _ensure_psql_client() or ''
+    if not psql and install:
+        return False, 'This box has no PostgreSQL client (psql). Install postgresql-client and try again.', None, ''
+    if os.path.exists('/opt/tak-guarddog') and not _guarddog_maintenance_scripts_ready():
+        return False, ('Guard Dog on this box is too old for maintenance mode, so it could restart TAK Server '
+                       'during the restore. Update Guard Dog first.'), None, ''
+    return True, '', {'host': host, 'port': port, 'db': db, 'user': user, 'password': pw}, psql
+
+
+@app.route('/api/takserver/dbfile/ticket', methods=['POST'])
+@login_required
+def takserver_dbfile_ticket_api():
+    """Step 1: the admin password buys a one-use ticket for ONE upload (valid 120 s)."""
+    data = request.get_json(silent=True) or {}
+    nonce = _dbf_session_nonce()
+    if (_is_rate_limited('dbfile-ticket-ip:' + _rate_limit_ip_key(_client_ip()), 10, 300)
+            or _is_rate_limited('dbfile-ticket-sess:' + nonce, 10, 300)):
+        return jsonify({'ok': False, 'error': 'Too many tries. Wait 5 minutes.'}), 429
+    bad = _require_admin_password(data)
+    if bad is not None:
+        return bad
+    busy = _dbf_busy()
+    if busy:
+        return jsonify({'ok': False, 'error': busy}), 409
+    ok, why, _c, _p = _dbf_target()
+    if not ok:
+        return jsonify({'ok': False, 'error': why}), 409
+    who = _dbf_who()
+    tok = _DBF_TICKETS.issue(nonce=nonce, user=who['user'])
+    return jsonify({'ok': True, 'ticket': tok, 'expires_in': _dbf.TICKET_TTL, 'max_bytes': _dbf.MAX_FILE})
+
+
+def _dbf_receive(dest, size, sha):
+    """Copy the request body to `dest` (new file, 0600, no symlink) while counting bytes. Own limits:
+    a socket timeout on every read, an overall deadline, and a minimum speed per 10 s window."""
+    sock = request.environ.get('gunicorn.socket')
+    old_to = None
+    if sock is not None and hasattr(sock, 'settimeout'):
+        try:
+            old_to = sock.gettimeout()
+            sock.settimeout(30)
+        except OSError:
+            sock = None
+    t0 = time.time()
+    win_t, win_n, n = t0, 0, 0
+    deadline = t0 + 60 + size / 262144.0
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(dest, flags, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            while n < size:
+                chunk = request.stream.read(min(65536, size - n))
+                if not chunk:
+                    break
+                n += len(chunk)
+                sha.update(chunk)
+                f.write(chunk)
+                now = time.time()
+                if now > deadline:
+                    raise _DbfError('slow', 'The upload took too long.')
+                win_n += len(chunk)
+                if now - win_t >= 10:
+                    if win_n < _DBF_MIN_RATE * (now - win_t):
+                        raise _DbfError('slow', 'The upload is too slow.')
+                    win_t, win_n = now, 0
+    except (OSError, ValueError):
+        raise _DbfError('stalled', 'The upload stopped before the end.')
+    finally:
+        if sock is not None:
+            try:
+                sock.settimeout(old_to)
+            except OSError:
+                pass
+    return n
+
+
+@app.route('/api/takserver/dbfile/upload', methods=['POST'])
+@login_required
+def takserver_dbfile_upload_api():
+    """Step 2: the raw .sql body, one ticket in X-Dbfile-Ticket. The file is scanned in this request."""
+    who = _dbf_who()
+    # The ticket is used up BEFORE the body is read.
+    info = _DBF_TICKETS.take(request.headers.get('X-Dbfile-Ticket', ''),
+                             nonce=session.get('dbfile_nonce'), user=who['user'])
+    if info is None:
+        return _dbf_fail('The ticket is missing, used or too old. Enter the password again.', 403)
+    size = request.content_length
+    if request.headers.get('Transfer-Encoding') or size is None or size <= 0:
+        return _dbf_fail('The upload must state its size (Content-Length).', 411)
+    if size > _dbf.MAX_FILE:
+        return _dbf_fail('The file is larger than 2 GiB.', 413)
+    if (request.mimetype or '') != 'application/octet-stream':
+        return _dbf_fail('Send the file as application/octet-stream.', 415)
+    if not _dbf_lock.acquire(blocking=False):
+        return _dbf_fail('Another upload is running.', 409)
+    job_dir = None
+    try:
+        busy = _dbf_busy()
+        if busy:
+            return _dbf_fail(busy, 409)
+        ok, why, _c, _p = _dbf_target()
+        if not ok:
+            return _dbf_fail(why, 409)
+        os.makedirs(_DBF_BASE, mode=0o700, exist_ok=True)
+        _dbf_drop_staged()
+        _dbf.sweep_old_job_dirs(_DBF_BASE)
+        free = _dbf_free(_DBF_BASE)
+        if free is None or free < 2 * size + (256 << 20):
+            return _dbf_fail('Not enough free disk space to check this file (about twice its size is needed).', 507)
+        job_dir = _dbf.make_job_dir(_DBF_BASE)
+        raw = os.path.join(job_dir, 'upload.sql')
+        sha = hashlib.sha256()
+        try:
+            got = _dbf_receive(raw, size, sha)
+        except _DbfError as e:
+            _dbf_audit('tak_dbfile_restore_refused', who, step='upload', reason=e.code, size=size)
+            shutil.rmtree(job_dir, ignore_errors=True)
+            return _dbf_fail(e.msg, 408)
+        if got != size:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            return _dbf_fail('The upload was cut short.', 400)
+        sha12 = sha.hexdigest()[:12]
+        try:
+            plan = _dbf.scan(raw, job_dir)
+            _dbf.build_script(plan, job_dir, None)     # the working folder name must be a plain path
+        except _dbf.DumpRefused as e:
+            _dbf_audit('tak_dbfile_restore_refused', who, step='scan', reason=e.code, size=size, sha=sha12)
+            shutil.rmtree(job_dir, ignore_errors=True)
+            return _dbf_fail(str(e), 400)
+        os.unlink(raw)
+        hashes = {t['file']: _dbf_sha_file(os.path.join(job_dir, t['file'])) for t in plan.tables}
+        stage_id = secrets.token_hex(16)
+        _dbf_staged.update({'stage_id': stage_id, 'dir': job_dir, 'plan': plan, 'sha': sha12, 'size': size,
+                            'hashes': hashes, 'nonce': session.get('dbfile_nonce'), 'user': who['user'],
+                            'at': time.time()})
+        job_dir = None
+        _dbf_audit('tak_dbfile_upload', who, size=size, sha=sha12, tables=len(plan.tables))
+        return jsonify({'ok': True, 'stage_id': stage_id, 'sha': sha12, 'summary': plan.summary()})
+    except Exception as e:
+        print('dbfile upload: %s: %s' % (type(e).__name__, str(e)[:200]), flush=True)
+        if job_dir:
+            shutil.rmtree(job_dir, ignore_errors=True)
+        return _dbf_fail('The file could not be checked (%s).' % type(e).__name__, 500)
+    finally:
+        _dbf_lock.release()
+
+
+def _dbf_start_tak(plog):
+    """Start TAK Server and wait a short while for a port. Returns True when the start command worked."""
+    try:
+        r = subprocess.run(_tak_systemctl('start'), shell=True, capture_output=True, timeout=180)
+        ok = (r.returncode == 0)
+    except Exception as e:
+        plog('could not start TAK Server: %s' % str(e)[:160])
+        return False
+    t0 = time.time()
+    while ok and time.time() - t0 < 120:
+        if _tcp_accepts(8089) or _tcp_accepts(8443):
+            break
+        time.sleep(3)
+    return ok
+
+
+def _dbf_tak_stopped():
+    """True when systemctl says takserver is not active and neither TAK port accepts connections."""
+    try:
+        r = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'takserver']), capture_output=True,
+                           text=True, timeout=20)
+        if (r.stdout or '').strip() in ('active', 'activating', 'reloading'):
+            return False
+    except Exception:
+        return False
+    return not (_tcp_accepts(8089) or _tcp_accepts(8443))
+
+
+def _dbf_guarddog_write(text):
+    """The restore job's only write to the Guard Dog maintenance file (same file and mode as the routes)."""
+    _write_priv(_gdm.GUARDDOG_FILE, text, perm=0o644)
+
+
+def _dbfile_restore_steps(stage, who, plog):
+    """The whole job. Returns (outcome, text); outcome is one of 'restored', 'restored_tak_down',
+    'unchanged', 'refused', 'unknown'. TAK Server is started again in every case except 'unknown'."""
+    job_dir, plan = stage['dir'], stage['plan']
+    ok, why, conn, psql = _dbf_target(install=True)
+    if not ok:
+        return 'refused', why
+    for name, want in stage['hashes'].items():
+        if _dbf_sha_file(os.path.join(job_dir, name)) != want:
+            return 'refused', 'A prepared data file changed on disk. Nothing was changed. Upload the file again.'
+
+    # 1. Read-only checks (who we are, the tables, triggers, schema version, free space).
+    plog('Checking the database…')
+    rc, out, err = _dbf.run_psql(psql, conn, ['-tA', '-F', '|', '-c', _dbf.preflight_sql(plan)], job_dir, 60)
+    if rc != 0:
+        return 'refused', 'The database check did not run: ' + (_dbf.clean_text(err) or 'no answer')
+    problems, seqs, _live_sv, db_bytes = _dbf.parse_preflight(plan, out)
+    if problems:
+        for p in problems:
+            plog('  ✗ ' + p)
+        more = ' (%d more in the log)' % (len(problems) - 1) if len(problems) > 1 else ''
+        return 'refused', problems[0] + more
+    snap_free = _dbf_free(SNAPSHOT_DIR)
+    if snap_free is None:
+        snap_free = _dbf_free('/opt/tak')
+    if snap_free is not None and snap_free < db_bytes + (256 << 20):
+        return 'refused', 'Not enough free disk space for the safety snapshot of the database.'
+    try:
+        same_fs = (_tak_db_topology()[0] == 'local' and any(
+            os.path.isdir(p) and os.stat(p).st_dev == os.stat(job_dir).st_dev
+            for p in ('/var/lib/postgresql', '/var/lib/pgsql')))
+    except OSError:
+        same_fs = True
+    need = _dbf.space_needed(stage['size'], db_bytes, same_fs)
+    free = _dbf_free(job_dir)
+    if free is not None and free < need:
+        return 'refused', 'Not enough free disk space on this box for the restore (about %d MiB needed).' % (need >> 20)
+
+    # 2. Safety snapshot. Without a verified database dump in it, nothing is changed.
+    label = 'pre-dbfile-' + datetime.utcnow().strftime('%Y%m%d-%H%M%S')
+    plog('Saving the current state first [%s]…' % label)
+    snap_ok, meta = _tak_snapshot(label, plog)
+    if not (snap_ok and isinstance(meta, dict) and meta.get('db_dump') is True
+            and not meta.get('db_dump_verify_error')):
+        return 'refused', ('The safety snapshot has no verified database dump, so nothing was changed. '
+                           'Fix the snapshot first (see the log).')
+
+    # 3. Guard Dog maintenance mode, so it does not start TAK Server during the restore.
+    run_to = min(4 * 3600, 1800 + (stage['size'] >> 20) * 2)
+    gd_hours = max(1, min(_gdm.MAX_HOURS, (run_to + 1800 + 3599) // 3600 + 1))
+    gd_set = False
+    if os.path.exists('/opt/tak-guarddog') and _guarddog_maintenance_active() is None:
+        try:
+            _dbf_guarddog_write(_gdm.file_text(time.time(), gd_hours))
+            gd_set = True
+        except Exception as e:
+            return 'refused', 'Could not switch Guard Dog to maintenance mode (%s). Nothing was changed.' % str(e)[:100]
+
+    S = {'tak_touched': False, 'leave_stopped': False, 'loading': False}
+
+    def _body():
+        # 4. Stop TAK Server and check it is really down.
+        plog('Stopping TAK Server…')
+        S['tak_touched'] = True            # a failed stop must still end with a start command
+        try:
+            _tak_stop_and_reap(plog, timeout=180)
+        except subprocess.TimeoutExpired:
+            return 'unchanged', 'TAK Server did not stop within 180 s. Nothing was changed.'
+        t0 = time.time()
+        while not _dbf_tak_stopped():
+            if time.time() - t0 > 60:
+                return 'unchanged', 'TAK Server did not stop. Nothing was changed.'
+            time.sleep(2)
+        try:
+            subprocess.run(_sudo_wrap(['docker', 'stop', 'nodered']), capture_output=True, timeout=60)
+        except Exception:
+            pass
+
+        # 5. The script: console text only. A new file, checked again just before it runs.
+        script = _dbf.build_script(plan, job_dir, seqs)
+        spath = os.path.join(job_dir, 'restore.sql')
+        fd = os.open(spath, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        with os.fdopen(fd, 'w') as f:
+            f.write(script)
+        if _dbf_sha_file(spath) != hashlib.sha256(script.encode()).hexdigest():
+            return 'unchanged', 'The restore script changed on disk. Nothing was changed.'
+        for name, h in stage['hashes'].items():
+            if _dbf_sha_file(os.path.join(job_dir, name)) != h:
+                return 'unchanged', 'A prepared data file changed on disk. Nothing was changed.'
+
+        plog('Loading %d tables (%d rows)…' % (len(plan.tables), sum(t['rows'] for t in plan.tables)))
+        _dbf_audit('tak_dbfile_restore_started', who, size=stage['size'], sha=stage['sha'],
+                   tables=len(plan.tables), snapshot=label)
+        S['loading'] = True
+        rc, out, err = _dbf.run_psql(psql, conn, ['-tA', '-f', spath], job_dir, run_to, app_name=_dbf.APP_NAME)
+        xid = _dbf.parse_xid(out)
+        if rc == 0:
+            state = 'committed'
+        else:
+            plog('The load stopped (psql exit %s): %s' % (rc, _dbf.clean_text(err) or 'no message'))
+            state = _dbf.settle_state(psql, conn, job_dir, xid, rc=rc)
+        if state == 'committed':
+            return 'restored', 'The data from the file is restored.'
+        if state == 'aborted':
+            return 'unchanged', ('The restore stopped and the database is unchanged: '
+                                 + (_dbf.clean_text(err) or 'no message') + '.')
+        S['leave_stopped'] = True
+        return 'unknown', ('The result of the restore is not known. TAK Server stays stopped on purpose. '
+                           'The safety snapshot is "%s". Check the database by hand: %s'
+                           % (label, ('run SELECT txid_status(%d); in psql on the cot database (committed = restored).' % xid)
+                              if xid is not None else 'no transaction number was seen.'))
+
+    res = ('unknown', 'The restore did not finish. Check TAK Server by hand.')
+    try:
+        try:
+            res = _body()
+        except _dbf.DumpRefused as e:
+            res = ('unknown', str(e)) if S['loading'] else ('unchanged', str(e))
+        except Exception as e:
+            plog('internal error: %s' % type(e).__name__)
+            if S['loading']:
+                res = ('unknown', 'The restore stopped on an internal error (%s) during the load. TAK Server stays '
+                                  'stopped. The safety snapshot is "%s".' % (type(e).__name__, label))
+            else:
+                res = ('unchanged', 'The restore stopped on an internal error (%s) before the load. '
+                                    'Nothing was changed.' % type(e).__name__)
+        if res[0] == 'unknown':
+            S['leave_stopped'] = True
+    finally:
+        leave = S['leave_stopped'] or S['loading'] and res[0] == 'unknown'
+        if S['tak_touched'] and not leave:
+            plog('Starting TAK Server…')
+            started = _dbf_start_tak(plog)
+            try:
+                subprocess.run(_sudo_wrap(['docker', 'restart', 'nodered']), capture_output=True, timeout=60)
+            except Exception:
+                pass
+            if not started and res[0] == 'restored':
+                res = ('restored_tak_down', 'The data is restored, but TAK Server did not start. '
+                                            'Start it by hand (systemctl start takserver) and check the log.')
+            elif not started:
+                plog('TAK Server did not start. Start it by hand.')
+        if gd_set:
+            try:
+                if leave:     # keep Guard Dog away from the stopped server for as long as allowed
+                    _dbf_guarddog_write(_gdm.file_text(time.time(), _gdm.MAX_HOURS))
+                else:
+                    _dbf_guarddog_write('0\n')
+            except Exception as e:
+                plog('could not reset Guard Dog maintenance mode: %s' % str(e)[:100])
+        if res[0] in ('restored', 'restored_tak_down', 'unchanged') and not leave:
+            try:
+                ss = load_settings()
+                for sn in (ss.get('tak_snapshots') or []):
+                    if sn.get('label') == label:
+                        sn['source'] = 'pre-dbfile'
+                save_settings(ss)
+                _tak_prune_snapshots('pre-dbfile', 3)
+            except Exception:
+                pass
+    return res
+
+
+@app.route('/api/takserver/dbfile/restore', methods=['POST'])
+@login_required
+def takserver_dbfile_restore_api():
+    """Step 3: load the staged data. Needs the stage id and the typed word RESTORE."""
+    global _dbfile_status, _dbfile_log
+    data = request.get_json(silent=True) or {}
+    who = _dbf_who()
+    if data.get('confirm') != 'RESTORE':
+        return jsonify({'ok': False, 'error': 'Type RESTORE to confirm.'}), 400
+    with _dbf_lock:
+        st = dict(_dbf_staged)
+        want = st.get('stage_id')
+        got = data.get('stage_id')
+        if (not want or not isinstance(got, str) or not hmac.compare_digest(want, got)
+                or st.get('nonce') != session.get('dbfile_nonce') or st.get('user') != who['user']
+                or time.time() - st.get('at', 0) > _dbf.STAGED_TTL):
+            return jsonify({'ok': False, 'error': 'There is no checked file for you. Upload the file again.'}), 409
+        busy = _dbf_busy()
+        if busy:
+            return jsonify({'ok': False, 'error': busy}), 409
+        _dbfile_log = []
+        _dbfile_status = {'running': True, 'complete': False, 'error': False, 'outcome': '', 'message': ''}
+
+    def _run():
+        global _dbfile_status
+        def plog(m):
+            entry = f"[{datetime.now().strftime('%H:%M:%S')}] {m}"
+            _dbfile_log.append(entry)
+            print('dbfile restore: ' + entry, flush=True)
+        try:
+            outcome, text = _dbfile_restore_steps(st, who, plog)
+        except Exception as e:
+            outcome, text = 'unknown', 'The restore stopped on an internal error (%s). Check TAK Server by hand.' % type(e).__name__
+        plog(text)
+        ev = 'tak_dbfile_restore_done' if outcome == 'restored' else 'tak_dbfile_restore_failed'
+        _dbf_audit(ev, who, outcome=outcome, sha=st.get('sha', ''))
+        with _dbf_lock:
+            _dbf_drop_staged()
+        good = outcome in ('restored',)
+        _dbfile_status = {'running': False, 'complete': good, 'error': not good, 'outcome': outcome, 'message': text}
+
+    threading.Thread(target=_run, daemon=True).start()
+    return jsonify({'ok': True})
+
+
+@app.route('/api/takserver/dbfile/status')
+@login_required
+def takserver_dbfile_status_api():
+    return jsonify({'running': _dbfile_status.get('running', False), 'complete': _dbfile_status.get('complete', False),
+                    'error': _dbfile_status.get('error', False), 'outcome': _dbfile_status.get('outcome', ''),
+                    'message': _dbfile_status.get('message', ''), 'log': _dbfile_log[-200:],
+                    'staged': bool(_dbf_staged)})
+
+
+@app.route('/api/takserver/dbfile/discard', methods=['POST'])
+@login_required
+def takserver_dbfile_discard_api():
+    """Delete the staged (checked) file without restoring it."""
+    if _dbfile_status.get('running'):
+        return jsonify({'ok': False, 'error': 'A restore is running.'}), 409
+    with _dbf_lock:
+        _dbf_drop_staged()
+    return jsonify({'ok': True})
+
+
+try:
+    _dbf.sweep_old_job_dirs(_DBF_BASE)       # folders left by a stopped console
+except Exception:
+    pass
 
 
 def _verify_takserver_dpkg_ok(ulog):
