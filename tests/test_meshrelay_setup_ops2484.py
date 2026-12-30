@@ -228,7 +228,7 @@ def test_the_caller_hands_in_the_installed_version_and_the_builder_reads_no_stat
     call = APP[i:APP.index('\n\n', i)]
     assert "setup=mod_registry.meshrelay.setup_page_ok(" in call
     assert "enroll=mod_registry.meshrelay.enroll_page_ok(" in call
-    assert call.count("(settings.get('meshrelay') or {}).get('tag', '')") == 2
+    assert call.count("(settings.get('meshrelay') or {}).get('tag', '')") == 3
     src = open(M.__file__, encoding='utf-8').read()
     body = src[src.index('def append_caddy_vhost('):src.index('\n\n\n', src.index('def append_caddy_vhost('))]
     assert 'load_settings' not in body and 'ctx' not in body

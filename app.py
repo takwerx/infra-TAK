@@ -56150,6 +56150,8 @@ def generate_caddyfile(settings=None):
             enroll=mod_registry.meshrelay.enroll_page_ok(
                 settings, (settings.get('meshrelay') or {}).get('tag', '')),
             setup=mod_registry.meshrelay.setup_page_ok(
+                settings, (settings.get('meshrelay') or {}).get('tag', '')),
+            upload=mod_registry.meshrelay.handset_upload_ok(
                 settings, (settings.get('meshrelay') or {}).get('tag', '')))
         _emit_alias_redirect(_get_service_alias(settings, 'meshrelay'), mr_host)
 

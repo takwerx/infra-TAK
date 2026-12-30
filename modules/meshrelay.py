@@ -573,8 +573,55 @@ def _setup_lines():
             "        }"]
 
 
+# Body cam videos from a handset (MeshRelay v4.25.0 and later, the server's handset_video_web.go and
+# docs/HANDSET_VIDEO.md). An admin asks a handset for its recordings, its user says yes on the
+# handset, and the handset sends the chosen ones with PUT /handset-upload to the dashboard host. A
+# handset has no browser session, so behind forward_auth it gets a sign-in redirect and no video ever
+# arrives. PUT on this one path skips forward_auth. Why this is safe:
+#   * The server lets an upload in by its one-time token alone (Authorization: Bearer, 32 random
+#     bytes). It makes one only after an admin asked and the user of that handset agreed, and sends it
+#     over the encrypted radio session on UDP 5000. It is good for 2 minutes and one request.
+#   * With no such token the answer is a 401 and the server reads no body. It looks at no session
+#     here, and the request can only store the announced file: nothing is shown or changed by it.
+#   * PUT only, exact path, no wildcard. A GET on it and every /handset-upload/ path stay behind
+#     forward_auth, and so does everything an admin does with the videos (/api/my-agency/handsets/video).
+#   * Same path rules as /enroll: Caddy's `path` matcher compares the cleaned, decoded path
+#     (/handset-upload/../api/users is /api/users). It is case-insensitive, so /HANDSET-UPLOAD passes;
+#     the server's routes are case-sensitive and answer it with its sign-in redirect.
+# A recording is up to 2 GB and takes minutes to hours. Caddy's reverse_proxy hands the body on as it
+# arrives, has no size limit, and sets no time limit on a whole request. Its one limit here is
+# `read_body_idle`, a minute without a byte (Caddy 2.11.6 and later, server-wide only, see app.py
+# _caddy_read_body_idle_lines). The app pauses for radio traffic, never longer than 55 seconds, so
+# the default stays: a pause of 58 seconds passes, one of 62 is cut (docs/PLATFORM_REFERENCE.md).
+# The recordings wait in DATA_DIR/handset_video (the app's default, inside the unit's
+# ReadWritePaths): 8 GB at most, each until 10 minutes after its download or 24 hours, all of them
+# removed at a restart. MESHRELAY_HANDSET_UPLOAD_URL is not set: without it the handset gets the
+# name the admin's browser uses, this site's public name, also after a domain or port change.
+UPLOAD_MIN_VERSION = 'v4.25.0'
+UPLOAD_MATCHER = '@meshrelay_handset_upload'
+UPLOAD_PATH = '/handset-upload'
+
+
+def handset_upload_ok(settings, tag):
+    """True when MeshRelay `tag` takes body cam videos from handsets (v4.25.0 and later). Older
+    installs get no block for it, byte for byte. The caller hands the answer to append_caddy_vhost."""
+    t, want = _tpv.version_tuple(tag), _tpv.version_tuple(UPLOAD_MIN_VERSION)
+    return bool(t and t >= want)
+
+
+def _upload_lines():
+    return ["        # MeshRelay body cam videos: a handset sends them with a one-time token, it has no sign-in",
+            f"        {UPLOAD_MATCHER} {{",
+            "            method PUT",
+            f"            path {UPLOAD_PATH}",
+            "        }",
+            f"        handle {UPLOAD_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }"]
+
+
 def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue, root_url, forward_auth_lines=(),
-                       enroll=False, setup=False):
+                       enroll=False, setup=False, upload=False):
     """Append the dashboard's Caddy site block to `lines` (Security condition 3).
 
     Phones use UDP 5000 only (the app's web router has no route a phone calls), so the whole
@@ -592,7 +639,10 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
 
     `setup` (setup_page_ok()): the installed MeshRelay is v4.19.0 or later, so GET and HEAD on
     /setup and /setup/* skip forward_auth too (SETUP_PATHS). Same condition: only with Authentik.
-    /guest, /guest/* and /ws/guest stay behind forward_auth."""
+    /guest, /guest/* and /ws/guest stay behind forward_auth.
+
+    `upload` (handset_upload_ok()): the installed MeshRelay is v4.25.0 or later, so PUT on
+    /handset-upload skips forward_auth too (UPLOAD_PATH). Same condition: only with Authentik."""
     lines.append("# MeshRelay PTT server dashboard (ops #973)")
     lines.append(f"{host} {{")
     if authentik:
@@ -605,6 +655,8 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
             lines.extend(_oidc_callback_lines())
         if setup:
             lines.extend(_setup_lines())
+        if upload:
+            lines.extend(_upload_lines())
         lines.extend(forward_auth_lines)
         lines.append(f"        reverse_proxy 127.0.0.1:{WEB_PORT}")
         lines.append("    }")
@@ -2074,7 +2126,7 @@ def transcribe_refresh_needed(old, new):
 
 def _refresh_caddy(ctx, plog):
     """After an Update or a Rollback: write the Caddyfile again, because the site block depends on
-    the installed version (the /enroll page, enroll_page_ok). Never fails the caller."""
+    the installed version (enroll_page_ok, setup_page_ok, handset_upload_ok). Never fails the caller."""
     try:
         gen, reload_ = (ctx or {}).get('generate_caddyfile'), (ctx or {}).get('_caddy_reload')
         if not (gen and reload_):

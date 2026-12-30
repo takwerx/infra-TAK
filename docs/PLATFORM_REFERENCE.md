@@ -73,6 +73,17 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-03 on all three boxes: the release asset digests GitHub shows equal `SHA256SUMS` and equal the SHA-256 of the downloaded files; `mrtranscribe-linux-*` are byte-identical in v4.9.1 and v4.15.0; the tag is a lightweight, unsigned tag and the updater's signing key is empty (`updater.go`), so our pin of tag plus SHA-256 is the only integrity check.
 - Not verified: old phone apps. The v4.15.0 notes list the minimum versions that still sign in (Android 3.16.4, ATAK plugin 1.2, iOS 1.0.1, Gateway app 1.5); older apps cannot sign in after the update.
 
+## MeshRelay v4.25.0: body cam uploads from a handset through Caddy
+
+**Source (official):** the project's docs/HANDSET_VIDEO.md, sections 2 and 6, at tag v4.25.0; https://caddyserver.com/docs/caddyfile/options#timeouts.
+
+- A handset sends a recording (up to 2 GB) with `PUT /handset-upload` to the dashboard host, with a one-time token and no session. The app may pause for radio traffic, 55 seconds at most; the server gives up after 90 seconds without a byte.
+- ✅ verified 2026-12-30 with the official builds on a workstation (macOS arm64; the MeshRelay site block this module writes; a test program as client and as server behind Caddy; HTTP/1.1 and HTTP/2): Caddy 2.11.9 hands the body on as it arrives. 2 GB passes. A pause of 55 and of 58 seconds passes; one of 62 and of 75 seconds is cut at 60 seconds (504 on HTTP/1.1, 502 on HTTP/2). Caddy 2.11.4 cuts none of them. With `servers { timeouts { read_body_idle 120s } }` 2.11.9 cuts none of them either.
+- ✅ verified 2026-12-30, same setup with the v4.25.0 server built from its tag behind Caddy 2.11.9 and a stand-in for Authentik: PUT without a good token is answered by MeshRelay (401, JSON) at once, also when the client announces 2 GB. GET and POST on that path, `/handset-upload/`, `/handset-uploadx`, `/handset-upload/../api/users` and the video routes under `/api/` go to the sign-in.
+- The recordings wait in `/var/lib/meshrelay/handset_video`: 8 GB at most (`handset_video_spool_max_mb`), and no upload starts that would leave less than 1 GB free. They are removed 10 minutes after the download, after 24 hours, and at a restart, so an Update or a Rollback drops the ones that are waiting (the handset keeps its own).
+- A Caddy reload ends uploads that are running after `grace_period` (10 s). The admin chooses the recording again. Read in the source and docs, not run.
+- Not verified: a real handset.
+
 ## Redis (Authentik's legacy `redis` service): no downgrade over a newer dump
 
 **Source (official):** https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/ (RDB snapshots; with save points set, Redis also saves on shutdown). Authentik stopped using Redis in 2025.10: https://docs.goauthentik.io/releases/2025.10/. The official image sets `REDIS_VERSION` in its environment, so `docker inspect` tells which Redis a floating tag really is.
