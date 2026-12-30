@@ -121950,6 +121950,7 @@ def takserver_uninstall():
         edb['password'] = ''
         td['external_db'] = edb
         _settings['tak_deployment'] = td
+        _settings.pop(_TAK_DEPLOY_UNFINISHED_KEY, None)
         save_settings(_settings)
         steps.append('Cleared saved deployment config')
     except Exception as _ce:
@@ -133366,11 +133367,35 @@ def cancel_deploy():
     subprocess.run('pkill -P $$ 2>/dev/null; true', shell=True, capture_output=True)
     return jsonify({'success': True})
 
+# ops #3024: Step 7 removes certs/files, so a second Deploy makes a new CA and enrolled devices stop.
+_TAK_DEPLOY_UNFINISHED_KEY = 'takserver_deploy_unfinished'
+_TAK_ALREADY_INSTALLED_MSG = ('TAK Server is already installed. Deploy would make a new certificate '
+                              'authority and enrolled devices would stop working.')
+
+
+def _tak_deploy_would_replace_ca(settings):
+    """A CA left by a Deploy that did not finish does not count: that retry must work."""
+    if settings.get(_TAK_DEPLOY_UNFINISHED_KEY):
+        return False
+    return any(_exists_priv('/opt/tak/certs/files/' + name) for name in ('root-ca.pem', 'ca.pem'))
+
+
+def _tak_deploy_mark_unfinished(unfinished):
+    settings = load_settings()
+    if unfinished:
+        settings[_TAK_DEPLOY_UNFINISHED_KEY] = True
+    else:
+        settings.pop(_TAK_DEPLOY_UNFINISHED_KEY, None)
+    save_settings(settings)
+
+
 @app.route('/api/deploy/takserver', methods=['POST'])
 @login_required
 def deploy_takserver():
     if deploy_status['running']:
         return jsonify({'error': 'Deployment already in progress'}), 400
+    if _tak_deploy_would_replace_ca(load_settings()):
+        return jsonify({'error': _TAK_ALREADY_INSTALLED_MSG}), 400
     data = request.json
     if not data: return jsonify({'error': 'No configuration provided'}), 400
     # ops #1816: a 5.9 package staged before this release is refused here, before anything starts.
@@ -134887,6 +134912,7 @@ def _deploy_takserver_container(config):
     intentional so the first deploy gives a clean debug trace."""
     try:
         deploy_status['cancelled'] = False
+        _tak_deploy_mark_unfinished(True)
         s0 = load_settings()
         cert_pass = _get_tak_cert_password(s0)
         zip_path = config['package_path']
@@ -135379,6 +135405,7 @@ def _deploy_takserver_container(config):
         log_step(f"  Clients:   {settings.get('fqdn') or ip}:8089 (TLS/x509)")
         log_step("=" * 50)
         log_deploy_warning_summary()
+        _tak_deploy_mark_unfinished(False)
         deploy_status.update({'running': False, 'complete': True, 'error': False})
     except Exception as e:
         log_step(f"✗ Container deploy error: {str(e)[:300]}")
@@ -135611,6 +135638,7 @@ def run_takserver_deploy(config):
         return _deploy_takserver_container(config)
     try:
         deploy_status['cancelled'] = False
+        _tak_deploy_mark_unfinished(True)
         cert_pass = _get_tak_cert_password(load_settings())
         log_step("=" * 50); log_step("TAK Server Deployment Starting"); log_step("=" * 50)
         pkg = config['package_path']; pkg_name = os.path.basename(pkg)
@@ -136693,6 +136721,7 @@ def run_takserver_deploy(config):
         log_step("  Certificate Password: shown on this page, under Certificates")
         log_step(f"  Admin cert: /opt/tak/certs/files/admin.p12")
         log_deploy_warning_summary()
+        _tak_deploy_mark_unfinished(False)
         deploy_status.update({'complete': True, 'running': False})
 
         # v10.1.9 W1: close the split-deploy cleartext window immediately.
