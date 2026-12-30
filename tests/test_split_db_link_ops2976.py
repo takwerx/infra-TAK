@@ -128,6 +128,39 @@ def test_tls_success_clears_the_red_state_but_keeps_a_plain_rule_that_was_not_re
     assert not ns['_split_db_link_flags']('10.0.0.5')['plain_on']
 
 
+@pytest.mark.parametrize('flags, starts', [
+    ({'plain_on': True}, True),
+    ({'plain_on': True, 'plain': True, 'failed': True}, False),
+    ({'plain_on': True, 'failed': True}, False),
+    ({}, False),
+])
+def test_a_repaired_link_starts_the_pass_that_removes_the_plain_rule(tmp_path, flags, starts):
+    started = []
+
+    class Thread:
+        def __init__(self, target, kwargs, daemon):
+            self.args = (target, kwargs, daemon)
+
+        def start(self):
+            started.append(self.args)
+
+    ns = _load(STATE_FNS + ('_split_db_close_plain_rule_later',), {
+        'threading': type('T', (), {'Thread': Thread, 'get_ident': threading.get_ident}),
+        '_migrate_split_db_tls': 'the pass', 'SPLIT_DB_TLS_POST_DEPLOY_TRIES': 4}, tmp_path)
+    if flags:
+        ns['_split_db_link_set']('10.0.0.5', **flags)
+    log = []
+    ns['_split_db_close_plain_rule_later']('10.0.0.5', log)
+    assert started == ([('the pass', {'tries': 4}, True)] if starts else [])
+    assert bool(log) is starts
+
+
+def test_server_two_starts_that_pass_after_it_succeeds():
+    body = APP[APP.index('def takserver_two_server_deploy_server_two('):]
+    body = body[:body.index('\n@app.route')]
+    assert re.search(r"_split_db_close_plain_rule_later\(db_host, log\)\s*\n\s*return jsonify\(\{'success': True", body)
+
+
 @pytest.mark.parametrize('setup', ['_setup_server_one', '_setup_server_one_rhel'])
 def test_both_server_one_paths_stop_when_the_tls_step_says_stop(setup):
     body = _cut(setup)

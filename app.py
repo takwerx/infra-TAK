@@ -20581,6 +20581,18 @@ def _split_db_link_encrypted(host, plain_rule_removed=False):
         _split_db_link_set(host, **{k: False for k in keys})
 
 
+def _split_db_close_plain_rule_later(host, log):
+    """A repaired link keeps the operator's plain rule until the TLS pass removes it. Start that
+    pass after Deploy Server Two, not at the next console start."""
+    flags = _split_db_link_flags(host)
+    if not flags['plain_on'] or flags['plain'] or flags['failed']:
+        return
+    threading.Thread(target=_migrate_split_db_tls, kwargs={'tries': SPLIT_DB_TLS_POST_DEPLOY_TRIES},
+                     daemon=True).start()
+    log.append('In a few minutes infra-TAK checks that TAK Server uses encryption, then removes the '
+               'plain database access rule on Server One.')
+
+
 def _server_one_tls_step(s1, core_ip, db_password, log):
     """Deploy-tail TLS step shared by the Debian and RHEL Server One paths. Returns cert_pem on
     success, '' when the operator allowed a plain link for this host, and None to stop the
@@ -22264,6 +22276,7 @@ def takserver_two_server_deploy_server_two():
             log.append(f'CoreConfig updated: DB→{db_host}:{db_port}, takserver restarted.')
         except Exception as e:
             return jsonify({'success': False, 'error': f'CoreConfig update failed: {e}', 'log': log}), 400
+    _split_db_close_plain_rule_later(db_host, log)
     return jsonify({'success': True, 'message': 'Server Two (Core) pre-staged. Next: fill out Certificate Information and hit Deploy TAK Server to generate certs, configure auth, and finish setup.', 'log': log})
 
 

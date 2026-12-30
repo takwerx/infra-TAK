@@ -31,7 +31,8 @@
     });
     el('links-panel').style.display=used.length?'block':'none';
     var c=data.db_choice||{},text='';
-    if(c.plain_on){text='The database link can be plain. You allowed it. The database password and data cross the network readable.';}
+    if(c.plain_on&&!c.plain&&!c.failed){text='Server One still accepts a plain database link. Deploy Server Two. In a few minutes infra-TAK checks that TAK Server uses encryption, then removes that access.';}
+    else if(c.plain_on){text='The database link can be plain. You allowed it. The database password and data cross the network readable.';}
     else if(c.failed&&c.plain){text='You allowed a plain database link. Deploy Server One again. The database password and data will cross the network readable.';}
     else if(c.failed){text='Database TLS setup failed on Server One. Fix the cause and deploy Server One again.';}
     el('links-banner-text').textContent=text;
