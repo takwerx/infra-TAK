@@ -89,6 +89,14 @@ _cp_into() {   # $1 = host file   $2 = absolute dest path inside container
   # /data/flows.json writable by the editor's Deploy).
   docker exec -i "$CONTAINER" sh -c "rm -f \"$2\" 2>/dev/null; cat > \"$2\"" < "$1"
 }
+# For mode-600 files only. docker cp makes the copy root-owned, so Node-RED (uid 1000) could not
+# read it: the merge kept no user flows and the passphrase seed dropped every saved password.
+_cp_private_into() {   # $1 = host file   $2 = absolute dest path inside container
+  # /tmp is sticky: only root can remove the root-owned copy an earlier run left there.
+  # Not for /data: there the mv replaces the file in one step, so it is never missing.
+  case "$2" in /tmp/*) docker exec --user root "$CONTAINER" rm -f "$2" 2>/dev/null || true ;; esac
+  docker exec -i "$CONTAINER" sh -c 'umask 077; rm -f "$1.new"; cat > "$1.new" && mv -f "$1.new" "$1"' sh "$2" < "$1"
+}
 _cp_outof() {  # $1 = absolute path inside container   $2 = host dest file
   # Copies OUT of a running container hit the same RO-mount failure as copies in.
   # Fallback reads the file through the running process instead. Returns nonzero
@@ -612,7 +620,7 @@ fi
 # Run merge inside the container (node is available there)
 _cp_into "$NEW_FLOWS" /tmp/flows_new.json
 if [ "$HAS_EXISTING" = true ]; then
-  _cp_into "/tmp/flows_current.json" /tmp/flows_current.json
+  _cp_private_into "/tmp/flows_current.json" /tmp/flows_current.json
 fi
 
 docker exec "$CONTAINER" node -e "
@@ -621,7 +629,8 @@ docker exec "$CONTAINER" node -e "
 
   // Read existing flows
   var cur = [];
-  try { cur = JSON.parse(fs.readFileSync('/tmp/flows_current.json', 'utf8')); } catch(e) {}
+  // A file we cannot read must stop the deploy: going on would drop every user flow.
+  try { cur = JSON.parse(fs.readFileSync('/tmp/flows_current.json', 'utf8')); } catch(e) { if (e.code && e.code !== 'ENOENT') throw e; }
 
   // Build lookup of new node IDs (infra-TAK managed nodes)
   var updIds = {};
@@ -1148,7 +1157,7 @@ fi
 _cp_into "/tmp/flows_merged.json" /data/flows.json
 # Restore credentials file so TLS cert data survives the deploy
 if [ -f "/tmp/flows_cred_backup.json" ]; then
-  _cp_into "/tmp/flows_cred_backup.json" /data/flows_cred.json
+  _cp_private_into "/tmp/flows_cred_backup.json" /data/flows_cred.json
   echo "    Credentials: restored"
 fi
 
@@ -1190,7 +1199,10 @@ process.stdin.on('end', function(){
   }
   var key = crypto.createHash('sha256').update(secret).digest();
   var raw = null;
-  try { raw = JSON.parse(fs.readFileSync(CRED, 'utf8')); } catch(e) { raw = null; }
+  try { raw = JSON.parse(fs.readFileSync(CRED, 'utf8')); } catch(e) {
+    if (e.code && e.code !== 'ENOENT') { console.log('tls_tak passphrase seed skipped: cannot read flows_cred.json (' + e.code + ')'); return; }
+    raw = null;
+  }
   var creds = {};
   var undecryptable = false;
   var plaintext = false;
