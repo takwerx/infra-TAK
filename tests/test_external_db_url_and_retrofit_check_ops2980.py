@@ -23,36 +23,23 @@ JDBC URL: the three real CoreConfig blocks of the external-database deploy run i
 a fake CoreConfig.xml, with TAK Server's own write-back on shutdown between them.
 """
 
-import html
-import ipaddress
-import json
 import os
 import pathlib
 import re
-import shlex
 import sqlite3
 import textwrap
-import threading
 import types
 import xml.etree.ElementTree as ET
 
 import pytest
+
+import app_ns
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 
 CORE = '10.0.0.4'
 JDBC = 'PostgreSQL JDBC Driver'
-
-
-def _cut(name):
-    m = re.search(rf'^def {name}\(.*?(?=^\S)', APP, re.S | re.M)
-    return m.group(0) if m else None
-
-
-def _const(name):
-    m = re.search(rf'^{name} = .*?$', APP, re.M)
-    return m.group(0) if m else None
 
 
 class _Any:
@@ -120,8 +107,8 @@ def _retrofit(sessions, seen_as=CORE):
         return box.state
 
     cfg = {'mode': 'two_server', 'server_one': {'host': '10.0.0.5'}, 'database': {'password': 'pw'}}
-    ns = {
-        're': re, 'json': json, 'shlex': shlex, 'ipaddress': ipaddress, 'print': lambda *a, **k: None,
+    stubs = {
+        'print': lambda *a, **k: None,
         'time': types.SimpleNamespace(sleep=lambda s: None),
         'os': types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True)),
         'subprocess': types.SimpleNamespace(run=run), '_sudo_wrap': lambda a: a,
@@ -133,10 +120,7 @@ def _retrofit(sessions, seen_as=CORE):
         '_coreconfig_db_tls_converge': lambda cc, s=None: cc.replace('"/>', '" sslEnabled="true"/>'),
         '_ensure_db_tls_rootcert': lambda s=None: 'ok',
     }
-    exec(_const('SPLIT_DB_TLS_FIX_VERSION'), ns)
-    for name in ('_valid_core_ip', '_server_one_core_ips', '_split_db_tls_complete',
-                 '_split_db_tls_marker_host', '_migrate_split_db_tls_run'):
-        exec(compile(_cut(name), 'app.py:' + name, 'exec'), ns)
+    ns = app_ns.load('_migrate_split_db_tls_run', **stubs)
     box.result = ns['_migrate_split_db_tls_run'](settle_s=0)
     return box
 
@@ -215,22 +199,15 @@ def _deploy(start_url):
     def write(path, text):
         box['cc'] = text
 
-    ns = {
-        're': re, 'html': html, 'config': cfg, 'log_step': lambda *a: None,
+    ns = app_ns.load(**{
+        'config': cfg, 'log_step': lambda *a: None,
         'os': types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True)),
         'subprocess': types.SimpleNamespace(
             run=lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=box['cc'])),
         '_read_coreconfig': lambda *a: box['cc'], '_read_priv': lambda p: box['cc'],
         '_write_priv': write, '_coreconfig_db_tls_converge': lambda cc, s=None: cc,
         'CORECONFIG_EXAMPLE_PATH': '/x', '_tak_coreconfig_give_to_tak': lambda: None,
-    }
-    for name in ('_CORECONFIG_DB_PW_RE', '_JDBC_URL_RE'):
-        if _const(name):
-            exec(_const(name), ns)
-    for name in ('_coreconfig_xml_attr', '_coreconfig_set_db_password',
-                 '_coreconfig_jdbc_options', '_coreconfig_set_jdbc_url'):
-        if _cut(name):
-            exec(compile(_cut(name), 'app.py:' + name, 'exec'), ns)
+    })
 
     urls = []
 
