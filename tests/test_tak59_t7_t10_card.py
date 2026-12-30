@@ -417,6 +417,7 @@ def test_rollback_keeps_the_newer_package_when_the_managed_database_cannot_take_
              _tak_ensure_java_major=lambda m, say: (calls.append('java') or True),
              _tak59_systemctl=lambda a: calls.append(a),
              _validate_snapshot_label=lambda l: (True, l), SNAPSHOT_DIR=str(tmp_path),
+             _tak_precheck_coreconfig=lambda *a, **k: True,   # ops #2776: has its own tests
              _tak_rollback_external_precheck=lambda path, plog: (None, 'The managed database did not answer.'))
     ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(join=os.path.join, isfile=os.path.isfile,
                                                                   basename=os.path.basename))
