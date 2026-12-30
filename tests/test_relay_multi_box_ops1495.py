@@ -1100,6 +1100,6 @@ def test_rollback_says_nothing_to_a_box_that_is_alone_on_its_relay_or_has_no_rel
 
 
 def test_the_rollback_screen_and_the_rollback_itself_both_carry_the_relay_warning():
-    assert '_rollback_relay_slot_hazard_here(label)) if h]' in APP                                    # the preview
+    assert '_rollback_relay_slot_hazard_here(label),' in APP                                    # the preview
     assert 'relay_hazard = _rollback_relay_slot_hazard_here(f\'Version {label}\')' in APP
-    assert '[redis_hazard, print_hazard, relay_hazard])' in APP                                       # the message after the rollback
+    assert '[redis_hazard, print_hazard, relay_hazard, module_hazard])' in APP                                       # the message after the rollback

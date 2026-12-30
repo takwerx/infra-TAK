@@ -30,6 +30,7 @@ _gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
 # matters (memory tak57-jdk21-breaks-enrollment).
 source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null || true
 type gd_stack_restore_standdown >/dev/null 2>&1 && gd_stack_restore_standdown tak-jvm-watch && exit 0
+type gd_tak_managed_externally >/dev/null 2>&1 && gd_tak_managed_externally tak-jvm-watch && exit 0
 
 SERVER_IDENTIFIER=$(cat /opt/tak-guarddog/server_identifier 2>/dev/null || echo "$(hostname)")
 STATE_DIR="/var/lib/takguard"
