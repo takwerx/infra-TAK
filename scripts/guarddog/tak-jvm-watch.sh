@@ -123,9 +123,76 @@ if type gd_tak_expected_java >/dev/null 2>&1; then
 fi
 printf 'expected=%s\n' "$WANT_JAVA" >> "$STATUS_FILE" 2>/dev/null
 
+# ops #2981: the right MAJOR is not enough. CVE-2026-114938 ("Java4Shell", a heap overflow in the
+# OpenJDK AVX-512 VBMI Base64 decoder) is fixed in Java 25.0.5.1 and the older Java 17 TLS flaws in
+# 17.0.21.1. TAK Server 5.7 / 5.8 start with -XX:-UseBASE64Intrinsics; 5.9 does not, so on 5.9 the
+# JDK is the only guard. These two numbers are the same as _JAVA_FLOORS in app.py
+# (tests/test_java_floor_ops2981.py keeps them equal).
+FLOOR_SENT_FILE="$STATE_DIR/jvm_floor_alert_sent"
+_gd_ver_lt() {  # 0 when dotted version $1 is older than $2 (first four parts; "+build" ignored)
+  local _i _a _b
+  local -a _x _y
+  IFS=. read -r -a _x <<< "$1"
+  IFS=. read -r -a _y <<< "$2"
+  for _i in 0 1 2 3; do
+    _a=${_x[$_i]:-0}; _b=${_y[$_i]:-0}
+    _a=${_a%%[!0-9]*}; _b=${_b%%[!0-9]*}
+    _a=${_a:-0}; _b=${_b:-0}
+    [ "$((10#$_a))" -lt "$((10#$_b))" ] && return 0
+    [ "$((10#$_a))" -gt "$((10#$_b))" ] && return 1
+  done
+  return 1
+}
+_gd_java_floor() {
+  case "$1" in
+    17) echo "17.0.21.1" ;;
+    25) echo "25.0.5.1" ;;
+  esac
+}
+
 case "$JVM_VER" in
   *"version \"$WANT_JAVA."*|*"version \"$WANT_JAVA\""*)
     rm -f "$ALERT_SENT_FILE"
+    _JV=$(printf '%s\n' "$JVM_VER" | sed -n 's/.*version "\([^"]*\)".*/\1/p')
+    FLOOR_JAVA=$(_gd_java_floor "${_JV%%.*}")
+    if [ -z "$FLOOR_JAVA" ] || ! _gd_ver_lt "$_JV" "$FLOOR_JAVA"; then
+      rm -f "$FLOOR_SENT_FILE"
+      exit 0
+    fi
+    printf 'below_floor=1\nfloor=%s\n' "$FLOOR_JAVA" >> "$STATUS_FILE" 2>/dev/null
+    # Below the first fixed build. Re-alert at most once a day; it stays until Java is updated.
+    if [ -f "$FLOOR_SENT_FILE" ] && [ -z "$(find "$FLOOR_SENT_FILE" -mmin +1440 2>/dev/null)" ]; then
+      exit 0
+    fi
+    touch "$FLOOR_SENT_FILE"
+    FSUBJ="Security update needed: TAK Server runs an old Java on $SERVER_IDENTIFIER"
+    FBODY="TAK Server runs Java $_JV. Java $FLOOR_JAVA is the first build with the security fixes.
+
+Server: $SERVER_IDENTIFIER
+Time (UTC): $(date -u '+%Y-%m-%dT%H:%M:%SZ')
+TAK API PID: $PID
+JVM in use: $JVM_EXE
+Reported as: $JVM_VER
+
+Why it matters: Java 25 before 25.0.5.1 has a heap overflow in its Base64 decoder
+(CVE-2026-114938). Java 17 before 17.0.21.1 has TLS flaws that sit behind the client ports.
+TAK Server 5.9 has no other guard against the Base64 flaw.
+
+Action Required:
+1. Update Java on this machine.
+   Ubuntu: sudo apt-get install --only-upgrade openjdk-${_JV%%.*}-jre-headless
+   Rocky / RHEL: sudo dnf upgrade java-${_JV%%.*}-openjdk-headless
+2. Restart TAK Server: infra-TAK console, TAK Server page, Restart TAK Server.
+   (Or: sudo systemctl restart takserver)
+3. Check it: this alert stops when TAK Server runs Java $FLOOR_JAVA or newer.
+"
+    echo -e "$FBODY" | /opt/tak-guarddog/send-alert-email.sh "$FSUBJ" "ALERT_EMAIL_PLACEHOLDER"
+    if [ -f /opt/tak-guarddog/sms_send.sh ]; then
+      _FT="$(mktemp /tmp/gd-sms.XXXXXX)"
+      printf '%s' "$FBODY" > "$_FT"
+      /opt/tak-guarddog/sms_send.sh "$FSUBJ" "$_FT" 2>/dev/null || true
+      rm -f "$_FT"
+    fi
     exit 0 ;;
 esac
 

@@ -5377,6 +5377,43 @@ def _temurin17_fixed_tag():
     return _TEMURIN17_FIXED_TAG
 
 
+# ops #2981: one floor per Java major, used by every Java check (Docker image, native install,
+# Guard Dog JVM watcher). CVE-2026-114938 ("Java4Shell") is a heap overflow in the OpenJDK
+# AVX-512 VBMI Base64 decoder. Java 25.0.5.0.3 is affected; 25.0.5.1 has the fix (Ubuntu
+# USN-9157-1 25.0.5.1+2-1~22.04.1 / ~24.04.1; Rocky 9 java-25-openjdk 25.0.5.1.2). TAK Server
+# 5.7 and 5.8 start with -XX:-UseBASE64Intrinsics; 5.9 does not, so the JDK is its only guard.
+# 17.0.21.1 is the ops #963 floor. scripts/guarddog/tak-jvm-watch.sh carries the same two numbers
+# (tests/test_java_floor_ops2981.py keeps them equal). A major not listed here has no floor.
+_JAVA_FLOORS = {17: (17, 0, 21, 1), 25: (25, 0, 5, 1)}
+# The newest Temurin 25 jdk-ubi10-minimal tag the 5.9 hardened bundle pins
+# (Dockerfile.hardened-takserver, RELEASE-24/-39/-43: ARG BASE_DEPLOY_TAG=25.0.5.1_2-jdk-ubi10-minimal).
+_TEMURIN25_FIXED_TAG = '25.0.5.1_2-jdk-ubi10-minimal'
+
+
+def _temurin_fixed_tag(major):
+    """The Temurin tag a Docker TAK Server of Java `major` should run, or '' when we pin none."""
+    return {17: _TEMURIN17_FIXED_TAG, 25: _TEMURIN25_FIXED_TAG}.get(major, '')
+
+
+def _java_version_tuple(version):
+    """(major, minor, update, patch) from a Java version text such as '25.0.5.1', '17.0.21.1+2'
+    or the 5-part '25.0.5.0.3' (only the first four parts count), or None when it is not a
+    modern Java version (for example '1.8.0_402')."""
+    m = re.match(r'(\d+(?:\.\d+){0,5})', (version or '').strip())
+    if not m:
+        return None
+    parts = [int(x) for x in m.group(1).split('.')][:4]
+    return tuple(parts + [0] * (4 - len(parts)))
+
+
+def _java_below_floor(version):
+    """The floor (a tuple) when `version` is a Java whose major has a floor and it is older than
+    that floor, else None. A version we cannot read, or a major with no floor, claims nothing."""
+    t = _java_version_tuple(version)
+    floor = _JAVA_FLOORS.get(t[0]) if t else None
+    return floor if floor and t < floor else None
+
+
 def _patch_tak_hardened_java_pin(build_ctx, app_dockerfile, log_fn=None):
     """Move the bundle's pinned Temurin 17 base up to _temurin17_fixed_tag(). Idempotent.
 
@@ -9902,11 +9939,14 @@ def os_updates_api():
     # ops #963: same idea for Java: the new JDK is on disk but TAK Server still runs the old one.
     # A /proc read and a stat, so it is read fresh on every call like the kernel state.
     data['java_restart'] = _java_restart_state()
+    # ops #2981: the Java under TAK Server is older than the first fixed build for its major.
+    data['java_floor'] = _java_floor_state()
     # ops #968: Docker installs: the Java inside the TAK Server image is older than the newest we build.
     # Cached 5 minutes (a `docker exec`); never raises, claims nothing it could not read.
     _jf = _tak_container_java_facts_cached()
     data['java_image'] = {'stale': bool(_jf['applicable'] and _jf['stale']), 'running': _jf['running'],
-                          'newest': _jf['newest'], 'sig': _jf['sig'], 'how': _JAVA_IMAGE_HOW}
+                          'newest': _jf['newest'], 'sig': _jf['sig'], 'how': _JAVA_IMAGE_HOW,
+                          'security': bool(_jf.get('security'))}      # ops #2981: Java 25 below its floor
     return jsonify(data)
 
 
@@ -40095,7 +40135,18 @@ def _java_restart_items(unknown):
         print(f"[update-notify] Java restart check failed: {e}", flush=True)
         return []
     if not sec:
-        return []
+        # ops #2981: no advisory in the package lists (a build the distro has not tagged, or a
+        # list we cannot match), but the Java floor proves it: the running Java is older than the
+        # first fixed build and the installed one is not. That is positive evidence too.
+        try:
+            fl = _java_floor_state()
+        except Exception:
+            fl = {}
+        if fl.get('action') != 'restart':
+            return []
+        sec = {'pkg': 'Java', 'version': fl['installed'],
+               'how_known': 'the running Java %s is older than the first fixed build %s'
+                            % (fl['running'], fl['floor'])}
     return [{'key': 'java-restart', 'label': 'Java (TAK Server)',
              'installed': 'TAK Server is running the old Java',
              'target': f"{sec['pkg']} {sec['version']}",
@@ -40106,6 +40157,87 @@ def _java_restart_items(unknown):
                           f"It fixes Java security flaws, including in the TLS code behind the client "
                           f"ports ({sec['how_known']}: {sec['pkg']} {sec['version']})."],
              'how': _JAVA_RESTART_HOW}]
+
+
+# ── ops #2981: the Java floor on a native install ───────────────────────────────────────────
+# The restart check above speaks only when a newer Java is ALREADY installed. Nothing said that
+# the installed Java itself is older than the first fixed build (a box with no unattended-upgrades
+# or dnf-automatic that nobody updated). _JAVA_FLOORS has that build for each Java major.
+# Read only: the running JVM's version (_running_tak_jvm_version: the live process, or the Guard
+# Dog watcher's reading on a non-root console), and the JAVA_VERSION line in the `release` file of
+# the JDK the process was started from. No package manager call, no change, no restart.
+def _java_release_version(java):
+    """JAVA_VERSION from the `release` file of the JDK behind `java` (a path to bin/java), or ''."""
+    try:
+        real = os.path.realpath(java if os.path.isabs(java) else (shutil.which(java or 'java') or ''))
+        if not real:
+            return ''
+        with open(os.path.join(os.path.dirname(os.path.dirname(real)), 'release')) as f:
+            m = re.search(r'(?m)^JAVA_VERSION="([^"]+)"', f.read())
+        return m.group(1) if m else ''
+    except Exception:
+        return ''
+
+
+def _java_floor_state():
+    """Is the Java under a native TAK Server older than its major's floor? Never raises.
+    {'applicable': TAK runs natively and its running Java is below the floor,
+     'readable': False when TAK's JVM runs but its version could not be read,
+     'action': 'update' (the installed Java is older than the floor too: update Java, then
+               restart TAK Server), 'restart' (the installed Java is fixed, TAK still runs the
+               old one: restart), or '' (nothing claimed),
+     'running', 'installed', 'floor': version texts, 'major': int, 'sig': identity of this gap}."""
+    st = {'applicable': False, 'readable': True, 'action': '', 'running': '', 'installed': '',
+          'floor': '', 'major': 0, 'sig': ''}
+    try:
+        procs = _tak_native_java_procs()
+        if not procs:
+            return st                         # Docker, or TAK Server is not running
+        running = _running_tak_jvm_version()
+        if not running:
+            st['readable'] = False
+            return st
+        floor = _java_below_floor(running)
+        if not floor:
+            return st
+        installed = _java_release_version(procs[0]['java'])
+        fixed_here = bool(installed) and _java_version_tuple(installed) is not None \
+            and not _java_below_floor(installed)
+        st.update({'applicable': True, 'running': running, 'installed': installed,
+                   'floor': '.'.join(str(x) for x in floor), 'major': floor[0],
+                   'action': 'restart' if fixed_here else 'update'})
+        st['sig'] = 'java-floor@%s>%s:%s' % (running, st['floor'], st['action'])
+    except Exception:
+        st['readable'] = False
+    return st
+
+
+def _java_floor_items(unknown):
+    """Update-email item (ops #2981): TAK Server runs a Java older than the first fixed build,
+    and the installed Java is older too, so a restart alone changes nothing: update Java, then
+    restart. Marked a security update on positive evidence: the version itself, against the floor
+    (CVE-2026-114938 for Java 25). One mail per gap (the identity names both versions), gone
+    once the Java is fixed. The 'restart' case (the fix is installed) is _java_restart_items's."""
+    st = _java_floor_state()
+    if not st['readable']:
+        unknown.add('java-floor')
+        return []
+    if st['action'] != 'update':
+        return []
+    major = st['major']
+    mgr = _pkg_mgr()
+    pkg = f'java-{major}-openjdk-headless' if mgr == 'dnf' else f'openjdk-{major}-jre-headless'
+    cmd = f'sudo dnf upgrade {pkg}' if mgr == 'dnf' else f'sudo apt-get install --only-upgrade {pkg}'
+    return [{'key': 'java-floor', 'label': 'Java (TAK Server)',
+             'installed': 'Java ' + st['running'], 'target': 'Java ' + st['floor'] + ' or newer',
+             'summary': 'Java security update needed: update Java, then restart TAK Server',
+             'identity': st['sig'],
+             'security': [f"TAK Server runs Java {st['running']}. Java {st['floor']} is the first build "
+                          f"with the security fixes.",
+                          'The older Java has a flaw in its Base64 decoder (CVE-2026-114938) '
+                          'and older TLS flaws.'],
+             'how': f"Update Java on this machine ({cmd}), then TAK Server page → Restart TAK Server. "
+                    f"Clients reconnect by themselves; pick a quiet moment if you are mid-operation."}]
 
 
 # ── ops #968: Docker TAK Server, the Java inside the image ──────────────────────────────────
@@ -40144,7 +40276,7 @@ def _tak_container_java_facts():
     {'applicable': a Docker install whose running container we could ask,
      'readable': False when it should have been answerable but was not (the email then carries
                  its earlier state instead of guessing),
-     'stale': its Temurin 17 is OLDER than the newest we pin, 'running': '17.0.19+10',
+     'stale': its Temurin (17 or 25) is OLDER than the newest we pin for that major, 'running': '17.0.19+10',
      'newest': '17.0.21+9', 'sig': identity of this gap, 'why': when nothing is claimed}."""
     f = {'applicable': False, 'readable': True, 'stale': False, 'running': '', 'newest': '',
          'sig': '', 'why': ''}
@@ -40164,14 +40296,23 @@ def _tak_container_java_facts():
             f['why'] = 'could not ask the container for its Java'
             return f
         running, rkey = _temurin_runtime_build(out)
-        fixed_tag = _temurin17_fixed_tag()
+        # ops #2981: the pin is chosen by the runtime's own Java major (17 or 25), so a 5.9
+        # container on Java 25 is compared with the 25 pin, not skipped.
+        fixed_tag = _temurin_fixed_tag(rkey[0]) if rkey else ''
         newest = _temurin_tag_build(fixed_tag)
         fkey = _temurin_tag_key(fixed_tag)
         if not running or not newest or not fkey:
             f['why'] = 'the container does not run a Temurin Java we can compare'
             return f
-        f.update({'applicable': True, 'running': running, 'newest': newest})
-        if rkey[0] == fkey[0] and rkey < fkey:        # same Java line (17), older build
+        f.update({'applicable': True, 'running': running, 'newest': newest, 'major': rkey[0]})
+        if rkey[0] == 25:
+            # Java 25: the floor is the CVE-2026-114938 fix, so below it is a proven security gap
+            # (the build number after "+" does not matter).
+            f['security'] = True
+            stale = rkey[:4] < fkey[:4]
+        else:
+            stale = rkey[0] == fkey[0] and rkey < fkey    # same Java line (17), older build
+        if stale:
             f['stale'] = True
             f['sig'] = 'java-image@%s>%s' % (running, newest)
     except Exception as e:
@@ -40209,14 +40350,22 @@ def _java_image_items(unknown):
         return []
     if not (f['applicable'] and f['stale']):
         return []
-    return [{'key': 'java-image', 'label': 'Java (TAK Server container)',
-             'installed': 'Java ' + f['running'], 'target': 'Java ' + f['newest'],
-             'summary': 'Java inside the TAK Server container: a newer Java is available',
-             'identity': f['sig'],
-             'detail': [f"TAK Server runs Java {f['running']}. Java {f['newest']} is available.",
-                        'TAK Server in Docker carries its own Java inside its image, so system updates '
-                        'never change it. New Java releases include fixes for Java security flaws.'],
-             'how': _JAVA_IMAGE_HOW}]
+    item = {'key': 'java-image', 'label': 'Java (TAK Server container)',
+            'installed': 'Java ' + f['running'], 'target': 'Java ' + f['newest'],
+            'summary': 'Java inside the TAK Server container: a newer Java is available',
+            'identity': f['sig'],
+            'detail': [f"TAK Server runs Java {f['running']}. Java {f['newest']} is available.",
+                       'TAK Server in Docker carries its own Java inside its image, so system updates '
+                       'never change it. New Java releases include fixes for Java security flaws.'],
+            'how': _JAVA_IMAGE_HOW}
+    if f.get('security'):
+        # ops #2981: a Java 25 image below its floor is a proven security gap (CVE-2026-114938),
+        # so it goes out as the "Security update pending" mail.
+        item['summary'] = 'Java security update needed inside the TAK Server container'
+        item['security'] = [f"TAK Server runs Java {f['running']}. Java {f['newest']} is the first build "
+                            f"with the security fixes.",
+                            'The older Java has a flaw in its Base64 decoder (CVE-2026-114938).']
+    return [item]
 
 
 # ops #760: TAK Server's database on ANOTHER machine. The host check above only sees PostgreSQL
@@ -41835,6 +41984,8 @@ def _collect_pending_updates(settings, seen=None, unknown=None, etl=None):
     pending.extend(_postgres_security_items(unknown))
     # ops #963: a Java security update that is installed but that TAK Server has not restarted onto
     pending.extend(_java_restart_items(unknown))
+    # ops #2981: the Java itself is older than the first fixed build (update it, then restart)
+    pending.extend(_java_floor_items(unknown))
     # ops #968: the Java INSIDE the Docker TAK Server image (native installs are the line above)
     pending.extend(_java_image_items(unknown))
     # ops #755: ...and the TAK Server database CONTAINER (built once at install, never refreshed)

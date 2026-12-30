@@ -39,10 +39,10 @@ def _const(name):
 
 def _ns():
     ns = {'os': os, 're': re, 'print': lambda *a, **k: None}
-    for c in ('_TEMURIN17_FIXED_TAG', '_TEMURIN_JDK_TAG_RE', '_TEMURIN_PIN_LINE_RE', '_JAVA_RUNTIME_RE'):
+    for c in ('_TEMURIN17_FIXED_TAG', '_TEMURIN_JDK_TAG_RE', '_TEMURIN_PIN_LINE_RE', '_JAVA_RUNTIME_RE', '_TEMURIN25_FIXED_TAG'):
         exec(compile(_const(c), 'app.py', 'exec'), ns)
     for f in ('_temurin_tag_key', '_temurin17_fixed_tag', '_patch_tak_hardened_java_pin',
-              '_temurin_runtime_build', '_temurin_tag_build'):
+              '_temurin_runtime_build', '_temurin_tag_build', '_temurin_fixed_tag'):
         exec(compile(_grab(f), 'app.py', 'exec'), ns)
     return ns
 
@@ -86,8 +86,9 @@ def _facts(java_version_text, running=True):
 
 
 def test_a_java_25_container_is_never_called_stale_or_older_than_the_17_pin():
-    # TAK Server 5.9's image runs Temurin 25. The check compares only the 17 line, so a 25 is
-    # "same line? no" -> not stale, and the update email never offers a Java 17 build for it.
+    # TAK Server 5.9's image runs Temurin 25. Since ops #2981 a 25 is compared with the 25 pin
+    # (the first fixed build, 25.0.5.1), never with the 17 pin: a fixed 25 is not stale, and the
+    # update email never offers a Java 17 build for it.
     f = _facts('openjdk version "25.0.5.1" 2026-10-21\nOpenJDK Runtime Environment Temurin-25.0.5.1+2 (build 25.0.5.1+2)\n')
     assert f['stale'] is False and f['sig'] == '' and f['readable'] is True
 
