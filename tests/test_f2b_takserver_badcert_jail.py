@@ -260,7 +260,7 @@ def test_page_tags_badcert_bans_and_says_enrollment_stays_open():
 
 PFX = '2026-11-01-%s.112 [x] ERROR y - NioNettyServerHandler error. Cause: '
 REFUSED = PFX + ('javax.net.ssl.SSLHandshakeException: General OpenSslEngine problem. Additional info: '
-                 'Remote address: 172.56.182.200; Remote port: 1; Local port: 8089; Certificate error: peer not verified; ')
+                 'Remote address: 203.0.113.200; Remote port: 1; Local port: 8089; Certificate error: peer not verified; ')
 SCANNER = PFX + ('io.netty.handler.ssl.NotSslRecordException: not an SSL/TLS record. Additional info: '
                  'Remote address: 198.51.100.7; Remote port: 2; Local port: 8089; Certificate error: peer not verified; ')
 SUB = ('2026-11-01-%s.399 [CallsignAssignmentExecutor-0] INFO c.b.m.s.DistributedSubscriptionManager - '
@@ -279,25 +279,25 @@ def _t(hms):
 
 def test_a_refused_address_is_named_by_its_last_subscription_before_the_first_refusal():
     ns = _refused_ns()
-    lines = [SUB % ('17:21:58', 'CA-COR-E5-P', 'ANDROID-e41b59dc273cb019', '172.56.182.200'),
-             SUB % ('17:30:00', 'SOMEONE-ELSE', 'ANDROID-other', '172.56.182.200')]
+    lines = [SUB % ('17:21:58', 'CA-COR-E5-P', 'ANDROID-e41b59dc273cb019', '203.0.113.200'),
+             SUB % ('17:30:00', 'SOMEONE-ELSE', 'ANDROID-other', '203.0.113.200')]
     lines += [REFUSED % f'17:51:{s:02d}' for s in range(24, 44)]
-    lines += [SUB % ('17:55:00', 'LATER-DEVICE', 'ANDROID-later', '172.56.182.200'), SCANNER % '17:52:00']
+    lines += [SUB % ('17:55:00', 'LATER-DEVICE', 'ANDROID-later', '203.0.113.200'), SCANNER % '17:52:00']
     refused, _subs, uid_ip = ns['_f2b_tak_refused'](lines, _t('17:58:00'))
-    rec = refused['172.56.182.200']
+    rec = refused['203.0.113.200']
     assert (rec['count'], rec['kind'], rec['callsign'], rec['uid']) == (20, 'bad_cert', 'SOMEONE-ELSE', 'ANDROID-other')
     assert rec['first'] == _t('17:51:24') and rec['last'] == _t('17:51:43')
     assert refused['198.51.100.7']['kind'] == 'not_tak' and refused['198.51.100.7']['uid'] == ''
-    assert uid_ip['ANDROID-e41b59dc273cb019'] == '172.56.182.200'
+    assert uid_ip['ANDROID-e41b59dc273cb019'] == '203.0.113.200'
 
 
 def test_only_the_last_30_minutes_count_but_identity_uses_the_whole_tail():
     ns = _refused_ns()
-    lines = [SUB % ('16:00:00', 'CA-COR-E5-P', 'ANDROID-e41b59dc273cb019', '172.56.182.200'),
+    lines = [SUB % ('16:00:00', 'CA-COR-E5-P', 'ANDROID-e41b59dc273cb019', '203.0.113.200'),
              REFUSED % '16:10:00', REFUSED % '17:50:00']
     refused, _s, _u = ns['_f2b_tak_refused'](lines, _t('18:00:00'))
-    assert refused['172.56.182.200']['count'] == 1
-    assert refused['172.56.182.200']['callsign'] == 'CA-COR-E5-P'
+    assert refused['203.0.113.200']['count'] == 1
+    assert refused['203.0.113.200']['callsign'] == 'CA-COR-E5-P'
     assert ns['_f2b_tak_refused']([REFUSED % '16:10:00'], _t('18:00:00'))[0] == {}
 
 
@@ -398,7 +398,7 @@ def test_callsigns_also_come_from_yesterdays_rotated_log(tmp_path):
     for day, cs in (('2026-10-31', 'OLDER'), ('2026-11-01', 'CA-COR-E5-P')):
         with gzip.open(logs / f'takserver-messaging.{day}.log.gz', 'wt') as f:
             f.write('2026-11-01-17:00:00.000 [x] INFO y - unrelated line\n')
-            f.write(SUB % ('17:21:58', cs, 'ANDROID-e41b59dc273cb019', '172.56.182.200') + '\n')
+            f.write(SUB % ('17:21:58', cs, 'ANDROID-e41b59dc273cb019', '203.0.113.200') + '\n')
     src = _func('_f2b_tak_prev_sub_lines').replace("'/opt/tak/logs/", repr(str(logs) + '/')[:-1])
     ns = _ns(consts=('_F2B_TAK_PREV_SUBS_CACHE',))
     exec(src, ns)

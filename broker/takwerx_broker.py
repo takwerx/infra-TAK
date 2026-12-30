@@ -13883,6 +13883,53 @@ def _do_enforce_enable(req):
                      else 'opted in; will enforce once the audit window is clean — %s' % rd['reason'])}
 
 
+# ops #2115 (module 2.6): the MediaMTX API listens on loopback tcp 9898. The stock policy
+# labels that port postgresql_port_t (5432 and 9898), so the console's name_connect to it
+# was denied (about one line every 10 s from the Go Live mirror loop). A rule for
+# postgresql_port_t would also open 5432, so the port gets http_port_t instead: the confined
+# console may already connect to that type, so no new allow rule and no wider reach.
+MEDIAMTX_API_PORT = 9898
+
+
+def _selinux_label_mediamtx_api_port():
+    """Root only. Idempotent: label tcp 9898 http_port_t (`semanage port -a`, then `-m` when
+    policy already defines the port under another type). Never raises and never blocks the
+    module refresh: a failure is one audit line and the next broker start tries again."""
+    port = str(MEDIAMTX_API_PORT)
+    try:
+        semanage = shutil.which('semanage')
+        if not semanage and shutil.which('dnf'):
+            subprocess.run(['dnf', 'install', '-y', 'policycoreutils-python-utils'],
+                           capture_output=True, timeout=300)
+            semanage = shutil.which('semanage')
+        if not semanage:
+            AUDIT.info(json.dumps({'op': 'selinux-policy', 'verdict': 'ERROR',
+                                   'summary': f'tcp/{port} not labelled http_port_t: semanage unavailable'}))
+            return False
+        cur = subprocess.run([semanage, 'port', '-l'], capture_output=True, text=True,
+                             timeout=60).stdout or ''
+        for ln in cur.splitlines():
+            f = ln.split()
+            if (len(f) >= 3 and f[0] == 'http_port_t' and f[1] == 'tcp'
+                    and port in [p.strip(',') for p in f[2:]]):
+                return False   # already labelled
+        err = ''
+        for flag in ('-a', '-m'):
+            r = subprocess.run([semanage, 'port', flag, '-t', 'http_port_t', '-p', 'tcp', port],
+                               capture_output=True, text=True, timeout=120)
+            if r.returncode == 0:
+                AUDIT.info(json.dumps({'op': 'selinux-policy', 'verdict': 'INFO',
+                                       'summary': f'tcp/{port} (MediaMTX API) labelled http_port_t'}))
+                return True
+            err = (r.stderr or r.stdout or '').strip()
+        AUDIT.info(json.dumps({'op': 'selinux-policy', 'verdict': 'ERROR',
+                               'summary': f'tcp/{port} not labelled http_port_t: {err[:300]}'}))
+    except Exception as e:
+        AUDIT.info(json.dumps({'op': 'selinux-policy', 'verdict': 'ERROR',
+                               'summary': f'tcp/{port} label: {type(e).__name__}: {e}'}))
+    return False
+
+
 def _selinux_policy_converge():
     """v10.1.18 (SELinux enforce-the-domain): refresh the console's shipped
     SELinux modules on EXISTING boxes. start.sh installs them at provision time,
@@ -13971,6 +14018,11 @@ def _selinux_policy_converge():
                                    'summary': f'{name}: {type(e).__name__}: {e}'}))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+    # ops #2115 (module 2.6): the port label that goes with the confined module. Runs on
+    # every broker start, not only when the stamp differs, so a box whose first try failed
+    # is retried. Same refresh-only rule: only where the confined module is installed.
+    if 'takwerx_console_confined' in installed:
+        _selinux_label_mediamtx_api_port()
 
 
 # ---------------------------------------------------------------------------
