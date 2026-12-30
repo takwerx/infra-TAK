@@ -2359,6 +2359,23 @@ def _coreconfig_db_password(cc):
     return html.unescape(m.group(2)) if m else None
 
 
+# ops #2980: a URL option such as ?sslmode=require is the operator's. Only HOST:PORT/DB is ours.
+_JDBC_URL_RE = re.compile(r'jdbc:postgresql://[^"\'?]*(\?[^"\']*)?')
+
+
+def _coreconfig_jdbc_options(cc):
+    """The `?...` part of the first JDBC URL in CoreConfig text `cc`, in its XML form ('' if none)."""
+    m = _JDBC_URL_RE.search(cc or '')
+    return (m.group(1) or '') if m else ''
+
+
+def _coreconfig_set_jdbc_url(cc, host, port, db='cot', options='', count=0):
+    """Point the JDBC URL in `cc` at host:port/db and keep its options. `options` is used only
+    when the URL has none: TAK Server drops them when it writes the file back at shutdown."""
+    url = f'jdbc:postgresql://{host}:{port}/{db}'
+    return _JDBC_URL_RE.sub(lambda m: url + (m.group(1) or options), cc, count=count)
+
+
 def _read_coreconfig(path=CORECONFIG_PATH):
     """Read CoreConfig.xml as text — the ONE way the console is allowed to read it.
 
@@ -21158,14 +21175,16 @@ def _migrate_split_db_tls_run(settle_s=90):
     thread from _startup_migrations. Ordered so a failure can never sever a working DB link:
       1. enable TLS server-side (hostssl inserted ABOVE the existing plaintext line)
       2. stamp CoreConfig ssl attrs, restart takserver
-      3. VERIFY live: pg_stat_ssl shows the martiuser connection encrypted
+      3. VERIFY live: pg_stat_ssl shows TAK Server and every other martiuser connection from
+         this box encrypted
       4. only then remove the plaintext pg_hba line and mark split_db_tls_state=enabled
     On verify failure: CoreConfig rolled back, takserver restarted on the plaintext path,
     attempt recorded (held after 3 — clear split_db_tls_attempts in settings to re-arm).
 
     Returns a word the caller can act on (ops #1661): 'done' (finished, or nothing to do),
-    'retry' (stopped for a reason that can pass by itself — SSH, TLS enable, TAK not up — with
-    the link left as it was), 'held' (3 failed attempts) or 'rolled-back' (verify failed; the
+    'retry' (stopped for a reason that can pass by itself — SSH, TLS enable, TAK not up, or
+    another program still plain while TAK is on TLS — with the plaintext rule kept),
+    'held' (3 failed attempts) or 'rolled-back' (verify failed; the
     caller must NOT loop on this, it restarts takserver)."""
     _p = lambda m: print(f"Split DB TLS retrofit: {m}", flush=True)
     try:
@@ -21248,22 +21267,35 @@ def _migrate_split_db_tls_run(settle_s=90):
             subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, timeout=180)
 
         # Verify the live link is actually TLS (TAK's pool comes up over ~1-3 min).
-        q = ('sudo -u postgres psql -tAc "SELECT (bool_or(s.ssl))::text || \'/\' || count(*)::text '
+        # ops #2980: removing the plain rule cuts every plain client at the core's address, so
+        # every one must be on TLS, and TAK Server (the JDBC driver) must be one of them. One
+        # TLS session, a console psql for example, proves nothing about TAK Server.
+        addrs = ', '.join("'%s'" % ip for ip in _server_one_core_ips(s1, core_ip))  # validated IPv4
+        q = ('sudo -u postgres psql -tAc "SELECT count(*)::text || \'/\' || '
+             '(count(*) FILTER (WHERE s.ssl))::text || \'/\' || '
+             '(count(*) FILTER (WHERE s.ssl AND a.application_name = \'PostgreSQL JDBC Driver\'))::text '
              'FROM pg_stat_ssl s JOIN pg_stat_activity a USING(pid) '
-             'WHERE a.usename=\'martiuser\' AND a.client_addr IS NOT NULL"')
+             f'WHERE a.usename=\'martiuser\' AND a.client_addr IN ({addrs}) '
+             'AND coalesce(a.application_name, \'\') NOT LIKE \'psql%\' '
+             'AND coalesce(a.application_name, \'\') NOT LIKE \'pg_dump%\'"')
         verified = False
         saw_plain = False
+        total = enc = tak = 0
         for _ in range(24):  # ~4 min
             time.sleep(10)
             vok, vout = _ssh_probe(s1, q, timeout=25)
-            vout = (vout or '').strip()
-            if vok and '/' in vout:
-                flag, cnt = vout.split('/', 1)
-                if cnt.strip().isdigit() and int(cnt.strip()) > 0:
-                    if flag.strip() == 'true':
-                        verified = True
-                        break
-                    saw_plain = True
+            m = re.fullmatch(r'(\d+)/(\d+)/(\d+)', (vout or '').strip())
+            if vok and m:
+                total, enc, tak = (int(n) for n in m.groups())
+                saw_plain = saw_plain or enc < total
+                if tak and enc == total:
+                    verified = True
+                    break
+        if not verified and tak:
+            _p(f"TAK Server uses TLS, but {total - enc} other martiuser connection(s) from this server "
+               "do not. The plaintext rule stays, so they keep their database. Set them to use TLS. "
+               "The console checks again at its next start.")
+            return 'retry'
         if verified:
             rm_ok, rm_log, _pem2 = _enable_server_one_db_tls(s1, core_ip, db_password=db_password,
                                                              remove_plaintext=True)
@@ -131900,9 +131932,8 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
             import re as _re
             try:
                 cc = _read_coreconfig()
-                jdbc_url = f'jdbc:postgresql://{db_host}:{db_port}/cot'
                 if '127.0.0.1' in cc and db_host not in cc:
-                    cc = _re.sub(r'jdbc:postgresql://[^"]*', jdbc_url, cc)
+                    cc = _coreconfig_set_jdbc_url(cc, db_host, db_port)
                     if db_password:
                         cc = _coreconfig_set_db_password(cc, db_password)   # ops #2255: XML form
                     cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: re-stamp ssl attrs the upgrade reset
@@ -132184,9 +132215,8 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         if s1_host:
             try:
                 cc = _read_priv('/opt/tak/CoreConfig.xml')
-                jdbc_url = f'jdbc:postgresql://{s1_host}:{db_port}/cot'
                 if cc and '127.0.0.1' in cc and s1_host not in cc:
-                    cc = _re.sub(r'jdbc:postgresql://[^"]*', jdbc_url, cc)
+                    cc = _coreconfig_set_jdbc_url(cc, s1_host, db_port)
                     if db_password:
                         cc = _coreconfig_set_db_password(cc, db_password)   # ops #2255: XML form
                     cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: re-stamp ssl attrs the upgrade reset
@@ -132700,7 +132730,6 @@ def run_takserver_two_server_db_migrate(
             return
         mlog('✓ martiuser can connect to cot on new Server One')
 
-        jdbc_url = f'jdbc:postgresql://{new_host}:{db_port}/{db_name}'
         mlog('')
         mlog('━━━ Updating CoreConfig.xml (this host) ━━━')
         try:
@@ -132708,7 +132737,7 @@ def run_takserver_two_server_db_migrate(
             cc = r.stdout or ''
             if not cc.strip():
                 raise RuntimeError('empty CoreConfig')
-            cc = re.sub(r'jdbc:postgresql://[^"\']+', jdbc_url, cc, count=1)
+            cc = _coreconfig_set_jdbc_url(cc, new_host, db_port, db=db_name, count=1)
             cc = _coreconfig_set_db_password(cc, pw_verify, count=1)   # ops #2255: XML form
             _write_priv('/opt/tak/CoreConfig.xml', cc)   # v10.0.5 non-root: broker (was literal `sudo tee`)
             mlog(f'✓ JDBC → {new_host}:{db_port}')
@@ -135445,6 +135474,7 @@ def run_takserver_deploy(config):
 
         # For external_db: patch CoreConfig JDBC URL NOW, before first start,
         # so TAKServer's own SchemaManager (triggered by systemd) targets the right DB.
+        _edb_jdbc_opts = ''  # ops #2980: TAK's write-back on shutdown drops the operator's URL options
         if config.get('external_db') and config.get('tak_deploy_cfg'):
             _edb_early = config['tak_deploy_cfg'].get('external_db', {})
             _edb_host_early = (_edb_early.get('host') or '').strip()
@@ -135478,8 +135508,8 @@ def run_takserver_deploy(config):
                 try:
                     import re as _re_early
                     _cc = _read_coreconfig()
-                    _jdbc_early = f'jdbc:postgresql://{_edb_host_early}:{_edb_port_early}/cot'
-                    _cc = _re_early.sub(r'jdbc:postgresql://[^"]*', _jdbc_early, _cc)
+                    _edb_jdbc_opts = _coreconfig_jdbc_options(_cc)
+                    _cc = _coreconfig_set_jdbc_url(_cc, _edb_host_early, _edb_port_early)
                     _cc = _re_early.sub(r'(<connection[^>]*username=")[^"]*(")', lambda m: m.group(1) + _edb_user_early + m.group(2), _cc)
                     if _edb_pass_early:
                         _cc = _coreconfig_set_db_password(_cc, _edb_pass_early)
@@ -135766,7 +135796,6 @@ def run_takserver_deploy(config):
                     if not db_pass:
                         log_step("⚠ Could not fetch DB password from Server One — TAK Server may not authenticate to PostgreSQL")
             if db_host:
-                jdbc_url = f'jdbc:postgresql://{db_host}:{db_port}/cot'
                 log_step(f"{mode_label}: ensuring JDBC points to {db_host}:{db_port}...")
                 try:
                     r = subprocess.run(['cat', '/opt/tak/CoreConfig.xml'], capture_output=True, text=True, timeout=5)
@@ -135778,7 +135807,7 @@ def run_takserver_deploy(config):
                         if pw_match and not pw_match.group(1):
                             needs_patch = True
                     if needs_patch:
-                        cc = re.sub(r'jdbc:postgresql://[^"]*', jdbc_url, cc)
+                        cc = _coreconfig_set_jdbc_url(cc, db_host, db_port, options=_edb_jdbc_opts)
                         if db_pass:
                             cc = _coreconfig_set_db_password(cc, db_pass)
                         cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: stamp ssl attrs on the split link
@@ -135871,8 +135900,8 @@ def run_takserver_deploy(config):
                     if _cc_late and f'//{_h_late}:{_p_late}/' not in _cc_late:
                         log_step(f"External DB: CoreConfig was rewritten by TAK on shutdown — "
                                  f"re-pointing JDBC at {_h_late}:{_p_late} with the server stopped...")
-                        _cc_late = re.sub(r'jdbc:postgresql://[^"]*',
-                                          f'jdbc:postgresql://{_h_late}:{_p_late}/cot', _cc_late)
+                        _cc_late = _coreconfig_set_jdbc_url(_cc_late, _h_late, _p_late,
+                                                            options=_edb_jdbc_opts)
                         if _pw_late:
                             _cc_late = _coreconfig_set_db_password(_cc_late, _pw_late)
                         _cc_late = _coreconfig_db_tls_converge(_cc_late)
