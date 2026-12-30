@@ -8,10 +8,8 @@ made by openssl the way the hub's makeCert.sh makes them (one name, leaf followe
 The tests that send a request through Caddy need a caddy binary (CADDY_BIN or PATH).
 """
 import ast
-import hashlib
 import http.client
 import http.server
-import json
 import os
 import pathlib
 import re
@@ -19,16 +17,20 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import textwrap
 import threading
 import time
+import types
 
 import pytest
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import app_ns  # noqa: E402
+
 _APP = (pathlib.Path(__file__).resolve().parent.parent / 'app.py').read_text(encoding='utf-8')
 _TREE = ast.parse(_APP)
-_HELPERS = ('_FEDHUB_UI_HTTPS_PORTS', '_FEDHUB_UI_CA_PATH', '_fedhub_ui_tls_missed',
-            '_fedhub_ui_served_chain', '_fedhub_ui_cert_name', '_fedhub_ui_tls_pin',
+_HELPERS = ('_fedhub_ui_served_chain', '_fedhub_ui_cert_name', '_fedhub_ui_tls_pin',
             '_fedhub_ui_tls_refresh')
 HUB_HOST = '203.0.113.7'
 HUB_NAME = 'fedhub-box'
@@ -77,6 +79,11 @@ def certs(tmp_path_factory):
     return d
 
 
+class _Server(http.server.ThreadingHTTPServer):
+    def handle_error(self, *a):
+        pass
+
+
 class _Hub:
     """An HTTPS server that stands in for the hub; `serve(name)` changes its certificate."""
 
@@ -100,9 +107,9 @@ class _Hub:
     def serve(self, name):
         self.stop()
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(self.certs / f'{name}.chain', self.certs / f'{name}.key')
-        http.server.ThreadingHTTPServer.handle_error = lambda *a: None
-        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', self.port), self.page)
+        self.server = _Server(('127.0.0.1', self.port), self.page)
         self.server.socket = ctx.wrap_socket(self.server.socket, server_side=True)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -125,13 +132,16 @@ def _cfg(port=9100, host=HUB_HOST):
     return {'target_mode': 'remote', 'web_ui_port': port, 'remote': {'host': host}}
 
 
+def _clock(sleep=time.sleep):
+    """The `time` the code under test sees, so a test can change `sleep` without touching the module."""
+    return types.SimpleNamespace(time=time.time, sleep=sleep)
+
+
 def _ns(tmp_path, hub=None, trust_pool=True):
-    ns = {'os': os, 're': re, 'json': json, 'time': time, 'hashlib': hashlib,
-          'subprocess': subprocess, 'CONFIG_DIR': str(tmp_path)}
-    ns['reads'] = []
+    reads = []
 
     def module_run(cfg, cmd, timeout=120):
-        ns['reads'].append(cmd)
+        reads.append(cmd)
         if hub is None or hub.server is None:
             return False, ''
         # the hub is this test's server; macOS has no `timeout` command
@@ -142,15 +152,12 @@ def _ns(tmp_path, hub=None, trust_pool=True):
     def write_priv(path, content, perm=None):
         pathlib.Path(path).write_text(content)
 
-    for n in _TREE.body:
-        name = (n.name if isinstance(n, ast.FunctionDef)
-                else getattr(n.targets[0], 'id', '') if isinstance(n, ast.Assign) else '')
-        if name in _HELPERS:
-            exec(compile(ast.get_source_segment(_APP, n), f'app.py:{name}', 'exec'), ns)
-    ns['_FEDHUB_UI_CA_PATH'] = str(tmp_path / 'fedhub-ca-{}.pem')
-    ns.update({'_module_run': module_run, '_write_priv': write_priv,
-               '_caddy_supports_trust_pool': lambda: trust_pool})
-    return ns
+    # only the names this app.py has, so that on the old code the tests fail on what Caddy does
+    have = app_ns.default_index().names
+    return app_ns.load(*[n for n in _HELPERS if n in have], reads=reads, time=_clock(),
+                       CONFIG_DIR=str(tmp_path), _FEDHUB_UI_CA_PATH=str(tmp_path / 'fedhub-ca-{}.pem'),
+                       _module_run=module_run, _write_priv=write_priv,
+                       _caddy_supports_trust_pool=lambda: trust_pool)
 
 
 def _site(ns, cfg):
@@ -253,9 +260,9 @@ def test_a_hub_that_is_off_is_not_asked_on_every_build(tmp_path, hub):
     assert len(ns['reads']) == 1
 
 
-def test_refresh_after_a_restart_waits_for_the_hub(tmp_path, hub, monkeypatch):
+def test_refresh_after_a_restart_waits_for_the_hub(tmp_path, hub):
     ns = _ns(tmp_path, hub)
-    monkeypatch.setattr(time, 'sleep', lambda s: hub.serve('good'))
+    ns['time'] = _clock(sleep=lambda s: hub.serve('good'))
     log = []
     ns['_fedhub_ui_tls_refresh'](_cfg(), log.append)
     assert log == ['✓ Caddy checks the Federation Hub web certificate']
