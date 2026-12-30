@@ -3785,15 +3785,34 @@ rm -f "$new"
 exit 1'''
 # Postgres admin tooling run AS the postgres OS user (peer-auth) — the non-root
 # console has no `sudo -u postgres`, so TAK Server DB ops (health probes, vacuum/
-# reindex, db size/stats, snapshot pg_dump, rollback pg_restore, purge drop) route
-# `runuser -u postgres -- <pg tool>` through the broker. This grants the postgres
-# privilege level (DB admin) the ops already need. The postgres OS user is
-# unprivileged at the OS layer, BUT psql `COPY … TO PROGRAM`/untrusted-language
-# functions execute shell AS postgres, and postgres → root is a documented pivot
-# (shared_preload). So we whitelist the pg binaries (no `runuser -u postgres --
-# bash`) AND bound `psql` to non-RCE SQL via _PSQL_FORBIDDEN below.
-_PG_AS_POSTGRES = {'psql', 'pg_dump', 'pg_dumpall', 'pg_restore', 'pg_isready',
-                   'vacuumdb', 'reindexdb', 'createdb', 'dropdb', 'pg_basebackup'}
+# reindex, db size/stats, purge drop) route `runuser -u postgres -- <pg tool>`
+# through the broker. This grants the postgres privilege level (DB admin) the ops
+# already need. The postgres OS user is unprivileged at the OS layer, BUT psql
+# `COPY … TO PROGRAM`/untrusted-language functions execute shell AS postgres, and
+# postgres → root is a documented pivot (shared_preload). So we whitelist the pg
+# binaries (no `runuser -u postgres -- bash`) AND bound `psql` to non-RCE SQL via
+# _PSQL_FORBIDDEN below.
+# ops #2962: one shape for each tool, and only the tools the console sends. That is
+# `psql` (all of the above is inline SQL) and `createdb --owner=martiuser cot` (deploy
+# and rollback, when the cot database is missing). The snapshot dump and the rollback
+# restore are the named ops `pg_dump` / `pg_restore`, which build their own argv: they
+# never came through here. A console call of another tool as postgres needs its own
+# rule here first (tests/test_broker_pg_tools_ops2962.py reads the console's calls).
+_PG_AS_POSTGRES = frozenset(('psql', 'createdb'))
+# PostgreSQL manual, createdb: https://www.postgresql.org/docs/current/app-createdb.html
+_PG_CREATEDB_ARGS = ('--owner=martiuser', 'cot')
+
+
+def _pg_tool(cmd):
+    """The tool name of `cmd` when it is a bare name (found on the broker's own PATH) or
+    that name in a folder of BROKER_TRUSTED_PATH; '' for a name in any other folder."""
+    if not isinstance(cmd, str):
+        return ''
+    folder, name = os.path.split(cmd)
+    if folder and folder not in BROKER_TRUSTED_PATH.split(':'):
+        return ''
+    return name
+
 
 # psql sub-strings that yield code execution / arbitrary file IO as the postgres
 # OS user. Matched case-insensitively against the whitespace-normalized psql argv
@@ -3949,17 +3968,23 @@ def _check_runuser(argv, has_stdin=False):
             return
         raise Denied(f'runuser: command not allowed as tak: {cmd}')
     if target == 'postgres':
-        pgcmd = os.path.basename(cmd)
+        pgcmd = _pg_tool(cmd)
         if pgcmd not in _PG_AS_POSTGRES:
             raise Denied(f'runuser: command not allowed as postgres: {cmd}')
+        # ops #2962: no tool as postgres takes standard input; no console call sends any.
+        if has_stdin:
+            raise Denied(f'runuser: {pgcmd} as postgres takes no standard input')
+        if pgcmd == 'createdb':
+            if tuple(argv[5:]) != _PG_CREATEDB_ARGS:
+                raise Denied('runuser: createdb as postgres: only `createdb --owner=martiuser cot` allowed')
+            return
         # `psql` can be turned into arbitrary code execution AS the postgres OS
         # user — COPY … TO/FROM PROGRAM, \copy … PROGRAM, the \! shell escape, the
         # untrusted procedural languages, and lo_*/server-side file functions — and
         # postgres-OS-user → root is a documented pivot (write shared_preload, wait
         # for a cluster restart; see the PGMiner incident). The console only ever
         # runs admin SELECT/ALTER/size queries here, so refuse any of those
-        # primitives in the psql argv. pg_dump/pg_restore/pg_isready take no inline
-        # SQL and pass through. NB: a token blocklist is defense-in-depth, not a
+        # primitives in the psql argv. NB: a token blocklist is defense-in-depth, not a
         # hermetic seal — the real boundary is that the console never passes
         # attacker-controlled SQL.
         if pgcmd == 'psql':
@@ -3977,9 +4002,7 @@ def _check_runuser(argv, has_stdin=False):
             # console. _check_psql_flags requires a `-c` (with one, psql does not read
             # commands from standard input), and a request that carries standard input
             # is refused: with `-c` it could only be COPY ... FROM STDIN data, which no
-            # console call sends.
-            if has_stdin:
-                raise Denied('runuser: psql as postgres takes no standard input')
+            # console call sends (the has_stdin test above, for each tool since ops #2962).
             _check_psql_flags(argv[5:])
             blob = ' '.join(' '.join(str(a) for a in argv[4:]).lower().split())
             for tok in _PSQL_FORBIDDEN:
