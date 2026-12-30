@@ -292,3 +292,16 @@ def test_no_certificate_check_is_switched_off_in_the_links_code():
     start = APP.index('def takserver_two_server_db_plain_link(')
     block = APP[start:APP.index("@app.route('/api/takserver/two-server/runbook'")]
     assert not re.search(r'verify\s*=\s*False|CERT_NONE|check_hostname\s*=\s*False|curl[^\n]*\s-k\b', block)
+
+
+@pytest.mark.parametrize('page', ['takserver.html', 'console.html'])
+def test_the_warning_and_its_button_show_before_tak_server_is_installed(page):
+    # A new split deploy fails while TAK Server is not installed yet.
+    src = (REPO / 'templates' / page).read_text(encoding='utf-8')
+    src = re.sub(r'\{#.*?#\}', '', src, flags=re.S)
+    assert src.count("{% include '_links_panel.html' %}") == 1
+    before = src[:src.index("{% include '_links_panel.html' %}")]
+    depth = 0
+    for tag in re.findall(r'\{%-?\s*(if|endif|for|endfor)\b', before):
+        depth += -1 if tag.startswith('end') else 1
+    assert depth == 0, 'the panel must be outside every condition'

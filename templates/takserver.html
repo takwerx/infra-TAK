@@ -276,6 +276,7 @@ function reRowsHtml(users){
 </div>
 {% endif %}
 
+{% include '_links_panel.html' %}
 {% if deploying or deploy_done or deploy_error %}
 <div class="section-title">Deployment Log</div>
 <div id="deploy-log" style="background:#0c0f1a;border:1px solid var(--border);border-radius:12px;padding:20px;font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-secondary);max-height:500px;overflow-y:auto;line-height:1.7;white-space:pre-wrap">Reconnecting to deployment log...</div>
@@ -465,7 +466,6 @@ function takPurgeFailed(){
 </div>
 {% endif %}
 {% if tak.installed %}
-{% include '_links_panel.html' %}
 {% include '_tak59_card.html' %}
 <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;margin-bottom:24px">
 <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:16px 24px;cursor:pointer" onclick="takToggleUpdate()" id="tak-update-header">
