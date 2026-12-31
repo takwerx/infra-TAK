@@ -35,6 +35,10 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-10-30 on test12 (Authentik 2026.8.5): a user created in Authentik can bind straight away, but the outpost's search returns no entry or no groups for it, with the log line `User with pk is not in local cache`. In two clean runs the user and groups showed up on their own after about 2 minutes and about 4 minutes 20 seconds. No restart was needed.
 - A restart of `authentik-ldap-1` forces the refresh but drops LDAP for 10-30 seconds, so infra-TAK does not do it for this.
 
+## Authentik: SCIM source group members
+
+- ✅ verified 2026-12-31 on test12: a SCIM `PATCH` on `/source/scim/<slug>/v2/Groups/<id>` with `op: replace`, `path: members` answers 200, but the group membership does not change. `op: add` and `op: remove` on `members` do change it. The official docs and the Authentik source were not checked.
+
 ## Authentik: updates across release families (the upgrade step)
 
 **Source (official):** upstream `lifecycle/migrate.py` (`ensure_allowed_version`, `VERSION_FAMILY_PREVIOUS`): 2026.8 starts only on a database from 2026.8 or 2026.5. Release notes per patch: https://docs.goauthentik.io/releases/2026.5#fixed-in-202659 (the 2026.5.9 release is a same-minor patch). A box on 2026.2.x or older therefore stops at `AUTHENTIK_UPGRADE_STEPS` first and takes the pin on its second Update press.
