@@ -1020,6 +1020,7 @@ def test_data_files_are_owner_only_and_the_folder_is_700(box):
     assert ['chmod', '700', M.DATA_DIR] in cmds
     assert ['chmod', '600', M.CONFIG_PATH] in cmds
     assert ['chmod', '600', M.DATA_DIR + '/tak_connections.json'] in cmds
+    assert ['chmod', '600', M.DATA_DIR + '/adhoc_groups.json'] in cmds
     assert ['chown', '-h', '-R', 'ptt:ptt', M.DATA_DIR] in cmds
     assert ['chown', 'root:root', M.BIN_PATH] in cmds
 
@@ -1708,6 +1709,35 @@ def test_a_missing_account_file_is_skipped(cbox):
     assert M.update(cbox.ctx(), plog=cbox.logs.append)['success'] is True
     saved = [m for m in cbox.logs if 'saved for a rollback' in m][0]
     assert 'users.json' in saved and 'agencies.json' not in saved
+
+
+def test_the_groups_made_in_the_app_are_saved_with_the_accounts_they_name(cbox, monkeypatch):
+    """v4.26.0 keeps the groups in adhoc_groups.json. Its members are accounts of users.json."""
+    groups = f'{M.DATA_DIR}/adhoc_groups.json'
+    copy = f'{M.DATA_BACKUP}/adhoc_groups.json'
+    cbox.settings['meshrelay'] = {'tag': 'v4.26.0', 'arch': 'amd64'}
+    monkeypatch.setitem(M.RELEASE, 'tag', 'v4.99.0')
+    assert M.update(cbox.ctx(), plog=cbox.logs.append)['success'] is True, cbox.logs
+    assert ['cp', '-P', groups, copy] in cbox.cmds()
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    M.rollback(cbox.ctx(), plog=cbox.logs.append)
+    assert ['mv', '-f', f'{M.DATA_DIR}/.adhoc_groups.json.restore', groups] in cbox.cmds()
+
+
+def test_an_update_from_a_release_without_the_groups_file_works_and_its_rollback_leaves_the_new_file(cbox, monkeypatch):
+    """v4.25.1 has no adhoc_groups.json. The update skips it, and a Rollback does not touch the one that
+    v4.26.0 made meanwhile (v4.25.1 does not read it)."""
+    groups = f'{M.DATA_DIR}/adhoc_groups.json'
+    cbox.kinds = {groups: 'missing', f'{M.DATA_BACKUP}/adhoc_groups.json': 'missing'}
+    cbox.settings['meshrelay'] = {'tag': 'v4.25.1', 'arch': 'amd64'}
+    monkeypatch.setitem(M.RELEASE, 'tag', 'v4.26.0')
+    assert M.update(cbox.ctx(), plog=cbox.logs.append)['success'] is True, cbox.logs
+    cbox.kinds.pop(groups)
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    M.rollback(cbox.ctx(), plog=cbox.logs.append)
+    assert cbox.settings['meshrelay']['tag'] == 'v4.25.1'
+    assert not [e for e in cbox.cmds() if e[0] in ('cp', 'mv', 'rm') and groups in e]
+    assert ['mv', '-f', f'{M.DATA_DIR}/.users.json.restore', f'{M.DATA_DIR}/users.json'] in cbox.cmds()
 
 
 @pytest.mark.parametrize('kind', ['symbolic link', 'denied', 'directory'])

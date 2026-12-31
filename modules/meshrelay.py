@@ -61,7 +61,9 @@ BACKUP_DIR = INSTALL_DIR + '/backup'
 # first start and says an older server cannot read the converted file ("no downgrade", ops #1737),
 # so a Rollback that put only the old binary back would leave every phone unable to sign in.
 DATA_BACKUP = BACKUP_DIR + '/data'
-DATA_BACKUP_FILES = ('users.json', 'web_admins.json', 'agencies.json')
+# adhoc_groups.json (v4.26.0 and later) holds the groups made in the app. Its members are accounts of
+# users.json, so the two are saved and put back together. Older releases have no such file and ignore it.
+DATA_BACKUP_FILES = ('users.json', 'web_admins.json', 'agencies.json', 'adhoc_groups.json')
 DATA_DIR = '/var/lib/meshrelay'           # `ptt`-owned: config, users, recordings
 # The dashboard's static files are root-owned, next to the binary, and linked into the data folder
 # (the app serves ./web from its working directory). Root then never copies into the `ptt`
@@ -2055,7 +2057,7 @@ def _fix_perms(ctx):
     # data files hold users, TAK client keys and recordings: owner only
     _priv(ctx, ['chmod', '600', CONFIG_PATH], check=False)
     for f in ('users.json', 'web_admins.json', 'agencies.json', 'mutual_aid.json',
-              'guest_events.json', 'tak_connections.json'):
+              'guest_events.json', 'tak_connections.json', 'adhoc_groups.json'):
         _priv(ctx, ['chmod', '600', f'{DATA_DIR}/{f}'], check=False)
 
 
