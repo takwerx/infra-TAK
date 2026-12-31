@@ -57,7 +57,7 @@ If something other than this console runs this host's TAK Server, for example an
 While it is there:
 
 - A notice bar at the top of every page says "TAK Server on this host is managed by <tool>". Closing it hides it until the next sign-in.
-- Guard Dog's TAK Server watches and database jobs stand down, and its `/health` stops checking TAK Server (see [GUARDDOG.md](GUARDDOG.md#scope)).
+- Guard Dog's TAK Server watches and database jobs stand down, and its `/health` checks only port 8089 for TAK Server (see [GUARDDOG.md](GUARDDOG.md#scope)).
 
 The file is a signal, not a lock. The console's buttons and its own background work still work and can change TAK Server on this host alone. A tool that must be sure nothing changes TAK Server behind its back should not run this console on that host, or run it only while it wants the console to act. Two units can start or restart TAK Server even with the console stopped:
 

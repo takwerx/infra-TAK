@@ -40,7 +40,12 @@ HTML = (REPO / 'templates' / 'firewall.html').read_text(encoding='utf-8')
 
 FUNCS = ('_fw_clean_comment', '_fw_label_key', '_fw_labels_load', '_fw_label_set', '_fw_label_tokens',
          '_fw_labels_prune', '_fw_allow', '_fw_remove', 'firewall_status_api', 'firewall_open_port_api',
-         'firewall_close_port_api', 'firewall_delete_rule_api')
+         'firewall_close_port_api', 'firewall_delete_rule_api',
+         '_video_docker_ports', '_video_port_limits', '_video_port_apply', '_video_port_reply',
+         '_video_rule_parse', '_video_port_lines')
+# ops #2978: the routes also read these (none of the ports used here is a CloudTAK video port).
+VIDEO_CONSTS = ('_VIDEO_LIMITS_KEY', '_VIDEO_ERROR_KEY', 'CLOUDTAK_FW_STREAM', 'CLOUDTAK_FW_WEBRTC',
+                'CLOUDTAK_FW_WEBRTC_ALT')
 
 
 def _src(name):
@@ -120,6 +125,8 @@ def _ns(box):
     }
     exec(_const('_FW_COMMENT_MAX'), ns)
     exec(_const('_FW_COMMENT_RE'), ns)
+    for name in VIDEO_CONSTS:
+        exec(_const(name), ns)
     for name in FUNCS:
         exec(_src(name), ns)
     return ns
