@@ -5649,6 +5649,17 @@ def _tak_schema_upgrade_run(timeout):
         _tak_jar_argv(['java', '-jar', '/opt/tak/db-utils/SchemaManager.jar', 'upgrade'], cwd='/opt/tak'),
         cwd='/opt/tak', stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
 
+_LOGBACK_STATUS_RE = re.compile(r'^\s*\d{1,2}:\d{2}:\d{2}[,.]\d+\s+\|-')
+
+def _schema_manager_log_lines(out, keep=30):
+    """ops #3007: the LAST `keep` meaningful lines of SchemaManager output. The jar prints about
+    forty logback status lines (`HH:MM:SS,mmm |-INFO in ...`) before it does any work, so the old
+    "first 30 lines" log held only that preamble and a failed run never showed its real error
+    (db-20261230-150420: exit 2, no cause logged). Drop those status lines, then keep the tail."""
+    lines = [ln.rstrip() for ln in (out or '').splitlines()
+             if ln.strip() and not _LOGBACK_STATUS_RE.match(ln)]
+    return lines[-keep:]
+
 def _tak_systemctl(action):
     """Return a shell string for a TAK Server lifecycle action.
       native    → `systemctl <action> takserver`
@@ -18686,6 +18697,11 @@ def takserver_save_deployment_config():
     _ctr_err = _tak_container_external_db_error(cfg.get('mode'), _tak_install_method())
     if _ctr_err:
         return jsonify({'success': False, 'error': _ctr_err}), 400
+    # ops #3007: verify-full needs a readable CA; a key or garbage is refused here, never saved.
+    if cfg.get('mode') == 'external_db':
+        _tls_err = _external_db_tls_error(cfg.get('external_db'))
+        if _tls_err:
+            return jsonify({'success': False, 'error': _tls_err}), 400
     settings = load_settings()
     settings['tak_deployment'] = cfg
     save_settings(settings)
@@ -18815,7 +18831,7 @@ def _azure_extensions_portal_hint(db_host):
             '→ set value to: %s → Save' % (db_host.split('.')[0], _AZURE_EXTENSIONS_RECOMMENDED))
 
 
-def _azure_extensions_probe(db_host, db_port, db_user, db_pass, db_name='postgres'):
+def _azure_extensions_probe(db_host, db_port, db_user, db_pass, db_name='postgres', edb=None):
     """Read Azure's allow-list over psql. Returns the missing required names ([] = all allowed),
     or None when the list could not be read. The caller decides whether that blocks."""
     try:
@@ -18823,7 +18839,7 @@ def _azure_extensions_probe(db_host, db_port, db_user, db_pass, db_name='postgre
             ['psql', '-h', db_host, '-p', str(db_port), '-U', db_user, '-d', db_name,
              '-c', 'show azure.extensions;', '--no-password', '-t', '-A'],
             capture_output=True, text=True, timeout=15,
-            env=dict(os.environ, PGPASSWORD=db_pass or ''))
+            env=_external_db_pg_env(edb, dict(os.environ, PGPASSWORD=db_pass or '')))
     except Exception:
         return None
     if r.returncode != 0:
@@ -18867,6 +18883,9 @@ def takserver_external_db_provision():
 
     if not db_host:
         return jsonify({'success': False, 'error': 'No database host provided', 'log': []}), 400
+    _tls_err = _external_db_tls_error(edb)  # ops #3007
+    if _tls_err:
+        return jsonify({'success': False, 'error': _tls_err, 'log': []}), 400
     if not admin_pass:
         return jsonify({'success': False, 'error': 'Admin password is required to provision the database', 'log': []}), 400
 
@@ -18927,7 +18946,7 @@ def takserver_external_db_provision():
         """
         try:
             target_db = use_db or db_name
-            env = dict(os.environ, PGPASSWORD=admin_pass)
+            env = _external_db_pg_env(edb, dict(os.environ, PGPASSWORD=admin_pass))
             argv = ['psql', '-h', db_host, '-p', str(db_port), '-U', admin_user,
                     '-d', target_db, '--no-password', '-t', '-A']
             if pw_var:
@@ -19163,7 +19182,7 @@ def takserver_external_db_provision():
     # Step 5: Verify app user can connect
     plog(f'  Verifying {app_user} can authenticate...')
     try:
-        env = dict(os.environ, PGPASSWORD=app_pass)
+        env = _external_db_pg_env(edb, dict(os.environ, PGPASSWORD=app_pass))
         r = subprocess.run(
             ['psql', '-h', db_host, '-p', str(db_port), '-U', app_user, '-d', db_name,
              '-c', 'SELECT version();', '--no-password', '-t', '-A'],
@@ -19247,10 +19266,22 @@ def takserver_external_db_test_connection():
     except Exception as e:
         add_check('pg_isready', False, str(e)[:200])
 
+    # Check 2b (ops #3007): the server certificate AND name against the provider CA. Deploy needs
+    # every check green, so a database that fails verify-full cannot be deployed against.
+    if (edb.get('sslmode') or '').strip().lower():
+        _tls_cfg_err = _external_db_tls_error(edb)
+        if _tls_cfg_err:
+            add_check('TLS verify-full', False, _tls_cfg_err)
+        elif tcp_ok:
+            _tls_ok, _tls_detail = _external_db_tls_probe(edb)
+            add_check('TLS verify-full (certificate and name)', _tls_ok, _tls_detail)
+        else:
+            add_check('TLS verify-full (certificate and name)', False, 'Skipped: the database port is not reachable')
+
     # Check 3: psql auth (if password provided and psql available)
     if db_pass and tcp_ok:
         try:
-            env = dict(os.environ, PGPASSWORD=db_pass)
+            env = _external_db_pg_env(edb, dict(os.environ, PGPASSWORD=db_pass))
             r = subprocess.run(
                 ['psql', '-h', db_host, '-p', str(db_port), '-U', db_user, '-d', db_name,
                  '-c', 'SELECT version();', '--no-password', '-t', '-A'],
@@ -19258,7 +19289,8 @@ def takserver_external_db_test_connection():
             )
             auth_ok = r.returncode == 0
             add_check(f'psql auth ({db_user}@{db_name})', auth_ok,
-                      (r.stdout or r.stderr or '').strip()[:200] if not auth_ok else 'Authenticated successfully')
+                      (_external_db_connect_problem(r.stderr) or (r.stdout or r.stderr or '').strip()[:200])
+                      if not auth_ok else 'Authenticated successfully')
         except FileNotFoundError:
             add_check('psql auth', None, 'psql client not installed locally — skipped')
         except Exception as e:
@@ -19285,7 +19317,7 @@ def takserver_external_db_test_connection():
             # Ask for the ALLOW-LIST, not pg_available_extensions. The latter lists
             # what the engine could install and answers "yes" for extensions Azure
             # still refuses, so it passed this check green while the deploy failed.
-            missing = _azure_extensions_probe(db_host, db_port, db_user, db_pass)
+            missing = _azure_extensions_probe(db_host, db_port, db_user, db_pass, edb=edb)
             if missing is None:
                 add_check('Azure extensions allow-listed', None,
                           'Could not read azure.extensions — verify manually in Azure Portal')
@@ -20606,6 +20638,172 @@ def _server_one_tls_step(s1, core_ip, db_password, log):
     return ''
 
 
+# ---------------------------------------------------------------------------------------------
+# ops #3007: an external database (AWS RDS, Azure, the customer's own PostgreSQL) with the server
+# certificate AND name checked against the provider CA (sslmode=verify-full).
+#
+# Config: external_db.sslmode ('' = as before, or 'verify-full') + external_db.ssl_root_cert_pem
+# (the provider CA bundle: a public certificate, not a secret). With 'verify-full':
+#   - TAK Server: `?sslmode=verify-full&sslrootcert=<CA file>` JDBC URL options on the CoreConfig
+#     <connection> and the CA on disk at TAK_EXTERNAL_DB_ROOTCERT_PATH. NOT the sslEnabled/sslMode/
+#     sslRootCert attributes: TAK SchemaManager 5.9 treats sslEnabled="true" as client-certificate
+#     login and drops the CoreConfig password ("The server requested SCRAM-based authentication,
+#     but no password was provided"; reproduced on a local SCRAM server, run db-20261230-153326).
+#     The URL options keep the password and still check the certificate and the host name.
+#   - Console psql / pg_dump / pg_restore: PGSSLMODE + PGSSLROOTCERT from a console-side copy
+#     (Test Connection and Provision run before TAK Server, and /opt/tak, exist).
+# Never `verify=False`, `CERT_NONE` or `-k`. Empty sslmode changes nothing, so an operator's own
+# `?sslmode=require` URL option or hand-made ssl attributes stay as they are (ops #2980).
+# ---------------------------------------------------------------------------------------------
+TAK_EXTERNAL_DB_ROOTCERT_PATH = '/opt/tak/certs/files/external-db-root.crt'
+_EXTERNAL_DB_SSLMODES = ('', 'verify-full')
+_EXTERNAL_DB_CA_MAX_BYTES = 512 * 1024  # the AWS RDS global bundle is about 150 KB
+_PEM_BLOCK_RE = re.compile(r'-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----', re.S)
+
+
+def _external_db_normalize_pem(pem):
+    """The PEM text with Windows line ends and outer blanks removed ('' for nothing). No other change."""
+    return (pem or '').replace('\r\n', '\n').replace('\r', '\n').strip()
+
+
+def _external_db_ca_error(pem):
+    """None when `pem` is one or more PEM certificates (a CA bundle) and nothing dangerous, else the
+    reason in plain words. A private key is refused: this text is saved in settings.json and put on disk."""
+    pem = _external_db_normalize_pem(pem)
+    if not pem:
+        return 'Paste the provider CA certificate (PEM text that starts with -----BEGIN CERTIFICATE-----).'
+    if len(pem.encode('utf-8', 'replace')) > _EXTERNAL_DB_CA_MAX_BYTES:
+        return 'The CA text is too large (more than 512 KB). Paste only the CA bundle of your database provider.'
+    blocks = _PEM_BLOCK_RE.findall(pem)
+    if 'PRIVATE KEY' in pem:
+        return 'This text holds a private key. Paste only the public CA certificate and never a key.'
+    certs = [body for kind, body in blocks if kind == 'CERTIFICATE']
+    if not certs or any(kind != 'CERTIFICATE' for kind, _ in blocks):
+        return 'The CA text must be PEM certificates (-----BEGIN CERTIFICATE-----) and nothing else.'
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(cadata=pem)
+    except (ssl.SSLError, ValueError) as e:
+        return 'The CA text could not be read as certificates (%s).' % (str(e).split(']')[-1].strip()[:80] or 'bad PEM')
+    try:
+        # get_ca_certs lists the certificates that are marked as CAs. Every one past its end date
+        # cannot verify a server any more. A bundle with some old expired roots is normal (AWS).
+        ends = [ssl.cert_time_to_seconds(c['notAfter']) for c in ctx.get_ca_certs()]
+        if ends and max(ends) < time.time():
+            return 'Every certificate in this CA text has expired. Download the current CA bundle from your provider.'
+    except (KeyError, ValueError, OSError):
+        pass
+    return None
+
+
+def _external_db_tls_error(edb):
+    """None when the external_db TLS choice is usable, else why not (plain words). Empty sslmode is always fine."""
+    mode = ((edb or {}).get('sslmode') or '').strip().lower()
+    if mode not in _EXTERNAL_DB_SSLMODES:
+        return 'Unknown database TLS mode "%s": use verify-full, or leave it empty.' % mode[:24]
+    if mode != 'verify-full':
+        return None
+    return _external_db_ca_error((edb or {}).get('ssl_root_cert_pem'))
+
+
+def _external_db_verify_full(edb):
+    """True when this external_db block asks for verify-full with a usable CA."""
+    return ((edb or {}).get('sslmode') or '').strip().lower() == 'verify-full' and not _external_db_tls_error(edb)
+
+
+def _external_db_console_ca_path(edb):
+    """Write the CA to the console's own config folder (mode 0600) and return its path, or None when
+    the block does not ask for verify-full. The name holds a hash of the CA, so two CAs never share a
+    file and a rewrite is only needed when the CA changed. Never raises for a missing folder."""
+    if not _external_db_verify_full(edb):
+        return None
+    pem = _external_db_normalize_pem(edb.get('ssl_root_cert_pem')) + '\n'
+    name = 'external-db-ca-%s.crt' % hashlib.sha256(pem.encode()).hexdigest()[:16]
+    path = os.path.join(CONFIG_DIR, name)
+    try:
+        if os.path.exists(path) and open(path).read() == pem:
+            return path
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            f.write(pem)
+        os.chmod(path, 0o600)
+        return path
+    except OSError as e:
+        print(f"External DB TLS: could not write the CA for psql ({e})", flush=True)
+        return None
+
+
+def _external_db_pg_env(edb, env=None):
+    """`env` (default: the process environment, as a copy) with PGSSLMODE/PGSSLROOTCERT added when the
+    block asks for verify-full. Every psql, pg_dump and pg_restore that talks to the external database
+    uses this. When the CA file cannot be written the mode is still set and the root cert points at a
+    path that does not exist, so libpq refuses the connection: it never falls back to an unchecked one."""
+    env = dict(os.environ if env is None else env)
+    if ((edb or {}).get('sslmode') or '').strip().lower() == 'verify-full':
+        env['PGSSLMODE'] = 'verify-full'
+        env['PGSSLROOTCERT'] = _external_db_console_ca_path(edb) or os.path.join(CONFIG_DIR, 'external-db-ca-missing.crt')
+    return env
+
+
+def _external_db_connect_problem(stderr):
+    """A plain-words reason for a psql TLS refusal (what an operator can act on), or ''."""
+    t = (stderr or '').lower()
+    if 'certificate verify failed' in t and 'expired' in t:
+        return 'The database certificate has expired. Ask the provider or the database owner for a new certificate.'
+    if 'certificate verify failed' in t or 'unable to get local issuer' in t or 'self-signed' in t or 'self signed' in t:
+        # libpq prints only "SSL error: certificate verify failed" for a wrong CA AND for an expired
+        # server certificate (tested with a real server), so the text names both causes.
+        return ('The database certificate is not signed by the CA you gave, or the certificate has expired. '
+                'Use the CA bundle of the same provider and region as this database, and check the '
+                'certificate end date.')
+    if 'server certificate for' in t and 'does not match host name' in t:
+        return ('The database certificate does not match the host name used here. Use the host name on the '
+                'certificate (for an IP address the certificate needs an IP entry).')
+    if 'root certificate file' in t and ('does not exist' in t or 'could not' in t):
+        return 'The CA file could not be read on this server.'
+    if 'server does not support ssl' in t or 'ssl is not enabled' in t:
+        return 'The database does not offer TLS. Turn TLS on at the database, or leave this option empty.'
+    return ''
+
+
+def _external_db_tls_probe(edb, psql='psql'):
+    """ops #3007: connect to the external database with verify-full and ask the SERVER whether the
+    session is encrypted. Returns (ok, detail) with a plain-words detail. Works before a password
+    exists: the TLS handshake (certificate and name check) comes first, so a server that then asks
+    for a password has already passed it. The password is passed by environment only and never
+    appears in `detail` (only libpq's own message, which never holds it)."""
+    host = (edb.get('host') or '').strip()
+    env = _external_db_pg_env(edb, dict(os.environ, PGCONNECT_TIMEOUT='10',
+                                        PGPASSWORD=(edb.get('password') or '').strip()))
+    try:
+        r = subprocess.run(
+            [psql, '-h', host, '-p', str(int(edb.get('port') or 5432)),
+             '-U', (edb.get('user') or 'martiuser').strip(), '-d', (edb.get('name') or 'cot').strip(),
+             '-X', '-w', '-t', '-A', '-c', 'SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid();'],
+            capture_output=True, text=True, timeout=20, env=env)
+    except FileNotFoundError:
+        return None, 'psql client not installed locally - skipped'
+    except Exception as e:
+        return False, str(e)[:200]
+    err = (r.stderr or '').strip()
+    if r.returncode == 0:
+        if (r.stdout or '').strip().lower() in ('t', 'true'):
+            return True, 'The connection is encrypted. The server certificate and name match the CA you gave.'
+        return False, 'The connection works but the database says it is not encrypted.'
+    why = _external_db_connect_problem(err)
+    if why:
+        return False, why
+    low = err.lower()
+    if 'password' in low or 'authentication' in low or 'pg_hba' in low:
+        # The TLS handshake passed (libpq checks the certificate first). Only the login is open.
+        return True, 'The server certificate and name match the CA you gave (login not tested here).'
+    if 'database' in low and 'does not exist' in low:
+        # Same: the server answered after the handshake. The database check is a separate line.
+        return True, 'The server certificate and name match the CA you gave (database not checked here).'
+    return False, (err.splitlines()[-1] if err else 'The connection failed')[:200]
+
+
 TAK_DB_TLS_ROOTCERT_PATH = '/opt/tak/certs/files/takdb-root.crt'
 
 
@@ -20618,7 +20816,7 @@ def _ensure_db_tls_rootcert(settings=None):
 
     Why it is its own function: the cert steps of a TAK Server deploy and of Rotate CA wipe
     /opt/tak/certs/files, and takdb-root.crt lives in that folder. A TAK Server that starts
-    with sslRootCert pointing at the missing file cannot open its database pool, so 8443
+    with sslrootcert pointing at the missing file cannot open its database pool, so 8443
     never comes up (Rocky 9 two-server fresh install, where CoreConfig is seeded and stamped
     before the cert step; Ubuntu stamps it after, so it never showed there)."""
     try:
@@ -20654,6 +20852,152 @@ def _ensure_db_tls_rootcert(settings=None):
         return 'failed'
 
 
+def _ensure_external_db_rootcert(settings=None, edb=None):
+    """ops #3007: put the provider CA of an external database on this box's disk for TAK Server.
+
+    Returns 'none' (not external_db mode, or no verify-full: nothing to do), 'ok' (the file already
+    holds the CA), 'written' (this call wrote it) or 'failed' (could not write or read it back).
+    Never raises. Same reasons as _ensure_db_tls_rootcert: the cert steps of a deploy wipe
+    /opt/tak/certs/files, and a TAK Server whose sslrootcert names a missing file cannot open its
+    database pool. The caller stamps CoreConfig only on 'ok' or 'written'.
+    `edb` (the external_db block) may be given by a caller that already holds it, such as the deploy;
+    without it the block comes from the saved settings and only in external_db mode."""
+    try:
+        if edb is None:
+            s = settings if settings is not None else load_settings()
+            cfg = _get_tak_deployment_config(s)
+            if cfg.get('mode') != 'external_db':
+                return 'none'
+            edb = cfg.get('external_db') or {}
+        if (edb.get('sslmode') or '').strip().lower() != 'verify-full':
+            return 'none'
+        if _external_db_tls_error(edb):
+            print("External DB TLS: the saved CA is not usable, not writing it", flush=True)
+            return 'failed'
+        pem = _external_db_normalize_pem(edb.get('ssl_root_cert_pem'))
+        try:
+            existing = (_read_priv(TAK_EXTERNAL_DB_ROOTCERT_PATH) or '').strip()
+        except Exception:
+            existing = ''  # not there yet is the normal first-run case
+        if existing == pem:
+            return 'ok'
+        _makedirs_priv(os.path.dirname(TAK_EXTERNAL_DB_ROOTCERT_PATH))
+        _write_priv(TAK_EXTERNAL_DB_ROOTCERT_PATH, pem + '\n')
+        subprocess.run(_sudo_wrap(['chown', '-h', 'tak:tak', TAK_EXTERNAL_DB_ROOTCERT_PATH]), capture_output=True, timeout=15)
+        subprocess.run(_sudo_wrap(['chmod', '644', TAK_EXTERNAL_DB_ROOTCERT_PATH]), capture_output=True, timeout=15)
+        try:
+            if (_read_priv(TAK_EXTERNAL_DB_ROOTCERT_PATH) or '').strip() == pem:
+                return 'written'
+            print("External DB TLS: written but the file does not hold the CA", flush=True)
+        except Exception as _ce:
+            print(f"External DB TLS: unreadable after write ({_ce})", flush=True)
+        return 'failed'
+    except Exception as e:
+        print(f"External DB TLS: could not ensure {TAK_EXTERNAL_DB_ROOTCERT_PATH} ({e})", flush=True)
+        return 'failed'
+
+
+_EXTERNAL_DB_SSL_ATTRS_RE = re.compile(r'\s+ssl(?:Enabled|Mode|RootCert)="[^"]*"')
+_JDBC_OPT_SPLIT_RE = re.compile(r'&amp;|&')
+_CONN_URL_ATTR_RE = re.compile(r'(\burl\s*=\s*")(jdbc:postgresql://[^"?]*)(\?[^"]*)?(")')
+
+
+def _jdbc_option_list(opts):
+    """The options of a CoreConfig JDBC URL (`?a=b&amp;c=d`, XML form) as a list of 'a=b' strings."""
+    return [p for p in _JDBC_OPT_SPLIT_RE.split((opts or '').lstrip('?')) if p]
+
+
+def _jdbc_option_join(parts):
+    return ('?' + '&amp;'.join(parts)) if parts else ''
+
+
+def _jdbc_option_name(part):
+    return part.split('=', 1)[0].strip().lower()
+
+
+def _jdbc_option_value(parts, name):
+    for p in parts:
+        if _jdbc_option_name(p) == name:
+            return p.split('=', 1)[1] if '=' in p else ''
+    return None
+
+
+def _external_db_url_options(opts, want):
+    """ops #3007: the JDBC URL options with our TLS pair set (want) or removed (not want).
+      - want: sslmode and sslrootcert are replaced by `sslmode=verify-full` and `sslrootcert=<our CA file>`.
+        Other options of the operator stay, in their order.
+      - not want: the pair goes only when sslrootcert is OUR file (we put it there). An operator's own
+        ?sslmode=require or own CA path stays exactly as it is (ops #2980)."""
+    parts = _jdbc_option_list(opts)
+    if want:
+        parts = [p for p in parts if _jdbc_option_name(p) not in ('sslmode', 'sslrootcert')]
+        parts += ['sslmode=verify-full', 'sslrootcert=' + TAK_EXTERNAL_DB_ROOTCERT_PATH]
+    elif _jdbc_option_value(parts, 'sslrootcert') == TAK_EXTERNAL_DB_ROOTCERT_PATH:
+        parts = [p for p in parts if _jdbc_option_name(p) not in ('sslmode', 'sslrootcert')]
+    return _jdbc_option_join(parts)
+
+
+def _coreconfig_external_db_tls(cc, cfg, settings=None):
+    """ops #3007: CoreConfig for an external database. Pure string transform; never raises.
+      - sslmode 'verify-full' and the CA verifiably on disk: the <connection> to the external host
+        gets `?sslmode=verify-full&amp;sslrootcert=<our CA file>` in its JDBC URL (an older value of
+        those two options is replaced, other options stay). The password attribute is kept and used.
+        The sslEnabled/sslMode/sslRootCert ATTRIBUTES are never written: TAK SchemaManager drops the
+        password when sslEnabled="true" is set. Our own earlier attribute stamp is removed.
+      - sslmode 'verify-full' but the CA is not on disk: the input is returned unchanged and the
+        reason is logged (the deploy checks for the stamp and stops, so it never goes on unverified).
+      - sslmode empty: nothing changes, except what WE added earlier (the root cert is our own file,
+        as URL option or as attribute) is removed when the operator turned the option off. An
+        operator's own attributes or ?sslmode URL option stay exactly as they are (ops #2980)."""
+    try:
+        edb = (cfg or {}).get('external_db') or {}
+        host = (edb.get('host') or '').strip()
+        if not host:
+            return cc
+        want = (edb.get('sslmode') or '').strip().lower() == 'verify-full'
+        if want:
+            if _ensure_external_db_rootcert(settings, edb=edb) not in ('ok', 'written'):
+                print("External DB TLS: the CA file is not on disk, CoreConfig is left unchanged", flush=True)
+                return cc
+        ours_attr = 'sslRootCert="%s"' % TAK_EXTERNAL_DB_ROOTCERT_PATH
+
+        def _stamp(m):
+            attrs, close = m.group(1), m.group(2)
+            um = re.search(r'jdbc:postgresql://(?:\[([^\]]+)\]|([^:/"?]+))', attrs)
+            if not um or (um.group(1) or um.group(2)) != host:
+                return m.group(0)
+            if ours_attr in attrs:  # the first ops #3007 form (attributes): never keep it
+                attrs = _EXTERNAL_DB_SSL_ATTRS_RE.sub('', attrs)
+            attrs = _CONN_URL_ATTR_RE.sub(
+                lambda u: u.group(1) + u.group(2) + _external_db_url_options(u.group(3) or '', want) + u.group(4),
+                attrs, count=1)
+            return attrs + close
+        return re.sub(r'(<connection\b[^>]*?)(\s*/?>)', _stamp, cc)
+    except Exception as e:
+        print(f"External DB TLS converge: skipped, CoreConfig unchanged ({e})", flush=True)
+        return cc
+
+
+def _coreconfig_external_db_stamped(cc, host):
+    """True when the <connection> to `host` in this CoreConfig text checks the server with our CA:
+    the JDBC URL has sslmode=verify-full and sslrootcert=<our CA file>, and the connection has no
+    sslEnabled="true" attribute (that one makes TAK SchemaManager drop the password). The deploy
+    uses it to stop instead of starting TAK Server unverified."""
+    try:
+        for m in re.finditer(r'<connection\b[^>]*?/?>', cc or ''):
+            tag = m.group(0)
+            um = re.search(r'jdbc:postgresql://(?:\[([^\]]+)\]|([^:/"?]+))', tag)
+            if um and (um.group(1) or um.group(2)) == (host or '').strip():
+                uo = _CONN_URL_ATTR_RE.search(tag)
+                parts = _jdbc_option_list(uo.group(3) if uo else '')
+                return (_jdbc_option_value(parts, 'sslmode') == 'verify-full'
+                        and _jdbc_option_value(parts, 'sslrootcert') == TAK_EXTERNAL_DB_ROOTCERT_PATH
+                        and 'sslEnabled="true"' not in tag)
+    except Exception:
+        pass
+    return False
+
+
 def _coreconfig_db_tls_converge(cc, settings=None):
     """v10.1.9 W1: stamp the TAK-documented ssl attributes (CoreConfig.xsd <connection>:
     sslEnabled/sslMode/sslRootCert — TAK Server Config Guide Appendix D) onto the DB
@@ -20670,6 +21014,8 @@ def _coreconfig_db_tls_converge(cc, settings=None):
             return cc
         s = settings if settings is not None else load_settings()
         cfg = _get_tak_deployment_config(s)
+        if cfg.get('mode') == 'external_db':
+            return _coreconfig_external_db_tls(cc, cfg, s)  # ops #3007
         if cfg.get('mode') != 'two_server':
             return cc
         s1_host = (cfg.get('server_one', {}).get('host') or '').strip()
@@ -53418,6 +53764,11 @@ def _tak_deployment_defaults():
             'name': 'cot',
             'user': 'martiuser',
             'password': '',
+            # ops #3007: '' = leave the link as the provider has it (today's behaviour);
+            # 'verify-full' = encrypt AND check the server certificate and name against the
+            # provider CA in ssl_root_cert_pem (a public certificate, not a secret).
+            'sslmode': '',
+            'ssl_root_cert_pem': '',
         },
     }
 
@@ -53451,6 +53802,8 @@ def _normalize_tak_deployment_config(cfg):
     edb['name'] = (edb.get('name') or 'cot').strip() or 'cot'
     edb['user'] = (edb.get('user') or 'martiuser').strip() or 'martiuser'
     edb['password'] = (edb.get('password') or '').strip()
+    edb['sslmode'] = (edb.get('sslmode') or '').strip().lower()  # an unknown value is refused by _external_db_tls_error, never dropped
+    edb['ssl_root_cert_pem'] = _external_db_normalize_pem(edb.get('ssl_root_cert_pem'))
     c['external_db'] = edb
     for key in ('server_one', 'server_two'):
         host_cfg = c.get(key, {}) if isinstance(c.get(key), dict) else {}
@@ -122062,7 +122415,7 @@ def takserver_uninstall():
         edb_user = (edb.get('user') or 'martiuser').strip()
         edb_pass = (edb.get('password') or '').strip()
         if edb_host and edb_pass:
-            env = dict(os.environ, PGPASSWORD=edb_pass)
+            env = _external_db_pg_env(edb, dict(os.environ, PGPASSWORD=edb_pass))
             # Terminate active connections then drop the database
             terminate_sql = f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='{edb_name}' AND pid <> pg_backend_pid();"
             drop_sql = f"DROP DATABASE IF EXISTS {edb_name};"
@@ -123005,7 +123358,7 @@ def _tak58_managed_pg_major(edb):
             ['psql', '-h', host, '-p', str(port), '-U', user, '-d', 'postgres',
              '-c', 'SHOW server_version_num;', '--no-password', '-t', '-A'],
             capture_output=True, text=True, timeout=20,
-            env=dict(os.environ, PGPASSWORD=pw))
+            env=_external_db_pg_env(edb, dict(os.environ, PGPASSWORD=pw)))
     except FileNotFoundError:
         return None, 'no psql client on this host to query the managed database with'
     except Exception as e:
@@ -123044,7 +123397,7 @@ def _tak58_external_schema_version(edb):
                  '-U', (edb.get('user') or 'martiuser'), '-d', (edb.get('name') or 'cot'),
                  '-c', sql, '--no-password', '-t', '-A'],
                 capture_output=True, text=True, timeout=30,
-                env=dict(os.environ, PGPASSWORD=pw))
+                env=_external_db_pg_env(edb, dict(os.environ, PGPASSWORD=pw)))
         except Exception:
             return None
 
@@ -126480,7 +126833,7 @@ def _cot_db_size_for_dump(tak_cfg, edb=None):
                  '-U', edb.get('user') or 'martiuser', '-d', edb.get('name') or 'cot',
                  '--no-password', '-tAc', 'SELECT pg_database_size(current_database());'],
                 capture_output=True, text=True, timeout=20,
-                env=dict(os.environ, PGPASSWORD=edb.get('password') or ''))
+                env=_external_db_pg_env(edb, dict(os.environ, PGPASSWORD=edb.get('password') or '')))
             ok, out = r.returncode == 0, (r.stdout or '').strip()
         else:
             ok, out = _cotdb_psql(tak_cfg, "SELECT pg_database_size('cot');", timeout=20)
@@ -127382,7 +127735,7 @@ def _tak_snapshot(label, plog=None):
                 _fd, _tmp_dump = tempfile.mkstemp(prefix='cot-snap-', suffix='.pgdump')
                 os.close(_fd)
                 try:
-                    _pg_env = dict(os.environ)
+                    _pg_env = _external_db_pg_env(_snap_edb)
                     _pg_env['PGPASSWORD'] = _snap_edb.get('password') or ''
                     with open(_tmp_dump, 'wb') as _f:
                         r2 = subprocess.run(
@@ -127731,8 +128084,8 @@ _PG_TOC_KEEP_AS_IS_RE = re.compile(
 
 def _tak_external_psql(external_db, sql, password=None, psql='psql'):
     """One query against the managed database over TCP. Returns the completed process."""
-    env = dict(os.environ, PGCONNECT_TIMEOUT='15',
-               PGPASSWORD=(external_db.get('password') or '') if password is None else password)
+    env = _external_db_pg_env(external_db, dict(os.environ, PGCONNECT_TIMEOUT='15',
+               PGPASSWORD=(external_db.get('password') or '') if password is None else password))
     return subprocess.run([psql, '-h', external_db['host'], '-p', str(external_db.get('port') or 5432),
                            '-U', external_db.get('user') or 'martiuser', '-d', external_db.get('name') or 'cot',
                            '-X', '-w', '-t', '-A', '-c', sql],
@@ -127817,7 +128170,7 @@ def _tak_restore_dump_over_tcp(dump_path, external_db, pg_restore):
     toc = subprocess.run([pg_restore, '-l', dump_path], capture_output=True, text=True, timeout=600)
     if toc.returncode != 0:
         return f"the dump could not be read: {(toc.stderr or '').strip()[:200]}"
-    env = dict(os.environ, PGCONNECT_TIMEOUT='15', PGPASSWORD=external_db.get('password') or '')
+    env = _external_db_pg_env(external_db, dict(os.environ, PGCONNECT_TIMEOUT='15', PGPASSWORD=external_db.get('password') or ''))
     limit = _cot_dump_timeout(os.path.getsize(dump_path) * 10)
     with tempfile.TemporaryDirectory() as tmp:
         list_path = os.path.join(tmp, 'toc.list')
@@ -130674,6 +131027,32 @@ def _tak_external_azure_extensions_note(external_db, host, say):
             f"extensions.")
 
 
+def _tak_external_db_tls_restamp(external_db, say):
+    """ops #3007: a TAK Server package can rewrite CoreConfig.xml and drop the database TLS URL options
+    (ops #2980 saw the same for other URL options). Put them back from the saved settings BEFORE
+    SchemaManager and the restart. None when there is nothing to do or the stamp is in place, else a
+    plain reason: with verify-full chosen, the update stops rather than start TAK unverified.
+    An empty sslmode changes nothing (only options pointing at our own CA file would be removed)."""
+    host = (external_db.get('host') or '').strip()
+    want = (external_db.get('sslmode') or '').strip().lower() == 'verify-full'
+    try:
+        cc = _read_coreconfig()
+        new = _coreconfig_external_db_tls(cc, {'external_db': external_db})
+        if new != cc:
+            _write_priv('/opt/tak/CoreConfig.xml', new)
+            say("\u2713 Database TLS settings (verify-full) put back in CoreConfig.xml" if want
+                else "\u2713 Database TLS settings removed from CoreConfig.xml (the option is off)")
+        if not want or _coreconfig_external_db_stamped(_read_coreconfig(), host):
+            return None
+    except Exception as e:
+        say(f"  External DB TLS: {str(e)[:150]}")
+        if not want:
+            return None  # the option is off: nothing to keep, so never stop an update for it
+    return ("The database certificate check (verify-full) could not be put back in CoreConfig.xml "
+            "after the package install, so the update stops before TAK Server starts with an unchecked "
+            "database link. Fix the cause above and run Update again.")
+
+
 def _tak_external_schema_update(external_db, pkg_name, say, log_lines):
     """ops #2895: apply this package's schema to the MANAGED database and read it back.
 
@@ -130689,6 +131068,9 @@ def _tak_external_schema_update(external_db, pkg_name, say, log_lines):
     if not os.path.exists('/opt/tak/db-utils/SchemaManager.jar'):
         return ("The package did not provide /opt/tak/db-utils/SchemaManager.jar, so the managed "
                 "database schema could not be updated.")
+    _tls_why = _tak_external_db_tls_restamp(external_db, say)  # ops #3007
+    if _tls_why:
+        return _tls_why
     say(f"External DB: running SchemaManager against the managed database ({host})...")
     try:
         sm = _tak_schema_upgrade_run(3600)   # ops #2612: the jar never runs as root
@@ -133552,6 +133934,9 @@ def deploy_takserver():
             return jsonify({'error': 'External DB: no database host configured. Fill in the host, save config, and run Provision Database (step 2) + Test Connection (step 3) before deploying.'}), 400
         if not (_edb_cfg.get('password') or '').strip():
             return jsonify({'error': 'External DB: Provision Database (step 2) has not been completed — no martiuser password stored. Run Provision Database (on Azure, set the azure.extensions server parameter first — the TAK Server page shows the exact value), then Test Connection (step 3), before deploying.'}), 400
+        _tls_err = _external_db_tls_error(_edb_cfg)  # ops #3007: verify-full needs a usable CA
+        if _tls_err:
+            return jsonify({'error': 'External DB: ' + _tls_err}), 400
     try:
         for field, key in [('Country', 'cert_country'), ('State', 'cert_state'),
                            ('City', 'cert_city'), ('Organization', 'cert_org'),
@@ -136201,6 +136586,7 @@ def run_takserver_deploy(config):
                     _cc = _re_early.sub(r'(<connection[^>]*username=")[^"]*(")', lambda m: m.group(1) + _edb_user_early + m.group(2), _cc)
                     if _edb_pass_early:
                         _cc = _coreconfig_set_db_password(_cc, _edb_pass_early)
+                    _cc = _coreconfig_external_db_tls(_cc, {'external_db': _edb_early})  # ops #3007: first start verifies too
                     _write_priv('/opt/tak/CoreConfig.xml', _cc)
                     log_step(f"✓ CoreConfig JDBC pre-patched to {_edb_host_early}:{_edb_port_early}")
                 except Exception as _e:
@@ -136601,13 +136987,35 @@ def run_takserver_deploy(config):
         # points at the correct host. SchemaManager has no CLI JDBC flags — it reads
         # CoreConfig.xml from the working directory. Run from /opt/tak so it finds the
         # already-patched CoreConfig.xml there rather than falling back to example.xml.
+        # ops #3007: verify-full. TAK is stopped and the certificate step is done, so write the CA
+        # file and stamp CoreConfig now, then read it back. If the stamp is not there the deploy
+        # STOPS: it never starts a TAK Server that the operator asked to verify the database and
+        # that would connect unverified.
+        if config.get('external_db') and config.get('tak_deploy_cfg'):
+            _edb_tls = config['tak_deploy_cfg'].get('external_db', {})
+            if (_edb_tls.get('sslmode') or '').strip().lower() == 'verify-full':
+                _tls_done = False
+                try:
+                    _cc_tls = _read_coreconfig()
+                    _cc_tls2 = _coreconfig_external_db_tls(_cc_tls, {'external_db': _edb_tls})
+                    if _cc_tls2 != _cc_tls:
+                        _write_priv('/opt/tak/CoreConfig.xml', _cc_tls2)
+                    _tls_done = _coreconfig_external_db_stamped(_read_coreconfig(), (_edb_tls.get('host') or '').strip())
+                except Exception as _tle:
+                    log_step(f"  External DB TLS: {str(_tle)[:150]}")
+                if not _tls_done:
+                    log_step("✗ FATAL: you chose to check the database certificate (verify-full), but the CA file "
+                             "or the CoreConfig settings could not be written. The deploy stops here and will "
+                             "not start TAK Server with an unchecked database link.")
+                    deploy_status.update({'error': True, 'running': False}); return
+                log_step("✓ Database link: certificate and name are checked (verify-full) with the provider CA")
+
         if config.get('external_db') and os.path.exists('/opt/tak/db-utils/SchemaManager.jar'):
             log_step("External DB: running SchemaManager against RDS (ensuring schema is current)...")
             sm_r = _tak_schema_upgrade_run(300)
             sm_out = (sm_r.stdout or '') + (sm_r.stderr or '')
-            for line in sm_out.strip().split('\n')[:30]:
-                if line.strip():
-                    deploy_log.append(f"  {line.rstrip()}")
+            for line in _schema_manager_log_lines(sm_out, 30):
+                deploy_log.append(f"  {line}")
             # Do not trust the exit code, and do not settle for a warning. Measured on a
             # fresh RDS PostgreSQL 18 instance 2026-09-04: SchemaManager exited 2 with
             # "function addgeometrycolumn(...) does not exist" (PostGIS was never created
