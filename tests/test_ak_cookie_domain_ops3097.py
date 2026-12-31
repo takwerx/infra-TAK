@@ -30,6 +30,8 @@ import ast
 import pathlib
 import time
 
+import app_ns
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 APP = (ROOT / 'app.py').read_text()
 TREE = ast.parse(APP)
@@ -72,20 +74,19 @@ def _build(tmp_home, container_env=None, compose_rc=0, lock_busy=False):
         pathlib.Path(path).write_text(buf.getvalue())
 
     import os
-    ns = {
-        'os': os, 'time': time,
-        '_get_authentik_host': lambda s: f'tak.{s["fqdn"]}',
-        '_ak_container_env_value': lambda c, k: container_env,
-        '_ak_compose_run_locked': run_locked,
-        '_AK_COMPOSE_LOCK_WAIT_LONG_S': 1,
-        '_open_secret_w': open_secret_w,
-        '_get_authentik_env_value': lambda s, k: 'tok' if k == 'AUTHENTIK_TOKEN' else '',
-        '_get_authentik_api_url': lambda s: 'http://127.0.0.1:9090',
-        '_wait_for_authentik_api': lambda *a, **k: True,
-    }
-    for name in ('_ak_cookie_domain_covers', '_ak_cookie_domain_drift',
-                 '_ak_cookie_domain_find_drift', '_ak_converge_cookie_domain'):
-        exec(compile(_src(name), name, 'exec'), ns)
+    ns = app_ns.load(
+        '_ak_cookie_domain_covers', '_ak_cookie_domain_drift',
+        '_ak_cookie_domain_find_drift', '_ak_converge_cookie_domain',
+        os=os, time=time,
+        _get_authentik_host=lambda s: f'tak.{s["fqdn"]}',
+        _ak_container_env_value=lambda c, k: container_env,
+        _ak_compose_run_locked=run_locked,
+        _AK_COMPOSE_LOCK_WAIT_LONG_S=1,
+        _open_secret_w=open_secret_w,
+        _get_authentik_env_value=lambda s, k: 'tok' if k == 'AUTHENTIK_TOKEN' else '',
+        _get_authentik_api_url=lambda s: 'http://127.0.0.1:9090',
+        _wait_for_authentik_api=lambda *a, **k: True,
+    )
     return ns, calls
 
 
