@@ -378,6 +378,11 @@ Official: none found. This comes from one box (Rocky-9-EC2-Base-9.9-20261112.0, 
 - **Assumed, not seen (no Skydio drone or real token was available):** that a live stream plays through MediaMTX with the on-demand regex path; the websocket authentication header name; the shape of `media_files` and `marker_details`; the trajectory and battery formats; how ATAK draws the `<sensor>` element. Replace each line here with a `verified` line after a test with a real token.
 - Not verified: a drone on a relay-only network with the real Skydio cloud; the websocket connection cap per token.
 
+## TAK Server package: owner and mode of the cert files (ops #3048)
+
+- ✅ verified Wed Dec 30, 2026 (read from `takserver_5.8-RELEASE116_all.deb`): `certs/config.cfg`, `cert-metadata.sh` and the cert scripts are in the archive as `0674 tak:tak`. The install script then sets `certs/*.sh` to `500` and `cert-metadata.sh` to `600`. `config.cfg` stays group-writable.
+- A check on these files must accept write access for group `tak`. A check that refuses every group-writable file stops certificate creation on a new install.
+
 ## Customer states: what Update does to a box that is not "the last release, built by us"
 
 Written for the stack audit (ops #1311, after the 10.4.8 redis crash loop, infra-TAK #759). The rule (maintainer rule, Thu Nov 26, 2026): before a change ships, list the customer states it can meet and prove each on a box that really has that state, with data written by the NEWEST upstream version. This table is the list. The T&E and the update-path matrix (ops #1309, ops #1308) copy rows from it.

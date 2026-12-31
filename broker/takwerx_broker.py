@@ -1447,6 +1447,10 @@ def _check_validated_write(req):
     if _gd_path_locked(p):
         raise Denied(f'Guard Dog scripts are installed by root from its own copy of '
                      f'infra-TAK (gd_render), not written by the console: {p}')
+    _check_tak_lib_file(p, 'write')                              # ops #3048
+    perm = req.get('perm')
+    if perm is not None and _tak_loaded(p) and _tak_native() and int(perm) & 0o7022:
+        raise Denied(f'write: no special bits, not group/other-writable: {p}')
 
 
 # ---------------------------------------------------------------------------
@@ -1489,6 +1493,118 @@ def _opt_tak_verb_exception(base, p):
     if base == 'rm':
         return p in _OPT_TAK_RM_ONLY                  # removing the legacy root-run script
     return False
+
+
+
+# ---------------------------------------------------------------------------
+# ops #3048: what runs as `tak` from /opt/tak. `tak` reads CoreConfig.xml (database
+# and keystore passwords), so the console must not choose what runs as it.
+# ---------------------------------------------------------------------------
+_TAK_LIB = '/opt/tak/lib'
+_TAK_SETENV = '/opt/tak/setenv.sh'
+_TAK_PLUGIN_JAR_RE = re.compile(r'[A-Za-z0-9._-]+\.jar')
+
+
+def _tak_cert_folder(argv):
+    """The folder of the TAK cert script this argv runs as `tak`, else None."""
+    if (os.path.basename(argv[0]) == 'runuser' and len(argv) > 4
+            and argv[1:4] == ['-u', 'tak', '--'] and argv[4] in _TAK_CERT_SCRIPTS):
+        return os.path.dirname(argv[4])
+    return None
+
+
+def _check_tak_cert_run(cmd, cwd):
+    """A cert script reads cert-metadata.sh from its WORKING folder and config.cfg from
+    its own, so the folder is fixed and each file must be as root or `tak` left it."""
+    folder = os.path.dirname(cmd)
+    if cwd is not None and cwd not in (folder, os.path.realpath(folder)):
+        raise Denied(f'runuser: {os.path.basename(cmd)} runs from {folder} only')
+    if not os.path.lexists(cmd):
+        return                                  # nothing to run: runuser fails by itself
+    for path in (cmd, folder + '/cert-metadata.sh', folder + '/config.cfg'):
+        _check_tak_script_trusted(path, who='runuser', tak_group_ok=True)
+
+
+def _tak_native():
+    """False on a container install: /opt/tak is then a link into the console's own
+    bundle, which the console writes without the broker."""
+    return not os.path.islink('/opt/tak')
+
+
+def _tak_views(p):
+    return (os.path.normpath(p), os.path.realpath(p))
+
+
+def _in_tak_lib(p):
+    return any(v == _TAK_LIB or v.startswith(_TAK_LIB + '/') for v in _tak_views(p))
+
+
+def _tak_loaded(p):
+    """The folder, jars and script TAK Server loads."""
+    return _in_tak_lib(p) or any(v in ('/opt/tak', _TAK_SETENV) for v in _tak_views(p))
+
+
+def _tak_no_bulk_write(p):
+    """docker and gpg write what the console chose, sometimes a whole folder: never
+    into the TAK Server folder, certs/ or lib/."""
+    return _in_tak_lib(p) or any(v in _OPT_TAK_LANDING_DIRS for v in _tak_views(p))
+
+
+def _check_tak_lib_file(p, verb):
+    """TAK Server loads every jar in lib/: the console puts one plugin jar directly in
+    it, and nothing else."""
+    if not (_in_tak_lib(p) and _tak_native()):
+        return
+    for v in _tak_views(p):
+        if (os.path.dirname(v) != _TAK_LIB or os.path.isdir(v)
+                or not _TAK_PLUGIN_JAR_RE.fullmatch(os.path.basename(v))):
+            raise Denied(f'{verb}: only a plugin jar (<name>.jar) directly in {_TAK_LIB}: {p}')
+
+
+def _owner_is_root_or_tak(spec):
+    user, _, group = spec.partition(':') if ':' in spec else spec.partition('.')
+    return all(name in ('', 'root', '0', 'tak') for name in (user, group))
+
+
+def _check_tak_loaded_args(base, argv, paths, spec):
+    """The coreutils on what TAK Server loads (native install): it stays root's or
+    tak's, not writable by others, and no link or move changes what it is."""
+    if not _tak_native():
+        return
+    for p in paths:
+        if base == 'tee':
+            _check_tak_lib_file(p, base)
+        elif base in ('mv', 'ln') and (_in_tak_lib(p) or _TAK_SETENV in _tak_views(p)):
+            raise Denied(f'{base}: not on a file TAK Server loads: {p}')
+        elif base == 'touch' and _in_tak_lib(p):
+            raise Denied(f'touch: not in {_TAK_LIB}: {p}')
+        elif base == 'mkdir' and _tak_loaded(p):
+            if _in_tak_lib(p) and p != _TAK_LIB:
+                raise Denied(f'mkdir: no folders inside {_TAK_LIB}: {p}')
+            if any(a.startswith(('-m', '--mode')) for a in argv[1:]):
+                raise Denied(f'mkdir: no mode option on {p}')
+        elif base == 'chown' and _tak_loaded(p) and not _owner_is_root_or_tak(spec or ''):
+            raise Denied(f'chown: stays owned by root or tak: {p}')
+        elif base == 'chmod' and _tak_loaded(p) and _mode_lets_go_write(spec):
+            raise Denied(f'chmod: may not be group/other-writable: {p}')
+
+
+def _check_tak_loaded_copy(argv, dst):
+    """cp and install onto what TAK Server loads (native install)."""
+    if not (_tak_loaded(dst) and _tak_native()):
+        return
+    base = os.path.basename(argv[0])
+    if base == 'cp':
+        for a in argv[1:]:
+            if (a.startswith(('--preserve', '--recursive', '--archive', '--no-dereference'))
+                    or (a.startswith('-') and not a.startswith('--') and set(a[1:]) & set('aprRPd'))):
+                raise Denied(f'cp: option {a} not allowed onto {dst}')
+    else:
+        for i, a in enumerate(argv):
+            mode = argv[i + 1] if a == '-m' else a[2:] if a.startswith('-m') else ''
+            if mode and _mode_lets_go_write(mode):
+                raise Denied(f'install: may not be group/other-writable: {dst}')
+    _check_tak_lib_file(dst, base)
 
 
 def _check_postinst_stub_write(req):
@@ -2892,6 +3008,8 @@ def _check_docker_build_save(argv):
             if dest == '-':
                 continue
             _path_allowed(dest)
+            if _tak_no_bulk_write(dest):                         # ops #3048
+                raise Denied(f'docker {argv[1]}: no output into the TAK Server folder: {dest}')
         if k == '--allow' or (k.startswith('--allow') and 'insecure' in tok):
             raise Denied(f'docker {argv[1]} --allow denied (privileged build steps)')
         if argv[1] == 'buildx' and k in ('--driver-opt', '--buildkitd-flags'):
@@ -2975,7 +3093,7 @@ def _docker_cp_host_direct(path, readonly):
     # `docker cp c:/x /opt/tak-guarddog/<script>`). The unit checker and the Guard
     # Dog lock only see `write` and the coreutils, so the copy goes through the
     # console user instead, who cannot write those root-owned places.
-    if not readonly and _root_runs(p):
+    if not readonly and (_root_runs(p) or _tak_no_bulk_write(p)):     # ops #3048
         return False
     return True
 
@@ -4411,6 +4529,7 @@ def _check_runuser(argv, has_stdin=False, cwd=None):
     target, cmd = argv[2], argv[4]
     if target == 'tak':
         if cmd in _TAK_CERT_SCRIPTS:
+            _check_tak_cert_run(cmd, cwd)            # ops #3048
             return
         if os.path.basename(cmd) == 'keytool':
             if not _is_tak_keytool(cmd):
@@ -4597,7 +4716,7 @@ def _check_bash(argv):
     _check_tak_script_trusted(argv[1])
 
 
-def _check_tak_script_trusted(path):
+def _check_tak_script_trusted(path, who='bash', tak_group_ok=False):
     """ops #645 W0: `bash /opt/tak/apply-selinux.sh` runs as root, and /opt/tak was on
     the write allowlist (and may be a link into the console's own TAK bundle). Run it
     only when the file and every directory up to / are real (no symlink), owned by
@@ -4605,10 +4724,15 @@ def _check_tak_script_trusted(path):
     package installed it. Broker writes to the exact path are deny-listed too.
     This is a first filter only. The `tak` account owns these names and can change
     them after this check, so it is not what keeps `tak` from root: ops #2612 runs a
-    copy whose bytes match the package database (_tak_selinux_checked)."""
-    owners = {0}
+    copy whose bytes match the package database (_tak_selinux_checked).
+    tak_group_ok (a step that runs as `tak`): the TAK .deb/.rpm ships config.cfg and
+    cert-metadata.sh as 0674 tak:tak, so write for group `tak` or root is accepted."""
+    owners, groups = {0}, set()
     try:
-        owners.add(pwd.getpwnam('tak').pw_uid)
+        tak = pwd.getpwnam('tak')
+        owners.add(tak.pw_uid)
+        if tak_group_ok:
+            groups = {0, tak.pw_gid}
     except KeyError:
         pass
     cur = ''
@@ -4620,8 +4744,9 @@ def _check_tak_script_trusted(path):
             return                      # bash fails on a missing file by itself
         except PermissionError:
             return                      # only in tests: the broker runs as root
-        if stat.S_ISLNK(st.st_mode) or st.st_uid not in owners or st.st_mode & 0o022:
-            raise Denied(f'bash: {cur} is not as the TAK package installed it '
+        writable = st.st_mode & (0o002 if st.st_gid in groups else 0o022)
+        if stat.S_ISLNK(st.st_mode) or st.st_uid not in owners or writable:
+            raise Denied(f'{who}: {cur} is not as the TAK package installed it '
                          '(symlink, foreign owner or group/other-writable)')
 
 
@@ -4654,6 +4779,8 @@ def _check_gpg(argv):
     if out is None:
         raise Denied('gpg: --dearmor requires -o <allowlisted path>')
     _path_allowed(out)
+    if _tak_no_bulk_write(out):                                  # ops #3048
+        raise Denied(f'gpg: no output into the TAK Server folder: {out}')
 
 
 # find actions that WRITE, DELETE, or EXECUTE — the reason find was denied. Every
@@ -4716,6 +4843,7 @@ def _check_cp(argv, cwd=None):
     dst = _resolve(positionals[-1])
     _check_exec_into_root_run('cp', [_path_allowed(dst)])   # dest allowlisted, not a unit
     _opt_tak_dir_landing(dst, 'cp')                         # ops #3045
+    _check_tak_loaded_copy(argv, dst)                       # ops #3048
     for src in positionals[:-1]:
         sp = _resolve(src)
         if recursive:
@@ -4829,6 +4957,7 @@ def _check_install(argv):
         dst = _path_allowed(paths[-1])   # dst = last positional path
         _check_exec_into_root_run('install', [dst])          # ops #645 W2
         _opt_tak_dir_landing(dst, 'install')                 # ops #3045
+        _check_tak_loaded_copy(argv, dst)                    # ops #3048
         if _root_runs(dst) and any(o not in ('root', '0') for o in owners):
             raise Denied(f'install: root-run paths stay root-owned: {dst}')
         # SOURCE hardening: install(1) reads its source(s) as ROOT and can copy to
@@ -5112,6 +5241,7 @@ def _check_path_args(base, argv, cwd=None):
         _opt_tak_dir_landing(checked[-1], base)
     # ops #645 W2: no exec route around the content checks of root-run paths
     _check_exec_into_root_run(base, checked, link_args=raw if base == 'ln' else None)
+    _check_tak_loaded_args(base, argv, checked, owner_spec)      # ops #3048
     rr = [t for t in checked if _root_runs(t)]
     if rr and base == 'chown' and owner_spec is not None and not _owner_is_root(owner_spec):
         raise Denied(f'chown: root-run paths stay root-owned: {rr[0]}')
@@ -5286,7 +5416,11 @@ def _do_exec(req):
     _pd = compose_project_dir(argv)
     if _pd:
         cwd = _pd
-    argv = _docker_bind_realpaths(argv)          # ops #645 W2.5: Docker gets the checked path
+    # ops #3048 (both modes): a TAK cert script reads files from its working folder.
+    _certs = _tak_cert_folder(argv)
+    if _certs and os.path.isdir(_certs):
+        cwd = _certs
+    argv = _docker_bind_realpaths(argv)         # ops #645 W2.5: Docker gets the checked path
     argv = _docker_build_realpaths(argv, cwd)
     # HARDENING (env injection): NEVER honor a caller-supplied `env`. check_exec
     # validates argv only; a merged-in LD_PRELOAD/LD_LIBRARY_PATH/BASH_ENV/ENV/PATH
