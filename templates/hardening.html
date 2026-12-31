@@ -68,6 +68,12 @@
   </div>
 
   <div class="card">
+    <div class="card-title">Optional controls</div>
+    <p style="font-size:12px;color:var(--text-dim);margin-bottom:10px">Off until you turn them on. They need Hardened posture, and they go away when you revert to Standard.</p>
+    <div id="options">Loading…</div>
+  </div>
+
+  <div class="card">
     <div class="card-title">Boundary assertions (W4) — read-only</div>
     <p style="font-size:12px;color:var(--text-dim);margin-bottom:10px">Host firewall, fail2ban, console exposure, and TAK Tomcat shielding. Nothing is changed here — these are checks for the readiness report. Deep Tomcat STIG remediation is .57.</p>
     <div id="assertions">Loading…</div>
@@ -128,6 +134,50 @@ function renderStatus(d){
 function loadStatus(){
   fetch('/api/hardening/status').then(function(r){return r.json();}).then(renderStatus).catch(function(){document.getElementById('controls').textContent='Failed to load status.';});
 }
+function optRow(btnId,fn,k,title,desc,onText,offDetail){
+  var on=!!k.on;
+  var detail;
+  if(on){detail=k.in_effect?onText:'The switch is on, but the server does not show it in effect. Turn it off and ask your administrator.';}
+  else if(k.available){detail=offDetail;}
+  else{detail='OFF — cannot be turned on: '+esc(k.reason||k.error||'unknown');}
+  var btn;
+  if(on){btn='<button class="btn btn-ghost" id="'+btnId+'" onclick="'+fn+'(false)">Turn off</button>';}
+  else{btn='<button class="btn btn-primary" id="'+btnId+'" onclick="'+fn+'(true)"'+(k.available?'':' disabled')+'>Turn on</button>';}
+  return '<div class="ctl-row"><div class="ctl-health '+(on&&k.in_effect?'pass':'off')+'"></div>'+
+    '<div class="ctl-body"><div class="ctl-title">'+title+'</div><div class="ctl-desc">'+desc+'</div>'+
+    '<div class="ctl-detail">'+detail+'</div></div><div>'+btn+'</div></div>';
+}
+function renderOptions(d){
+  var k=d.ssh_keys_only||{};
+  var p=d.pam_policy||{};
+  var el=document.getElementById('options');
+  el.innerHTML=optRow('keys-only-btn','setKeysOnly',k,'SSH keys only (no password sign-in)',
+    'Turns off password sign-in for SSH. Only SSH keys work. It will not turn on unless an administrator account on this server already has a working key. Sessions that are open stay open. Before you turn it on, open a second terminal and check that you can sign in with your key. The key check reads the key file name from the sshd settings without any Match block, so a Match block that changes the key file is not seen. You can turn it off here, or on the server with the console on port 5001.',
+    'ON — password sign-in is refused; only SSH keys work.','OFF — keys found for: '+esc((k.accounts||[]).join(', ')))+
+  optRow('pam-policy-btn','setPamPolicy',p,'Account lockout and password rules',
+    'Locks an account for '+esc(String(Math.round((p.unlock_seconds||900)/60)))+' minutes after '+esc(String(p.deny||5))+' wrong password tries, and asks for passwords of at least '+esc(String(p.minlen||12))+' characters when a password is changed. It never locks root, and it never blocks an SSH key sign-in. It will not turn on unless an administrator account already has a working SSH key. You can turn it off here, or on the server with the console on port 5001.',
+    'ON — wrong password tries lock the account for a short time.'+(p.password_rules_apply===false?' Password rules do not apply: this server does not check password strength.':''),
+    'OFF — an administrator can sign in with a key: '+esc((p.accounts||[]).join(', ')));
+}
+function loadOptions(){
+  fetch('/api/hardening/options').then(function(r){return r.json();}).then(renderOptions).catch(function(){document.getElementById('options').textContent='Failed to load optional controls.';});
+}
+function setOption(opt,btnId,label,enabled,confirmOn,confirmOff){
+  if(!confirm(enabled?confirmOn:confirmOff))return;
+  var b=document.getElementById(btnId);if(b)b.disabled=true;
+  var msg=document.getElementById('action-msg');msg.textContent='Working…';msg.style.color='var(--text-dim)';
+  fetch('/api/hardening/option',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({option:opt,enabled:enabled})}).then(function(r){return r.json();}).then(function(d){
+    msg.textContent=d.success?('Done — '+label+' is '+(enabled?'on':'off')):('Not changed: '+(d.error||'failed'));
+    msg.style.color=d.success?'var(--green)':'var(--red)';
+    loadOptions();loadAudit();
+  }).catch(function(){msg.textContent='Request failed';msg.style.color='var(--red)';loadOptions();});
+}
+function setKeysOnly(enabled){
+  setOption('ssh_keys_only','keys-only-btn','SSH keys only',enabled,'Turn on SSH keys only? Password sign-in to SSH stops working. Before you do this, open a second terminal and check that you can sign in with your key. Your open session stays open.','Turn off SSH keys only? Password sign-in to SSH works again.');
+}
+function setPamPolicy(enabled){
+  setOption('pam_policy','pam-policy-btn','Account lockout and password rules',enabled,'Turn on account lockout and password rules? Wrong password tries will lock an account for a short time. Root is not locked and SSH keys still work. A locked account cannot use sudo with a password until the time ends. While SSH keys only is off, anyone who can reach SSH on this server can lock an administrator account that uses a password for 15 minutes by sending wrong passwords. Before you do this, open a second terminal and check that you can sign in with your SSH key.','Turn off account lockout and password rules?');
+}
 function loadAssertions(){
   fetch('/api/hardening/assertions').then(function(r){return r.json();}).then(function(d){
     var map={pass:['pass','&#10003;','var(--green)'],fail:['fail','&#10007;','var(--red)'],warn:['off','&#9888;','var(--yellow)'],na:['off','&#8211;','var(--text-dim)']};
@@ -155,10 +205,11 @@ function postFlip(url,confirmMsg){
   document.getElementById('action-log').textContent='';
   fetch(url,{method:'POST',headers:{'Content-Type':'application/json'}}).then(function(r){return r.json();}).then(function(d){
     setBusy(false);
-    msg.textContent=d.success?('Done — posture: '+d.posture):('Error: '+(d.error||'failed'));
-    msg.style.color=d.success?'var(--green)':'var(--red)';
+    var warn=(d.success&&d.warnings&&d.warnings.length)?d.warnings.join(' '):'';
+    msg.textContent=d.success?('Done — posture: '+d.posture+(warn?(' — but '+warn):'')):('Error: '+(d.error||'failed'));
+    msg.style.color=d.success?(warn?'var(--yellow)':'var(--green)'):'var(--red)';
     document.getElementById('action-log').textContent=(d.log||[]).join('\n');
-    loadStatus();loadAssertions();loadAudit();
+    loadStatus();loadOptions();loadAssertions();loadAudit();
   }).catch(function(e){setBusy(false);msg.textContent='Request failed';msg.style.color='var(--red)';});
 }
 function doApply(){postFlip('/api/hardening/apply','Apply HARDENED posture? This enforces the security controls listed above. You can revert at any time, and on-box break-glass recovery always works.');}
@@ -290,6 +341,6 @@ function pollMigrate(n){
     setTimeout(function(){pollMigrate(n+1);},4000);
   });
 }
-loadStatus();loadAssertions();loadAudit();loadBroker();
+loadStatus();loadOptions();loadAssertions();loadAudit();loadBroker();
 </script>
 {% endblock %}

@@ -13269,24 +13269,25 @@ ACCESS_HARDEN_KEYS = ('ClientAliveInterval', 'ClientAliveCountMax', 'LoginGraceT
                       'PubkeyAuthentication', 'X11Forwarding', 'X11UseLocalhost')
 
 
-def _ac_call(action):
+def _ac_call(action, timeout=120):
     """Run the access_harden op. Returns (ok, result dict or error text). `broker_old` is True
     when the broker is older than this console (it answers `unknown op`), which is not a fault:
     the broker restarts at Update Now and the next console start tries again."""
     if not _sys.platform.startswith('linux'):
         return True, {'ok': True, 'skipped': 'not Linux'}
-    if action not in ('status', 'apply', 'revert'):
+    if action not in ('status', 'apply', 'revert', 'auditd', 'ssh_keys_only_check', 'ssh_keys_only_on',
+                      'ssh_keys_only_off', 'pam_policy_check', 'pam_policy_on', 'pam_policy_off'):
         return False, 'bad action %r' % (action,)
     if _broker_should_route() and _broker_available():
         try:
-            r = _broker_request({'op': 'access_harden', 'action': action}, timeout=120)
+            r = _broker_request({'op': 'access_harden', 'action': action}, timeout=timeout)
         except BrokerError as e:
             return False, 'broker unreachable: %s' % e
         except Exception as e:
             return False, 'broker request failed: %s' % str(e)[:200]
         if not r.get('ok'):
             err = (r.get('error') or 'broker refused the request')[:300]
-            if 'unknown op' in err:
+            if 'unknown op' in err or 'action must be one of' in err:
                 return False, 'broker too old, restart pending (%s)' % err
             return False, err
         return True, r
@@ -13311,8 +13312,19 @@ def _ac_apply(h, log):
         log('W9: failed (%s)' % r)
         return False
     notes = list(r.get('notes') or []) if isinstance(r, dict) else []
-    h.setdefault('applied', {})['W9_access'] = {'notes': notes}
-    log('W9: sshd, sudo and cron hardened%s' % (('; ' + '; '.join(notes)) if notes else ''))
+    # ops #2977 (lead, Dec 31): the broker leaves sshd alone when it is not safe to touch (for
+    # example `sshd -t` already fails) and still answers ok, with the reason in `notes`. Keep that
+    # fact: the page must not say "hardened" about sshd then.
+    sk = r.get('skipped') if isinstance(r, dict) else None
+    skipped = [str(x) for x in sk] if isinstance(sk, list) else []
+    rec = {'notes': notes}
+    if skipped:
+        rec['skipped'] = skipped
+    h.setdefault('applied', {})['W9_access'] = rec
+    if 'ssh' in skipped:
+        log('W9: sudo and cron hardened; sshd was NOT changed%s' % (('; ' + '; '.join(notes)) if notes else ''))
+    else:
+        log('W9: sshd, sudo and cron hardened%s' % (('; ' + '; '.join(notes)) if notes else ''))
     return True
 
 
@@ -13322,7 +13334,9 @@ def _ac_revert(h, log):
     ok, r = _ac_call('revert')
     if not ok:
         log('W9: revert problem (%s)' % r)
-        return True
+        # ops #2977: the account lockout is still in the PAM stack. Say so: the caller keeps Hardened
+        # on, so the switch stays on the page and can be turned off or retried.
+        return not ('pam-auth-update' in str(r) or 'authselect' in str(r))
     log('W9: reverted: sshd, sudo and cron files removed, old modes back')
     return True
 
@@ -13333,11 +13347,13 @@ def _ac_verify(h):
     ok, r = _ac_call('status')
     if not ok:
         return (False, str(r)[:200])
-    if not isinstance(r, dict) or r.get('skipped'):
+    # A text `skipped` is the whole op skipped (not Linux). A list names the parts the broker left
+    # alone: that is not "not applicable", it is checked below (ops #2977).
+    if not isinstance(r, dict) or isinstance(r.get('skipped'), str):
         return (True, 'not applicable on this host')
     problems = []
     ssh, sudo = r.get('ssh') or {}, r.get('sudo') or {}
-    skipped = r.get('skipped') or []
+    skipped = list(r.get('skipped') or [])
     if 'ssh' not in skipped:
         if not ssh.get('dropin_present'):
             problems.append('sshd drop-in missing')
@@ -13366,6 +13382,15 @@ def _ac_verify(h):
             problems.append('%s missing' % p)
     if problems:
         return (False, '; '.join(problems)[:300])
+    if 'ssh' in skipped:
+        # ops #2977: the broker did not change sshd. Show its note, never "hardened". A config that
+        # already fails `sshd -t` is a fault the operator can fix, so it fails the control: the next
+        # console start tries again. No sshd on the box at all is not a fault.
+        notes = [str(n) for n in (((h.get('applied') or {}).get('W9_access') or {}).get('notes') or [])]
+        note = next((n for n in notes if 'sshd' in n), '') or 'the broker gave no reason'
+        if any('sshd -t fails' in n for n in notes):
+            return (False, ('sshd was not changed: ' + note)[:300])
+        return (True, ('sudo and cron hardened; sshd was not changed: ' + note)[:300])
     extra = list(ssh.get('not_in_effect') or [])
     return (True, 'sshd, sudo and cron hardened%s' % (('; not in effect: ' + '; '.join(extra)) if extra else ''))
 
@@ -13406,6 +13431,90 @@ def _ensure_access_hardening(plog=None):
         return False
 
 
+# ops #2977 item 2: Hardened installs auditd and turns it on where the OS has not. A separate
+# control, so a box that cannot get the package (no network) still gets the other controls.
+# Revert leaves auditd running: you do not un-audit.
+def _ad_apply(h, log):
+    """Install and start auditd. True on every outcome except a console that cannot reach a
+    broker at all: a missing package, an offline box or an older broker is a note, never a
+    reason to roll Hardened back."""
+    ok, r = _ac_call('auditd', timeout=720)
+    rec = h.setdefault('applied', {})
+    if not ok:
+        reason = str(r)[:200]
+        rec['W10_auditd'] = {'skipped': reason, 'retry': 'broker too old' in reason}
+        log('W10: auditd not set up (%s)%s' % (reason, '; the next console start tries again'
+                                               if rec['W10_auditd']['retry'] else ''))
+        return True
+    r = r if isinstance(r, dict) else {}
+    rec['W10_auditd'] = {'notes': list(r.get('notes') or []), 'skipped': str(r.get('skipped') or '')[:260]}
+    if r.get('skipped'):
+        log('W10: auditd not running (%s)' % str(r.get('skipped'))[:200])
+    else:
+        log('W10: auditd running%s' % (('; ' + '; '.join(r.get('notes') or [])) if r.get('notes') else ''))
+    return True
+
+
+def _ad_revert(h, log):
+    (h.get('applied') or {}).pop('W10_auditd', None)
+    log('W10: auditd left running (audit is one-way)')
+    return True
+
+
+def _ad_verify(h):
+    rec = (h.get('applied') or {}).get('W10_auditd')
+    if not isinstance(rec, dict):
+        return (False, 'auditd not set up')
+    if rec.get('retry'):
+        return (False, 'broker too old, restart pending')
+    ok, r = _ac_call('status')
+    if not ok:
+        return (False, str(r)[:200])
+    # A text `skipped` is the whole op skipped (not Linux). A list names the access parts the broker
+    # left alone (for example sshd): that says nothing about auditd, so it is checked below (ops #2977).
+    if not isinstance(r, dict) or isinstance(r.get('skipped'), str):
+        return (True, 'not applicable on this host')
+    a = r.get('auditd')
+    if not isinstance(a, dict):
+        return (False, 'broker too old, restart pending')
+    if a.get('active'):
+        return (True, 'auditd running%s' % ('' if a.get('enabled') else ' (not enabled at boot)'))
+    if rec.get('skipped'):
+        return (True, 'auditd not set up: %s' % rec['skipped'][:200])
+    return (False, 'auditd is not running')
+
+
+def _hardening_control_w10():
+    """W10 — the Linux audit daemon."""
+    return {'key': 'W10_auditd', 'title': 'Linux audit daemon (auditd)',
+            'desc': 'Installs auditd if the server has none, and turns it on so it starts at boot. '
+                    'Its log files have a fixed size cap. Turning Hardened off leaves auditd running. '
+                    'A server that cannot download the package skips this step and still gets the other controls.',
+            'apply': _ad_apply, 'verify': _ad_verify, 'revert': _ad_revert}
+
+
+def _ensure_auditd(plog=None):
+    """Update Now: a box that is already Hardened gets auditd at console start. Standard: nothing.
+    Idempotent: a box that verifies is left alone. Best effort: never raises."""
+    log = plog or (lambda m: print(m, flush=True))
+    try:
+        if not is_hardened():
+            return False
+        h = load_hardening()
+        verdict = _ad_verify(h)
+        if verdict[0]:
+            return False
+        lines = ['was: %s' % verdict[1]]
+        done = _ad_apply(h, lines.append)
+        if done:
+            save_hardening(h)
+        log('Startup migration: auditd (ops #2977): %s' % '; '.join(lines)[:300])
+        return bool(done)
+    except Exception as e:
+        log('Startup migration: auditd skipped (non-fatal): %s' % str(e)[:160])
+        return False
+
+
 def _hardening_registry():
     """Ordered control list. Apply runs in order; revert runs in reverse.
     W1 (the risky auth flip) is always LAST so a working revert exists before it."""
@@ -13417,6 +13526,7 @@ def _hardening_registry():
         _hardening_control_w4(),
         _hardening_control_w8(),
         _hardening_control_w9(),
+        _hardening_control_w10(),
         _hardening_control_w1(),
     ]
 
@@ -13475,7 +13585,13 @@ def hardening_apply():
         # session can be hours old (it is from the login). Pressing Apply is activity:
         # without this the lock fired on the operator's very next request.
         session['last_activity'] = int(time.time())
-        return jsonify({'success': True, 'posture': 'hardened', 'log': log_lines})
+        # ops #2977: the broker can leave sshd alone and still answer ok. Tell the page, so it shows
+        # the broker's note and not a plain "hardened".
+        w9 = (h.get('applied') or {}).get('W9_access') or {}
+        warnings = []
+        if 'ssh' in (w9.get('skipped') or []):
+            warnings.append('sshd was not changed: ' + (next((str(n) for n in (w9.get('notes') or []) if 'sshd' in str(n)), '') or 'no reason given'))
+        return jsonify({'success': True, 'posture': 'hardened', 'log': log_lines, 'warnings': [x[:300] for x in warnings]})
     except Exception as e:
         for c in reversed(applied_ok):
             try:
@@ -13495,16 +13611,98 @@ def hardening_revert():
     h = load_hardening()
     log_lines = []
     log = log_lines.append
+    pam_left = False
     for c in reversed(_hardening_registry()):
         try:
-            c['revert'](h, log)
+            if c['revert'](h, log) is False and c.get('key') == 'W9_access':
+                pam_left = True
         except Exception:
             log('revert error on %s' % c.get('key'))
+    if pam_left:
+        # ops #2977: the account lockout could not be taken out of PAM. Stay on Hardened so the
+        # switch stays on the page. Turning Hardened off again retries it.
+        log('Hardened stays on: the account lockout is still in the PAM stack. Turn Hardened off again to retry.')
+        save_hardening(h)
+        return jsonify({'success': False, 'posture': h.get('posture'), 'log': log_lines,
+                        'error': 'Account lockout could not be removed. Hardened stays on. Try again.'}), 409
     h['posture'] = 'standard'
     _hardening_history(h, 'revert', 'standard')
     save_hardening(h)
     audit('hardening:revert', 'posture=standard', force=True)
     return jsonify({'success': True, 'posture': 'standard', 'log': log_lines})
+
+# ops #2977 item 1: opt-in switches that sit on top of Hardened. Each is off until an operator turns
+# it on, needs Hardened on, and is removed by Hardened off. The console sends the action name and
+# nothing else; the broker owns the file text.
+_HARDENING_OPTIONS = {'ssh_keys_only': {'on': 'ssh_keys_only_on', 'off': 'ssh_keys_only_off',
+                                        'check': 'ssh_keys_only_check', 'key': 'keys_only'},
+                      'pam_policy': {'on': 'pam_policy_on', 'off': 'pam_policy_off',
+                                     'check': 'pam_policy_check', 'key': 'pam_policy'}}
+
+
+def _ho_option_state(opt):
+    """State of one opt-in switch for the page. Never raises."""
+    spec = _HARDENING_OPTIONS[opt]
+    if not is_hardened():
+        return {'on': False, 'in_effect': False, 'available': False,
+                'reason': 'Turn Hardened on first.'}
+    ok, r = _ac_call(spec['check'])
+    if not ok:
+        return {'on': False, 'in_effect': False, 'available': False, 'error': str(r)[:300],
+                'retry': 'broker too old' in str(r), 'reason': str(r)[:300]}
+    if not isinstance(r, dict) or r.get('skipped'):
+        return {'on': False, 'in_effect': False, 'available': False, 'reason': 'Not applicable on this server.'}
+    st = r.get(spec['key']) if isinstance(r.get(spec['key']), dict) else {}
+    out = {'on': bool(st.get('present')), 'in_effect': bool(st.get('in_effect')),
+           'available': bool(r.get('allowed')), 'reason': str(r.get('reason') or '')[:600],
+           'accounts': [str(a)[:64] for a in (r.get('accounts') or [])][:20]}
+    if opt == 'pam_policy':
+        out['password_rules_apply'] = bool(st.get('pwquality_in_stack'))
+        for k in ('deny', 'unlock_seconds', 'minlen', 'minclass'):
+            if isinstance(st.get(k), int) and not isinstance(st.get(k), bool):
+                out[k] = st[k]
+    return out
+
+
+def _ho_ssh_keys_only_state():
+    return _ho_option_state('ssh_keys_only')
+
+
+@app.route('/api/hardening/options', methods=['GET'])
+@login_required
+def hardening_options_get():
+    return jsonify({'hardened': is_hardened(), 'ssh_keys_only': _ho_ssh_keys_only_state(),
+                    'pam_policy': _ho_option_state('pam_policy')})
+
+
+@app.route('/api/hardening/option', methods=['POST'])
+@login_required
+def hardening_option_post():
+    """Turn an optional Hardened control on or off. Body: {"option": "ssh_keys_only", "enabled": true|false}."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'error': 'Bad request'}), 400
+    opt, enabled = data.get('option'), data.get('enabled')
+    if not isinstance(opt, str) or opt not in _HARDENING_OPTIONS:
+        return jsonify({'success': False, 'error': 'Unknown option'}), 400
+    if not isinstance(enabled, bool):
+        return jsonify({'success': False, 'error': 'enabled must be true or false'}), 400
+    if enabled and not is_hardened():
+        return jsonify({'success': False, 'error': 'Turn Hardened on first.'}), 409
+    action = _HARDENING_OPTIONS[opt]['on' if enabled else 'off']
+    ok, r = _ac_call(action)
+    h = load_hardening()
+    if not ok:
+        _hardening_history(h, 'option-%s' % opt, 'refused: %s' % str(r)[:120])
+        save_hardening(h)
+        audit('hardening:option', '%s enabled=%s refused' % (opt, enabled), force=True)
+        return jsonify({'success': False, 'error': str(r)[:600]}), (409 if 'broker too old' not in str(r) else 503)
+    _hardening_history(h, 'option-%s' % opt, 'on' if enabled else 'off')
+    save_hardening(h)
+    audit('hardening:option', '%s enabled=%s' % (opt, enabled), force=True)
+    return jsonify({'success': True, 'option': opt, 'enabled': enabled,
+                    'notes': [str(n)[:300] for n in ((r.get('notes') if isinstance(r, dict) else None) or [])][:10]})
+
 
 def _hardening_tls_posture(settings):
     """Honest TLS line for the report. self-deploy boxes vary; never claim FIPS."""
@@ -157713,6 +157911,12 @@ def _startup_migrations():
             _ensure_access_hardening()
         except Exception as _ac_err:
             print(f"Startup migration: access hardening error (non-fatal): {_ac_err}")
+
+        # ops #2977 item 2: auditd on Hardened boxes.
+        try:
+            _ensure_auditd()
+        except Exception as _ad_err:
+            print(f"Startup migration: auditd error (non-fatal): {_ad_err}")
 
         # v0.9.24 Item 3 + v0.9.26-alpha hotfix #3: Bump PgBouncer pool sizing
         # on existing installs. v0.9.23 shipped 25/5 (30-conn ceiling); v0.9.24

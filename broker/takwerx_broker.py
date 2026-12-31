@@ -45,6 +45,8 @@ a later step (the thin console is far easier to confine than a root monolith).
 
 import base64
 import errno
+import fnmatch
+import glob
 import grp
 import hashlib
 import http.client
@@ -688,6 +690,9 @@ PATH_DENY_EXACT |= {ROOT_CODE_DIR, ROOT_CONF_DIR, '/var/lib/takwerx-broker'}
 # file the console planted there must not be followed).
 PATH_DENY_EXACT |= {'/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', '/var/log/sudo.log',
                     '/etc/ssh/sshd_config.d/00-infra-tak-x11.conf',   # ops #2977: X11Forwarding on Rocky 9
+                    '/etc/ssh/sshd_config.d/00-infra-tak-keys-only.conf',   # ops #2977: SSH keys only (opt-in)
+                    '/etc/security/faillock.conf', '/etc/security/pwquality.conf.d/99-infra-tak.conf',   # ops #2977: lockout (opt-in)
+                    '/usr/share/pam-configs/infra-tak-faillock-pre', '/usr/share/pam-configs/infra-tak-faillock',
                     '/etc/cron.allow', '/etc/at.allow'}   # wave 3: who may use crontab and at
 
 # ops #645 W0: single files root executes or sources (same reason as above).
@@ -10795,11 +10800,18 @@ ACCESS_SSHD_DROPIN = ACCESS_SSHD_DIR + '/99-infra-tak-hardened.conf'
 # a value an operator's file sets, and never for any other key: the 99- file stays behind operator files.
 ACCESS_SSHD_X11 = ACCESS_SSHD_DIR + '/00-infra-tak-x11.conf'
 ACCESS_X11_DISTRO_FILES = ('50-redhat.conf',)
+# ops #2977 item 1: opt-in SSH keys only. A third drop-in, written only when the admin turns the
+# switch on and only after at least one admin account is shown to have a usable key. It sorts
+# first because sshd keeps the first value and cloud images ship PasswordAuthentication yes in
+# 50-cloud-init.conf. Revert (Hardened off) removes it. The state of the switch is the file.
+ACCESS_SSHD_KEYS_ONLY = ACCESS_SSHD_DIR + '/00-infra-tak-keys-only.conf'
 ACCESS_SUDOERS = '/etc/sudoers.d/99-infra-tak-hardened'
 ACCESS_SUDO_LOG = '/var/log/sudo.log'
 ACCESS_LOGROTATE = '/etc/logrotate.d/infra-tak-sudo'
 ACCESS_STATE = '/var/lib/takwerx-broker/access-harden.json'
-ACCESS_ACTIONS = ('status', 'apply', 'revert')
+ACCESS_KEYS_ONLY_ACTIONS = ('ssh_keys_only_check', 'ssh_keys_only_on', 'ssh_keys_only_off')   # ops #2977 item 1
+ACCESS_PAM_ACTIONS = ('pam_policy_check', 'pam_policy_on', 'pam_policy_off')   # ops #2977 item 3
+ACCESS_ACTIONS = ('status', 'apply', 'revert', 'auditd') + ACCESS_KEYS_ONLY_ACTIONS + ACCESS_PAM_ACTIONS   # auditd: ops #2977 item 2
 # Keys and values from the CIS Ubuntu 22.04 profile (OpenSCAP). Keep this list short and
 # lock-out safe: every line is a value sshd already uses by default or only drops a dead peer.
 # MaxAuthTries is NOT here on purpose: at 4 an operator whose ssh-agent holds 5 keys or more is
@@ -11441,10 +11453,13 @@ def _access_status():
             'sudo': {'present': sudo_match is not None, 'matches': bool(sudo_match),
                      'logrotate': os.path.exists(ACCESS_LOGROTATE)},
             'cron': cron, 'saved': bool(_access_state_load()),
-            'skipped': list(_access_state_load().get('skipped') or [])}
+            'skipped': list(_access_state_load().get('skipped') or []),
+            'auditd': _access_auditd_state(),
+            'keys_only': _access_keys_only_state(),
+            'pam_policy': _access_pam_state()}
 
 
-def _access_revert_files(st):
+def _access_revert_files(st, options=True):
     """Put everything back. Returns a list of problems (empty when clean)."""
     problems = []
     for p in (ACCESS_SUDOERS, ACCESS_SUDOERS + '.new', ACCESS_LOGROTATE):
@@ -11465,7 +11480,7 @@ def _access_revert_files(st):
         except OSError as e:
             problems.append(f'{p}: {e}')
     gone = False
-    for p in (ACCESS_SSHD_X11, ACCESS_SSHD_DROPIN):
+    for p in (ACCESS_SSHD_X11, ACCESS_SSHD_DROPIN) + ((ACCESS_SSHD_KEYS_ONLY,) if options else ()):
         try:
             gone = _access_remove(p) or gone
         except OSError as e:
@@ -11474,6 +11489,8 @@ def _access_revert_files(st):
         ok, text = _access_sshd_reload()
         if not ok:
             problems.append(text)
+    if options:                                    # ops #2977 item 3: the lockout switch goes with Hardened
+        problems.extend(_access_pam_remove_all())
     return problems
 
 
@@ -11505,7 +11522,7 @@ def _access_apply():
     except Exception as e:                  # a timeout or an OSError part-way is a failed step too
         err = f'{type(e).__name__}: {str(e)[:200]}'
     if err:                                 # all or nothing: take back whatever was written
-        problems = _access_revert_files(st)
+        problems = _access_revert_files(st, options=False)   # a failed W9 re-apply must not undo the opt-in switch
         err += _access_sshd_after_rollback()
         if problems:
             err += ' | not put back: ' + '; '.join(problems)[:300]
@@ -11517,6 +11534,818 @@ def _access_apply():
     return out
 
 
+# ── SSH keys only (ops #2977 item 1) ─────────────────────────────────────────────────────────
+ACCESS_ADMIN_GROUPS = ('sudo', 'wheel', 'admin')
+ACCESS_NO_LOGIN_SHELLS = ('nologin', 'false', 'sync', 'shutdown', 'halt', 'true')
+ACCESS_KEY_TYPES = ('ssh-ed25519', 'ssh-rsa', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384',
+                    'ecdsa-sha2-nistp521', 'sk-ssh-ed25519@openssh.com',
+                    'sk-ecdsa-sha2-nistp256@openssh.com')
+ACCESS_KEYFILE_MAX = 1 << 20
+_ACCESS_KEY_BAD_OPTIONS = ('command=', 'restrict', 'no-pty', 'cert-authority')
+
+
+def _access_keys_only_text(kbd='KbdInteractiveAuthentication'):
+    return ('# Written by infra-TAK (ops #2977, Hardened posture, switch "SSH keys only").\n'
+            '# Turn the switch off, or Hardened off, in the console to remove this file. sshd uses the\n'
+            '# first value it reads, so this file sorts before 50-cloud-init.conf and 50-redhat.conf.\n'
+            'PasswordAuthentication no\n'
+            + kbd + ' no\n')
+
+
+def _access_sshd_all_values():
+    """`sshd -T` as key -> list of values (allowusers and its kin are printed one per line)."""
+    sshd = _access_sshd_bin()
+    if not sshd:
+        return {}, 'no root-owned sshd on this server'
+    try:
+        rc, out = _access_run([sshd, '-T'], timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {}, f'sshd -T could not be run: {e}'
+    if rc != 0:
+        return {}, 'sshd -T failed: ' + out[-300:]
+    vals = {}
+    for ln in out.splitlines():
+        k, _, v = ln.partition(' ')
+        vals.setdefault(k, []).append(v.strip())
+    return vals, ''
+
+
+def _access_split_options(line):
+    """(options text, key type, blob) of one authorized_keys line, or None. Quotes in the options
+    are honoured, so a key type inside command="..." is not mistaken for the key."""
+    toks, cur, q = [], '', False
+    for ch in line.strip():
+        if ch == '"':
+            q = not q
+        if ch in ' \t' and not q:
+            if cur:
+                toks.append(cur)
+            cur = ''
+        else:
+            cur += ch
+    if cur:
+        toks.append(cur)
+    for i, t in enumerate(toks[:-1]):
+        if t in ACCESS_KEY_TYPES:
+            return ' '.join(toks[:i]), t, toks[i + 1]
+    return None
+
+
+def _access_key_blob_ok(ktype, blob):
+    try:
+        raw = base64.b64decode(blob, validate=True)
+    except (ValueError, TypeError):
+        return False
+    n = struct.pack('>I', len(ktype)) + ktype.encode()
+    return len(raw) > len(n) + 4 and raw.startswith(n)
+
+
+def _access_usable_key_lines(text):
+    """How many lines of an authorized_keys text hold a key a person can sign in with."""
+    n = 0
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith('#'):
+            continue
+        parts = _access_split_options(ln)
+        if not parts:
+            continue
+        opts, ktype, blob = parts
+        low = opts.lower()
+        if any(b in low for b in _ACCESS_KEY_BAD_OPTIONS):
+            continue                     # a forced command or a key with no shell is not a way in
+        if _access_key_blob_ok(ktype, blob):
+            n += 1
+    return n
+
+
+def _access_keyfile_paths(patterns, acct):
+    name, uid, _gid, home, _shell = acct
+    out = []
+    for pat in patterns:
+        if pat == 'none':
+            continue
+        p = re.sub(r'%(.)', lambda m: {'h': home, 'u': name, 'U': str(uid), '%': '%'}.get(m.group(1), m.group(0)), pat)
+        if '%' in p:
+            continue                     # a token we cannot expand: do not guess
+        out.append(p if os.path.isabs(p) else os.path.join(home, p))
+    return out
+
+
+def _access_path_modes_ok(path, uid, home):
+    """sshd StrictModes: the key file, its folder and the home folder belong to the user or root
+    and nobody else can write them."""
+    for p in (path, os.path.dirname(path), home):
+        try:
+            s = os.stat(p)
+        except OSError:
+            return False
+        if s.st_uid not in (uid, 0) or s.st_mode & 0o022:
+            return False
+    return True
+
+
+def _access_account_keys(acct, patterns, strict):
+    """Number of usable keys this account can sign in with. 0 when none or when the file would
+    be refused by sshd."""
+    name, uid, _gid, home, _shell = acct
+    total = 0
+    for path in _access_keyfile_paths(patterns, acct):
+        if strict and not _access_path_modes_ok(path, uid, home):
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            s = os.fstat(fd)
+            if not stat.S_ISREG(s.st_mode) or s.st_size > ACCESS_KEYFILE_MAX:
+                continue
+            with os.fdopen(os.dup(fd), errors='replace') as f:
+                total += _access_usable_key_lines(f.read())
+        finally:
+            os.close(fd)
+    return total
+
+
+def _access_admin_accounts(root_ok):
+    """(name, uid, gid, home, shell) of root (when sshd lets root in by a key) and of every member
+    of sudo, wheel or admin with a real login shell."""
+    seen, out = set(), []
+
+    def add(pw):
+        if pw.pw_name in seen or os.path.basename(pw.pw_shell or '') in ACCESS_NO_LOGIN_SHELLS or not pw.pw_shell:
+            return
+        seen.add(pw.pw_name)
+        out.append((pw.pw_name, pw.pw_uid, pw.pw_gid, pw.pw_dir, pw.pw_shell))
+
+    if root_ok:
+        try:
+            add(pwd.getpwuid(0))
+        except KeyError:
+            pass
+    for g in ACCESS_ADMIN_GROUPS:
+        try:
+            gr = grp.getgrnam(g)
+        except KeyError:
+            continue
+        for m in gr.gr_mem:
+            try:
+                add(pwd.getpwnam(m))
+            except KeyError:
+                pass
+        for pw in pwd.getpwall():
+            if pw.pw_gid == gr.gr_gid:
+                add(pw)
+    return out
+
+
+def _access_account_groups(acct):
+    try:
+        gids = os.getgrouplist(acct[0], acct[2])
+    except OSError:
+        return []
+    names = []
+    for g in gids:
+        try:
+            names.append(grp.getgrgid(g).gr_name)
+        except KeyError:
+            pass                         # a group id with no name (a primary group often has none)
+    return names
+
+
+def _access_sshd_lets_in(acct, vals):
+    """False when AllowUsers, AllowGroups, DenyUsers or DenyGroups keep this account out. A pattern
+    with a host part (user@host) cannot be judged here: it counts as a deny and never as an allow."""
+    name = acct[0]
+    groups = _access_account_groups(acct)
+
+    def hit(pats, who, deny):
+        for pat in pats:
+            if '@' in pat:
+                if deny:
+                    return True
+                continue
+            if any(fnmatch.fnmatchcase(w, pat) for w in who):
+                return True
+        return False
+
+    def flat(key):
+        return [x for v in vals.get(key, []) for x in v.split() if x != 'none']
+
+    if hit(flat('denyusers'), [name], True) or hit(flat('denygroups'), groups, True):
+        return False
+    au, ag = flat('allowusers'), flat('allowgroups')
+    if au and not hit(au, [name], False) and not (ag and hit(ag, groups, False)):
+        return False
+    if ag and not hit(ag, groups, False) and not (au and hit(au, [name], False)):
+        return False
+    return True
+
+
+def _access_match_blocks_allow_password():
+    """Names of sshd files whose Match block turns password or keyboard-interactive sign-in on for
+    some users. They stay in force after our global lines, so the operator is told."""
+    files, hits = [ACCESS_SSHD_MAIN], []
+    try:
+        files += [os.path.join(ACCESS_SSHD_DIR, n) for n in sorted(os.listdir(ACCESS_SSHD_DIR)) if n.endswith('.conf')]
+    except OSError:
+        pass
+    for path in files:
+        if path == ACCESS_SSHD_KEYS_ONLY:
+            continue
+        try:
+            with open(path, errors='replace') as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        in_match = False
+        for ln in lines:
+            ln = ln.strip()
+            if _ACCESS_MATCH_LINE.match(ln):
+                in_match = True
+            elif in_match and re.match(r'(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication)'
+                                       r'(\s+|\s*=\s*)yes\b', ln, re.I):
+                hits.append(os.path.basename(path))
+                break
+    return hits
+
+
+def _access_keys_only_check():
+    """(allowed, reason or '', names of accounts with a usable key). Changes nothing."""
+    if not os.path.exists(ACCESS_SSHD_DROPIN):
+        return False, 'Hardened is not on, or sshd was not changed by it: turn Hardened on first', []
+    vals, err = _access_sshd_all_values()
+    if err:
+        return False, err, []
+    one = {k: v[0].lower() for k, v in vals.items()}
+    if one.get('pubkeyauthentication', 'yes') != 'yes':
+        return False, 'PubkeyAuthentication is not yes in the sshd config, so keys cannot work', []
+    ak_cmd = one.get('authorizedkeyscommand', 'none')
+    if ak_cmd not in ('none', ''):
+        return False, 'AuthorizedKeysCommand is set (keys come from a program): keys cannot be checked here', []
+    if one.get('authenticationmethods', 'any') != 'any':
+        return False, 'AuthenticationMethods is set in the sshd config: it needs a person to review it', []
+    patterns = [t for v in vals.get('authorizedkeysfile', ['.ssh/authorized_keys .ssh/authorized_keys2'])
+                for t in v.split()]
+    strict = one.get('strictmodes', 'yes') != 'no'
+    root_ok = one.get('permitrootlogin', 'prohibit-password') in ('yes', 'prohibit-password', 'without-password')
+    found = []
+    for acct in _access_admin_accounts(root_ok):
+        if not _access_sshd_lets_in(acct, vals):
+            continue
+        if _access_account_keys(acct, patterns, strict) > 0:
+            found.append(acct[0])
+    if not found:
+        return False, ('no admin account has a usable SSH key: root (when sshd lets root in by key) and the '
+                       'members of sudo, wheel or admin were checked. Add a public key to ~/.ssh/authorized_keys '
+                       '(owned by that user, not writable by group or others) first'), []
+    return True, '', found
+
+
+def _access_kbd_key(eff):
+    """(option name to write, live value). OpenSSH before 8.7 knows only ChallengeResponseAuthentication
+    and prints that name in `sshd -T`."""
+    if 'kbdinteractiveauthentication' in eff or 'challengeresponseauthentication' not in eff:
+        return 'KbdInteractiveAuthentication', eff.get('kbdinteractiveauthentication', '').lower()
+    return 'ChallengeResponseAuthentication', eff.get('challengeresponseauthentication', '').lower()
+
+
+def _access_keys_only_state():
+    """The switch as it is on the box now. The file is the truth."""
+    try:
+        with open(ACCESS_SSHD_KEYS_ONLY) as f:
+            body = f.read()
+        present, matches = True, body in (_access_keys_only_text(), _access_keys_only_text('ChallengeResponseAuthentication'))
+    except OSError:
+        present = matches = False
+    in_effect = None
+    if present:
+        eff, _l, err = _access_sshd_effective()
+        in_effect = (not err and eff.get('passwordauthentication', '').lower() == 'no'
+                     and _access_kbd_key(eff)[1] == 'no')
+    return {'present': present, 'matches': matches, 'in_effect': in_effect}
+
+
+def _access_keys_only_take_back(why):
+    """Remove the file, reload, and say what happened. The text goes into the error."""
+    try:
+        gone = _access_remove(ACCESS_SSHD_KEYS_ONLY)
+    except OSError as e:
+        return f'{why} | AND THE FILE COULD NOT BE REMOVED: {e}'
+    note = ''
+    if gone:
+        ok, text = _access_sshd_reload()
+        if not ok:
+            note = ' | reload after the removal failed: ' + text
+    return why + note + _access_sshd_after_rollback()
+
+
+def _access_keys_only_on():
+    if _access_keys_only_state()['present']:
+        st = _access_keys_only_state()
+        if st['matches'] and st['in_effect']:
+            return {'ok': True, 'keys_only': st, 'notes': ['SSH keys only was already on']}
+    allowed, why, who = _access_keys_only_check()
+    if not allowed:
+        return {'ok': False, 'refused': True, 'error': why[:600]}
+    sshd = _access_sshd_bin()
+    _eff0, listen0, err0 = _access_sshd_effective()
+    if err0:
+        return {'ok': False, 'refused': True, 'error': err0[:300]}
+    if _access_sshd_unit() is not None and not _access_probe_targets(listen0):
+        return {'ok': False, 'refused': True,
+                'error': 'sshd listens on no address of this box that can be probed: sshd not changed'}
+    kbd = _access_kbd_key(_eff0)[0]
+    try:
+        _write_root_file(ACCESS_SSHD_KEYS_ONLY, _access_keys_only_text(kbd).encode(), 0o600)
+        _access_restorecon(ACCESS_SSHD_KEYS_ONLY)
+        rc, out = _access_run([sshd, '-t'])
+        if rc != 0:
+            return {'ok': False, 'error': _access_keys_only_take_back('sshd -t rejected the file: ' + out[-300:])[:900]}
+        eff, listen, err = _access_sshd_effective()
+        if err:
+            return {'ok': False, 'error': _access_keys_only_take_back(err)[:900]}
+        bad = [k for k in ('passwordauthentication', kbd.lower())
+               if eff.get(k, '').lower() != 'no']
+        if bad:
+            return {'ok': False, 'refused': True, 'error': _access_keys_only_take_back(
+                'an earlier setting wins, so password sign-in would stay on (%s is %s)' % (
+                    bad[0], eff.get(bad[0], 'not set')))[:900]}
+        ok, text = _access_sshd_reload()
+        if not ok:
+            return {'ok': False, 'error': _access_keys_only_take_back(text)[:900]}
+        ok, text = _access_sshd_probe(listen)
+        if not ok:
+            return {'ok': False, 'error': _access_keys_only_take_back(
+                'sshd does not answer after the reload (' + text + ')')[:900]}
+    except Exception as e:                       # a timeout or an OSError part-way is a failed step too
+        return {'ok': False, 'error': _access_keys_only_take_back(f'{type(e).__name__}: {str(e)[:200]}')[:900]}
+    notes = ['SSH keys only is on; keys found for: ' + ', '.join(who)]
+    mb = _access_match_blocks_allow_password()
+    if mb:
+        notes.append('a Match block in %s still lets some users sign in with a password' % ', '.join(sorted(set(mb))))
+    return {'ok': True, 'keys_only': _access_keys_only_state(), 'notes': notes}
+
+
+def _access_keys_only_off():
+    try:
+        gone = _access_remove(ACCESS_SSHD_KEYS_ONLY)
+    except OSError as e:
+        return {'ok': False, 'error': f'{ACCESS_SSHD_KEYS_ONLY}: {e}'}
+    if gone:
+        ok, text = _access_sshd_reload()
+        if not ok:
+            return {'ok': False, 'error': text[:300]}
+    return {'ok': True, 'keys_only': _access_keys_only_state(),
+            'notes': ['SSH keys only is off'] if gone else []}
+
+
+# ── Account lockout and password rules (ops #2977 item 3) ─────────────────────────────────────
+# An opt-in switch on top of Hardened. We never hand-edit /etc/pam.d. The OS tool does it:
+#   Debian, Ubuntu  pam-auth-update with two profiles we ship (check before the password, count after)
+#   Rocky, RHEL     authselect enable-feature with-faillock
+# Values go in /etc/security/faillock.conf (a marked block, other lines kept) and
+# /etc/security/pwquality.conf.d/99-infra-tak.conf. Root is never locked (no even_deny_root) and
+# SSH key sign-in does not run the PAM auth stack, so an admin with a key cannot be shut out.
+ACCESS_PAM_FAILLOCK_CONF = '/etc/security/faillock.conf'
+ACCESS_PAM_PWQUALITY = '/etc/security/pwquality.conf.d/99-infra-tak.conf'
+ACCESS_PAM_PROFILE_DIR = '/usr/share/pam-configs'
+ACCESS_PAM_PROFILE_NAMES = ('infra-tak-faillock-pre', 'infra-tak-faillock')    # before the password, after it
+ACCESS_PAM_PROFILES = {
+    'infra-tak-faillock-pre': (
+        'Name: infra-TAK account lockout (check before the password)\n'
+        'Default: no\n'
+        'Priority: 512\n'
+        'Auth-Type: Primary\n'
+        'Auth:\n'
+        '\trequisite\t\t\tpam_faillock.so preauth\n'),
+    'infra-tak-faillock': (
+        'Name: infra-TAK account lockout (count failures)\n'
+        'Default: no\n'
+        'Priority: 0\n'
+        'Auth-Type: Primary\n'
+        'Auth:\n'
+        '\t[default=die]\t\t\tpam_faillock.so authfail\n'
+        'Account-Type: Primary\n'
+        'Account:\n'
+        '\trequired\t\t\tpam_faillock.so\n'),
+}
+ACCESS_PAM_AUTH = {'debian': '/etc/pam.d/common-auth', 'rhel': '/etc/pam.d/system-auth'}
+ACCESS_PAM_ACCOUNT = {'debian': '/etc/pam.d/common-account', 'rhel': '/etc/pam.d/system-auth'}
+ACCESS_PAM_PASSWORD = {'debian': '/etc/pam.d/common-password', 'rhel': '/etc/pam.d/system-auth'}
+ACCESS_PAM_STATE = '/var/lib/takwerx-broker/pam-policy.json'
+ACCESS_PAM_MODULE_GLOBS = ('/lib/*/security/pam_faillock.so', '/usr/lib/*/security/pam_faillock.so',
+                           '/lib*/security/pam_faillock.so', '/usr/lib*/security/pam_faillock.so')
+ACCESS_PAM_DENY = 5            # failed tries before the lock
+ACCESS_PAM_UNLOCK = 900        # seconds locked, and the window the tries count in
+ACCESS_PAM_MINLEN = 12
+ACCESS_PAM_MINCLASS = 3
+ACCESS_PAM_BEGIN = '# BEGIN infra-TAK (ops #2977): written by the Hardened account lockout switch'
+ACCESS_PAM_END = '# END infra-TAK'
+ACCESS_PAM_TOOL_TIMEOUT = 120
+
+
+def _access_pam_family():
+    return _wazuh_family()
+
+
+def _access_read_text(path, limit=1 << 20):
+    """Text of a plain file root owns (no link followed), or None."""
+    fd, st = _access_open(path)
+    if fd is None:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        return None
+    try:
+        with os.fdopen(fd, 'rb') as f:
+            return f.read(limit).decode('utf-8', 'replace')
+    except OSError:
+        return None
+
+
+ACCESS_PAM_AUTHSELECT_DIR = '/etc/authselect/'
+
+
+def _access_pam_stack_text(path):
+    """Text of a PAM stack file. On Rocky and RHEL /etc/pam.d/system-auth is a link into
+    /etc/authselect: follow it only there, never anywhere else."""
+    try:
+        if path and os.path.islink(path):
+            real = os.path.realpath(path)
+            if real.startswith(ACCESS_PAM_AUTHSELECT_DIR):
+                path = real
+    except OSError:
+        return None
+    return _access_read_text(path)
+
+
+def _access_pam_conf_lines():
+    return ['deny = %d' % ACCESS_PAM_DENY, 'fail_interval = %d' % ACCESS_PAM_UNLOCK,
+            'unlock_time = %d' % ACCESS_PAM_UNLOCK]
+
+
+def _access_pam_block():
+    return ACCESS_PAM_BEGIN + '\n' + ''.join(ln + '\n' for ln in _access_pam_conf_lines()) + ACCESS_PAM_END + '\n'
+
+
+def _access_pam_strip(text):
+    """The file text without our marked block."""
+    lines = text.splitlines(True)
+    out, skip = [], False
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        # A BEGIN line with no END after it is a hand edit: drop the marker line only, never the rest.
+        if s == ACCESS_PAM_BEGIN and any(x.strip() == ACCESS_PAM_END for x in lines[i + 1:]):
+            skip = True
+            continue
+        if skip:
+            if s == ACCESS_PAM_END:
+                skip = False
+            continue
+        if s == ACCESS_PAM_BEGIN:
+            continue
+        out.append(ln)
+    return ''.join(out)
+
+
+def _access_pam_pw_text():
+    return ('# Written by infra-TAK (ops #2977). Turn the account lockout switch off in the console to remove.\n'
+            'minlen = %d\nminclass = %d\n' % (ACCESS_PAM_MINLEN, ACCESS_PAM_MINCLASS))
+
+
+def _access_pam_conf_write():
+    old = _access_read_text(ACCESS_PAM_FAILLOCK_CONF)
+    if old is None and os.path.lexists(ACCESS_PAM_FAILLOCK_CONF):
+        raise OSError('%s is not a plain file root owns' % ACCESS_PAM_FAILLOCK_CONF)
+    base = _access_pam_strip(old or '')
+    if base and not base.endswith('\n'):
+        base += '\n'
+    _write_root_file(ACCESS_PAM_FAILLOCK_CONF, (base + _access_pam_block()).encode(), 0o644)
+    _access_restorecon(ACCESS_PAM_FAILLOCK_CONF)
+
+
+def _access_pam_conf_remove():
+    old = _access_read_text(ACCESS_PAM_FAILLOCK_CONF)
+    if old is None or ACCESS_PAM_BEGIN not in old:
+        return
+    rest = _access_pam_strip(old)
+    if rest.strip():
+        _write_root_file(ACCESS_PAM_FAILLOCK_CONF, rest.encode(), 0o644)
+    else:
+        _access_remove(ACCESS_PAM_FAILLOCK_CONF)
+
+
+def _access_pam_state_load():
+    txt = _access_read_text(ACCESS_PAM_STATE, 4096)
+    try:
+        d = json.loads(txt) if txt else {}
+    except ValueError:
+        d = {}
+    return d if isinstance(d, dict) else {}
+
+
+def _access_pam_active_lines(text):
+    return [ln.strip() for ln in (text or '').splitlines() if ln.strip() and not ln.strip().startswith('#')]
+
+
+def _access_pam_stack_ok(auth, account):
+    """Debian: preauth sits before the first pam_unix line, authfail after it, and the account line is there."""
+    lines = _access_pam_active_lines(auth)
+    unix = [i for i, ln in enumerate(lines) if 'pam_unix.so' in ln]
+    pre = [i for i, ln in enumerate(lines) if 'pam_faillock.so' in ln and 'preauth' in ln]
+    fail = [i for i, ln in enumerate(lines) if 'pam_faillock.so' in ln and 'authfail' in ln]
+    if not unix or not pre or not fail or not (pre[0] < unix[0] < fail[0]):
+        return False
+    return any('pam_faillock.so' in ln for ln in _access_pam_active_lines(account))
+
+
+def _access_pam_state():
+    """The switch as it is on the box now. Reads files only; never raises."""
+    try:
+        fam = _access_pam_family()
+        auth = _access_pam_stack_text(ACCESS_PAM_AUTH.get(fam, '')) if fam in ACCESS_PAM_AUTH else None
+        in_stack = 'pam_faillock.so' in _access_pam_active_lines_text(auth)
+        if fam == 'debian':
+            ours = all(os.path.exists(os.path.join(ACCESS_PAM_PROFILE_DIR, n)) for n in ACCESS_PAM_PROFILE_NAMES)
+        else:
+            ours = bool(_access_pam_state_load().get('authselect'))
+        conf = ACCESS_PAM_BEGIN in (_access_read_text(ACCESS_PAM_FAILLOCK_CONF) or '')
+        pw = os.path.exists(ACCESS_PAM_PWQUALITY)
+        pwtext = _access_pam_stack_text(ACCESS_PAM_PASSWORD.get(fam, '')) if fam in ACCESS_PAM_PASSWORD else None
+        return {'present': bool(ours or conf or pw), 'ours': ours, 'conf': conf, 'password_rules': pw,
+                'in_effect': bool(ours and in_stack and conf), 'lockout_in_stack': in_stack,
+                'pwquality_in_stack': 'pam_pwquality.so' in _access_pam_active_lines_text(pwtext),
+                'deny': ACCESS_PAM_DENY, 'unlock_seconds': ACCESS_PAM_UNLOCK,
+                'minlen': ACCESS_PAM_MINLEN, 'minclass': ACCESS_PAM_MINCLASS}
+    except Exception:
+        return {'present': False, 'ours': False, 'conf': False, 'password_rules': False, 'in_effect': False,
+                'lockout_in_stack': False, 'pwquality_in_stack': False}
+
+
+def _access_pam_active_lines_text(text):
+    return '\n'.join(_access_pam_active_lines(text))
+
+
+def _access_authselect_features(tool):
+    """(ok, set of enabled features, text). ok is False when authselect has no configuration."""
+    rc, out = _access_pkg_run([tool, 'current'], ACCESS_PAM_TOOL_TIMEOUT)
+    if rc != 0 or 'Profile ID' not in out:
+        return False, set(), out[-200:]
+    feats = {ln.strip()[1:].strip() for ln in out.splitlines() if ln.strip().startswith('- ')}
+    return True, feats, out
+
+
+def _access_pam_check():
+    """(allowed, reason or '', names of admin accounts with a usable SSH key). Changes nothing."""
+    fam = _access_pam_family()
+    if fam not in ('debian', 'rhel'):
+        return False, 'this server has no apt-get or dnf: PAM not changed', []
+    allowed, why, who = _access_keys_only_check()
+    if not allowed:
+        return False, ('an admin must be able to sign in with an SSH key first (a key sign-in is never '
+                       'blocked by the lockout): ' + why), []
+    if not any(glob.glob(g) for g in ACCESS_PAM_MODULE_GLOBS):
+        return False, 'pam_faillock.so is not installed on this server: PAM not changed', []
+    ours = _access_pam_state()['ours']
+    if fam == 'debian':
+        if not shutil.which('pam-auth-update', path=BROKER_TRUSTED_PATH) or not os.path.isdir(ACCESS_PAM_PROFILE_DIR):
+            return False, 'pam-auth-update is not on this server: PAM not changed', []
+        auth = _access_pam_stack_text(ACCESS_PAM_AUTH['debian'])
+        acct = _access_pam_stack_text(ACCESS_PAM_ACCOUNT['debian'])
+        for txt in (auth, acct):
+            if txt is None or 'pam_unix.so' not in txt or '"Primary" block' not in txt:
+                return False, ('the PAM files are not the ones pam-auth-update writes (set up by hand?): '
+                               'PAM not changed'), []
+        if 'pam_faillock.so' in _access_pam_active_lines_text(auth) and not ours:
+            return False, 'the server already has an account lockout set up outside Hardened: PAM not changed', []
+    else:
+        tool = shutil.which('authselect', path=BROKER_TRUSTED_PATH)
+        if not tool:
+            return False, 'authselect is not on this server: PAM not changed', []
+        ok, feats, text = _access_authselect_features(tool)
+        if not ok:
+            return False, 'authselect has no active profile (%s): PAM not changed' % text[:120], []
+        rc, out = _access_pkg_run([tool, 'check'], ACCESS_PAM_TOOL_TIMEOUT)
+        if rc != 0:
+            return False, 'authselect check fails (%s): PAM not changed' % out[-120:].replace('\n', ' '), []
+        auth = _access_pam_stack_text(ACCESS_PAM_AUTH['rhel'])
+        if ('with-faillock' in feats or 'pam_faillock.so' in _access_pam_active_lines_text(auth)) and not ours:
+            return False, 'the server already has an account lockout set up outside Hardened: PAM not changed', []
+    return True, '', who
+
+
+def _access_pam_remove_all():
+    """Take everything back. Returns a list of problems (empty when clean). A no-op when we never turned it on."""
+    problems = []
+    fam = _access_pam_family()
+    if fam == 'debian':
+        have = [n for n in ACCESS_PAM_PROFILE_NAMES if os.path.exists(os.path.join(ACCESS_PAM_PROFILE_DIR, n))]
+        if have:
+            tool = shutil.which('pam-auth-update', path=BROKER_TRUSTED_PATH)
+            if not tool:
+                problems.append('pam-auth-update is missing: the lockout profiles stay')
+            else:
+                for n in have:
+                    rc, out = _access_pkg_run([tool, '--remove', n], ACCESS_PAM_TOOL_TIMEOUT)
+                    if rc != 0 and 'pam_faillock.so' in _access_pam_active_lines_text(
+                            _access_pam_stack_text(ACCESS_PAM_AUTH['debian'])):
+                        problems.append('pam-auth-update --remove %s: %s' % (n, out[-120:].replace('\n', ' ')))
+            if not problems:
+                for n in have:
+                    try:
+                        _access_remove(os.path.join(ACCESS_PAM_PROFILE_DIR, n))
+                    except OSError as e:
+                        problems.append('%s: %s' % (n, e))
+    elif fam == 'rhel' and _access_pam_state_load().get('authselect'):
+        tool = shutil.which('authselect', path=BROKER_TRUSTED_PATH)
+        if not tool:
+            problems.append('authselect is missing: the lockout feature stays')
+        else:
+            ok, feats, text = _access_authselect_features(tool)
+            if ok and 'with-faillock' in feats:
+                rc, out = _access_pkg_run([tool, 'disable-feature', 'with-faillock'], ACCESS_PAM_TOOL_TIMEOUT)
+                if rc != 0:
+                    problems.append('authselect disable-feature: %s' % out[-120:].replace('\n', ' '))
+            if not problems:
+                try:
+                    _access_remove(ACCESS_PAM_STATE)
+                except OSError as e:
+                    problems.append('%s: %s' % (ACCESS_PAM_STATE, e))
+    if problems:               # the stack may still call pam_faillock: keep our values in place
+        return problems
+    for fn in (_access_pam_conf_remove, lambda: _access_remove(ACCESS_PAM_PWQUALITY)):
+        try:
+            fn()
+        except OSError as e:
+            problems.append(str(e)[:120])
+    return problems
+
+
+def _access_pam_take_back(why):
+    problems = _access_pam_remove_all()
+    if problems:
+        return why + ' | NOT ALL PUT BACK: ' + '; '.join(problems)[:300]
+    return why
+
+
+def _access_pam_on():
+    stt = _access_pam_state()
+    if stt['ours'] and stt['in_effect']:
+        return {'ok': True, 'pam_policy': stt, 'notes': ['Account lockout and password rules were already on']}
+    allowed, why, who = _access_pam_check()
+    if not allowed:
+        return {'ok': False, 'refused': True, 'error': why[:600]}
+    fam = _access_pam_family()
+    try:
+        _access_pam_conf_write()
+        _write_root_file(ACCESS_PAM_PWQUALITY, _access_pam_pw_text().encode(), 0o644)
+        _access_restorecon(ACCESS_PAM_PWQUALITY)
+        if fam == 'debian':
+            tool = shutil.which('pam-auth-update', path=BROKER_TRUSTED_PATH)
+            for n in ACCESS_PAM_PROFILE_NAMES:
+                _write_root_file(os.path.join(ACCESS_PAM_PROFILE_DIR, n), ACCESS_PAM_PROFILES[n].encode(), 0o644)
+                _access_restorecon(os.path.join(ACCESS_PAM_PROFILE_DIR, n))
+            for n in ACCESS_PAM_PROFILE_NAMES:
+                rc, out = _access_pkg_run([tool, '--enable', n], ACCESS_PAM_TOOL_TIMEOUT)
+                if rc != 0:
+                    return {'ok': False, 'error': _access_pam_take_back(
+                        'pam-auth-update --enable %s failed: %s' % (n, out[-200:].replace('\n', ' ')))[:900]}
+            if not _access_pam_stack_ok(_access_pam_stack_text(ACCESS_PAM_AUTH['debian']),
+                                        _access_pam_stack_text(ACCESS_PAM_ACCOUNT['debian'])):
+                return {'ok': False, 'error': _access_pam_take_back(
+                    'the PAM files do not look right after the change (local edits kept pam-auth-update out?)')[:900]}
+        else:
+            tool = shutil.which('authselect', path=BROKER_TRUSTED_PATH)
+            _write_root_file(ACCESS_PAM_STATE, json.dumps({'authselect': True}).encode(), 0o600)
+            rc, out = _access_pkg_run([tool, 'enable-feature', 'with-faillock'], ACCESS_PAM_TOOL_TIMEOUT)
+            if rc != 0:
+                return {'ok': False, 'error': _access_pam_take_back(
+                    'authselect enable-feature with-faillock failed: ' + out[-200:].replace('\n', ' '))[:900]}
+            rc, out = _access_pkg_run([tool, 'check'], ACCESS_PAM_TOOL_TIMEOUT)
+            auth = _access_pam_stack_text(ACCESS_PAM_AUTH['rhel'])
+            if rc != 0 or 'pam_faillock.so' not in _access_pam_active_lines_text(auth):
+                return {'ok': False, 'error': _access_pam_take_back(
+                    'authselect check fails or pam_faillock is not in the stack after the change')[:900]}
+    except Exception as e:                       # a timeout or an OSError part-way is a failed step too
+        return {'ok': False, 'error': _access_pam_take_back('%s: %s' % (type(e).__name__, str(e)[:200]))[:900]}
+    stt = _access_pam_state()
+    notes = ['Account lockout is on: %d failed tries lock a password sign-in for %d minutes (root is never '
+             'locked; SSH key sign-in is not blocked, but a locked account cannot use sudo with a password until the time ends). Password rules: at least %d characters, %d kinds.'
+             % (ACCESS_PAM_DENY, ACCESS_PAM_UNLOCK // 60, ACCESS_PAM_MINLEN, ACCESS_PAM_MINCLASS)]
+    if not stt['pwquality_in_stack']:
+        notes.append('pam_pwquality is not in the password stack of this server: the password rules do not apply')
+    return {'ok': True, 'pam_policy': stt, 'notes': notes}
+
+
+def _access_pam_off():
+    problems = _access_pam_remove_all()
+    if problems:
+        return {'ok': False, 'error': '; '.join(problems)[:600]}
+    return {'ok': True, 'pam_policy': _access_pam_state(), 'notes': ['Account lockout and password rules are off']}
+
+
+
+# ── auditd (ops #2977 item 2): Hardened installs auditd and turns it on where the OS has not ──
+# Fixed argv only. No package name, path or option comes from a request. Revert leaves auditd
+# alone (you do not un-audit; on Rocky and RHEL systemd refuses to stop auditd anyway).
+ACCESS_AUDITD_APT_LOCK_WAIT = 300
+ACCESS_AUDITD_INSTALL_TIMEOUT = 600
+
+
+def _access_pkg_run(argv, timeout=600):
+    """Run a package manager with a fixed argv. Absolute binary, fixed environment."""
+    exe = shutil.which(os.path.basename(argv[0]), path=BROKER_TRUSTED_PATH)
+    if not exe:
+        return 127, f'{argv[0]} not found'
+    env = {'PATH': BROKER_TRUSTED_PATH, 'LC_ALL': 'C', 'DEBIAN_FRONTEND': 'noninteractive'}
+    try:
+        r = subprocess.run([exe] + list(argv[1:]), capture_output=True, text=True, timeout=timeout,
+                           cwd='/', env=env)
+    except subprocess.TimeoutExpired:
+        return 124, f'{argv[0]} did not finish in {timeout}s'
+    except OSError as e:
+        return 126, f'{argv[0]} could not run: {e}'
+    return r.returncode, ((r.stdout or '') + (r.stderr or '')).strip()
+
+
+def _access_auditd_state():
+    """What auditd looks like now: installed, active (running), enabled (starts at boot)."""
+    installed = bool(shutil.which('auditd', path=BROKER_TRUSTED_PATH))
+    sc = shutil.which('systemctl', path=BROKER_TRUSTED_PATH)
+    active = enabled = False
+    if installed and sc:
+        try:
+            rc, out = _access_run([sc, 'is-active', 'auditd'], timeout=20)
+            active = rc == 0 and out.strip() == 'active'
+            rc, out = _access_run([sc, 'is-enabled', 'auditd'], timeout=20)
+            enabled = rc == 0 and out.strip().split('\n')[0] in ('enabled', 'enabled-runtime', 'static',
+                                                                    'alias', 'indirect', 'generated')
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return {'installed': installed, 'active': active, 'enabled': enabled}
+
+
+def _access_auditd_install():
+    """Install the package with a fixed argv. Returns an error text, or '' when it worked."""
+    fam = _wazuh_family()
+    if fam == 'debian':
+        install = ['apt-get', '-o', f'DPkg::Lock::Timeout={ACCESS_AUDITD_APT_LOCK_WAIT}',
+                   'install', '-y', '-q', 'auditd']
+        rc, out = _access_pkg_run(install, ACCESS_AUDITD_INSTALL_TIMEOUT)
+        if rc != 0 and 'Unable to locate package' in out:     # a box that never ran apt-get update
+            _access_pkg_run(['apt-get', '-o', f'DPkg::Lock::Timeout={ACCESS_AUDITD_APT_LOCK_WAIT}',
+                             'update', '-q'], ACCESS_AUDITD_INSTALL_TIMEOUT)
+            rc, out = _access_pkg_run(install, ACCESS_AUDITD_INSTALL_TIMEOUT)
+    elif fam == 'rhel':
+        mgr = 'dnf' if shutil.which('dnf', path=BROKER_TRUSTED_PATH) else 'yum'
+        rc, out = _access_pkg_run([mgr, '-y', '-q', 'install', 'audit'], ACCESS_AUDITD_INSTALL_TIMEOUT)
+    else:
+        return 'no apt-get or dnf on this server'
+    if rc != 0:
+        return ('the package install failed: ' + out[-200:].replace('\n', ' '))[:260]
+    return ''
+
+
+def _access_auditd_apply():
+    """Idempotent. Never a failure of the whole Hardened apply: a box that cannot get the package
+    (no network, no repo) answers ok with `skipped` text and the console shows it."""
+    notes = []
+    stt = _access_auditd_state()
+    if not stt['installed']:
+        err = _access_auditd_install()
+        stt = _access_auditd_state()
+        if err or not stt['installed']:
+            return {'ok': True, 'auditd': stt, 'skipped': err or 'auditd is not on the server after the install',
+                    'notes': notes}
+        notes.append('auditd installed')
+    sc = shutil.which('systemctl', path=BROKER_TRUSTED_PATH)
+    if not sc:
+        return {'ok': True, 'auditd': stt, 'skipped': 'no systemctl on this server', 'notes': notes}
+    problems = []
+    try:
+        if not stt['enabled']:
+            rc, out = _access_run([sc, 'enable', 'auditd'], timeout=60)
+            if rc != 0 and not _access_auditd_state()['enabled']:
+                problems.append('enable: ' + out[-120:].replace('\n', ' '))
+            else:
+                notes.append('auditd enabled at boot')
+        if not stt['active']:
+            rc, out = _access_run([sc, 'start', 'auditd'], timeout=60)
+            if rc != 0 and not _access_auditd_state()['active']:
+                problems.append('start: ' + out[-120:].replace('\n', ' '))
+            else:
+                notes.append('auditd started')
+    except (OSError, subprocess.TimeoutExpired) as e:
+        problems.append(f'{type(e).__name__}: {str(e)[:100]}')
+    stt = _access_auditd_state()
+    out = {'ok': True, 'auditd': stt, 'notes': notes}
+    if problems or not stt['active']:
+        out['skipped'] = ('auditd is not running: ' + '; '.join(problems))[:260]
+    return out
+
+
 def _do_access_harden(req):
     action = req.get('action')
     with _ACCESS_LOCK:
@@ -11524,6 +12353,24 @@ def _do_access_harden(req):
             return _access_status()
         if action == 'apply':
             return _access_apply()
+        if action == 'auditd':
+            return _access_auditd_apply()
+        if action == 'ssh_keys_only_check':
+            allowed, why, who = _access_keys_only_check()
+            return {'ok': True, 'allowed': allowed, 'reason': why[:600], 'accounts': who,
+                    'keys_only': _access_keys_only_state()}
+        if action == 'ssh_keys_only_on':
+            return _access_keys_only_on()
+        if action == 'ssh_keys_only_off':
+            return _access_keys_only_off()
+        if action == 'pam_policy_check':
+            allowed, why, who = _access_pam_check()
+            return {'ok': True, 'allowed': allowed, 'reason': why[:600], 'accounts': who,
+                    'pam_policy': _access_pam_state()}
+        if action == 'pam_policy_on':
+            return _access_pam_on()
+        if action == 'pam_policy_off':
+            return _access_pam_off()
         problems = _access_revert_files(_access_state_load())
         if not problems:
             _access_remove(ACCESS_STATE)
