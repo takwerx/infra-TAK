@@ -80,7 +80,7 @@ PLAIN_CC = '<connection url="jdbc:postgresql://10.0.0.5:5432/cot" username="mart
 
 
 def _retrofit(sessions, seen_as=CORE):
-    box = types.SimpleNamespace(removed=0, restarts=0, state='', cc=PLAIN_CC, sql=[])
+    box = types.SimpleNamespace(removed=0, restarts=0, state='', cc=PLAIN_CC, sql=[], link_failed=[])
 
     def ssh_probe(s1, cmd, timeout=30):
         if 'echo SSH_OK' in cmd:
@@ -119,6 +119,7 @@ def _retrofit(sessions, seen_as=CORE):
         '_read_priv': lambda p: box.cc, '_write_priv': lambda p, c: setattr(box, 'cc', c),
         '_coreconfig_db_tls_converge': lambda cc, s=None: cc.replace('"/>', '" sslEnabled="true"/>'),
         '_ensure_db_tls_rootcert': lambda s=None: 'ok',
+        '_split_db_link_failed': box.link_failed.append,
     }
     ns = app_ns.load('_migrate_split_db_tls_run', **stubs)
     box.result = ns['_migrate_split_db_tls_run'](settle_s=0)
@@ -173,6 +174,7 @@ def test_a_plain_tak_server_is_still_rolled_back():
     box = _retrofit([(CORE, JDBC, 0)])
     assert box.removed == 0 and box.result == 'rolled-back'
     assert box.cc == PLAIN_CC
+    assert box.link_failed == ['10.0.0.5']
 
 
 # ---- the external database URL ----------------------------------------------------------------
