@@ -94361,10 +94361,19 @@ def _detect_authentik_ldap_spiral(plog=None):
     return spiraling, evidence
 
 
-def _rewrite_ldap_compose_to_fqdn(compose_text, fqdn, host_gateway=True, verify_tls=False):
+def _rewrite_ldap_compose_to_fqdn(compose_text, fqdn, host_gateway=True, verify_tls=False, link_name=False):
     """Rewrite the `ldap:` service block in docker-compose.yml so the LDAP outpost
     routes via Caddy/FQDN: sets `AUTHENTIK_HOST: https://<fqdn>` and ensures
     `extra_hosts: - "<fqdn>:host-gateway"` is present. Returns (new_text, image_seen).
+
+    link_name=True (ops #2756, Authentik on a second server): the outpost keeps talking to the
+    Authentik server inside that host's own docker network, but under the public name: the block
+    gets `links: - server:<fqdn>` and `AUTHENTIK_HOST: http://<fqdn>:9000`. The cookie Authentik
+    sets is for the public name (AUTHENTIK_COOKIE_DOMAIN), so the outpost's cookie jar keeps it
+    and the bind flow ends, which the inside name `authentik-server-1` does not ('exceeded stage
+    recursion depth'). No Caddy and no certificate on the way, so it works on a self-signed or
+    not yet issued certificate too. Only `server:<name>` link lines are replaced (a changed
+    domain), and `extra_hosts` and `AUTHENTIK_INSECURE` stay as they are.
 
     host_gateway=False (ops #1613, Authentik on a second server): only the AUTHENTIK_HOST
     line changes. Caddy runs on the console, not on that host, so mapping the name to
@@ -94414,14 +94423,46 @@ def _rewrite_ldap_compose_to_fqdn(compose_text, fqdn, host_gateway=True, verify_
     if ldap_start < 0 or not ldap_has_ldap_image:
         return compose_text, False
 
+    # link_name: the old `links:` key and its `- server[:name]` items are dropped (a changed
+    # domain, a rerun); any other link item is kept, moved into the one new `links:` block that
+    # goes right after the image line. An inline `links: [..]` is not rewritten: two `links:`
+    # keys would be invalid, so the compose is left as it is.
+    kept_links = []
+    if link_name:
+        _in_l = False
+        for line in lines[ldap_start:ldap_end]:
+            if _re.match(r'^    links:\s*$', line):
+                _in_l = True
+                continue
+            if _re.match(r'^    links:\s*\S', line):
+                return compose_text, False
+            if _in_l and _re.match(r'^      - ', line):
+                if not _re.match(r'^      - server(:[^\s]*)?\s*$', line):
+                    kept_links.append(line if line.endswith('\n') else line + '\n')
+                continue
+            _in_l = False
+
     new_lines = []
     extra_hosts_inserted = False
+    in_links = False
     for i, line in enumerate(lines):
         if i < ldap_start or i >= ldap_end:
             new_lines.append(line)
             continue
+        if link_name:
+            if _re.match(r'^    links:\s*$', line):
+                in_links = True
+                continue
+            if in_links:
+                if _re.match(r'^      - ', line):
+                    continue
+                in_links = False
         if 'image: ghcr.io/goauthentik/ldap' in line:
             new_lines.append(line)
+            if link_name:
+                new_lines.append('    links:\n')
+                new_lines.append(f'      - server:{fqdn}\n')
+                new_lines.extend(kept_links)
             if host_gateway and not ldap_has_extra_hosts and not extra_hosts_inserted:
                 new_lines.append('    extra_hosts:\n')
                 new_lines.append(f'      - "{fqdn}:host-gateway"\n')
@@ -94429,7 +94470,8 @@ def _rewrite_ldap_compose_to_fqdn(compose_text, fqdn, host_gateway=True, verify_
             continue
         if 'AUTHENTIK_HOST:' in line:
             indent = line[:len(line) - len(line.lstrip())]
-            new_lines.append(f'{indent}AUTHENTIK_HOST: {_pub_url(fqdn)}\n')
+            _host_val = f'http://{fqdn}:9000' if link_name else _pub_url(fqdn)
+            new_lines.append(f'{indent}AUTHENTIK_HOST: {_host_val}\n')
             continue
         if verify_tls and 'AUTHENTIK_INSECURE:' in line:
             indent = line[:len(line) - len(line.lstrip())]
@@ -94708,6 +94750,42 @@ def _ldap_fqdn_move_failed(fqdn, cert_sha256, outcome, now=None):
 _LDAP_INTERNAL_ROUTE_LINE = 'AUTHENTIK_HOST: http://authentik-server-1:9000'
 
 
+def _ldap_block_route(compose_text, fqdn):
+    """Where the LDAP outpost of an Authentik compose points (ops #2756). Looks only inside the
+    `ldap:` service block. Returns one of:
+      'internal'  AUTHENTIK_HOST is the inside name http://authentik-server-1:9000 (fails binds)
+      'link'      http://<fqdn>:9000 plus `links: - server:<fqdn>` for the CURRENT public name
+      'link-old'  the same link route, but for an earlier public name (the domain changed)
+      'other'     anything else (an https name from the earlier move, an operator's own line)
+      ''          no ldap block or no AUTHENTIK_HOST line"""
+    import re as _re
+    in_ldap = False
+    host_val = ''
+    links = set()
+    for line in (compose_text or '').splitlines():
+        if line.startswith('  ldap:'):
+            in_ldap = True
+            continue
+        if in_ldap and _re.match(r'^  [a-z_-]+:\s*$', line):
+            break
+        if not in_ldap:
+            continue
+        m = _re.match(r'^\s+AUTHENTIK_HOST:\s*["\']?([^\s"\']+)', line)
+        if m:
+            host_val = m.group(1)
+        m = _re.match(r'^\s+-\s*["\']?server:([^\s"\']+)', line)
+        if m:
+            links.add(m.group(1))
+    if not host_val:
+        return ''
+    if host_val == 'http://authentik-server-1:9000':
+        return 'internal'
+    m = _re.match(r'^http://([^/:\s]+):9000/?$', host_val)
+    if m and m.group(1) in links:
+        return 'link' if m.group(1) == fqdn else 'link-old'
+    return 'other'
+
+
 def _remote_authentik_cfg():
     """The Authentik deployment config when Authentik runs on a SECOND server (ops #1613),
     else None. The same test `_test_ldap_bind` and `_get_authentik_upstream` use."""
@@ -94737,9 +94815,8 @@ def _remote_ldap_route_hint(ak_cfg=None):
     host = (ak_cfg.get('remote', {}).get('host') or '').strip()
     name = _get_authentik_host(load_settings()) or 'the Authentik name'
     return (f"The LDAP part of Authentik on {host} still uses the inside route (http://authentik-server-1:9000), "
-            f"which fails every password sign-in. The console moves it to https://{name} when that name has a "
-            f"DNS record and a valid certificate and {host} can reach it on port 443. "
-            f"Fix those, then press Resync LDAP to TAK Server.")
+            f"which fails every password sign-in. The console moves it to the public name {name} inside {host} "
+            f"(no DNS record or certificate needed for that). Press Resync LDAP to TAK Server to move it now.")
 
 
 _REMOTE_LDAP_MOVE_LOCK = threading.Lock()
@@ -94755,17 +94832,19 @@ def _ensure_remote_authentik_ldap_outpost_on_fqdn(plog, ak_cfg, require_tak=True
     Server with a password and QR enrollment fails; certificate clients keep working. The
     one-server move never ran here: `~/authentik` does not exist on the console.
 
-    Same steps as the one-server move, run over SSH, with the same checks, wait and way back:
-      - only the exact inside-route line moves; an operator's own https line is left alone;
-      - the name needs a DNS A record and a valid certificate on the console's Caddy
-        (`_ldap_outpost_fqdn_precheck`), and the second server must reach it on 443 and
-        trust that certificate (curl without -k, run on that server);
+    ops #2756: the first fix moved the outpost to `https://<name>` through the console's Caddy.
+    That needs a DNS record and a trusted certificate, so on a self-signed or new name it was
+    skipped and every bind kept failing (rc=49). The move now stays inside the Authentik host:
+    the ldap service gets `links: - server:<name>` and `AUTHENTIK_HOST: http://<name>:9000`
+    (`_rewrite_ldap_compose_to_fqdn(link_name=True)`). The outpost talks to the Authentik server
+    over that host's own docker network, under the public name that the server's cookie domain
+    (AUTHENTIK_COOKIE_DOMAIN) fits, so the flow cookie is kept and the bind ends. No Caddy, no
+    DNS, no certificate on the way, and no network hop to verify.
+      - an inside-route line moves, and so does a link route for an earlier name (the domain
+        changed); an operator's own https line, or the https move of ops #1613, is left alone;
       - a failed move backs off (`_ldap_fqdn_move_backoff`); force skips the back-off only;
       - the outpost must connect its websocket within 2 minutes, else the old compose is put
         back and the container recreated.
-    Differences, each because the hop now crosses the network: no `extra_hosts` line (Caddy is
-    on the console, not on that host) and the outpost verifies Caddy's certificate
-    (`AUTHENTIK_INSECURE: "false"`; its token and every password bind travel that hop).
     One move at a time in this console (monitor, deploy and Connect LDAP can overlap).
     After any recreate TAK Server is healed the way the one-server monitor does (a recreated
     outpost leaves TAK's 8443 side without groups, ops #1000)."""
@@ -94863,37 +94942,28 @@ def _ensure_remote_authentik_ldap_outpost_on_fqdn(plog, ak_cfg, require_tak=True
         if not ok or 'ldap:' not in (compose_text or ''):
             _skip(f"  proactive routing (remote): could not read {compose_rel} on {host} — skipping")
             return
-        if _LDAP_INTERNAL_ROUTE_LINE not in compose_text:
-            _skip("  proactive routing (remote): outpost already on FQDN — skipping (already correct)")
+        _route = _ldap_block_route(compose_text, fqdn)
+        if _route == 'link':
+            _skip("  proactive routing (remote): outpost already on the public name inside the host — skipping (already correct)")
+            return
+        if _route not in ('internal', 'link-old'):
+            _skip("  proactive routing (remote): outpost already on its own FQDN route — skipping (already correct)")
+            return
+        if not re.search(r'(?m)^  server:\s*$', compose_text):
+            _skip(f"  proactive routing (remote): no `server` service in the compose on {host} — skipping")
             return
 
-        ok, problem, cert_sha = _ldap_outpost_fqdn_precheck(fqdn)
-        if not ok:
-            _skip(f"  proactive routing (remote): {problem} — leaving the outpost on {host} on internal routing, not "
-                  f"recreating it (the move would fail TLS and roll back); retried once DNS/certificate are fixed")
-            return
         if not force:
-            left, st = _ldap_fqdn_move_backoff(fqdn, cert_sha)
+            left, st = _ldap_fqdn_move_backoff(fqdn, '')
             if left:
-                _skip(f"  proactive routing (remote): moving the outpost to {_pub_url(fqdn)} failed {st.get('fails')}x with "
-                      f"this certificate — backing off until "
+                _skip(f"  proactive routing (remote): moving the outpost to http://{fqdn}:9000 inside {host} failed {st.get('fails')}x — "
+                      f"backing off until "
                       f"{time.strftime('%a %H:%M %Z', time.localtime(float(st.get('retry_after') or 0)))} "
                       f"('Resync LDAP to TAK Server' tries now)")
                 return
-        # The outpost reaches Caddy on the console by its public name, so the second server
-        # must resolve it, reach it on 443 AND trust its certificate (no -k: the outpost will
-        # verify it too). Checked before anything is restarted.
-        _pok, _pout = _module_run(
-            ak_cfg, f"curl -s -o /dev/null -m 8 -w '%{{http_code}}' {shlex.quote(_pub_url(fqdn) + '/-/health/live/')}",
-            timeout=20)
-        _code = ((_pout or '').strip().splitlines() or [''])[-1].strip()
-        if not _pok or _code in ('', '000'):
-            _skip(f"  proactive routing (remote): {host} cannot reach {_pub_url(fqdn)} with a trusted certificate "
-                  f"(DNS, port 443 or the certificate, checked from that server) — leaving the outpost on internal routing; retried later")
-            return
         _skip_state._last_skip = None  # an attempt: log the next skip again
 
-        plog(f"  proactive routing (remote): {host} reaches {_pub_url(fqdn)} with a trusted certificate (HTTP {_code}) — migrating outpost to FQDN")
+        plog(f"  proactive routing (remote): moving the outpost on {host} to the public name {fqdn} inside the host (was: {_route}) — no DNS or certificate needed")
         _stamp = int(time.time())
         backup = f'{compose_rel}.bak.proactive-routing.{_stamp}'
         _bok, _bout = _module_run(ak_cfg, f'(umask 077; cp {compose_rel} {backup})', timeout=20)
@@ -94902,9 +94972,9 @@ def _ensure_remote_authentik_ldap_outpost_on_fqdn(plog, ak_cfg, require_tak=True
             return
         plog(f"  proactive routing (remote): backed up compose on {host} to {backup} (mode 600)")
 
-        new_text, ldap_image_seen = _rewrite_ldap_compose_to_fqdn(compose_text, fqdn, host_gateway=False, verify_tls=True)
+        new_text, ldap_image_seen = _rewrite_ldap_compose_to_fqdn(compose_text, fqdn, host_gateway=False, verify_tls=False, link_name=True)
         if not ldap_image_seen:
-            plog("  proactive routing (remote): LDAP image line not found in compose — aborting (no changes)")
+            plog("  proactive routing (remote): could not rewrite the LDAP service in the compose — aborting (no changes)")
             return
         moved['old'], moved['backup'] = compose_text, backup
         _wok, _wout = _put_compose(new_text)
@@ -94913,7 +94983,7 @@ def _ensure_remote_authentik_ldap_outpost_on_fqdn(plog, ak_cfg, require_tak=True
             _rollback(compose_text, backup, recreate=False)
             moved['old'] = None
             return
-        plog(f"  proactive routing (remote): rewrote LDAP service on {host} → AUTHENTIK_HOST={_pub_url(fqdn)}, certificate checked")
+        plog(f"  proactive routing (remote): rewrote LDAP service on {host} → AUTHENTIK_HOST=http://{fqdn}:9000 with link server:{fqdn}")
 
         plog("  proactive routing (remote): recreating LDAP container only (server/worker/db untouched)...")
         _rok, _rout = _recreate('ldap-fqdn-move')
@@ -94921,7 +94991,7 @@ def _ensure_remote_authentik_ldap_outpost_on_fqdn(plog, ak_cfg, require_tak=True
             plog(f"  ⚠ proactive routing (remote): LDAP recreate failed, restoring backup: {(_rout or '')[-300:]}")
             _rollback(compose_text, backup)
             moved['old'] = None
-            _wait = _ldap_fqdn_move_failed(fqdn, cert_sha, 'recreate_failed')
+            _wait = _ldap_fqdn_move_failed(fqdn, '', 'recreate_failed')
             plog(f"  proactive routing (remote): next automatic try in {_wait // 3600}h")
             _tak_heal('move rolled back')
             return
@@ -94941,7 +95011,7 @@ def _ensure_remote_authentik_ldap_outpost_on_fqdn(plog, ak_cfg, require_tak=True
                 break
 
         if connected and not has_tls_err and not has_route_err:
-            plog(f"  ✓ proactive routing (remote): LDAP outpost on {host} healthy on {_pub_url(fqdn)} via Caddy")
+            plog(f"  ✓ proactive routing (remote): LDAP outpost on {host} healthy on http://{fqdn}:9000 (inside the host)")
             moved['done'] = True
             try:
                 s = load_settings()
@@ -94960,8 +95030,8 @@ def _ensure_remote_authentik_ldap_outpost_on_fqdn(plog, ak_cfg, require_tak=True
              f"route_err={has_route_err}) — restoring backup")
         _rollback(compose_text, backup)
         moved['old'] = None
-        _wait = _ldap_fqdn_move_failed(fqdn, cert_sha, 'validation_failed')
-        plog(f"  proactive routing (remote): restored LDAP routing on {host} to internal direct (FQDN path not viable; "
+        _wait = _ldap_fqdn_move_failed(fqdn, '', 'validation_failed')
+        plog(f"  proactive routing (remote): restored the earlier LDAP routing on {host} (public-name route not viable; "
              f"next automatic try in {_wait // 3600}h)")
         _tak_heal('move rolled back')
     except Exception as e:
