@@ -39145,14 +39145,11 @@ def guarddog_update():
         return jsonify({'success': False, 'error': str(e)[:300]}), 500
 
 
-@app.route('/api/guarddog/uninstall', methods=['POST'])
-@login_required
-def guarddog_uninstall():
-    data = request.json or {}
-    password = data.get('password', '')
-    auth = load_auth()
-    if not auth.get('password_hash') or not check_password_hash(auth['password_hash'], password):
-        return jsonify({'error': 'Invalid admin password'}), 403
+def _guarddog_remove_all():
+    """Stop, disable and delete everything the Guard Dog deploy installs: every timer and its service,
+    the extra units, the scripts last. Shared by the Guard Dog Uninstall button and the console's full
+    uninstall (ops #2997: full uninstall left takretentionguard.timer on; it failed every 15 minutes
+    because the cot database was gone). Needs no password: each caller checks its own."""
     timers = _guarddog_timer_list()
     for t in timers:
         subprocess.run(_sudo_wrap(['systemctl', 'stop', t]), capture_output=True, timeout=5)
@@ -39188,6 +39185,17 @@ def guarddog_uninstall():
     if os.path.exists('/opt/tak-guarddog'):
         subprocess.run(_sudo_wrap(['rm', '-rf', '/opt/tak-guarddog']), capture_output=True, timeout=30)
     subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=10)
+
+
+@app.route('/api/guarddog/uninstall', methods=['POST'])
+@login_required
+def guarddog_uninstall():
+    data = request.json or {}
+    password = data.get('password', '')
+    auth = load_auth()
+    if not auth.get('password_hash') or not check_password_hash(auth['password_hash'], password):
+        return jsonify({'error': 'Invalid admin password'}), 403
+    _guarddog_remove_all()
     return jsonify({'success': True})
 
 # ── v10.1.30: notification pause (operator-requested 2026-08-12) ──────────────
@@ -144248,6 +144256,17 @@ def run_full_uninstall():
     try:
         settings = load_settings()
         pkg_mgr = settings.get('pkg_mgr', 'apt')
+
+        # 0. Guard Dog — ops #2997: it was never removed here. Its timers kept running with the services
+        # gone: takretentionguard.service failed every 15 minutes (no `cot` database), and the other
+        # guards would restart Authentik, PostgreSQL or TAK Server while they were being removed. So it
+        # goes FIRST. The next TAK Server deploy installs it again.
+        plog("━━━ Guard Dog ━━━")
+        try:
+            _guarddog_remove_all()
+            plog("✓ Guard Dog removed")
+        except Exception as e:
+            plog(f"⚠ Guard Dog removal error (non-fatal): {e}")
 
         # 1. MediaMTX
         plog("━━━ MediaMTX ━━━")
