@@ -33,9 +33,13 @@ import base64
 import hashlib
 import importlib.util
 import pathlib
+import re
+import subprocess
 import time
 
 import pytest
+
+import app_ns
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
@@ -120,6 +124,12 @@ def _detached(tag, cmd, old=False):
     return f'{pw}{cmd}; echo $? > /tmp/{tag}.rc'
 
 
+HEALTH = '/opt/tak/health/takserver-db/critical_file_'
+READABLE, WRITE = 'for f; do [ -r "$f" ] || echo "$f"; done', 'printf "%s" "$1" > "$2"'
+LIST_BODY = ('# files\n\n/opt/tak/configure.sh\n'
+             '# not in this image, skipped by infra-TAK: /usr/share/crypto-policies/back-ends/FIPS/openssl.config\n')
+SUMS_BODY = 'a' * 64 + ' */opt/tak/configure.sh\n' + 'b' * 64 + ' */usr/share/crypto-policies/x.config\n'
+
 SENT = [
     # TAK Server database, as postgres (_pg_exec)
     PG('psql', '-tAX', '-d', 'postgres', '-c', SQL), PG('psql', '-tAX', '-d', 'cot', '-p', '5432', '-c', SQL),
@@ -149,6 +159,12 @@ SENT = [
     X('-e', 'PGPASSWORD=x y=z', TAK, RPM + '/psql', *MARTI, '-tAX', '-c', SQL),
     *[X('-d', '-e', 'PGPASSWORD=x', TAK, 'sh', '-c', _detached(t, RPM + c, old=True)) for t, c in (
         ('cot_export', EXPORT_CMD), ('cot_import', IMPORT_CMD))],
+    # TAK Server database, the repair of the image's own health check (10.2.14 and later)
+    X(TAK, 'cat', HEALTH + 'list.txt'), X(TAK, 'cat', HEALTH + 'checksums.txt'),
+    X(TAK, 'bash', '-c', READABLE, '_', '/opt/tak/configure.sh', '/usr/share/x'),
+    X(TAK, 'bash', '-c', WRITE, '_', LIST_BODY, HEALTH + 'list.txt'),
+    X(TAK, 'bash', '-c', WRITE, '_', SUMS_BODY, HEALTH + 'checksums.txt'),
+    X(TAK, 'sha256sum', '-c', HEALTH + 'checksums.txt'), X(TAK, 'sha256sum', '-b', '/usr/share/crypto-policies/x.config'),
     # Authentik database
     AKP('-tA', '-c', SQL), AKP('-t', '-A', '-c', SQL), AKP('-tAc', SQL), AKP('-tAF,', '-c', SQL),
     AKP('-tA', '-F', '|', '-c', SQL), AKP('-c', 'ALTER SYSTEM RESET ALL', '-c', 'SELECT pg_reload_conf()'),
@@ -179,6 +195,7 @@ SENT = [
 # (what, request the console never sends, stdin, CONTROL: the nearest shape it does send)
 C_PG, C_AK, C_CT = PG('psql', '-tAc', SQL), AKP('-tAc', SQL), CTP('-tAc', SQL)
 OWN = X(TAK, 'cat', '/tmp/cot_export.rc')
+H_WRITE = X(TAK, 'bash', '-c', WRITE, '_', LIST_BODY, HEALTH + 'list.txt')
 REFUSED = [
     ('shell as postgres', PG('bash', '-c', 'id'), None, C_PG),
     ('sh as postgres', PG('sh', '-c', 'id'), None, C_PG),
@@ -225,6 +242,13 @@ REFUSED = [
     ('detached: other script', X('-d', TAK, 'sh', '-c', 'id'), None, X('-d', TAK, 'sh', '-c', _detached('cot_export', RPM + EXPORT_CMD))),
     ('detached: more text', X('-d', TAK, 'sh', '-c', _detached('cot_export', RPM + EXPORT_CMD) + '; id'), None, X('-d', TAK, 'sh', '-c', _detached('cot_export', RPM + EXPORT_CMD))),
     ('detached: wrong tag', X('-d', TAK, 'sh', '-c', _detached('cot_import', RPM + EXPORT_CMD)), None, X('-d', TAK, 'sh', '-c', _detached('cot_import', RPM + IMPORT_CMD))),
+    ('health: other script', X(TAK, 'bash', '-c', 'id', '_', 'x'), None, X(TAK, 'bash', '-c', READABLE, '_', 'x')),
+    ('health: write elsewhere', X(TAK, 'bash', '-c', WRITE, '_', LIST_BODY, '/opt/tak/health/takserver-db/health_check.sh'), None, H_WRITE),
+    ('health: one word more', X(*H_WRITE[2:], 'x'), None, H_WRITE), ('health: as postgres', PG(*H_WRITE[3:]), None, H_WRITE),
+    ('health: list line runs a program', X(TAK, 'bash', '-c', WRITE, '_', '/x -o -v a[$(id)]\n', HEALTH + 'list.txt'), None, H_WRITE),
+    ('health: sums, other text', X(TAK, 'bash', '-c', WRITE, '_', 'id\n', HEALTH + 'checksums.txt'), None, X(TAK, 'bash', '-c', WRITE, '_', SUMS_BODY, HEALTH + 'checksums.txt')),
+    ('health: sha256sum -c elsewhere', X(TAK, 'sha256sum', '-c', '/tmp/x'), None, X(TAK, 'sha256sum', '-c', HEALTH + 'checksums.txt')),
+    ('Authentik: health repair', X(AK, 'cat', HEALTH + 'list.txt'), None, X(TAK, 'cat', HEALTH + 'list.txt')),
     ('Authentik: shell', X(AK, 'bash', '-c', 'id'), None, C_AK), ('Authentik: compose shell', AKC('bash', '-c', 'id'), None, AKC('pg_isready')),
     ('Authentik: compose by index', ['docker', 'compose', 'exec', '--index', '1', '-T', 'postgresql', 'pg_isready'], None, AKC('pg_isready')),
     ('Authentik: pg_isready host', X(AK, 'pg_isready', '-h', '192.0.2.1'), None, X(AK, 'pg_isready', '-U', 'authentik')),
@@ -330,3 +354,64 @@ def test_each_call_in_app_py_is_allowed():
         if _verdict(argv)[0] != 'ALLOW':
             bad.append((line, _verdict(argv)[1]))
     assert not bad, bad
+
+
+def test_health_check_repair_is_allowed():
+    """The repair puts the container name in a variable, so the scan above cannot see its
+    calls. Run it on a fake container and ask the broker about each call it makes."""
+    files = {'list.txt': '/opt/tak/configure.sh\n/usr/share/gone.config\n/usr/share/new.config\n',
+             'checksums.txt': 'a' * 64 + ' */opt/tak/configure.sh\n' + 'b' * 64 + ' */usr/share/new.config\n'}
+    calls = []
+
+    def run(argv, **kw):
+        if argv[:2] != ['docker', 'exec']:
+            return subprocess.CompletedProcess(argv, 0, 'true\n', '')
+        name, cmd, out, rc = argv[2], argv[3:], '', 0
+        if name == TAK:
+            calls.append(argv)
+        key = cmd[-1].rsplit('critical_file_', 1)[-1]
+        if cmd[0] == 'cat':
+            out, rc = files.get(key, ''), 0 if key in files else 1
+        elif cmd[0] == 'bash' and cmd[2] == READABLE:
+            out = '/usr/share/gone.config\n'
+        elif cmd[0] == 'bash' and name == TAK:
+            files[key] = cmd[4]
+        elif cmd[:2] == ['sha256sum', '-c']:
+            out, rc = '/opt/tak/configure.sh: OK\n/usr/share/new.config: FAILED\n', 1
+        elif cmd[:2] == ['sha256sum', '-b']:
+            out = 'c' * 64 + ' *' + cmd[2] + '\n'
+        return subprocess.CompletedProcess(argv, rc, out, '')
+
+    fake = type('S', (), {'run': staticmethod(run), 'CompletedProcess': subprocess.CompletedProcess})
+    ns = app_ns.load('_tak_repair_container_healthchecks', subprocess=fake, _sudo_wrap=lambda a: a)
+    assert ns['_tak_repair_container_healthchecks']() is True
+    assert len(calls) == 7 and 'c' * 64 in files['checksums.txt']       # each kind of call was made
+    assert [c[3:6] for c in calls if _verdict(c)[0] != 'ALLOW'] == []
+
+
+# Functions that take the container from a variable, and may reach a database container. Their
+# shapes are in SENT. `_stack_*` and `_tak_rollback`: a root console only, no broker. The last
+# line: another container (TAK Portal's own database, CloudTAK's API).
+_VARIABLE_CONTAINER = {
+    '_pg_container_version', '_pg_wait_healthy', '_cloudtak_sync_postgis_password', '_cloudtak_db_login',
+    '_cloudtak_postgis_extensions_upgrade', '_authentik_fix_ldap_flow_recursion', '_tak58_container_run_detached',
+    '_tak58_container_pgbin', '_tak58_container_psql', '_tak58_container_export', '_tak58_container_import',
+    '_tak_repair_container_healthchecks', '_stack_pg_dump_priv', '_stack_pg_swap_restore', '_stack_restore', '_tak_rollback',
+    '_diag_takportal_authentik', '_idp_bridge_portal_db', 'run_cloudtak_redeploy',
+}
+_PG_WORD = re.compile(r'postgis|postgres|psql|pg_|\bcot\b|_TAK58_EXPORT|_CT_DB|cot_|TAK_DB|_TAK_HEALTH_DIRS')
+
+
+def test_no_new_database_call_with_the_container_in_a_variable():
+    """A new one? Add its shape to the broker and to SENT, then its function here."""
+    found = set()
+    for fn in APP.body:
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        for n in ast.walk(fn):
+            if isinstance(n, ast.List) and [getattr(e, 'value', None) for e in n.elts[:2]] == ['docker', 'exec']:
+                rest = [e for e in n.elts[2:] if not (isinstance(e, ast.Constant) and str(e.value) in ('-i', '-d', '-u', '0', 'postgres'))]
+                if rest and isinstance(rest[0], ast.Name) and rest[0].id.islower() and _PG_WORD.search(ast.unparse(fn)):
+                    found.add(fn.name)
+    assert '_tak_repair_container_healthchecks' in found
+    assert found <= _VARIABLE_CONTAINER, found - _VARIABLE_CONTAINER

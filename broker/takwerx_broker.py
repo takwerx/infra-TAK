@@ -2108,6 +2108,28 @@ _PGX_TAK_SCRIPTS = tuple(re.compile(p) for p in (
               "| cut -c1-150 | sort | uniq -c | sort -rn | head -8"),
 ))
 
+# The repair of the hardened 5.8 image's own health check (`_tak_repair_container_healthchecks`):
+# two text files. The image's check script puts each line of the list unquoted into `[ -r ... ]`,
+# so a line must be a plain path or a comment.
+_PGX_HEALTH_LIST = '/opt/tak/health/takserver-db/critical_file_list.txt'
+_PGX_HEALTH_SUMS = '/opt/tak/health/takserver-db/critical_file_checksums.txt'
+_PGX_HEALTH_READABLE = 'for f; do [ -r "$f" ] || echo "$f"; done'
+_PGX_HEALTH_WRITE = 'printf "%s" "$1" > "$2"'
+_PGX_HEALTH_LINE = {
+    _PGX_HEALTH_LIST: re.compile(r'[ \t]*(?:#.*|/[A-Za-z0-9_./+@-]*)?[ \t]*'),
+    _PGX_HEALTH_SUMS: re.compile(r'(?:#.*|\\?[0-9a-f]{64} [ *].+)?'),
+}
+
+
+def _pgx_health_ok(cmd):
+    """True for the two `bash -c` calls of the health check repair."""
+    if cmd[:2] != ['bash', '-c'] or cmd[3:4] != ['_'] or len(cmd) < 5:
+        return False
+    if cmd[2] == _PGX_HEALTH_READABLE:
+        return True                 # prints the names it cannot read, runs nothing
+    line = _PGX_HEALTH_LINE.get(cmd[5]) if cmd[2] == _PGX_HEALTH_WRITE and len(cmd) == 6 else None
+    return line is not None and all(line.fullmatch(t) for t in cmd[4].split('\n'))
+
 
 def _pgx_detached(tag, cmd):
     """The script `_tak58_container_run_detached` starts with -d: read the password file
@@ -2151,6 +2173,10 @@ _PGX_COMMANDS = {
         ('rm', '-f', r'/tmp/cot_(?:dbrefresh|export|import)\.(?:rc|pw)'),
         ('rm', '-f', re.escape(_PGX_DATA)),
         ('rm', '-f', re.escape(_PGX_DUMP), r'/tmp/cot_dbrefresh\.err'),
+        ('cat', re.escape(_PGX_HEALTH_LIST)),
+        ('cat', re.escape(_PGX_HEALTH_SUMS)),
+        ('sha256sum', '-c', re.escape(_PGX_HEALTH_SUMS)),
+        ('sha256sum', '-b', r'/(?!opt/tak/).+'),
     ),
     'authentik': (
         ('pg_isready',),
@@ -2348,6 +2374,8 @@ def _check_docker_exec_pg(args, what, input_b64=None, compose=False):
             return
     if kind == 'tak':
         if script is not None and _pgx_script_ok(kind, script, _PGX_TAK_SCRIPTS):
+            return
+        if _pgx_health_ok(cmd):
             return
         if cmd[:3] == ['sh', '-c', _PGX_TAK_WRAPPER]:
             cmd = cmd[3:]           # sh runs "$0" "$@": the words after the script
