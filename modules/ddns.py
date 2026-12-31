@@ -23,9 +23,10 @@ arrives as an argument.
 v1 has ONE provider, DuckDNS. `PROVIDERS` and the dispatch in `push()` are the seam for a second
 one later; no other provider is written here on purpose.
 
-HIDDEN UNTIL DONE (AJ, Dec 10): `UI_ENABLED` stays False until every phase of the plan is done.
+HIDDEN UNTIL DONE (AJ, Dec 10): `UI_ENABLED` stayed False until every phase of the plan was done.
 While it is False the routes answer 404, the updater thread does nothing, and the page shows no
-card. The last phase flips this one constant.
+card. The last phase flipped this one constant to True (10.5.3, AJ, Dec 30). Set it back to False
+to hide the whole module again.
 
 The token is a secret. It is stored only in `<config dir>/ddns.json` (mode 0600), and is never
 returned by an API, never written to a log or to the ring buffer, and is deleted by `delete()`.
@@ -44,7 +45,7 @@ from collections import deque
 
 # Flipped to True by the last phase of ops #2555. Not read from settings or the environment: a
 # hidden module must not be switchable by a request or by a stray variable.
-UI_ENABLED = False
+UI_ENABLED = True
 
 CONFIG_NAME = 'ddns.json'
 FORCE_INTERVAL = 24 * 3600      # push again after this long even when the IP did not change

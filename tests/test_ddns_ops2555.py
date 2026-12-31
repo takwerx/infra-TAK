@@ -50,7 +50,9 @@ IP1, IP2 = '8.8.4.4', '1.1.1.1'
 
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
-    monkeypatch.setattr(ddns, 'UI_ENABLED', False)   # the shipped state; tests opt in
+    # Tests start in the HIDDEN state on purpose (the hidden-gate tests need it) and opt in with `on`.
+    # The shipped state is True: test_the_module_ships_switched_on proves it from the source line.
+    monkeypatch.setattr(ddns, 'UI_ENABLED', False)
     ddns.log_clear()
     yield
     ddns.log_clear()
@@ -519,17 +521,24 @@ def test_log_route_is_token_free(tmp_path, on, monkeypatch):
     assert code == 200 and r.body['entries'] and TOKEN not in json.dumps(r.body)
 
 
-# ── hidden until done (AJ, Dec 10): the proof row ───────────────────────────
+# ── the gate (AJ, Dec 10 hid it; AJ, Dec 30 shipped it in 10.5.3): the proof rows ──────────
 
-def test_hidden_the_module_ships_switched_off():
+def test_the_module_ships_switched_on():
     src = (ROOT / 'modules' / 'ddns.py').read_text(encoding='utf-8')
-    assert re.search(r'^UI_ENABLED = False$', src, re.M)
+    assert re.search(r'^UI_ENABLED = True$', src, re.M)
+    assert not re.search(r'^UI_ENABLED = False$', src, re.M)
+    # A fresh copy of the module (this file's autouse fixture hides the shared one) is on as shipped.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('_ddns_fresh_ops2555', ROOT / 'modules' / 'ddns.py')
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    assert fresh.UI_ENABLED is True and fresh.enabled() is True
 
 
-def test_hidden_card_is_display_none_and_the_page_keeps_the_old_guide():
+def test_the_card_starts_hidden_and_the_page_keeps_the_setup_guide_link():
     m = re.search(r'<div class="card" id="ddns-card"[^>]*>', TEMPLATE)
     assert m and 'display:none' in m.group(0)
-    # The verdict text still points at the guide until the last phase swaps it for the card.
+    # The verdict text still links the router guide (it holds the router steps); the card sits beside it.
     assert 'DDNS-SETUP.md' in TEMPLATE
     # The card is shown only after a 200 answer from the status route.
     assert "if(!r.ok){ card.style.display = 'none'; return; }" in TEMPLATE
