@@ -257,7 +257,7 @@ def test_what_tak_server_loads_stays_owned_and_closed(native, argv):
 
 
 def test_the_console_still_writes_setenv_and_a_jar(native):
-    assert _write('/opt/tak/setenv.sh') == 'ALLOW'
+    assert _write('/opt/tak/setenv.sh', b'# memory settings\n') == 'ALLOW'
     assert _write(f'{LIB}/a.jar') == 'ALLOW'
 
 
