@@ -13470,7 +13470,9 @@ def _ad_verify(h):
     ok, r = _ac_call('status')
     if not ok:
         return (False, str(r)[:200])
-    if not isinstance(r, dict) or r.get('skipped'):
+    # A text `skipped` is the whole op skipped (not Linux). A list names the access parts the broker
+    # left alone (for example sshd): that says nothing about auditd, so it is checked below (ops #2977).
+    if not isinstance(r, dict) or isinstance(r.get('skipped'), str):
         return (True, 'not applicable on this host')
     a = r.get('auditd')
     if not isinstance(a, dict):

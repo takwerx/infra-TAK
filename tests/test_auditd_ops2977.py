@@ -324,6 +324,25 @@ def test_verify_fails_when_auditd_stopped_after_a_good_apply():
     assert ok is False and 'not running' in why
 
 
+def test_a_skipped_sshd_part_does_not_turn_the_auditd_check_into_not_applicable():
+    # ops #2977: the broker status lists parts it left alone, e.g. skipped: ['ssh'] when sshd -t fails.
+    # That list is about sshd. The auditd check must still look at auditd itself.
+    down = Console({'ok': True, 'skipped': ['ssh'],
+                    'auditd': {'installed': True, 'active': False, 'enabled': True}})
+    ok, why = down.ns()['_ad_verify']({'applied': {'W10_auditd': {'notes': [], 'skipped': ''}}})
+    assert ok is False and 'not running' in why
+    up = Console({'ok': True, 'skipped': ['ssh'],
+                  'auditd': {'installed': True, 'active': True, 'enabled': True}})
+    ok, why = up.ns()['_ad_verify']({'applied': {'W10_auditd': {}}})
+    assert ok is True and 'auditd running' in why
+
+
+def test_a_whole_op_skip_text_is_still_not_applicable_for_auditd():
+    c = Console({'ok': True, 'skipped': 'not Linux'})
+    ok, why = c.ns()['_ad_verify']({'applied': {'W10_auditd': {}}})
+    assert ok is True and 'not applicable' in why
+
+
 def test_verify_passes_when_running_and_names_a_missing_boot_enable():
     c = Console({'ok': True, 'auditd': {'installed': True, 'active': True, 'enabled': False}})
     ok, why = c.ns()['_ad_verify']({'applied': {'W10_auditd': {}}})
