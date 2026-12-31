@@ -36,6 +36,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -2046,17 +2047,31 @@ def _stage_release(ctx, plog, arch, rel=None):
     return stage, binpath, extract_web(archive, stage)
 
 
-def _fix_perms(ctx):
+def _is_plain_file(ctx, path):
+    """True for a plain file and False for anything else, without following a link; None when
+    `stat` cannot look (no such path). Reads the raw mode: `%F` words follow the box's language."""
+    r = _priv(ctx, ['stat', '-c', '%f', path], check=False)
+    try:
+        return stat.S_ISREG(int((r.stdout or '').strip(), 16))
+    except ValueError:
+        return None
+
+
+def _fix_perms(ctx, plog=None):
     """Root changes owner and mode inside the `ptt` folder. The service must be stopped first
-    (a live `ptt` process could swap a file for a link while root works; Security, ops #980),
-    and `-h` keeps chown from following a link that is already there."""
+    (a live `ptt` process could swap a file for a link while root works; Security, ops #980).
+    `-h` keeps chown off a link's target; `chmod` has no such switch, so it gets plain files only."""
     _priv(ctx, ['chown', '-h', '-R', f'{RUN_USER}:{RUN_USER}', DATA_DIR])
     _priv(ctx, ['chmod', '700', DATA_DIR])
     # data files hold users, TAK client keys and recordings: owner only
-    _priv(ctx, ['chmod', '600', CONFIG_PATH], check=False)
-    for f in ('users.json', 'web_admins.json', 'agencies.json', 'mutual_aid.json',
+    for f in (CONFIG_PATH, 'users.json', 'web_admins.json', 'agencies.json', 'mutual_aid.json',
               'guest_events.json', 'tak_connections.json'):
-        _priv(ctx, ['chmod', '600', f'{DATA_DIR}/{f}'], check=False)
+        path = os.path.join(DATA_DIR, f)
+        plain = _is_plain_file(ctx, path)
+        if plain:
+            _priv(ctx, ['chmod', '600', path], check=False)
+        elif plain is False and plog:
+            plog(f"⚠ {os.path.basename(path)} is not a plain file: its mode was not changed")
 
 
 def deploy(ctx, job, params):
@@ -2098,9 +2113,11 @@ def deploy(ctx, job, params):
         _install_tree(ctx, web_root, WEB_DIR)
         if not read_config(ctx):
             # seed ONCE, auth on, before the first start (condition 1). Later runs keep the operator's file.
+            if _is_plain_file(ctx, CONFIG_PATH) is False:
+                raise RuntimeError('config.json is not a plain file: not writing it')
             ctx['_write_priv'](CONFIG_PATH, seed_config_text(), perm=0o600)
             plog("✓ config.json seeded (login required for every phone)")
-        _fix_perms(ctx)
+        _fix_perms(ctx, plog)
         _link_web(ctx)
         prob = config_problem(read_config(ctx))
         if prob:

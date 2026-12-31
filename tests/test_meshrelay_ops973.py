@@ -100,6 +100,8 @@ class Box:
             return ['echo', 'active']
         if list(argv)[:3] == ['stat', '-c', '%F']:
             return ['echo', 'regular file']
+        if list(argv)[:3] == ['stat', '-c', '%f']:
+            return ['echo', '8180']      # raw mode: a plain file, 0600
         return ['true']
 
     def read(self, path):
