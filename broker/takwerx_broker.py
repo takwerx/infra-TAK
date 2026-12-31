@@ -687,6 +687,7 @@ PATH_DENY_EXACT |= {ROOT_CODE_DIR, ROOT_CONF_DIR, '/var/lib/takwerx-broker'}
 # it after the check, or add a key to it) and the sudo log (sudo opens it as root: a link or a
 # file the console planted there must not be followed).
 PATH_DENY_EXACT |= {'/etc/ssh/sshd_config.d/99-infra-tak-hardened.conf', '/var/log/sudo.log',
+                    '/etc/ssh/sshd_config.d/00-infra-tak-x11.conf',   # ops #2977: X11Forwarding on Rocky 9
                     '/etc/cron.allow', '/etc/at.allow'}   # wave 3: who may use crontab and at
 
 # ops #645 W0: single files root executes or sources (same reason as above).
@@ -10773,6 +10774,8 @@ def _wazuh_uninstall(family):
 # make this broker write any other line, and the two files it leaves behind (the sshd
 # drop-in and /var/log/sudo.log) are on the deny list for the generic write path.
 #   sshd   one drop-in, /etc/ssh/sshd_config.d/99-infra-tak-hardened.conf, ACCESS_SSHD_LINES
+#          (plus 00-infra-tak-x11.conf with the one X11Forwarding key, only where Rocky's own
+#          50-redhat.conf would win, ops #2977)
 #          only. Never Port, PasswordAuthentication, PermitRootLogin, AllowUsers, forwarding,
 #          ciphers or a Match block. Checked with `sshd -t`, then `sshd -T` to see what is in
 #          effect, then a reload (not a restart: open sessions stay) and a probe of the real
@@ -10786,6 +10789,12 @@ def _wazuh_uninstall(family):
 ACCESS_SSHD_DIR = '/etc/ssh/sshd_config.d'
 ACCESS_SSHD_MAIN = '/etc/ssh/sshd_config'
 ACCESS_SSHD_DROPIN = ACCESS_SSHD_DIR + '/99-infra-tak-hardened.conf'
+# ops #2977: Rocky 9 ships /etc/ssh/sshd_config.d/50-redhat.conf with `X11Forwarding yes`. sshd keeps the
+# first value it reads and 50- sorts before 99-, so our `X11Forwarding no` was never in effect. When that
+# one distribution file is what wins, ONE key goes into a second drop-in that sorts before it. Never for
+# a value an operator's file sets, and never for any other key: the 99- file stays behind operator files.
+ACCESS_SSHD_X11 = ACCESS_SSHD_DIR + '/00-infra-tak-x11.conf'
+ACCESS_X11_DISTRO_FILES = ('50-redhat.conf',)
 ACCESS_SUDOERS = '/etc/sudoers.d/99-infra-tak-hardened'
 ACCESS_SUDO_LOG = '/var/log/sudo.log'
 ACCESS_LOGROTATE = '/etc/logrotate.d/infra-tak-sudo'
@@ -10847,6 +10856,50 @@ def _access_sshd_text():
             '# console to remove this file. sshd uses the first value it reads, so a setting in\n'
             '# a file that sorts before this one wins.\n'
             + ''.join('%s %s\n' % kv for kv in ACCESS_SSHD_LINES))
+
+
+def _access_x11_text():
+    return ('# Written by infra-TAK (ops #2977, Hardened posture). Turn Hardened off in the\n'
+            '# console to remove this file. The distribution file 50-redhat.conf sets X11Forwarding\n'
+            '# yes and sshd uses the first value it reads, so this one key has to sort before it.\n'
+            'X11Forwarding no\n')
+
+
+_ACCESS_X11_LINE = re.compile(r'x11forwarding(?:\s+|\s*=\s*)(\S+)', re.I)
+_ACCESS_MATCH_LINE = re.compile(r'match(?:\s|$)', re.I)
+
+
+def _access_x11_setter():
+    """The name of the first file in the drop-in folder that sets X11Forwarding outside a Match
+    block (sshd keeps the first value), or None. Our own two files are not counted."""
+    try:
+        names = sorted(os.listdir(ACCESS_SSHD_DIR))
+    except OSError:
+        return None
+    for n in names:
+        path = os.path.join(ACCESS_SSHD_DIR, n)
+        if not n.endswith('.conf') or path in (ACCESS_SSHD_DROPIN, ACCESS_SSHD_X11):
+            continue
+        try:
+            with open(path, errors='replace') as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        for ln in lines:
+            ln = ln.strip()
+            if _ACCESS_MATCH_LINE.match(ln):
+                break                         # what follows is for some users only
+            if _ACCESS_X11_LINE.match(ln):
+                return n
+    return None
+
+
+def _access_x11_wanted(eff):
+    """True when X11Forwarding is not `no` on the live config and the file that wins is a
+    distribution file we may go ahead of. An operator's file is never overruled."""
+    if eff.get('x11forwarding', '').lower() == 'no':
+        return False
+    return _access_x11_setter() in ACCESS_X11_DISTRO_FILES
 
 
 def _access_sudo_is_rs():
@@ -11157,6 +11210,15 @@ def _access_apply_ssh(st, notes, skips):
     eff, listen, err = _access_sshd_effective()
     if err:
         return err
+    if _access_x11_wanted(eff) or os.path.exists(ACCESS_SSHD_X11):      # ops #2977
+        _write_root_file(ACCESS_SSHD_X11, _access_x11_text().encode(), 0o600)
+        _access_restorecon(ACCESS_SSHD_X11)
+        rc, out = _access_run([sshd, '-t'])
+        if rc != 0:
+            return 'sshd -t rejected the X11 drop-in: ' + out[-300:]
+        eff, listen, err = _access_sshd_effective()
+        if err:
+            return err
     modes = st.setdefault('sshd_modes', {})
     for p in _access_sshd_files():
         _access_narrow(p, 0o600, modes)
@@ -11334,6 +11396,11 @@ def _access_status():
     except OSError:
         ssh_match = None
     try:
+        with open(ACCESS_SSHD_X11) as f:
+            x11_match = f.read() == _access_x11_text()
+    except OSError:
+        x11_match = None
+    try:
         with open(ACCESS_SUDOERS) as f:
             sudo_match = f.read() == _access_sudo_text()
     except OSError:
@@ -11368,7 +11435,9 @@ def _access_status():
             'allow': allow,
             'ssh': {'dropin_present': ssh_match is not None, 'dropin_matches': bool(ssh_match),
                     'not_in_effect': [] if err else _access_not_in_effect(eff),
-                    'effective_error': err, 'files_ok': files_ok},
+                    'effective_error': err, 'files_ok': files_ok,
+                    'x11_dropin_present': x11_match is not None, 'x11_dropin_matches': bool(x11_match),
+                    'x11_fixable': (not err) and _access_x11_wanted(eff)},
             'sudo': {'present': sudo_match is not None, 'matches': bool(sudo_match),
                      'logrotate': os.path.exists(ACCESS_LOGROTATE)},
             'cron': cron, 'saved': bool(_access_state_load()),
@@ -11395,13 +11464,16 @@ def _access_revert_files(st):
                 _access_remove(p)
         except OSError as e:
             problems.append(f'{p}: {e}')
-    try:
-        if _access_remove(ACCESS_SSHD_DROPIN):
-            ok, text = _access_sshd_reload()
-            if not ok:
-                problems.append(text)
-    except OSError as e:
-        problems.append(f'{ACCESS_SSHD_DROPIN}: {e}')
+    gone = False
+    for p in (ACCESS_SSHD_X11, ACCESS_SSHD_DROPIN):
+        try:
+            gone = _access_remove(p) or gone
+        except OSError as e:
+            problems.append(f'{p}: {e}')
+    if gone:
+        ok, text = _access_sshd_reload()
+        if not ok:
+            problems.append(text)
     return problems
 
 
