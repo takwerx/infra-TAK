@@ -564,6 +564,9 @@ PATH_ALLOW = (
     # Root-owned; the console mkdirs it, writes the baseline + seeds the status,
     # and reads the status back after each console restart/reboot.
     '/var/lib/infratak-os-upgrade/',
+    # ops #2727: Node-RED saved-password restore job state (one root-only copy of
+    # flows_cred.json, written by the console just before a rollback restart).
+    '/var/lib/infratak-nodered-cred-restore/',
     '/opt/mediamtx-webeditor/',  # MediaMTX web-editor module dir (owned by the mediamtx account, ops #643)
     '/opt/mediamtx-webeditor-pylib/',  # its Python packages: console-owned, read-only to the editor (ops #643)
     '/opt/meshrelay/',          # ops #973: MeshRelay binary + web files, root-owned, read-only to `ptt`
@@ -629,6 +632,9 @@ PATH_ALLOW_EXACT = (
     '/var/lib/infratak-os-upgrade.sh',           # v10.3.0 W4: OS-upgrade job script (same
                                                  # pairing — written by the console, run only
                                                  # by the third gated systemd-run shape)
+    '/var/lib/infratak-nodered-cred-restore.sh', # ops #2727: Node-RED cred-restore job script
+                                                 # (same pairing — only the fourth gated
+                                                 # systemd-run shape runs it)
     '/etc/default/takserver',                    # TAK Server JVM heap (snapshot/restore + deploy)
     # Relay tunnel config (Connectivity → Connect a Relay). _CONN_WG_IF is the
     # fleet constant 'wg0', so this is one fixed file — NOT the /etc/wireguard/
@@ -835,7 +841,8 @@ PATH_CLASS = {
     '/var/lib/cesium-tiles/': DEST_DATA,
     '/var/lib/takguard/': DEST_VALIDATED,        # Guard Dog state root scripts read
     '/var/lib/infratak-os-upgrade/': DEST_VALIDATED,
-    '/opt/mediamtx-webeditor/': DEST_DATA,       # runs as the console user
+    '/var/lib/infratak-nodered-cred-restore/': DEST_VALIDATED,
+    '/opt/mediamtx-webeditor/': DEST_DATA,      # runs as the console user
     '/opt/mediamtx-webeditor-pylib/': DEST_DATA, # editor's Python packages: run by the mediamtx account, never by root
     '/opt/meshrelay/': DEST_DATA,                # ops #973: run by the `ptt` account, never by root
     '/var/lib/meshrelay/': DEST_DATA,            # ops #973: `ptt`'s data
@@ -859,6 +866,7 @@ PATH_CLASS = {
     '/usr/local/sbin/takserver-renew-letsencrypt.sh': DEST_ASSET,
     '/var/lib/infratak-kernel-patch.sh': DEST_ASSET,
     '/var/lib/infratak-os-upgrade.sh': DEST_ASSET,
+    '/var/lib/infratak-nodered-cred-restore.sh': DEST_ASSET,
     '/etc/default/takserver': DEST_VALIDATED,
     '/etc/wireguard/wg0.conf': DEST_VALIDATED,
     '/etc/modprobe.d/99-infra-tak-hardened.conf': DEST_VALIDATED,   # enforced: _check_modprobe_write
@@ -875,6 +883,7 @@ PATH_CLASS_PENDING = {
     '/etc/letsencrypt/': 'W2 part 3', '/etc/apt/': 'W2 part 3',
     '/usr/share/keyrings/': 'W2 part 3', '/var/lib/takguard/': 'W2 part 3',
     '/var/lib/infratak-os-upgrade/': 'W2 part 3', '/etc/fstab': 'W2 part 3',
+    '/var/lib/infratak-nodered-cred-restore/': 'W2 part 3',
     '/etc/sysctl.conf': 'W2 part 3', '/etc/docker/daemon.json': 'W2 part 3',
     '/etc/default/takserver': 'W2 part 3', '/etc/wireguard/wg0.conf': 'W2 part 3',
     # ops #3045: these names are still written by the console AND run or sourced by `tak`
@@ -897,6 +906,7 @@ PATH_CLASS_PENDING = {
     '/usr/local/sbin/takserver-renew-letsencrypt.sh': 'W2 part 2',
     '/var/lib/infratak-kernel-patch.sh': 'W2 part 2',
     '/var/lib/infratak-os-upgrade.sh': 'W2 part 2',
+    '/var/lib/infratak-nodered-cred-restore.sh': 'W2 part 2',
 }
 
 
@@ -5068,11 +5078,33 @@ _OSUP_ALLOWED_SETENV = _SYSTEMD_RUN_ALLOWED_SETENV | {
     'RELEASE_UPGRADER_NO_SCREEN=1',
 }
 
+# ops #2727: FOURTH fixed systemd-run shape — the Node-RED saved-password restore
+# job (app.py _nodered_cred_rollback_start). A rollback to a release older than
+# the `_cp_private_into` fix restarts the OLD console, whose own post-update
+# deploy re-copies flows_cred.json as root:root 600, so the saved password is
+# lost. This job outlives that console restart, waits for the old deploy to
+# end, and puts the saved file back inside the nodered container. It can touch
+# ONE file in ONE container (`/data/flows_cred.json` in `nodered`) and nothing
+# else. Pinned like the OS-upgrade shape: this unit name, exactly
+# `/bin/bash /var/lib/infratak-nodered-cred-restore.sh`, the two append-log
+# properties, and ONE --setenv (PATH, full KEY=VALUE). No other --setenv, no
+# other property, no extra argument.
+_NRCR_UNIT_NAME = 'infratak-nodered-cred-restore'
+_NRCR_SCRIPT = '/var/lib/infratak-nodered-cred-restore.sh'
+_NRCR_LOG = '/var/log/infratak-nodered-cred-restore.log'
+_NRCR_ALLOWED_PROPERTIES = {
+    'StandardOutput=append:' + _NRCR_LOG,
+    'StandardError=append:' + _NRCR_LOG,
+}
+_NRCR_ALLOWED_SETENV = {
+    'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
+}
+
 
 def _check_systemd_run(argv):
-    """Allow ONLY the three fixed transient-unit invocations: the kernel-patch job,
-    the non-root migration job and the OS-upgrade job (v10.3.0 W4). Everything
-    else is denied. --setenv values are pinned by FULL `KEY=VALUE` per unit — an
+    """Allow ONLY the four fixed transient-unit invocations: the kernel-patch job,
+    the non-root migration job, the OS-upgrade job (v10.3.0 W4) and the Node-RED
+    cred-restore job (ops #2727). Everything else is denied. --setenv values are pinned by FULL `KEY=VALUE` per unit — an
     env var is enough to turn the fixed `/bin/bash <script>` into arbitrary root
     exec (BASH_ENV, LD_PRELOAD, PATH), so the key alone is never enough."""
     saw_unit = None
@@ -5089,9 +5121,10 @@ def _check_systemd_run(argv):
             continue
         if a.startswith('--unit='):
             unit = a.split('=', 1)[1]
-            if unit not in (_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME, _OSUP_UNIT_NAME):
+            if unit not in (_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME, _OSUP_UNIT_NAME, _NRCR_UNIT_NAME):
                 raise Denied(f'systemd-run: only units {_KPATCH_UNIT_NAME}/'
-                             f'{_MIGRATE_UNIT_NAME}/{_OSUP_UNIT_NAME} allowed')
+                             f'{_MIGRATE_UNIT_NAME}/{_OSUP_UNIT_NAME}/'
+                             f'{_NRCR_UNIT_NAME} allowed')
             saw_unit = unit
             continue
         if a.startswith('--description='):
@@ -5107,7 +5140,12 @@ def _check_systemd_run(argv):
         positionals.append(a)
     if saw_unit is None:
         raise Denied('systemd-run: missing required --unit=')
-    allowed_setenv = _OSUP_ALLOWED_SETENV if saw_unit == _OSUP_UNIT_NAME else _SYSTEMD_RUN_ALLOWED_SETENV
+    if saw_unit == _OSUP_UNIT_NAME:
+        allowed_setenv = _OSUP_ALLOWED_SETENV
+    elif saw_unit == _NRCR_UNIT_NAME:
+        allowed_setenv = _NRCR_ALLOWED_SETENV
+    else:
+        allowed_setenv = _SYSTEMD_RUN_ALLOWED_SETENV
     for s in setenvs:
         if s not in allowed_setenv:
             raise Denied(f'systemd-run: setenv not allowed: --setenv={s}')
@@ -5124,6 +5162,13 @@ def _check_systemd_run(argv):
                 raise Denied(f'systemd-run: property not allowed: --property={p}')
         if positionals != ['/bin/bash', _OSUP_SCRIPT]:
             raise Denied(f'systemd-run: only `/bin/bash {_OSUP_SCRIPT}` allowed')
+        return
+    if saw_unit == _NRCR_UNIT_NAME:
+        for p in props:
+            if p not in _NRCR_ALLOWED_PROPERTIES:
+                raise Denied(f'systemd-run: property not allowed: --property={p}')
+        if positionals != ['/bin/bash', _NRCR_SCRIPT]:
+            raise Denied(f'systemd-run: only `/bin/bash {_NRCR_SCRIPT}` allowed')
         return
     # migrate shape: /bin/bash <install>/scripts/migrate-console-nonroot.sh
     # --apply --auto-rollback. The install dir varies per box; the script is
