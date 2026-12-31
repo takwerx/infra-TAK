@@ -469,6 +469,51 @@ PATH_CHECKED_BINS = {
     'touch', 'ln',
 }
 
+# ops #3045 (found in infra-TAK PR 1369): /opt/tak/ used to be ONE allowed prefix. Root would
+# then copy any file over a script or jar the broker runs as `tak` (certs/makeCert.sh,
+# federation-hub/jars/federation-hub-manager.jar) or as root (db-utils/*.sh). `tak` can read
+# CoreConfig.xml (database and keystore passwords). Now only the names the console really writes
+# are listed (static scan of app.py, ops #3045). Everything else in the folder stays readable
+# through the `read` op and `cat` (PATH_ALLOW_READONLY) and cannot be written.
+#
+# Data prefixes: nothing in them is run by the broker or by TAK Server.
+_OPT_TAK_PREFIXES = (
+    '/opt/tak/certs/files/',            # keystores, PEM, p12: the console's own cert output
+    '/opt/tak/certs/.le-keep/',         # the 8446 Let's Encrypt keystore parked during a cert rotation
+    '/opt/tak/snapshots/',              # config snapshots (snapshot/rollback)
+    '/opt/tak/conf/plugins/',           # TAK Server plugin YAML
+    '/opt/tak/lib/',                    # plugin jars TAK Server loads (RESIDUAL: pending W2 part 3)
+    '/opt/tak/federation-hub/configs/',
+    '/opt/tak/federation-hub/policies/',
+    '/opt/tak/federation-hub/certs/files/',
+    '/opt/tak/federation-hub/logs/',
+)
+# Exact names. `/opt/tak` and `/opt/tak/certs` are folders: they are here so the uninstall can
+# `rm -rf` / `ln -sfn` /opt/tak and the console can `mkdir -p` / `chown -R` certs. A copy INTO
+# them is refused (_opt_tak_dir_landing): the tool would put the file at <dir>/<its own name>.
+_OPT_TAK_EXACT = (
+    '/opt/tak',
+    '/opt/tak/certs',
+    '/opt/tak/CoreConfig.xml',
+    '/opt/tak/CoreConfig.xml.infratak-prev',
+    '/opt/tak/CoreConfig.xml.bak-le',
+    '/opt/tak/CoreConfig.xml.pre-ldap.bak',
+    '/opt/tak/CoreConfig.xml.bak-simulator',
+    '/opt/tak/CoreConfig.xml.backup',
+    '/opt/tak/CoreConfig.example.xml',
+    '/opt/tak/UserAuthenticationFile.xml',
+    '/opt/tak/nodered-ctx-backup.json',
+    '/opt/tak/setenv.sh',                       # RESIDUAL: sourced by tak (pending W2 part 3)
+    '/opt/tak/certs/config.cfg',
+    '/opt/tak/certs/keycloak.der',
+    '/opt/tak/certs/cert-metadata.sh',          # RESIDUAL: sourced by makeCert.sh (pending W2 part 3)
+    '/opt/tak/certs/cert-metadata.sh.original',
+    '/opt/tak/federation-hub/certs/cert-metadata.sh',   # RESIDUAL, same
+    '/opt/tak/config/takserver-config',         # rmdir of an empty placeholder dir (postinst recovery)
+)
+# The one legacy script an old systemd unit may still run as root: remove only, never write.
+_OPT_TAK_RM_ONLY = ('/opt/tak/renew-letsencrypt.sh',)
+
 # Privileged path prefixes the console is allowed to read/write (directly via
 # the write/read ops, and as targets of the path-checked coreutils above).
 PATH_ALLOW = (
@@ -493,7 +538,7 @@ PATH_ALLOW = (
     '/etc/netplan/',             # v10.1.0 Leg 6 WiFi Join: cat/cp/install of the
                                  # netplan YAML (additive AP add, validate-before-apply).
                                  # Root-owned dir; console cannot symlink-plant here.
-    '/opt/tak/',
+    *_OPT_TAK_PREFIXES,         # ops #3045: names under /opt/tak, NOT the whole folder
     # PostgreSQL cluster data directories, both families. The console ALREADY
     # creates, upgrades, dumps and destroys these as root through this broker —
     # initdb, pg_upgrade, pg_dump and the uninstall's DROP DATABASE all go through
@@ -541,6 +586,7 @@ PATH_ALLOW = (
 # stays denied.
 PATH_ALLOW_READONLY = (
     '/root/.ssh/',
+    '/opt/tak/',      # ops #3045: read op and `cat` only; was in PATH_ALLOW (write) before
     # ops #645 W2: read only. Root shell scripts `. /etc/os-release`, and the file
     # links to /usr/lib/os-release, so a write was a root-exec primitive. The
     # console only ever reads it (fleet audit logs + code scan).
@@ -591,7 +637,7 @@ PATH_ALLOW_EXACT = (
     # top of EXEC_ALLOW). Granted deliberately: without it the relay setup dies at
     # `install ... /etc/wireguard/wg0.conf` on every born-non-root box (issue #58).
     '/etc/wireguard/wg0.conf',
-)
+) + _OPT_TAK_EXACT
 
 # NEVER, even inside an allowed prefix — the escalation / credential surface and
 # the broker's own trust anchors. A least-privilege console must not be able to
@@ -775,7 +821,6 @@ PATH_CLASS = {
     '/etc/debsig/': DEST_ASSET,
     '/usr/share/debsig/': DEST_ASSET,
     '/etc/netplan/': DEST_DATA,
-    '/opt/tak/': DEST_DATA,                      # TAK runs as `tak`; see pending
     '/var/lib/pgsql/': DEST_DATA,                # postgres user, not root
     '/var/lib/postgresql/': DEST_DATA,
     '/opt/tak-guarddog/': DEST_ASSET,
@@ -813,6 +858,8 @@ PATH_CLASS = {
     '/etc/modprobe.d/99-infra-tak-hardened.conf': DEST_VALIDATED,   # enforced: _check_modprobe_write
 }
 PATH_CLASS.update({d: DEST_DATA for d in ROOT_MODULE_DIRS + HOME_MODULE_DIRS})   # until W3
+# ops #3045: the names under /opt/tak (the folder itself is no longer one entry). TAK runs as `tak`.
+PATH_CLASS.update({d: DEST_DATA for d in _OPT_TAK_PREFIXES + _OPT_TAK_EXACT})
 # Classed, but the class rule is not enforced yet: W2 part 2 = verified assets
 # (Guard Dog and the other root scripts rendered by root from the W1 tree), part 3 =
 # content parsers for the other validated config files.
@@ -824,7 +871,13 @@ PATH_CLASS_PENDING = {
     '/var/lib/infratak-os-upgrade/': 'W2 part 3', '/etc/fstab': 'W2 part 3',
     '/etc/sysctl.conf': 'W2 part 3', '/etc/docker/daemon.json': 'W2 part 3',
     '/etc/default/takserver': 'W2 part 3', '/etc/wireguard/wg0.conf': 'W2 part 3',
-    '/opt/tak/': 'W2 part 3',          # confirm what root runs from /opt/tak (setenv.sh)
+    # ops #3045: these names are still written by the console AND run or sourced by `tak`
+    # (plugin jars, the JVM env file, the cert variables makeCert.sh sources). No exact
+    # file list can close them: they need the W2 part 3 content check.
+    '/opt/tak/lib/': 'W2 part 3', '/opt/tak/setenv.sh': 'W2 part 3',
+    '/opt/tak/certs/cert-metadata.sh': 'W2 part 3',
+    '/opt/tak/certs/cert-metadata.sh.original': 'W2 part 3',
+    '/opt/tak/federation-hub/certs/cert-metadata.sh': 'W2 part 3',
     '/etc/debsig/': 'W2 part 2', '/usr/share/debsig/': 'W2 part 2',
     # every script comes from the repo (gd_render, _gd_path_locked; the last inline
     # ones moved in W2 part 2b); the state files are W2 part 3
@@ -1394,6 +1447,67 @@ def _check_validated_write(req):
     if _gd_path_locked(p):
         raise Denied(f'Guard Dog scripts are installed by root from its own copy of '
                      f'infra-TAK (gd_render), not written by the console: {p}')
+
+
+# ---------------------------------------------------------------------------
+# ops #3045: what the console may still do below /opt/tak that the name lists
+# (_OPT_TAK_PREFIXES, _OPT_TAK_EXACT) do not cover. Every case is one verb on one
+# shape, and none can put console-chosen bytes into a script or jar that runs.
+# ---------------------------------------------------------------------------
+# A copy or move INTO these folders puts the file at <folder>/<its own name>, so
+# `cp x /opt/tak/certs` would land certs/makeCert.sh without that name being checked.
+_OPT_TAK_LANDING_DIRS = frozenset({'/opt/tak', '/opt/tak/certs'})
+
+# The package postinst runs scripts the console may have to stand in for when the .deb left
+# them out (_tak_upgrade_mitigate_takserver_postinst_config_sh in app.py). The console
+# writes ONE fixed text, and only where no file is yet. Anything else there is refused.
+_POSTINST_STUB = (b'#!/bin/sh\n# infra-TAK: placeholder until package files are restored '
+                  b'\xe2\x80\x94 run: apt reinstall takserver .deb\nexit 0\n')
+
+
+def _opt_tak_dir_landing(dst, verb):
+    """Refuse a copy/move/link whose destination is a bare /opt/tak or /opt/tak/certs.
+    `ln -sfn <bundle> /opt/tak` (container deploy) stays allowed while /opt/tak is a link
+    or missing: `ln -n` then replaces it. A real folder would take the link inside."""
+    p = os.path.normpath(dst)
+    if p not in _OPT_TAK_LANDING_DIRS:
+        return
+    if verb == 'ln' and p == '/opt/tak' and not (os.path.isdir(p) and not os.path.islink(p)):
+        return
+    raise Denied(f'{verb}: a file may not land inside {p} (name it in full): {dst}')
+
+
+def _opt_tak_verb_exception(base, p):
+    """True when the one verb `base` may touch the normalised path `p` below /opt/tak
+    although the write list does not name it. Deny lists are checked again here."""
+    if p in PATH_DENY_EXACT or any(p.startswith(d) for d in PATH_DENY_PREFIX):
+        return False
+    if base == 'cat':
+        return p.startswith('/opt/tak/')              # read-only, as before ops #3045
+    if base == 'mkdir':
+        return p.startswith('/opt/tak/')              # makes a new folder, no file content
+    if base == 'rm':
+        return p in _OPT_TAK_RM_ONLY                  # removing the legacy root-run script
+    return False
+
+
+def _check_postinst_stub_write(req):
+    """The `write` op of the postinst placeholder: exact text, a .sh name below /opt/tak,
+    no existing file, no append. Returns the path or raises Denied."""
+    p = _abs(req.get('path'))
+    if not (p.startswith('/opt/tak/') and p.endswith('.sh')):
+        raise Denied(f'path not in allow-list: {p}')
+    if req.get('mode', 'w') not in ('w', 'wb'):
+        raise Denied(f'path not in allow-list (stub is write-only): {p}')
+    try:
+        content = base64.b64decode(req.get('content_b64') or '', validate=True)
+    except (ValueError, TypeError):
+        raise Denied(f'path not in allow-list: {p}')
+    if content != _POSTINST_STUB:
+        raise Denied(f'path not in allow-list: {p}')
+    if os.path.lexists(p):
+        raise Denied(f'path not in allow-list (the placeholder never replaces a file): {p}')
+    return p
 
 
 # ---------------------------------------------------------------------------
@@ -4259,6 +4373,7 @@ def _check_cp(argv, cwd=None):
         return p if p.startswith('/') else os.path.join(base_cwd, p)
     dst = _resolve(positionals[-1])
     _check_exec_into_root_run('cp', [_path_allowed(dst)])   # dest allowlisted, not a unit
+    _opt_tak_dir_landing(dst, 'cp')                         # ops #3045
     for src in positionals[:-1]:
         sp = _resolve(src)
         if recursive:
@@ -4371,6 +4486,7 @@ def _check_install(argv):
     if paths:
         dst = _path_allowed(paths[-1])   # dst = last positional path
         _check_exec_into_root_run('install', [dst])          # ops #645 W2
+        _opt_tak_dir_landing(dst, 'install')                 # ops #3045
         if _root_runs(dst) and any(o not in ('root', '0') for o in owners):
             raise Denied(f'install: root-run paths stay root-owned: {dst}')
         # SOURCE hardening: install(1) reads its source(s) as ROOT and can copy to
@@ -4641,8 +4757,17 @@ def _check_path_args(base, argv, cwd=None):
         seen_positional = True
         # Everything else is a path operand and must be allowlisted.
         target = a if a.startswith('/') else os.path.join(base_cwd, a)
-        checked.append(_path_allowed(target))   # raises Denied if outside allowlist
+        try:
+            checked.append(_path_allowed(target))   # raises Denied if outside allowlist
+        except Denied:
+            tn = _abs(target)
+            if not _opt_tak_verb_exception(base, tn):     # ops #3045
+                raise
+            checked.append(tn)
         raw.append(a)
+    # ops #3045: `mv|ln src /opt/tak/certs` would land src at certs/<its name>
+    if base in ('mv', 'ln') and checked:
+        _opt_tak_dir_landing(checked[-1], base)
     # ops #645 W2: no exec route around the content checks of root-run paths
     _check_exec_into_root_run(base, checked, link_args=raw if base == 'ln' else None)
     rr = [t for t in checked if _root_runs(t)]
@@ -13014,7 +13139,15 @@ def _evaluate(req):
         elif op == 'write' and _abs(req.get('path')) == _OPENSSL_CNF:
             _check_openssl_cnf_write(req)      # exact-patch gate, not a blanket allow
         elif op in ('write', 'read'):
-            _path_allowed(req.get('path'), readonly=(op == 'read'))
+            try:
+                _path_allowed(req.get('path'), readonly=(op == 'read'))
+            except Denied as first:
+                if op != 'write':
+                    raise
+                try:
+                    _check_postinst_stub_write(req)  # ops #3045: the one fixed placeholder
+                except Denied:
+                    raise first                      # keep the first, more exact reason
             if op == 'write':
                 _check_validated_write(req)     # ops #645 W2
         elif op == 'pg_dump':
