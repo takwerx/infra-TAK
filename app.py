@@ -87986,7 +87986,10 @@ volumes:
         plog("  ⚠ No console IP set — port 1880 denied publicly. Set Settings → Server IP.")
 
     plog("━━━ Infra-TAK flows + TLS (remote, if repo present) ━━━")
-    _module_run(deploy_cfg, 'test -f "$HOME/infra-TAK/nodered/deploy.sh" && bash "$HOME/infra-TAK/nodered/deploy.sh" --no-pull 2>&1 || echo "(no ~/infra-TAK deploy.sh — skip)"', timeout=240, log_fn=plog)
+    # ops #3086: if/else, not `test && bash || echo`, which reported a failed script as a skip.
+    _flows_ok, _flows_out = _module_run(deploy_cfg, 'if test -f "$HOME/infra-TAK/nodered/deploy.sh"; then bash "$HOME/infra-TAK/nodered/deploy.sh" --no-pull 2>&1; else echo "(no ~/infra-TAK deploy.sh — skip)"; fi', timeout=240, log_fn=plog)
+    for line in (_flows_out or '').splitlines():
+        plog(f"  {line}")
     deploy_cfg['deployed'] = True
     settings['nodered_deployment'] = _normalize_module_deployment_config(deploy_cfg)
     save_settings(settings)
@@ -88005,6 +88008,11 @@ volumes:
     if domain and ak_token:
         plog("  Configuring Authentik for Node-RED...")
         _ensure_authentik_nodered_app(domain, ak_token, plog, settings=settings)
+    if not _flows_ok:
+        plog("✗ Node-RED deploy failed: the infra-TAK flow sync on the remote host did not finish.")
+        plog("  Flows and settings may be out of date. Fix the cause shown above, then run Deploy again.")
+        nodered_deploy_status.update({'running': False, 'complete': False, 'error': True})
+        return
     plog("✓ Node-RED deployed on remote.")
     nodered_deploy_status.update({'running': False, 'complete': True, 'error': False})
 
@@ -88258,6 +88266,8 @@ volumes:
         plog("")
         plog("━━━ Step 3b: Merge infra-TAK flows + TLS (same as post-update) ━━━")
         _deploy_sh = os.path.join(BASE_DIR, 'nodered', 'deploy.sh')
+        # ops #3086: a failed flow sync fails the deploy, after the Caddy and SSO steps below.
+        _flows_failed = False
         if os.path.isfile(_deploy_sh):
             try:
                 # v10.1.25 W3: hand deploy.sh the known TAK cert password so it can
@@ -88281,12 +88291,14 @@ volumes:
                 for line in (r_nr.stdout or '').splitlines():
                     plog(f"  {line}")
                 if r_nr.returncode != 0:
+                    _flows_failed = True
                     plog(f"  ⚠ deploy.sh exited {r_nr.returncode}")
                     for line in (r_nr.stderr or '').splitlines()[-20:]:
                         plog(f"  {line}")
                 else:
                     plog("✓ Flows synced — /certs admin.pem wired if present on host")
             except Exception as e2:
+                _flows_failed = True
                 plog(f"  ⚠ deploy.sh failed: {e2}")
         else:
             plog("  (no nodered/deploy.sh in repo — skip)")
@@ -88350,6 +88362,11 @@ volumes:
         plog("")
         if nodered_deploy_status.get('cancelled'):
             plog("Deployment cancelled.")
+        elif _flows_failed:
+            plog("✗ Node-RED deploy failed: the infra-TAK flow sync (Step 3b) did not finish.")
+            plog("  Flows and settings may be out of date. Fix the cause shown in Step 3b, then run Deploy again.")
+            nodered_deploy_status.update({'running': False, 'complete': False, 'error': True})
+            return
         else:
             plog("✅ Node-RED deployed. Open the flow editor and build your flows.")
         nodered_deploy_status.update({'running': False, 'complete': not nodered_deploy_status.get('cancelled', False), 'error': False})
