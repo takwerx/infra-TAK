@@ -181,6 +181,7 @@ def _migrate(api_ports_up):
                                             STDOUT=_real_subprocess.STDOUT),
         'tak58_log': [], 'tak58_status': {},
         '_sudo_wrap': lambda argv: argv,
+        '_broker_env_for': lambda timeout: {},
         '_distro_family': lambda: 'debian',
         '_tak_58_preflight': pf,
         '_cotdb_fmt_bytes': str,
