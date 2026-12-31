@@ -375,7 +375,7 @@ def test_schema_manager_keeps_the_argument_for_a_password_an_at_file_cannot_carr
 
 def test_both_schema_manager_calls_use_the_helper():
     assert APP.count('-password {shlex.quote(') == 1                 # the helper's fallback
-    for fn, tail in (('_setup_server_one_rhel', 8), ('run_takserver_upgrade_two_server_rhel', 12)):
+    for fn, tail in (('_setup_server_one_rhel', 8), ('_tak_s1_schema_step', 12)):
         try:
             src = _fn(fn)
         except StopIteration:

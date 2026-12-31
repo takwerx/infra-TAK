@@ -51,10 +51,10 @@ B = _load('takwerx_broker_ops1421', 'broker/takwerx_broker.py')
 # The table Security posted on ops #1422 (Fri Nov 27, 2026). Copied here on purpose: a pin
 # that moves must be a reviewed change, not a quiet edit in one file.
 SECURITY_TABLE = {
-    'wazuh-agent_4.14.11-1_amd64.deb': 'af1dd6e83350ecdb3e9c26a6467e3cc701766bf5519f63b3f213148dd5e8e89d',
-    'wazuh-agent_4.14.11-1_arm64.deb': '28a57d4bb7cb0c441f7b8046b8f15afd37819f0d768663326b4367dd8a8e0318',
-    'wazuh-agent-4.14.11-1.x86_64.rpm': '17362b1e88be0e53704c9c98664c5a92c560ab0abee8e08fcf6c95d6b7f4f316',
-    'wazuh-agent-4.14.11-1.aarch64.rpm': '6e53002ecb212d35d13714c4efe87bf37d2ec1f8725852aad2f59346ded82684',
+    'wazuh-agent_4.14.12-1_amd64.deb': '10400dd31d93939bf2720bf4d93db5818d067b23dc6cbe90d936b414ab020f6b',
+    'wazuh-agent_4.14.12-1_arm64.deb': '6e535f6885faa6aea5f28e3d4d92c288b449ffdde49c379e94dfaecd829534b5',
+    'wazuh-agent-4.14.12-1.x86_64.rpm': 'e88574965576621ea5040526090f4d54a8f62d67dcbc6ec19097363787777f30',
+    'wazuh-agent-4.14.12-1.aarch64.rpm': 'f28c45071c251a034c0bd6e673b6942799d312b550986a402f11cfeabc9b6597',
 }
 
 HAS_OPENSSL = shutil.which('openssl') is not None
@@ -76,7 +76,7 @@ def _good_render(family='debian', sources=('ssh_auth', 'fail2ban')):
 
 def test_pins_are_exactly_the_table_security_posted():
     assert B.WAZUH_PKG_PINS == SECURITY_TABLE
-    assert B.WAZUH_VERSION == '4.14.11'
+    assert B.WAZUH_VERSION == '4.14.12'
 
 
 def test_every_pin_is_for_the_one_pinned_version_so_an_old_agent_never_stays_installable():
@@ -104,12 +104,12 @@ def test_an_update_from_a_newer_agent_is_not_a_downgrade_we_allow(tmp_path, monk
     execs = []
     monkeypatch.setattr(B, '_do_exec', lambda req: execs.append(req) or {'ok': True, 'returncode': 0, 'stdout_b64': '', 'stderr_b64': ''})
     B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'upgrade': True,
-                       'file': '/x/wazuh-agent_4.14.11-1_amd64.deb'})
-    assert execs[0]['argv'] == ['apt-get', 'install', '-y', '/x/wazuh-agent_4.14.11-1_amd64.deb']
+                       'file': '/x/wazuh-agent_4.14.12-1_amd64.deb'})
+    assert execs[0]['argv'] == ['apt-get', 'install', '-y', '/x/wazuh-agent_4.14.12-1_amd64.deb']
 
 
 def test_a_pinned_file_passes_and_one_changed_byte_is_refused(tmp_path, monkeypatch):
-    good = tmp_path / 'wazuh-agent_4.14.11-1_amd64.deb'
+    good = tmp_path / 'wazuh-agent_4.14.12-1_amd64.deb'
     good.write_bytes(b'pretend package bytes')
     monkeypatch.setitem(B.WAZUH_PKG_PINS, good.name, hashlib.sha256(b'pretend package bytes').hexdigest())
     B._verify_wazuh_pkg(str(good), good.name)                     # passes
@@ -123,10 +123,12 @@ def test_a_pinned_file_passes_and_one_changed_byte_is_refused(tmp_path, monkeypa
 
 @pytest.mark.parametrize('name', [
     'wazuh-agent_4.14.10-1_amd64.deb',        # older than the pin
+    'wazuh-agent_4.14.11-1_amd64.deb',        # the previous pin (ops #2812): its file is no longer installed
+    'wazuh-agent-4.14.11-1.x86_64.rpm',
     'wazuh-agent_4.99.0-1_amd64.deb',         # newer than the pin: still not reviewed
-    'wazuh-manager_4.14.11-1_amd64.deb',      # a different Wazuh package
-    'wazuh-agent-4.14.11-1.x86_64.deb',       # right look, wrong suffix
-    'Wazuh-Agent_4.14.11-1_amd64.deb',
+    'wazuh-manager_4.14.12-1_amd64.deb',      # a different Wazuh package
+    'wazuh-agent-4.14.12-1.x86_64.deb',       # right look, wrong suffix
+    'Wazuh-Agent_4.14.12-1_amd64.deb',
 ])
 def test_any_other_wazuh_file_is_refused(tmp_path, name):
     p = tmp_path / name
@@ -158,16 +160,16 @@ def test_wazuh_cannot_be_installed_by_name_or_from_a_repo(argv):
 
 
 def test_a_pinned_package_file_still_gets_past_the_argv_check():
-    B.check_exec(['apt-get', 'install', '-y', '/home/takwerx/.config/wazuh/wazuh-agent_4.14.11-1_amd64.deb'])
-    B.check_exec(['dnf', 'install', '-y', '/home/takwerx/.config/wazuh/wazuh-agent-4.14.11-1.x86_64.rpm'])
+    B.check_exec(['apt-get', 'install', '-y', '/home/takwerx/.config/wazuh/wazuh-agent_4.14.12-1_amd64.deb'])
+    B.check_exec(['dnf', 'install', '-y', '/home/takwerx/.config/wazuh/wazuh-agent-4.14.12-1.x86_64.rpm'])
 
 
 def test_the_pinned_name_for_each_family_and_cpu():
     f = B._wazuh_pkg_name_for
-    assert f('debian', 'amd64') == 'wazuh-agent_4.14.11-1_amd64.deb'
-    assert f('debian', 'arm64') == 'wazuh-agent_4.14.11-1_arm64.deb'
-    assert f('rhel', 'amd64') == 'wazuh-agent-4.14.11-1.x86_64.rpm'
-    assert f('rhel', 'arm64') == 'wazuh-agent-4.14.11-1.aarch64.rpm'
+    assert f('debian', 'amd64') == 'wazuh-agent_4.14.12-1_amd64.deb'
+    assert f('debian', 'arm64') == 'wazuh-agent_4.14.12-1_arm64.deb'
+    assert f('rhel', 'amd64') == 'wazuh-agent-4.14.12-1.x86_64.rpm'
+    assert f('rhel', 'arm64') == 'wazuh-agent-4.14.12-1.aarch64.rpm'
     assert f('debian', '') == '' and f('rhel', '') == ''
 
 
@@ -288,8 +290,8 @@ def test_unknown_actions_extra_fields_and_missing_fields_are_refused():
     _denied({'op': 'wazuh_agent', 'action': 'service', 'verb': 'start', 'unit': 'sshd'})
     _denied({'op': 'wazuh_agent', 'action': 'verify', 'x': 1})
     _denied({'op': 'wazuh_agent', 'action': 'install', 'file': '/tmp/evil.deb'})
-    _denied({'op': 'wazuh_agent', 'action': 'install', 'file': 'wazuh-agent_4.14.11-1_amd64.deb'})
-    _denied({'op': 'wazuh_agent', 'action': 'install', 'file': '/x/wazuh-agent_4.14.11-1_amd64.deb', 'upgrade': 'yes'})
+    _denied({'op': 'wazuh_agent', 'action': 'install', 'file': 'wazuh-agent_4.14.12-1_amd64.deb'})
+    _denied({'op': 'wazuh_agent', 'action': 'install', 'file': '/x/wazuh-agent_4.14.12-1_amd64.deb', 'upgrade': 'yes'})
 
 
 @pytest.mark.parametrize('verb', ['start', 'stop', 'restart', 'enable', 'disable'])
@@ -478,7 +480,7 @@ def test_drop_password_removes_the_file_and_is_fine_when_it_is_already_gone(tree
 
 def test_install_refuses_when_wazuh_files_or_packages_already_exist(tree, monkeypatch):
     monkeypatch.setattr(B, '_wazuh_arch', lambda: 'amd64')
-    req = {'op': 'wazuh_agent', 'action': 'install', 'file': '/x/wazuh-agent_4.14.11-1_amd64.deb'}
+    req = {'op': 'wazuh_agent', 'action': 'install', 'file': '/x/wazuh-agent_4.14.12-1_amd64.deb'}
     r = B._do_wazuh_agent(req)                  # /var/ossec exists in the tree: someone's own agent
     assert r['ok'] is False and 'already exists' in r['error'] and 'leaves it alone' in r['error']
     shutil.rmtree(tree.home)
@@ -491,11 +493,11 @@ def test_install_refuses_when_wazuh_files_or_packages_already_exist(tree, monkey
 
 def test_install_refuses_the_file_for_the_wrong_cpu_and_an_upgrade_of_a_foreign_agent(tree, monkeypatch):
     monkeypatch.setattr(B, '_wazuh_arch', lambda: 'arm64')
-    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'file': '/x/wazuh-agent_4.14.11-1_amd64.deb'})
+    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'file': '/x/wazuh-agent_4.14.12-1_amd64.deb'})
     assert r['ok'] is False and 'arm64.deb' in r['error']
     monkeypatch.setattr(B, '_wazuh_arch', lambda: 'amd64')
     r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'upgrade': True,
-                           'file': '/x/wazuh-agent_4.14.11-1_amd64.deb'})
+                           'file': '/x/wazuh-agent_4.14.12-1_amd64.deb'})
     assert r['ok'] is False and 'not an agent infra-TAK installed' in r['error']
 
 
@@ -507,9 +509,9 @@ def test_install_runs_the_checked_file_then_stops_and_disables_whatever_the_pack
     monkeypatch.setattr(B, '_wazuh_run', lambda argv, timeout=120: (runs.append(list(argv)) or types.SimpleNamespace(
         returncode=1, stdout='', stderr=''), ''))      # dpkg-query: nothing installed
     monkeypatch.setattr(B, '_do_exec', lambda req: execs.append(req) or {'ok': True, 'returncode': 0, 'stdout_b64': '', 'stderr_b64': ''})
-    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'file': '/x/wazuh-agent_4.14.11-1_amd64.deb'})
+    r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'file': '/x/wazuh-agent_4.14.12-1_amd64.deb'})
     assert r['ok'] is True
-    assert execs == [{'op': 'exec', 'argv': ['apt-get', 'install', '-y', '/x/wazuh-agent_4.14.11-1_amd64.deb'],
+    assert execs == [{'op': 'exec', 'argv': ['apt-get', 'install', '-y', '/x/wazuh-agent_4.14.12-1_amd64.deb'],
                       'timeout': 900, 'cwd': '/'}]
     assert ['systemctl', 'stop', 'wazuh-agent'] in runs and ['systemctl', 'disable', 'wazuh-agent'] in runs
 
@@ -584,7 +586,7 @@ def test_a_fresh_install_marks_the_agent_as_ours_but_an_upgrade_does_not_write_a
     monkeypatch.setattr(B, '_wazuh_lock_etc', lambda: None)
     monkeypatch.setattr(B.os, 'fchown', lambda *a, **k: None)
     monkeypatch.setattr(B.grp, 'getgrnam', lambda n: types.SimpleNamespace(gr_gid=os.getgid()))
-    f = '/x/wazuh-agent_4.14.11-1_amd64.deb'
+    f = '/x/wazuh-agent_4.14.12-1_amd64.deb'
     assert B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'file': f})['ok']
     assert mark.read_text() == 'managed by infra-TAK\n'
     mark.unlink()
@@ -725,7 +727,7 @@ def test_an_upgrade_keeps_start_at_boot_as_it_was_and_a_fresh_install_never_enab
         return types.SimpleNamespace(returncode=0, stdout=out, stderr=''), ''
     monkeypatch.setattr(B, '_wazuh_run', run)
     monkeypatch.setattr(B, '_do_exec', lambda req: {'ok': True, 'returncode': 0, 'stdout_b64': '', 'stderr_b64': ''})
-    f = '/x/wazuh-agent_4.14.11-1_amd64.deb'
+    f = '/x/wazuh-agent_4.14.12-1_amd64.deb'
     r = B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'file': f, 'upgrade': True})
     assert r['ok'] and (['systemctl', 'enable', 'wazuh-agent'] in runs) is expect_enable
     runs.clear()
@@ -810,7 +812,7 @@ def test_install_and_upgrade_lock_etc_after_the_package_gave_it_back(tmp_path, m
     monkeypatch.setattr(B.grp, 'getgrnam', lambda n: types.SimpleNamespace(gr_gid=os.getgid()))
     locks = []
     monkeypatch.setattr(B, '_wazuh_lock_etc', lambda: locks.append(1))
-    f = '/x/wazuh-agent_4.14.11-1_amd64.deb'
+    f = '/x/wazuh-agent_4.14.12-1_amd64.deb'
     assert B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'file': f})['ok']
     (home / 'etc' / '.infratak-managed').write_text('x')
     assert B._do_wazuh_agent({'op': 'wazuh_agent', 'action': 'install', 'file': f, 'upgrade': True})['ok']

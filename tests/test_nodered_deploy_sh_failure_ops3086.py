@@ -3,31 +3,26 @@
 
 Both deploy paths logged the script's failure (or hid it) and then reported
 "Node-RED deployed" with error False, so the operator believed flows and settings
-were current. The functions are cut out of app.py and run against stubs (app.py
-cannot be imported in a test); deploy.sh itself is a real script run by bash.
+were current. The two deploy functions are loaded with tests/app_ns.py and run
+against stubs; deploy.sh itself is a real script run by bash.
 """
 
-import ast
 import datetime
 import os
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 import time
 
 import pytest
 
-REPO = pathlib.Path(__file__).resolve().parent.parent
-APP = (REPO / 'app.py').read_text(encoding='utf-8')
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import app_ns  # noqa: E402
 
 PASSES = 'echo "flows merged"\n'
 FAILS = 'echo "merging flows"\necho "cannot write context backup" >&2\nexit 1\n'
-
-
-def _fn(name):
-    node = next(n for n in ast.parse(APP).body if isinstance(n, ast.FunctionDef) and n.name == name)
-    return ast.get_source_segment(APP, node)
 
 
 @pytest.fixture
@@ -61,7 +56,7 @@ def _local(home, script, script_error=None):
     base = home / 'infra-TAK'
     _write_script(base, script)
     status, log, after = {'running': True}, [], []
-    ns = {
+    stubs = {
         '_open_secret_w': lambda p: open(p, 'w'),
         'os': os, 're': re, 'time': time, 'datetime': datetime.datetime,
         'subprocess': _sub_ns(script_error), '_sudo_wrap': lambda c: list(c),
@@ -79,8 +74,7 @@ def _local(home, script, script_error=None):
         '_pub_hostport': lambda d, s: d,
         'NODERED_IMAGE': 'nodered/node-red:test', 'BASE_DIR': str(base),
     }
-    exec(compile(_fn('run_nodered_deploy'), 'app.py', 'exec'), ns)
-    ns['run_nodered_deploy']()
+    app_ns.load('run_nodered_deploy', **stubs)['run_nodered_deploy']()
     return status, '\n'.join(log), after
 
 
@@ -94,7 +88,7 @@ def _remote(home, script):
             return r.returncode == 0, (r.stdout + r.stderr).strip()
         return True, 'Docker version 27' if cmd.startswith('docker --version') else ''
 
-    ns = {
+    stubs = {
         'os': os, 'tempfile': tempfile,
         'nodered_deploy_status': status,
         '_module_run': module_run, '_module_copy': lambda *a, **k: (True, ''),
@@ -110,8 +104,7 @@ def _remote(home, script):
         '_get_authentik_env_value': lambda s, k: '',
         'NODERED_IMAGE': 'nodered/node-red:test',
     }
-    exec(compile(_fn('_run_nodered_deploy_remote'), 'app.py', 'exec'), ns)
-    ns['_run_nodered_deploy_remote'](
+    app_ns.load('_run_nodered_deploy_remote', **stubs)['_run_nodered_deploy_remote'](
         {'fqdn': 'example.org'}, {'remote': {'host': '192.0.2.2'}}, log.append)
     return status, '\n'.join(log), after
 

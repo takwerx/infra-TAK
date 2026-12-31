@@ -1,19 +1,19 @@
 {
   "schema": 1,
-  "serial": 202612261907,
+  "serial": 202612291828,
   "entries": [
     {
       "prefix": "etl-active911",
       "name": "Active 911",
       "description": "Active 911 is a service that provides real-time emergency dispatch information to first responders. Alerts are written to CloudTAK Events with the responders of each alert as Assignments.",
       "source": "dfpc-coe/etl-active911",
-      "ref": "v4.17.0",
-      "sha": "3e1e7e07fa76578b357fc091d9cd785fbb7fe4c2",
-      "version": "4.17.0",
+      "ref": "v4.18.0",
+      "sha": "ab671a918c619f7c6656347dd41f1528ee245df3",
+      "version": "4.18.0",
       "author": "COE",
       "community": false,
-      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/3e1e7e07fa76578b357fc091d9cd785fbb7fe4c2/logo.png",
-      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/3e1e7e07fa76578b357fc091d9cd785fbb7fe4c2/README.md",
+      "logo": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/ab671a918c619f7c6656347dd41f1528ee245df3/logo.png",
+      "readme": "https://raw.githubusercontent.com/dfpc-coe/etl-active911/ab671a918c619f7c6656347dd41f1528ee245df3/README.md",
       "repo_url": "https://github.com/dfpc-coe/etl-active911",
       "compute": {
         "memory": 256,
@@ -27,7 +27,8 @@
         "installable": true
       },
       "has_capabilities": true,
-      "reviewed": "2026-12-25 /module-scan (ops #2720)"
+      "reviewed": "2026-12-29 diff review (ops #2973; jsonata swapped for @tak-ps/jsonata 2.5.0)",
+      "note": "4.18.0 uses @tak-ps/jsonata 2.5.0, a hardened JSONata. A saved Icon query that calls $eval may now be refused (error D1015). Other Icon queries tested give the same result as 4.17.0."
     },
     {
       "prefix": "etl-adsbx",

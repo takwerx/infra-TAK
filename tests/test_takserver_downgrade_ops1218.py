@@ -88,7 +88,8 @@ def test_two_server_database_install_also_allows_downgrades():
     # two-server update and the 5.8 two-server migration send it.
     helper = _cut('_s1_db_apt_install_cmd')
     assert helper and 'apt-get install -y --allow-downgrades ' in helper
-    assert '_s1_db_apt_install_cmd(db_name)' in _cut('run_takserver_upgrade_two_server')
+    assert '_s1_db_apt_install_cmd(db_name)' in _cut('_tak_s1_db_install')   # ops #2940
+    assert '_tak_s1_db_install(' in _cut('run_takserver_upgrade_two_server')
     assert '_s1_db_apt_install_cmd(db_name)' in _cut('run_takserver_58_two_server_migration')
 
 

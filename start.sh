@@ -1249,6 +1249,18 @@ _ensure_container_selinux() {
     rpm -q container-selinux >/dev/null 2>&1
 }
 
+# ops #2115 (module 2.6): label tcp 9898 (the MediaMTX API) http_port_t. The stock policy
+# calls it postgresql_port_t, and a rule for that type would also open 5432. The confined
+# console may already connect to http_port_t. Idempotent; a failure only warns. No package
+# is installed here: the root broker repeats this on each start and installs
+# policycoreutils-python-utils then if semanage is missing (`_selinux_label_mediamtx_api_port`).
+_label_mediamtx_api_port() {
+    command -v semanage >/dev/null 2>&1 || return 1
+    semanage port -l 2>/dev/null | grep -E '^http_port_t[[:space:]]+tcp[[:space:]].*[[:space:],]9898(,|$)' >/dev/null && return 0
+    semanage port -a -t http_port_t -p tcp 9898 >/dev/null 2>&1 \
+        || semanage port -m -t http_port_t -p tcp 9898 >/dev/null 2>&1
+}
+
 install_selinux_console_policy() {
     CONFINED_POLICY_OK=0
     command -v getenforce >/dev/null 2>&1 || return 0
@@ -1277,6 +1289,8 @@ install_selinux_console_policy() {
         if _install_selinux_module takwerx_console_confined "$INSTALL_DIR/selinux/takwerx_console_confined.te"; then
             CONFINED_POLICY_OK=1
             echo "  ✓ SELinux confined console domain installed (takwerx_console_t, permissive until v1.2)"
+            _label_mediamtx_api_port \
+                || echo -e "${YELLOW}  ⚠ tcp 9898 (MediaMTX API) was not labelled http_port_t; the broker retries at its start${NC}"
         else
             echo -e "${YELLOW}  ⚠ SELinux confined console domain was not installed; the console runs in unconfined_service_t${NC}"
         fi
@@ -1380,10 +1394,11 @@ if [ "$PKG_MGR" = "dnf" ]; then
         # own ports, and the permanent rules already hold them.
         # Public-by-design TCP: Caddy 80/443, TAK 8089/8443/8446, MediaMTX RTSP/RTSPS
         # 8554/8322, Video Restreamer 1935/8555, CoTURN 3478/3479, Remote Assist 8448,
-        # ATLAS 8449, CloudTAK video/stream 9997/18554/11935, Fed Hub federation 9101-9103.
+        # ATLAS 8449, CloudTAK video/stream 9997/18554/11935.
+        # Fed Hub 9101-9103 is NOT seeded here (ops #2844): the console opens it per peer address.
         if [ "$_fwd_was_active" = "0" ]; then
             _public_listen=$(ss -ltnH 2>/dev/null | awk '{print $4}' | grep -vE '^127\.|^\[::1\]:' | sed -E 's/.*:([0-9]+)$/\1/' | sort -un)
-            for _p in 80 443 8089 8443 8446 8554 8322 1935 8555 3478 3479 8448 8449 9997 18554 11935 9101 9102 9103; do
+            for _p in 80 443 8089 8443 8446 8554 8322 1935 8555 3478 3479 8448 8449 9997 18554 11935; do
                 printf '%s\n' "$_public_listen" | grep -qx "$_p" || continue
                 firewall-cmd --permanent --add-port=${_p}/tcp >/dev/null 2>&1 || true
             done

@@ -84,22 +84,24 @@ def _site(authentik=True):
     return '\n'.join(lines)
 
 
-def test_exactly_the_two_device_calls_skip_authentik():
-    assert U.UPLOADS == (('logs', 'POST', '/upload/v1/logs'), ('status', 'GET HEAD', '/upload/v1/status'))
+def test_exactly_the_three_device_calls_skip_authentik():
+    assert U.DEVICE_CALLS == (('logs', 'POST', '/upload/v1/logs'), ('status', 'GET HEAD', '/upload/v1/status'),
+                              ('pilots', 'GET', '/upload/v1/pilots.csv'))
     before, after = _site().split('forward_auth', 1)
-    assert re.findall(r'^ +path (.*)$', before, re.M) == ['/upload/v1/logs', '/upload/v1/status']
-    assert re.findall(r'^ +method (.*)$', before, re.M) == ['POST', 'GET HEAD']
+    assert re.findall(r'^ +path (.*)$', before, re.M) == [
+        '/upload/v1/logs', '/upload/v1/status', '/upload/v1/pilots.csv']
+    assert re.findall(r'^ +method (.*)$', before, re.M) == ['POST', 'GET HEAD', 'GET']
     assert '*' not in ''.join(re.findall(r'^ +path (.*)$', before, re.M))
     for shut in ('/api', '/mcp', 'manifest'):
         assert shut not in _site()
-    # three ways to the app: the two calls, and everything else after the check
-    assert before.count('reverse_proxy 127.0.0.1:8790') == 2
+    # four ways to the app: the three calls, and everything else after the check
+    assert before.count('reverse_proxy 127.0.0.1:8790') == 3
     assert after.count('reverse_proxy 127.0.0.1:8790') == 1
 
 
 def test_a_call_that_skips_authentik_reaches_only_its_own_path():
     # `/api/x%2F..%2F..%2Fupload/v1/status` matches in Caddy; the app must not get it
-    for _name, _methods, path in U.UPLOADS:
+    for _name, _methods, path in U.DEVICE_CALLS:
         assert re.search(r'rewrite \* %s\n +reverse_proxy 127' % re.escape(path), _site())
 
 
