@@ -44,6 +44,34 @@ def _broker():
 B = _broker()
 
 
+@pytest.fixture(autouse=True)
+def _no_real_system_paths(tmp_path, monkeypatch):
+    """Every test here runs with the access paths in a temp folder. A non-root Linux run gets
+    EACCES (macOS gives ENOENT) when the code removes a missing file in /etc."""
+    t = str(tmp_path)
+    for d in ('sudoers.d', 'logrotate.d', 'access-state', 'cron'):
+        os.makedirs(t + '/' + d, exist_ok=True)
+    monkeypatch.setattr(B, 'ACCESS_SUDOERS', t + '/sudoers.d/99-infra-tak-hardened')
+    monkeypatch.setattr(B, 'ACCESS_LOGROTATE', t + '/logrotate.d/infra-tak-sudo')
+    monkeypatch.setattr(B, 'ACCESS_STATE', t + '/access-state/access-harden.json')
+    monkeypatch.setattr(B, 'ACCESS_SUDO_LOG', t + '/sudo.log')
+    monkeypatch.setattr(B, 'ACCESS_CRON', tuple((t + '/cron/' + p, m) for p, m in (
+        ('cron.d', 0o700), ('cron.daily', 0o700), ('cron.hourly', 0o700),
+        ('cron.monthly', 0o700), ('cron.weekly', 0o700), ('crontab', 0o600))))
+    monkeypatch.setattr(B, 'ACCESS_CRON_ALLOW', t + '/cron.allow')
+    monkeypatch.setattr(B, 'ACCESS_AT_ALLOW', t + '/at.allow')
+    monkeypatch.setattr(B, 'ACCESS_CRON_SPOOLS', (t + '/spool/crontabs',))
+    monkeypatch.setattr(B, 'ACCESS_AT_SPOOLS', (t + '/spool/atjobs',))
+    monkeypatch.setattr(B, 'ACCESS_PAM_FAILLOCK_CONF', t + '/pam/security/faillock.conf')
+    monkeypatch.setattr(B, 'ACCESS_PAM_PWQUALITY', t + '/pam/security/pwquality.conf.d/99-infra-tak.conf')
+    monkeypatch.setattr(B, 'ACCESS_PAM_PROFILE_DIR', t + '/pam/pam-configs')
+    monkeypatch.setattr(B, 'ACCESS_PAM_STATE', t + '/pam/state/pam-policy.json')
+    monkeypatch.setattr(B, 'ACCESS_PAM_AUTH', {'debian': t + '/pam/pam.d/common-auth', 'rhel': t + '/pam/pam.d/system-auth'})
+    monkeypatch.setattr(B, 'ACCESS_PAM_ACCOUNT', {'debian': t + '/pam/pam.d/common-account', 'rhel': t + '/pam/pam.d/system-auth'})
+    monkeypatch.setattr(B, 'ACCESS_PAM_PASSWORD', {'debian': t + '/pam/pam.d/common-password', 'rhel': t + '/pam/pam.d/system-auth'})
+    monkeypatch.setattr(B, 'ACCESS_PAM_AUTHSELECT_DIR', t + '/pam/authselect/')
+
+
 class FakeAuditd:
     """A box with auditd in one of its states, and an apt-get or dnf that can work or fail."""
 

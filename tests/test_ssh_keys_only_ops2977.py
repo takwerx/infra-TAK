@@ -61,6 +61,34 @@ def key_line(ktype='ssh-ed25519', options='', comment='aj@laptop'):
 GOOD = key_line()
 
 
+def isolate_access_paths(B, tmp, monkeypatch):
+    """Point every real system path the access code touches at a temp folder.
+    A non-root Linux run gets EACCES (macOS gives ENOENT) when it removes a missing file in /etc,
+    so a test that leaves one real path in place passes on a Mac and fails in CI."""
+    t = str(tmp)
+    for d in ('sudoers.d', 'logrotate.d', 'access-state', 'cron'):
+        os.makedirs(t + '/' + d, exist_ok=True)
+    monkeypatch.setattr(B, 'ACCESS_SUDOERS', t + '/sudoers.d/99-infra-tak-hardened')
+    monkeypatch.setattr(B, 'ACCESS_LOGROTATE', t + '/logrotate.d/infra-tak-sudo')
+    monkeypatch.setattr(B, 'ACCESS_STATE', t + '/access-state/access-harden.json')
+    monkeypatch.setattr(B, 'ACCESS_SUDO_LOG', t + '/sudo.log')
+    monkeypatch.setattr(B, 'ACCESS_CRON', tuple((t + '/cron/' + p, m) for p, m in (
+        ('cron.d', 0o700), ('cron.daily', 0o700), ('cron.hourly', 0o700),
+        ('cron.monthly', 0o700), ('cron.weekly', 0o700), ('crontab', 0o600))))
+    monkeypatch.setattr(B, 'ACCESS_CRON_ALLOW', t + '/cron.allow')
+    monkeypatch.setattr(B, 'ACCESS_AT_ALLOW', t + '/at.allow')
+    monkeypatch.setattr(B, 'ACCESS_CRON_SPOOLS', (t + '/spool/crontabs',))
+    monkeypatch.setattr(B, 'ACCESS_AT_SPOOLS', (t + '/spool/atjobs',))
+    monkeypatch.setattr(B, 'ACCESS_PAM_FAILLOCK_CONF', t + '/pam/security/faillock.conf')
+    monkeypatch.setattr(B, 'ACCESS_PAM_PWQUALITY', t + '/pam/security/pwquality.conf.d/99-infra-tak.conf')
+    monkeypatch.setattr(B, 'ACCESS_PAM_PROFILE_DIR', t + '/pam/pam-configs')
+    monkeypatch.setattr(B, 'ACCESS_PAM_STATE', t + '/pam/state/pam-policy.json')
+    monkeypatch.setattr(B, 'ACCESS_PAM_AUTH', {'debian': t + '/pam/pam.d/common-auth', 'rhel': t + '/pam/pam.d/system-auth'})
+    monkeypatch.setattr(B, 'ACCESS_PAM_ACCOUNT', {'debian': t + '/pam/pam.d/common-account', 'rhel': t + '/pam/pam.d/system-auth'})
+    monkeypatch.setattr(B, 'ACCESS_PAM_PASSWORD', {'debian': t + '/pam/pam.d/common-password', 'rhel': t + '/pam/pam.d/system-auth'})
+    monkeypatch.setattr(B, 'ACCESS_PAM_AUTHSELECT_DIR', t + '/pam/authselect/')
+
+
 class FakeBox:
     """A temp folder that stands in for /etc/ssh and the home folders, with sshd and the account
     tables faked. `sshd -T` follows sshd's rule: the first value of a key wins (the drop-ins come
@@ -91,6 +119,7 @@ class FakeBox:
         monkeypatch.setattr(B, 'ACCESS_SSHD_DROPIN', t + '/ssh/sshd_config.d/99-infra-tak-hardened.conf')
         monkeypatch.setattr(B, 'ACCESS_SSHD_X11', t + '/ssh/sshd_config.d/00-infra-tak-x11.conf')
         monkeypatch.setattr(B, 'ACCESS_SSHD_KEYS_ONLY', t + '/ssh/sshd_config.d/00-infra-tak-keys-only.conf')
+        isolate_access_paths(B, self.tmp, monkeypatch)
         monkeypatch.setattr(B, '_write_root_file', self._write)
         monkeypatch.setattr(B, '_sudoers_safe_binaries', lambda n: ['/usr/bin/' + n])
         monkeypatch.setattr(B, '_access_run', self._run)
