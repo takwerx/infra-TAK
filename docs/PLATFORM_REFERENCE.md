@@ -73,6 +73,27 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-03 on all three boxes: the release asset digests GitHub shows equal `SHA256SUMS` and equal the SHA-256 of the downloaded files; `mrtranscribe-linux-*` are byte-identical in v4.9.1 and v4.15.0; the tag is a lightweight, unsigned tag and the updater's signing key is empty (`updater.go`), so our pin of tag plus SHA-256 is the only integrity check.
 - Not verified: old phone apps. The v4.15.0 notes list the minimum versions that still sign in (Android 3.16.4, ATAK plugin 1.2, iOS 1.0.1, Gateway app 1.5); older apps cannot sign in after the update.
 
+## MeshRelay v4.25.0: body cam uploads from a handset through Caddy
+
+**Source (official):** the project's docs/HANDSET_VIDEO.md, sections 2 and 6, at tag v4.25.0; https://caddyserver.com/docs/caddyfile/options#timeouts.
+
+- A handset sends a recording (up to 2 GB) with `PUT /handset-upload` to the dashboard host, with a one-time token and no session. The app may pause for radio traffic, 55 seconds at most; the server gives up after 90 seconds without a byte.
+- ✅ verified 2026-12-30 with the official builds on a workstation (macOS arm64; the MeshRelay site block this module writes; a test program as client and as server behind Caddy; HTTP/1.1 and HTTP/2): Caddy 2.11.9 hands the body on as it arrives. 2 GB passes. A pause of 55 and of 58 seconds passes; one of 62 and of 75 seconds is cut at 60 seconds (504 on HTTP/1.1, 502 on HTTP/2). Caddy 2.11.4 cuts none of them. With `servers { timeouts { read_body_idle 120s } }` 2.11.9 cuts none of them either.
+- ✅ verified 2026-12-30, same setup with the v4.25.0 server built from its tag behind Caddy 2.11.9 and a stand-in for Authentik: PUT without a good token is answered by MeshRelay (401, JSON) at once, also when the client announces 2 GB. GET and POST on that path, `/handset-upload/`, `/handset-uploadx`, `/handset-upload/../api/users` and the video routes under `/api/` go to the sign-in.
+- The recordings wait in `/var/lib/meshrelay/handset_video`: 8 GB at most (`handset_video_spool_max_mb`), and no upload starts that would leave less than 1 GB free. They are removed 10 minutes after the download, after 24 hours, and at a restart, so an Update or a Rollback drops the ones that are waiting (the handset keeps its own).
+- A Caddy reload ends uploads that are running after `grace_period` (10 s). The admin chooses the recording again. Read in the source and docs, not run.
+- Not verified: a real handset.
+
+## MeshRelay web guests through Caddy
+
+**Source (official):** the project's docs/WEB_GUESTS.md and `web_guest.go` at tag v4.25.0.
+
+- Off by default. An administrator opens it on the console's MeshRelay page (`meshrelay_guest_page` in `settings.json`; only `true` is on). While it is off, or MeshRelay is older than v4.17.0, the site has no guest block and the paths stay behind the sign-on.
+- The guest page (v4.17.0 and later) uses GET `/guest`, `/guest/guest.js`, `/guest/guest-worklet.js`, `/guest/guest.css`, `/guest/logo.png` and one WebSocket, `/ws/guest`. Sign-in with the event's code, audio, push-to-talk and position all go over the socket. It uses no `/api/` route.
+- ✅ verified 2026-12-30 on a workstation (macOS arm64; Caddy 2.11.9, the site block this module writes, the v4.25.0 server built from its tag, a stand-in for Authentik; a test program, not a browser): two guests join an event with its code through `/ws/guest`, and what one says arrives at the other. A wrong code is refused by MeshRelay inside the socket. A plain GET on `/ws/guest` gets MeshRelay's 400. POST on both paths, `/guestx`, `/guest/../api/users`, `/ws/dispatch` and `/api/guest-events` go to the sign-in.
+- ✅ verified 2026-12-30, same setup: Caddy 2.11.9 does not announce WebSockets over HTTP/2 (no SETTINGS_ENABLE_CONNECT_PROTOCOL), so a browser starts this socket with a GET over HTTP/1.1, which is what the matcher names.
+- Not verified: a phone's browser with microphone and location.
+
 ## Redis (Authentik's legacy `redis` service): no downgrade over a newer dump
 
 **Source (official):** https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/ (RDB snapshots; with save points set, Redis also saves on shutdown). Authentik stopped using Redis in 2025.10: https://docs.goauthentik.io/releases/2025.10/. The official image sets `REDIS_VERSION` in its environment, so `docker inspect` tells which Redis a floating tag really is.
@@ -173,6 +194,13 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-02 on a fresh-install two-VM pair (AWS Ubuntu 22.04, TAK 5.7-RELEASE43 core and database; Server One's SSH user a non-root user with `NOPASSWD: ALL`): the console's Update TAK Server with the 5.8-RELEASE105 core and database packages took the guided two-server migration; the new PostgreSQL 18 cluster ended with `ssl = on` and TAK Server held 4 TLS connections to it.
 - Not tested: the RHEL layout (`/var/lib/pgsql/N/data`), which uses `pg_upgrade` directly and the same file modes.
 
+## TAK Server's database link: how to recognise it, and URL options (ops #2980)
+
+**Source (official):** https://jdbc.postgresql.org/documentation/use/ (connection parameters; the default `sslmode` is `prefer`).
+
+- ✅ verified 2026-12-30 (two-server pair on Ubuntu 22.04, AWS RDS, Azure PostgreSQL): TAK Server's sessions show `application_name` = `PostgreSQL JDBC Driver` in `pg_stat_activity`, and `pg_stat_ssl.ssl` is true for them when the link uses TLS.
+- ✅ verified 2026-12-30 (AWS RDS, Azure PostgreSQL): with `?sslmode=require` added to the `connection url` in `CoreConfig.xml`, TAK Server connects with TLS. The option stays through a second deploy and a TAK Server restart.
+
 ## TAK Server 5.9: needs Java 25 (ops #1816)
 
 **Source (official):** the TAK Server 5.9-RELEASE24 packages (`takserver-core_5.9-RELEASE24_all.deb`, `takserver-5.9-RELEASE24.noarch.rpm`, the hardened Docker zip) and `TAK_Server_Configuration_Guide_5.9.pdf` (pp. 7-11, 21-23), from tak.gov.
@@ -228,13 +256,13 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - The `recordPath without '%z'` warning also appears in 1.21.4 (same lines in `internal/conf/path.go`); the editor's recordPath has no `%z`. It is a log line, not an error.
 - On a box with Guard Dog's boot sequencer, MediaMTX is stopped about 35 seconds after boot on purpose (`tak-boot-sequencer.sh`) and is back about 5 minutes later; a check right after a reboot sees it inactive.
 
-## MediaMTX 1.22.1 behind Caddy: an outside viewer is localhost unless `hlsTrustedProxies` is set (ops #2877)
+## MediaMTX 1.22.1 behind Caddy: `hlsTrustedProxies` (ops #2877)
 
 **Source (official):** `mediamtx.yml` at the v1.22.1 tag (https://github.com/bluenviron/mediamtx/blob/v1.22.1/mediamtx.yml): `hlsTrustedProxies`: "IPs or CIDRs of proxies placed before the HLS server. If the server receives a request from one of these entries, IP in logs will be taken from the X-Forwarded-For header." Default `[]`. The same file has `apiTrustedProxies`, `metricsTrustedProxies`, `pprofTrustedProxies`, `playbackTrustedProxies`, `webrtcTrustedProxies`, `rtspTrustedProxies`, `rtmpTrustedProxies` and `moqTrustedProxies`, all default `[]`.
 
-- ✅ verified 2026-12-28 on a fresh-install ubuntu-22.04 box (Caddy 2.11.9, MediaMTX v1.22.1, infra-TAK's `authInternalUsers`: `any` from 127.0.0.1 and ::1 with read, publish and api, and `hlsviewer` with a password), with a live test stream, probed through Caddy from the box's own LAN address (not 127.0.0.1) with `curl -L` and a cookie jar: with `hlsTrustedProxies: ['127.0.0.1']` an outside request with no sign-in = 401, with a faked `X-Forwarded-For: 127.0.0.1` = 401 (Caddy replaces the header), with the `hlsviewer` login = 200. With the key removed (MediaMTX restarted) the same requests with no sign-in = 200: the stream plays for anyone. The upstream comment says only "IP in logs"; the observed result is that the same address decides which `authInternalUsers` entry matches.
-- ✅ verified 2026-12-28: the HLS server's first answer is a 302 with a `cookieCheck=1` cookie; a probe without `-L` and a cookie jar sees only the 302, not the 401 or the 200.
-- ✅ verified 2026-12-28: Caddy sends only `/hls-proxy/*` to MediaMTX (HLS, 127.0.0.1:8888); the web editor gets the rest. The MediaMTX API listens on 127.0.0.1:9898 and is not behind Caddy. `webrtc`, `metrics`, `pprof` and `playback` are `no` in both deploy templates, so their trusted-proxy keys are not needed there; RTSP (8554) is not behind Caddy. A `/hls-proxy/v3/paths/list` request answered 200 on the key-less file, but that is the HLS server answering, not the MediaMTX API. Publishing is not possible over HLS.
+- ✅ verified 2026-12-28 on a fresh-install ubuntu-22.04 box (Caddy 2.11.9, MediaMTX v1.22.1) with a live test stream, probed through Caddy from the box's own LAN address (not 127.0.0.1): with `hlsTrustedProxies: ['127.0.0.1']` MediaMTX takes the client address from Caddy's `X-Forwarded-For`, and Caddy replaces a header the client sends. The upstream comment says only "IP in logs". The probe steps and results are in the private notes (ops #2877).
+- ✅ verified 2026-12-28: the HLS server's first answer is a 302 with a `cookieCheck=1` cookie; a probe needs `curl -L` and a cookie jar to see the real answer.
+- ✅ verified 2026-12-28: Caddy sends only `/hls-proxy/*` to MediaMTX (HLS, 127.0.0.1:8888); the web editor gets the rest. The MediaMTX API listens on 127.0.0.1:9898 and is not behind Caddy. `webrtc`, `metrics`, `pprof` and `playback` are `no` in both deploy templates, so their trusted-proxy keys are not needed there; RTSP (8554) is not behind Caddy. Publishing is not possible over HLS.
 - Template history: both deploy templates and `modules/tvr.py` write the key since 2026-02-23. A `mediamtx.yml` from before that, or written by another installer, has none, and no update step added it until ops #2877 (`_startup_converge_mediamtx_hls_trusted_proxy`, runs at console start; adds the key only when absent, never for a binary that does not hold the key name).
 - ✅ verified 2026-12-28 on the box's MediaMTX v1.22.1 binary: the key names `hlsTrustedProxies` and `apiTrustedProxies` are inside the binary (`grep -c -a`); a made-up name is not.
 - Assumed (not checked): CloudTAK's media container runs its own MediaMTX with its own file; it is not covered here.
