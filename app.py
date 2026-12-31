@@ -50061,7 +50061,9 @@ def _get_fedhub_deployment_config(settings):
         p = int(c.get('web_ui_port') if c.get('web_ui_port') is not None else 8080)
     except (TypeError, ValueError):
         p = 8080
-    c['web_ui_port'] = max(1, min(65535, p))
+    p = max(1, min(65535, p))
+    # The hub's 9100 always asks for a client certificate, which Caddy must not hold (ops #3012).
+    c['web_ui_port'] = 8080 if p == 9100 else p
     return c
 
 
