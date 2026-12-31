@@ -30,6 +30,7 @@ app.py and runs it with the system calls faked:
 4. The console-boot launch still makes one try, and the deploy tail asks for the retries.
 """
 
+import ipaddress
 import json
 import os
 import pathlib
@@ -195,7 +196,7 @@ class _Box:
                 return False, 'ssh: connect to host 10.0.0.5 port 22: Connection refused'
             return True, 'SSH_OK'
         if 'pg_stat_ssl' in cmd:
-            return True, ('true/2' if self.connected_tls else 'false/2')
+            return True, ('2/2/2' if self.connected_tls else '2/0/0')  # sessions/TLS/TAK on TLS
         return True, ''
 
     def enable_tls(self, s1, core_ip, db_password=None, remove_plaintext=False):
@@ -223,8 +224,9 @@ def _real_pass(box):
     fake_subprocess = types.SimpleNamespace(run=box.run)
     ns = _load(
         ['_migrate_split_db_tls_run', '_migrate_split_db_tls', '_split_db_tls_complete',
-         '_split_db_tls_marker_host'],
+         '_split_db_tls_marker_host', '_server_one_core_ips', '_valid_core_ip'],
         {
+            'ipaddress': ipaddress,
             'load_settings': lambda: {}, 'save_settings': lambda s: None,
             '_get_tak_deployment_config': lambda s: cfg,
             '_split_db_tls_state': box.state_fn,

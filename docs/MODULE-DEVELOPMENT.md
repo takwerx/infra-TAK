@@ -46,7 +46,7 @@ privilege broker. Everything in this guide follows from that.
 These are landing requirements. A module that breaks one does not ship, no
 matter how small it is.
 
-1. **Multiplatform.** Ubuntu 22.04, Rocky/RHEL 9, and ARM64 are all first-class.
+1. **Multiplatform.** Ubuntu 22.04/24.04 LTS, Rocky/RHEL 9, and ARM64 are all first-class.
    Package installs go through `ctx['_pkg_install']`, firewall changes through
    `ctx['_fw_allow']`, OS branching through `ctx['os_type']()` and
    `ctx['_host_arch']()`. Your Docker images must be published for **both**

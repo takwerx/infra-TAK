@@ -74,7 +74,12 @@ CADDYFILE = '/etc/caddy/Caddyfile'
 # in; the app checks its upload key itself. Nothing else may be added without a check of its
 # own in the app: a profile without a password has no login, so Authentik is the only gate
 # of /api/*. That holds for /mcp too, which stays behind Authentik.
-UPLOADS = (('logs', 'POST', '/upload/v1/logs'), ('status', 'GET HEAD', '/upload/v1/status'))
+#
+# The pilot list answers with the name, agency and pilot ID of the pilots in the key's own
+# profile, so whoever holds an upload key can read those three.
+DEVICE_CALLS = (('logs', 'POST', '/upload/v1/logs'),
+                ('status', 'GET HEAD', '/upload/v1/status'),
+                ('pilots', 'GET', '/upload/v1/pilots.csv'))
 START_TIMEOUT = 120
 KEEP_BACKUPS = 5
 MIN_FREE_BYTES = 3 * 1024 ** 3
@@ -610,7 +615,7 @@ def operator_blocks(ctx):
 
 def append_caddy_site(lines, host, port, authentik, ak_up, strip_header, emit_rescue, root_url,
                       forward_auth_lines):
-    """One instance's site. Everything needs Authentik but the two upload calls; without
+    """One instance's site. Everything needs Authentik but the DEVICE_CALLS; without
     Authentik the whole site is closed.
 
     Caddy matches the decoded and cleaned path but sends the original on, and
@@ -622,7 +627,7 @@ def append_caddy_site(lines, host, port, authentik, ak_up, strip_header, emit_re
         lines += ['    header Strict-Transport-Security "max-age=31536000;"',
                   '    route {',
                   '        ' + strip_header]
-        for name, methods, path in UPLOADS:
+        for name, methods, path in DEVICE_CALLS:
             matcher = '@uaslog_' + name
             lines += ['        %s {' % matcher,
                       '            method ' + methods,

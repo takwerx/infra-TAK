@@ -79,7 +79,9 @@ def box(tmp_path):
         (tmp_path / 'uptime').write_text('%d.42 9999.00\n' % uptime_s)
         if calls.exists():
             calls.unlink()
-        env = {'PATH': '%s:/usr/bin:/bin:/usr/sbin:/sbin' % stubs, 'UNIT': unit}
+        env = {'PATH': '%s:/usr/bin:/bin:/usr/sbin:/sbin' % stubs,
+               'GD_TAK_DIR': str(tmp_path / 'tak'),   # the lib's TAK folder (ops #2612)
+               'UNIT': unit}
         r = subprocess.run(['bash', str(sp)], capture_output=True, text=True, env=env, timeout=60)
         assert r.returncode == 0, r.stderr
         return calls.read_text() if calls.exists() else ''
