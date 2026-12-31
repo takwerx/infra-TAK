@@ -94009,7 +94009,7 @@ except Exception as _e:
 
 # W1 — config store: .config/idp-bridges.json, mode 600.
 # Shape: {'bridges': {slug: {agency_suffix, scim_source_slug,
-#         map:{adGroup:template}, default_template, enabled,
+#         map:{adGroup:template}, default_template, no_group_template, enabled,
 #         policy:'ad_owns_template', last_status:{…}}}}
 # SCIM tokens stay in Authentik — this file holds no secrets.
 IDP_BRIDGES_PATH = os.path.join(CONFIG_DIR, 'idp-bridges.json')
@@ -94224,6 +94224,63 @@ def _idp_converge_usernames(ak_url, ak_headers, slug, agency, bridge, summary, w
     return bases
 
 
+def _idp_bridge_no_group_user(ak_url, ak_headers, pk, user, slug, agency, tpl_name, tpl,
+                              badge, now, gcache, warn):
+    """A user this bridge's SCIM source pushed who has never had a role group:
+    stamp the agency, and give `tpl` once if the user has no template.
+    Returns True when something was written."""
+    attrs = user.get('attributes') or {}
+    ib = attrs.get('idp_bridge') or {}
+    desired = dict(attrs)
+    desired.update({
+        'agency': agency.get('suffix'),
+        'agency_name': agency.get('name'),
+        'agency_abbreviation': agency.get('groupPrefix'),
+    })
+    # TAK Portal can give a template its own colour, so never overwrite one.
+    desired.setdefault('agency_color', agency.get('color'))
+    desired.setdefault('created_method', 'idp-bridge')
+    desired.setdefault('created_at', now)
+    desired.setdefault('created_by_username', 'idp-bridge')
+    desired.setdefault('created_by_display_name', 'Identity Bridge')
+    if badge:
+        desired['badge_number'] = badge
+    new_ib = dict(ib)
+    new_ib.update({'source': slug, 'no_group': True})
+
+    adds = []
+    if (tpl and user.get('is_active') is not False
+            and not attrs.get('current_template') and not ib.get('applied_template')):
+        missing = []
+        for gn in (tpl.get('groups') or []):
+            g = _idp_ak_group_by_name(ak_url, ak_headers, gn, gcache)
+            if not g:
+                missing.append(gn)
+            elif pk not in (g.get('users') or []):
+                adds.append(g)
+        if missing:
+            # One-time grant: all or nothing, so a later pass can retry it.
+            warn(f'template {tpl_name!r} for users with no group not applied — '
+                 f'group {missing[0]!r} missing in Authentik')
+            adds = []
+        else:
+            desired['current_template'] = tpl_name
+            desired.setdefault('created_template', tpl_name)
+            desired.setdefault('role', tpl.get('role') or 'Team Member')
+            new_ib['applied_template'] = tpl_name
+            new_ib['applied_groups'] = [g.get('name') for g in adds]
+    desired['idp_bridge'] = new_ib
+    if desired == attrs and not adds:
+        return False
+    new_ib['applied_at'] = now
+    # Groups first: if an add fails, the template is not recorded and is retried.
+    for g in adds:
+        _idp_ak_json(ak_url, ak_headers, f"core/groups/{g['pk']}/add_user/", {'pk': pk}, 'POST')
+        g.setdefault('users', []).append(pk)
+    _idp_ak_json(ak_url, ak_headers, f'core/users/{pk}/', {'attributes': desired}, 'PATCH')
+    return True
+
+
 def _idp_bridge_reconcile(slug, bridge):
     """W2 — one reconcile pass for one bridge (generalizes the NUC-proven
     poc-glue.py): stamp the portal's create-user attribute contract on every
@@ -94231,7 +94288,8 @@ def _idp_bridge_reconcile(slug, bridge):
 
     Invariants (PLAN v10.1.16): add-only on groups (never remove), merge-only
     on attributes, skip pinned (attributes.idp_bridge.pinned == true), unmapped
-    group → default_template, missing template/group ⇒ warning in status —
+    group → default_template, never had a group → agency attributes (plus
+    no_group_template once, if set), missing template/group ⇒ warning in status —
     never exception-out of the loop. Multi-role users get the UNION of all
     matched templates' groups with current_template = the template of the
     alphabetically-first matched mapping (deterministic), and are flagged.
@@ -94241,6 +94299,7 @@ def _idp_bridge_reconcile(slug, bridge):
     summary = {'ts': now, 'ok': False, 'skipped': False,
                'users_seen': 0, 'converged': 0, 'changed': 0, 'pinned': 0,
                'unmapped': 0, 'multi_role': [], 'warnings': [],
+               'no_group': 0, 'left_group': 0,
                'incoming_groups': [],
                # W7
                'renamed': 0, 'rename_detail': [], 'rename_skipped': [],
@@ -94319,6 +94378,7 @@ def _idp_bridge_reconcile(slug, bridge):
     # boundary break, and unrevertable because group adds are add-only. Only
     # groups this bridge's own source pushed are ever treated as incoming.
     incoming = {}   # name -> group pk (this source only)
+    groups_complete = True   # a failed read must not look like "user has no group"
     try:
         for sg in _idp_ak_list(ak_url, ak_headers,
                                f'sources/scim_groups/?source__slug={urllib.parse.quote(scim_slug)}'):
@@ -94327,6 +94387,7 @@ def _idp_bridge_reconcile(slug, bridge):
             if nm and gpk:
                 incoming[nm] = gpk
     except Exception:
+        groups_complete = False
         warn('could not list SCIM source groups — no incoming groups this pass')
     for nm in mapping:
         if nm not in incoming:
@@ -94338,6 +94399,7 @@ def _idp_bridge_reconcile(slug, bridge):
             g = _idp_ak_json(ak_url, ak_headers,
                              f'core/groups/{urllib.parse.quote(str(incoming[nm]))}/?include_users=true')
         except Exception as e:
+            groups_complete = False
             warn(f'incoming group {nm!r}: {str(e)[:120]}')
             continue
         members_by_group[nm] = list(g.get('users') or [])
@@ -94352,13 +94414,15 @@ def _idp_bridge_reconcile(slug, bridge):
     user_pks = set()
     for pks in members_by_group.values():
         user_pks.update(pks)
+    source_pks = set()
     try:
         for su in _idp_ak_list(ak_url, ak_headers,
                                f'sources/scim_users/?source__slug={urllib.parse.quote(scim_slug)}'):
             if su.get('user') is not None:
-                user_pks.add(su['user'])
+                source_pks.add(su['user'])
     except Exception:
         pass
+    user_pks.update(source_pks)
     try:
         _attr_q = urllib.parse.quote(json.dumps({'idp_bridge': {'source': slug}}))
         for u in _idp_ak_list(ak_url, ak_headers, f'core/users/?attributes={_attr_q}'):
@@ -94367,7 +94431,8 @@ def _idp_bridge_reconcile(slug, bridge):
     except Exception:
         pass
 
-    orphaned = 0
+    no_group_tpl = (bridge.get('no_group_template') or '').strip()
+    orphaned = other_agency = 0
     for pk in sorted(user_pks):
         try:
             user = _idp_ak_json(ak_url, ak_headers, f'core/users/{pk}/')
@@ -94397,9 +94462,26 @@ def _idp_bridge_reconcile(slug, bridge):
                 tpl_names = [default_tpl]
                 current_tpl = default_tpl
             else:
-                # previously bridge-managed, now in no incoming role group:
-                # merge-only philosophy — leave everything as-is, flag in status
-                orphaned += 1
+                had_group = bool(ib.get('applied_template')) and not ib.get('no_group')
+                if not groups_complete:
+                    pass
+                elif had_group:
+                    # had a role group, now has none: merge-only, leave as-is
+                    orphaned += 1
+                elif pk in source_pks:
+                    held = str(attrs.get('agency') or '')
+                    if held and held.lower() != suffix.lower():
+                        other_agency += 1
+                    else:
+                        summary['no_group'] += 1
+                        tpl = tpl_by_name.get(no_group_tpl)
+                        if no_group_tpl and not tpl:
+                            warn(f'template {no_group_tpl!r} for users with no group '
+                                 f'not found for agency {suffix!r}')
+                        if _idp_bridge_no_group_user(
+                                ak_url, ak_headers, pk, user, slug, agency, no_group_tpl,
+                                tpl, base_by_pk.get(pk), now, gcache, warn):
+                            summary['changed'] += 1
                 summary['converged'] += 1
                 continue
 
@@ -94444,6 +94526,7 @@ def _idp_bridge_reconcile(slug, bridge):
             desired.setdefault('created_by_username', 'idp-bridge')
             desired.setdefault('created_by_display_name', 'Identity Bridge')
             new_ib = dict(ib)
+            new_ib.pop('no_group', None)
             new_ib['source'] = slug
             new_ib['applied_template'] = current_tpl
             desired['idp_bridge'] = new_ib
@@ -94507,8 +94590,11 @@ def _idp_bridge_reconcile(slug, bridge):
         except Exception as e:
             warn(f'user {pk}: {str(e)[:120]}')
 
+    summary['left_group'] = orphaned
     if orphaned:
         warn(f'{orphaned} bridge-managed user(s) no longer in any incoming role group (left untouched)')
+    if other_agency:
+        warn(f'{other_agency} user(s) with no group already belong to another agency (left untouched)')
     summary['ok'] = True
     return summary
 
@@ -94580,6 +94666,7 @@ def idp_bridge_status_api():
             'scim_source_slug': b.get('scim_source_slug'),
             'map': b.get('map') or {},
             'default_template': b.get('default_template') or '',
+            'no_group_template': b.get('no_group_template') or '',
             'username_field': _idp_username_field(b),
             'enabled': bool(b.get('enabled')),
             'policy': b.get('policy') or 'ad_owns_template',
@@ -94630,6 +94717,8 @@ def idp_bridge_save_api():
         b['map'] = clean
     if 'default_template' in d:
         b['default_template'] = str(d.get('default_template') or '').strip()[:128]
+    if 'no_group_template' in d:
+        b['no_group_template'] = str(d.get('no_group_template') or '').strip()[:128]
     if 'username_field' in d:
         uf = str(d.get('username_field') or '').strip() or IDP_USERNAME_FIELD_DEFAULT
         if uf not in IDP_USERNAME_FIELDS and not re.match(r'^[A-Za-z0-9_.:-]{1,128}$', uf):
@@ -94728,6 +94817,7 @@ def idp_bridge_create_api():
     b = cfg['bridges'].get(scim_slug) or {}
     b.setdefault('map', {})
     b.setdefault('default_template', '')
+    b.setdefault('no_group_template', '')
     b.setdefault('username_field', IDP_USERNAME_FIELD_DEFAULT)
     b.setdefault('enabled', False)
     b.setdefault('created_at', datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'))

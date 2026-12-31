@@ -1325,6 +1325,8 @@ document.addEventListener('DOMContentLoaded', function() {
     if(!st||!st.ts){return '<span style="font-size:12px;color:var(--text-dim)">Never synced &mdash; waiting for the agency to push users (or hit Sync Now).</span>';}
     var bits=[(st.users_seen||0)+' users',(st.converged||0)+' converged'];
     if(st.unmapped){bits.push(st.unmapped+' unmapped&rarr;default');}
+    if(st.no_group){bits.push(st.no_group+' arrived without a group');}
+    if(st.left_group){bits.push(st.left_group+' no longer in a group');}
     if(st.pinned){bits.push(st.pinned+' pinned');}
     if(st.renamed){bits.push(st.renamed+' renamed');}
     if(st.removed){bits.push(st.removed+' channel(s) removed');}
@@ -1418,6 +1420,8 @@ document.addEventListener('DOMContentLoaded', function() {
         +'<select class="form-input" id="idpb-field-'+escAttr(slug)+'" style="width:auto;min-width:200px">'+fieldOptions(b.username_field)+'</select>'
         +'<label style="font-size:12px;color:var(--text-dim);margin:0">Default template (unmapped groups):</label>'
         +'<select class="form-input" id="idpb-default-'+escAttr(slug)+'" style="width:auto;min-width:150px">'+tplOptions(b.agency_suffix,b.default_template,'- none -')+'</select>'
+        +'<label style="font-size:12px;color:var(--text-dim);margin:0">Template for users with no group:</label>'
+        +'<select class="form-input" id="idpb-nogroup-'+escAttr(slug)+'" style="width:auto;min-width:150px" title="Adds the channels of this template one time to each synced user who has no group and no template.">'+tplOptions(b.agency_suffix,b.no_group_template,'- off -')+'</select>'
         +'<button class="btn-primary" data-idpb-act="save" data-idpb-slug="'+escAttr(slug)+'">Save Mapping</button>'
         +'</div></div>';
     });
@@ -1574,7 +1578,8 @@ document.addEventListener('DOMContentLoaded', function() {
     });
     var defEl=document.getElementById('idpb-default-'+slug);
     var fldEl=document.getElementById('idpb-field-'+slug);
-    fetch('/api/authentik/idp-bridge/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:slug,map:map,default_template:defEl?defEl.value:'',username_field:fldEl?fldEl.value:''})})
+    var ngEl=document.getElementById('idpb-nogroup-'+slug);
+    fetch('/api/authentik/idp-bridge/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:slug,map:map,default_template:defEl?defEl.value:'',no_group_template:ngEl?ngEl.value:'',username_field:fldEl?fldEl.value:''})})
       .then(function(r){return r.json();}).then(function(d){
         if(d.ok){_idpbToast('Mapping saved - syncing now.','success');dirty=false;setTimeout(function(){load(true);},2500);}
         else{_idpbToast(d.error||'Failed','error');}
