@@ -93941,6 +93941,18 @@ def _idp_derive_base(scim_user, bridge=None):
         _idp_read_scim_field(scim_user, _idp_username_field(bridge)))
 
 
+def _idp_name_last_first(scim_user):
+    """'Last, First' from a SCIM record, or '' unless both parts are present."""
+    n = scim_user.get('name') if isinstance(scim_user, dict) else None
+    if not isinstance(n, dict):
+        return ''
+    last, first = n.get('familyName'), n.get('givenName')
+    if not isinstance(last, str) or not isinstance(first, str):
+        return ''
+    last, first = last.strip(), first.strip()
+    return f'{last}, {first}' if last and first else ''
+
+
 def _idp_agency_token(agency):
     """(token, placement) for an agency record — mirrors the portal exactly:
     token is `suffix` LOWERCASED (never groupPrefix, not even for prefix
@@ -94063,6 +94075,19 @@ def _idp_property_mapping_expression(agency, bridge=None):
     """
     token, placement = _idp_agency_token(agency)
     field = _idp_username_field(bridge)
+    username = ("(TOKEN + SEP + _base) if PLACEMENT == 'prefix' "
+                "else (_base + SEP + TOKEN)")
+    result = f"return {{'username': {username}}}\n"
+    if (bridge or {}).get('name_last_first') is True:
+        # Same rule as _idp_name_last_first: both parts, or leave the name alone.
+        result = (
+            f"_out = {{'username': {username}}}\n"
+            "_n = _d.get('name')\n"
+            "_n = _n if isinstance(_n, dict) else {}\n"
+            "_last, _first = _n.get('familyName'), _n.get('givenName')\n"
+            "if isinstance(_last, str) and isinstance(_first, str) and _last.strip() and _first.strip():\n"
+            "    _out['name'] = _last.strip() + ', ' + _first.strip()\n"
+            "return _out\n")
     return (
         "# infra-TAK Identity Bridge - generated, do not hand-edit.\n"
         "# Username = the agency's own employee identifier + the agency code,\n"
@@ -94112,8 +94137,7 @@ def _idp_property_mapping_expression(agency, bridge=None):
         "        'The agency must send a unique employee identifier in that '\n"
         "        'field (letters, digits, dot, dash, underscore only).'\n"
         "        % (FIELD, _d.get('userName')))\n"
-        "return {'username': (TOKEN + SEP + _base) if PLACEMENT == 'prefix' "
-        "else (_base + SEP + TOKEN)}\n"
+        + result
     )
 
 
@@ -94521,7 +94545,7 @@ def _idp_bridge_reconcile(slug, bridge):
     summary = {'ts': now, 'ok': False, 'skipped': False,
                'users_seen': 0, 'converged': 0, 'changed': 0, 'pinned': 0,
                'unmapped': 0, 'multi_role': [], 'warnings': [],
-               'no_group': 0, 'left_group': 0,
+               'no_group': 0, 'left_group': 0, 'names_set': 0,
                'incoming_groups': [],
                # W7
                'renamed': 0, 'rename_detail': [], 'rename_skipped': [],
@@ -94637,11 +94661,14 @@ def _idp_bridge_reconcile(slug, bridge):
     for pks in members_by_group.values():
         user_pks.update(pks)
     source_pks = set()
+    last_first = {}
     try:
         for su in _idp_ak_list(ak_url, ak_headers,
                                f'sources/scim_users/?source__slug={urllib.parse.quote(scim_slug)}'):
             if su.get('user') is not None:
                 source_pks.add(su['user'])
+                if bridge.get('name_last_first') is True:
+                    last_first[su['user']] = _idp_name_last_first(su.get('attributes'))
     except Exception:
         pass
     user_pks.update(source_pks)
@@ -94665,6 +94692,11 @@ def _idp_bridge_reconcile(slug, bridge):
             if ib.get('pinned') is True:
                 summary['pinned'] += 1
                 continue
+            # The mapping only runs when the agency sends a change; this covers everyone else.
+            want_name = last_first.get(pk)
+            if want_name and want_name != user.get('name'):
+                _idp_ak_json(ak_url, ak_headers, f'core/users/{pk}/', {'name': want_name}, 'PATCH')
+                summary['names_set'] += 1
             matched = [nm for nm in sorted(mapping.keys())
                        if pk in (members_by_group.get(nm) or [])]
             in_any_incoming = any(pk in mpks for mpks in members_by_group.values())
@@ -94890,6 +94922,7 @@ def idp_bridge_status_api():
             'default_template': b.get('default_template') or '',
             'no_group_template': b.get('no_group_template') or '',
             'username_field': _idp_username_field(b),
+            'name_last_first': b.get('name_last_first') is True,
             'enabled': bool(b.get('enabled')),
             'policy': b.get('policy') or 'ad_owns_template',
             'last_status': b.get('last_status') or {},
@@ -94946,6 +94979,8 @@ def idp_bridge_save_api():
         if uf not in IDP_USERNAME_FIELDS and not re.match(r'^[A-Za-z0-9_.:-]{1,128}$', uf):
             return jsonify({'ok': False, 'error': 'invalid username field'}), 400
         b['username_field'] = uf
+    if 'name_last_first' in d:
+        b['name_last_first'] = d.get('name_last_first') is True
     if 'enabled' in d:
         b['enabled'] = bool(d.get('enabled'))
     _idp_bridges_save(cfg)
@@ -95027,8 +95062,10 @@ def idp_bridge_create_api():
                         "Identifier set in TAK Portal — usernames cannot be derived. "
                         "Set it on the agency (it cannot be changed later) and reconnect.")
     else:
+        old = (_idp_bridges_load().get('bridges') or {}).get(scim_slug) or {}
         pm_ok, pm_detail = _idp_ensure_property_mapping(
-            ak_url, ak_headers, scim_slug, agency, {'username_field': username_field})
+            ak_url, ak_headers, scim_slug, agency,
+            {'username_field': username_field, 'name_last_first': old.get('name_last_first') is True})
         if not pm_ok:
             mapping_warn = (f'Username mapping could NOT be installed ({pm_detail}). '
                             'Users will land without the agency identifier until this is fixed.')
@@ -95041,6 +95078,7 @@ def idp_bridge_create_api():
     b.setdefault('default_template', '')
     b.setdefault('no_group_template', '')
     b.setdefault('username_field', IDP_USERNAME_FIELD_DEFAULT)
+    b.setdefault('name_last_first', False)
     b.setdefault('enabled', False)
     b.setdefault('created_at', datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'))
     b['agency_suffix'] = suffix

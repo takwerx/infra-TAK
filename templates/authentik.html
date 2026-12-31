@@ -1329,6 +1329,7 @@ document.addEventListener('DOMContentLoaded', function() {
     if(st.left_group){bits.push(st.left_group+' no longer in a group');}
     if(st.pinned){bits.push(st.pinned+' pinned');}
     if(st.renamed){bits.push(st.renamed+' renamed');}
+    if(st.names_set){bits.push(st.names_set+' name(s) set');}
     if(st.removed){bits.push(st.removed+' channel(s) removed');}
     if(st.rename_skipped&&st.rename_skipped.length){bits.push(st.rename_skipped.length+' rename skipped');}
     bits.push((st.changed||0)+' changed last run');
@@ -1422,6 +1423,7 @@ document.addEventListener('DOMContentLoaded', function() {
         +'<select class="form-input" id="idpb-default-'+escAttr(slug)+'" style="width:auto;min-width:150px">'+tplOptions(b.agency_suffix,b.default_template,'- none -')+'</select>'
         +'<label style="font-size:12px;color:var(--text-dim);margin:0">Template for users with no group:</label>'
         +'<select class="form-input" id="idpb-nogroup-'+escAttr(slug)+'" style="width:auto;min-width:150px" title="Adds the channels of this template one time to each synced user who has no group and no template.">'+tplOptions(b.agency_suffix,b.no_group_template,'- off -')+'</select>'
+        +'<label style="font-size:12px;color:var(--text-dim);margin:0;display:flex;align-items:center;gap:4px" title="Sets the name of each synced user to Last, First. TAK Portal callsigns made from the name can change. If you added your own name mapping in Authentik, remove it. If you turn this off, changed names stay until the agency sends those users again."><input type="checkbox" id="idpb-lastfirst-'+escAttr(slug)+'"'+(b.name_last_first?' checked':'')+'> Show names as Last, First</label>'
         +'<button class="btn-primary" data-idpb-act="save" data-idpb-slug="'+escAttr(slug)+'">Save Mapping</button>'
         +'</div></div>';
     });
@@ -1579,7 +1581,8 @@ document.addEventListener('DOMContentLoaded', function() {
     var defEl=document.getElementById('idpb-default-'+slug);
     var fldEl=document.getElementById('idpb-field-'+slug);
     var ngEl=document.getElementById('idpb-nogroup-'+slug);
-    fetch('/api/authentik/idp-bridge/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:slug,map:map,default_template:defEl?defEl.value:'',no_group_template:ngEl?ngEl.value:'',username_field:fldEl?fldEl.value:''})})
+    var lfEl=document.getElementById('idpb-lastfirst-'+slug);
+    fetch('/api/authentik/idp-bridge/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:slug,map:map,default_template:defEl?defEl.value:'',no_group_template:ngEl?ngEl.value:'',username_field:fldEl?fldEl.value:'',name_last_first:!!(lfEl&&lfEl.checked)})})
       .then(function(r){return r.json();}).then(function(d){
         if(d.ok){_idpbToast('Mapping saved - syncing now.','success');dirty=false;setTimeout(function(){load(true);},2500);}
         else{_idpbToast(d.error||'Failed','error');}
