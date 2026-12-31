@@ -5644,10 +5644,16 @@ def _tak_jar_argv(argv, cwd=None):
 def _tak_schema_upgrade_run(timeout):
     """ops #2612 P1: `java -jar SchemaManager.jar upgrade` from /opt/tak (it reads CoreConfig.xml
     there), never as root (_tak_jar_argv). An argv list, no shell. stderr joins stdout, as the
-    old `2>&1` did. Returns the CompletedProcess."""
-    return subprocess.run(
-        _tak_jar_argv(['java', '-jar', '/opt/tak/db-utils/SchemaManager.jar', 'upgrade'], cwd='/opt/tak'),
-        cwd='/opt/tak', stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+    old `2>&1` did. Returns the CompletedProcess.
+    ops #3038: CoreConfig.xml is 0640 tak:tak, so a non-root console cannot read it. On this host
+    it runs this one jar as tak too, through the root broker (exact argv, from /opt/tak only)."""
+    argv = _tak_jar_argv(['java', '-jar', '/opt/tak/db-utils/SchemaManager.jar', 'upgrade'], cwd='/opt/tak')
+    env = None
+    if argv[0] == 'java':
+        argv = _sudo_wrap(['runuser', '-u', 'tak', '--'] + argv)
+        env = _broker_env_for(timeout)   # else the broker stops the upgrade at its 600 s default
+    return subprocess.run(argv, cwd='/opt/tak', stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, timeout=timeout, env=env)
 
 _LOGBACK_STATUS_RE = re.compile(r'^\s*\d{1,2}:\d{2}:\d{2}[,.]\d+\s+\|-')
 
