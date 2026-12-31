@@ -308,7 +308,7 @@ def test_exec_route_around_the_unit_check_is_refused(argv):
     ['rm', '-f', '/etc/systemd/system/mediamtx-webeditor.service.d/20-infratak-home.conf'],
     ['rm', '-rf', '/var/lib/takguard/x'],
     ['cp', '-p', '/opt/tak/certs/files/a.p12', '/opt/tak/certs/files/b.p12'],
-    ['cp', '-rp', '/opt/tak/certs/files', '/opt/tak/certs/files2'],
+    ['cp', '-rp', '/opt/tak/certs/files', '/opt/tak/snapshots/x/files'],
     ['cp', '-a', '/var/lib/caddy/x', '/var/lib/caddy/y'],
     ['install', '-D', '-m', '0644', '/tmp/x', '/usr/local/etc/mediamtx.yml'],
     ['install', '-m', '0755', '/tmp/caddy', '/usr/bin/caddy'],

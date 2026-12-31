@@ -71,10 +71,15 @@ def _info(installed, latest):
             'editor_update_available': True}
 
 
-def _items(releases, installed='2.1.26', latest='2.1.30'):
+def _items(releases, installed='2.1.26', latest='2.1.30', known=False):
     """The real `_module_update_items` with the editor's release list answered by `releases`
-    (a list, an Exception, or None for "never read")."""
+    (a list, an Exception, or None for "never read").
+
+    These tests check the release-notes path alone, so the `mediamtx` rows of
+    KNOWN_SECURITY_RELEASES are left out unless `known=True` (ops #2834: the web editor has a
+    row; tests/test_mediamtx_editor_security_ops2834.py checks the row and both paths together)."""
     asked = []
+    table = tuple(e for e in _table('KNOWN_SECURITY_RELEASES') if known or e['component'] != 'mediamtx')
 
     def gh_json(url, *a, **k):
         asked.append(url)
@@ -89,7 +94,7 @@ def _items(releases, installed='2.1.26', latest='2.1.30'):
         '_get_mediamtx_version_info': lambda *a, **k: dict(info),
         '_gh_advisories_fixed_by': lambda repo, i, t: [],
         '_gh_json_cached': gh_json,
-        'KNOWN_SECURITY_RELEASES': _table('KNOWN_SECURITY_RELEASES'),
+        'KNOWN_SECURITY_RELEASES': table,
         '_MODULE_UPDATE_ROWS': tuple(r for r in _table('_MODULE_UPDATE_ROWS') if r[0] == 'mediamtx'),
     }
     n = _load('_semver_tuple', '_apply_security_identity', '_known_security_fixed_by',

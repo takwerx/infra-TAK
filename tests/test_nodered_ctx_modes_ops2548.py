@@ -104,7 +104,14 @@ PRELUDE = textwrap.dedent('''\
         exec)
           shift
           _in=
-          [ "$1" = "-i" ] && { _in=1; shift; }
+          _root=
+          while :; do
+            case "$1" in
+              -i) _in=1; shift ;;
+              -u|--user) case "$2" in 0|root|0:0) _root=1 ;; esac; shift 2 ;;
+              *) break ;;
+            esac
+          done
           shift   # container name
           case "$1" in
             curl)
@@ -117,8 +124,23 @@ PRELUDE = textwrap.dedent('''\
                 *) return 1 ;;
               esac ;;
             cat) [ -f "$FAKE_CT$2" ] || return 1; cat "$FAKE_CT$2" ;;
-            rm) shift; rm -f "$@" ;;
-            sh) [ -n "${_in:-}" ] && sh -c "$3" ;;
+            rm) shift
+                # ops #3013: a file left by docker cp is root-owned; /tmp is sticky and the
+                # container drops all caps, so only the file owner (root) can unlink it.
+                if [ -e "${FAKE_ROOT_OWNED:-}" ] && [ -z "${_root:-}" ]; then
+                  echo "rm: can't remove '/tmp/ctx_deploy_restore.json': Operation not permitted" >&2
+                  return 1
+                fi
+                rm -f "$@"
+                [ -z "${_root:-}" ] || rm -f "${FAKE_ROOT_OWNED:-/nonexistent}"
+                true ;;
+            sh) [ -n "${_in:-}" ] || return 1
+                if [ -e "${FAKE_ROOT_OWNED:-}" ] && [ -z "${_root:-}" ]; then
+                  echo "rm: can't remove '/tmp/ctx_deploy_restore.json': Operation not permitted" >&2
+                  echo "sh: line 0: can't create /tmp/ctx_deploy_restore.json: Permission denied" >&2
+                  return 1
+                fi
+                sh -c "$3" ;;
             python3) printf '1' ;;
             *) return 1 ;;
           esac ;;
@@ -128,7 +150,8 @@ PRELUDE = textwrap.dedent('''\
     ''')
 
 
-def _run(tmp_path, api=True, ct_files=None, backup_before=None, script_tail='', root_only_snapshot=False):
+def _run(tmp_path, api=True, ct_files=None, backup_before=None, script_tail='', root_only_snapshot=False,
+         root_owned_restore=False):
     tmp = tmp_path / 'tmp'
     opt = tmp_path / 'opt'
     ct = tmp_path / 'ct'
@@ -149,6 +172,12 @@ def _run(tmp_path, api=True, ct_files=None, backup_before=None, script_tail='', 
     ctx_block = _slice(src, CTX_BLOCK_START, CTX_BLOCK_END)
     restore = _slice(src, RESTORE_START, RESTORE_END, include_end=True)
     restore_dest = tmp / 'ctr_ctx_deploy_restore.json'
+    root_marker = tmp_path / 'root_owned_restore'
+    if root_owned_restore:
+        # what 10.5.1 left: the old restore file, made by docker cp (root-owned, readable)
+        restore_dest.write_text('{"old":"' + TOKEN + '"}')
+        restore_dest.chmod(0o644)
+        root_marker.write_text('1')
     script = PRELUDE.replace('$FAKE_CT_DIR_RESTORE', str(restore_dest))
     if root_only_snapshot:
         # stand-in for the broker as root: it can read a snapshot the console user cannot
@@ -167,7 +196,7 @@ def _run(tmp_path, api=True, ct_files=None, backup_before=None, script_tail='', 
         ''')
     script += script_tail
     env = dict(os.environ, FAKE_LOG=str(tmp_path / 'log.txt'), FAKE_CT_DIR=str(ct),
-               FAKE_API=json.dumps(CTX) if api else '')
+               FAKE_API=json.dumps(CTX) if api else '', FAKE_ROOT_OWNED=str(root_marker))
     (tmp_path / 'log.txt').write_text('')
     r = subprocess.run(['bash', '-c', script, 'bash'], env=env, capture_output=True, text=True,
                        timeout=120, cwd=str(tmp_path))
@@ -225,6 +254,34 @@ def test_restore_file_in_container_is_600_and_not_a_docker_cp(tmp_path):
     assert 'RESTORE_FILE_MODE 600' in log, log
     # docker cp makes a root-owned file in the container (mode kept): never use it for this file
     assert not re.search(r'^docker cp .*ctx_deploy_restore', log, re.M), log
+
+
+def test_restore_works_when_an_older_update_left_a_root_owned_file(tmp_path):
+    """ops #3013: 10.5.1 pushed the restore file with docker cp, so the update from 10.5.1 finds a
+    root-owned /tmp/ctx_deploy_restore.json. /tmp is sticky and the container drops all caps, so
+    node-red cannot rm or overwrite it: the exec pipe failed, `set -e` stopped deploy.sh and the
+    restore and the latest.json snapshot never ran. The file must be removed as root first."""
+    r, modes, log, tmp, opt = _run(tmp_path, api=True, root_owned_restore=True,
+                                   script_tail='echo "RESP=$_RESTORE_RESP"\n')
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "Operation not permitted" not in r.stderr, r.stderr
+    assert '"ok":true' in r.stdout, r.stdout   # the in-container curl read the new file
+    assert 'RESTORE_FILE_MODE 600' in log, log
+    # the root rm comes before the write (docker exec ... --user root ... rm)
+    assert re.search(r'^docker exec (?:-u 0|-u root|--user root|--user 0) \S+ rm -f /tmp/ctx_deploy_restore\.json$',
+                     log.replace(str(tmp) + '/ctr_ctx_deploy_restore.json', '/tmp/ctx_deploy_restore.json'),
+                     re.M), log
+    # the old copy (it held the token, mode 644) is gone, not left behind
+    assert not (tmp / 'ctr_ctx_deploy_restore.json').exists()
+    assert not (tmp_path / 'root_owned_restore').exists()
+
+
+def test_restore_still_works_when_there_is_no_old_file(tmp_path):
+    """A fresh box or an update from a version that cleaned up: the root rm finds nothing."""
+    r, modes, log, tmp, opt = _run(tmp_path, api=True, script_tail='echo "RESP=$_RESTORE_RESP"\n')
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert '"ok":true' in r.stdout, r.stdout
+    assert 'RESTORE_FILE_MODE 600' in log, log
 
 
 def test_tmp_copies_are_removed_when_the_deploy_ends(tmp_path):
