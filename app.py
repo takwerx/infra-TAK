@@ -13312,8 +13312,19 @@ def _ac_apply(h, log):
         log('W9: failed (%s)' % r)
         return False
     notes = list(r.get('notes') or []) if isinstance(r, dict) else []
-    h.setdefault('applied', {})['W9_access'] = {'notes': notes}
-    log('W9: sshd, sudo and cron hardened%s' % (('; ' + '; '.join(notes)) if notes else ''))
+    # ops #2977 (lead, Dec 31): the broker leaves sshd alone when it is not safe to touch (for
+    # example `sshd -t` already fails) and still answers ok, with the reason in `notes`. Keep that
+    # fact: the page must not say "hardened" about sshd then.
+    sk = r.get('skipped') if isinstance(r, dict) else None
+    skipped = [str(x) for x in sk] if isinstance(sk, list) else []
+    rec = {'notes': notes}
+    if skipped:
+        rec['skipped'] = skipped
+    h.setdefault('applied', {})['W9_access'] = rec
+    if 'ssh' in skipped:
+        log('W9: sudo and cron hardened; sshd was NOT changed%s' % (('; ' + '; '.join(notes)) if notes else ''))
+    else:
+        log('W9: sshd, sudo and cron hardened%s' % (('; ' + '; '.join(notes)) if notes else ''))
     return True
 
 
@@ -13336,11 +13347,13 @@ def _ac_verify(h):
     ok, r = _ac_call('status')
     if not ok:
         return (False, str(r)[:200])
-    if not isinstance(r, dict) or r.get('skipped'):
+    # A text `skipped` is the whole op skipped (not Linux). A list names the parts the broker left
+    # alone: that is not "not applicable", it is checked below (ops #2977).
+    if not isinstance(r, dict) or isinstance(r.get('skipped'), str):
         return (True, 'not applicable on this host')
     problems = []
     ssh, sudo = r.get('ssh') or {}, r.get('sudo') or {}
-    skipped = r.get('skipped') or []
+    skipped = list(r.get('skipped') or [])
     if 'ssh' not in skipped:
         if not ssh.get('dropin_present'):
             problems.append('sshd drop-in missing')
@@ -13369,6 +13382,15 @@ def _ac_verify(h):
             problems.append('%s missing' % p)
     if problems:
         return (False, '; '.join(problems)[:300])
+    if 'ssh' in skipped:
+        # ops #2977: the broker did not change sshd. Show its note, never "hardened". A config that
+        # already fails `sshd -t` is a fault the operator can fix, so it fails the control: the next
+        # console start tries again. No sshd on the box at all is not a fault.
+        notes = [str(n) for n in (((h.get('applied') or {}).get('W9_access') or {}).get('notes') or [])]
+        note = next((n for n in notes if 'sshd' in n), '') or 'the broker gave no reason'
+        if any('sshd -t fails' in n for n in notes):
+            return (False, ('sshd was not changed: ' + note)[:300])
+        return (True, ('sudo and cron hardened; sshd was not changed: ' + note)[:300])
     extra = list(ssh.get('not_in_effect') or [])
     return (True, 'sshd, sudo and cron hardened%s' % (('; not in effect: ' + '; '.join(extra)) if extra else ''))
 
@@ -13561,7 +13583,13 @@ def hardening_apply():
         # session can be hours old (it is from the login). Pressing Apply is activity:
         # without this the lock fired on the operator's very next request.
         session['last_activity'] = int(time.time())
-        return jsonify({'success': True, 'posture': 'hardened', 'log': log_lines})
+        # ops #2977: the broker can leave sshd alone and still answer ok. Tell the page, so it shows
+        # the broker's note and not a plain "hardened".
+        w9 = (h.get('applied') or {}).get('W9_access') or {}
+        warnings = []
+        if 'ssh' in (w9.get('skipped') or []):
+            warnings.append('sshd was not changed: ' + (next((str(n) for n in (w9.get('notes') or []) if 'sshd' in str(n)), '') or 'no reason given'))
+        return jsonify({'success': True, 'posture': 'hardened', 'log': log_lines, 'warnings': [x[:300] for x in warnings]})
     except Exception as e:
         for c in reversed(applied_ok):
             try:

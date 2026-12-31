@@ -152,7 +152,7 @@ function renderOptions(d){
   var p=d.pam_policy||{};
   var el=document.getElementById('options');
   el.innerHTML=optRow('keys-only-btn','setKeysOnly',k,'SSH keys only (no password sign-in)',
-    'Turns off password sign-in for SSH. Only SSH keys work. It will not turn on unless an administrator account on this server already has a working key. Sessions that are open stay open. You can turn it off here, or on the server with the console on port 5001.',
+    'Turns off password sign-in for SSH. Only SSH keys work. It will not turn on unless an administrator account on this server already has a working key. Sessions that are open stay open. Before you turn it on, open a second terminal and check that you can sign in with your key. The key check reads the key file name from the sshd settings without any Match block, so a Match block that changes the key file is not seen. You can turn it off here, or on the server with the console on port 5001.',
     'ON — password sign-in is refused; only SSH keys work.','OFF — keys found for: '+esc((k.accounts||[]).join(', ')))+
   optRow('pam-policy-btn','setPamPolicy',p,'Account lockout and password rules',
     'Locks an account for '+esc(String(Math.round((p.unlock_seconds||900)/60)))+' minutes after '+esc(String(p.deny||5))+' wrong password tries, and asks for passwords of at least '+esc(String(p.minlen||12))+' characters when a password is changed. It never locks root, and it never blocks an SSH key sign-in. It will not turn on unless an administrator account already has a working SSH key. You can turn it off here, or on the server with the console on port 5001.',
@@ -176,7 +176,7 @@ function setKeysOnly(enabled){
   setOption('ssh_keys_only','keys-only-btn','SSH keys only',enabled,'Turn on SSH keys only? Password sign-in to SSH stops working. Before you do this, open a second terminal and check that you can sign in with your key. Your open session stays open.','Turn off SSH keys only? Password sign-in to SSH works again.');
 }
 function setPamPolicy(enabled){
-  setOption('pam_policy','pam-policy-btn','Account lockout and password rules',enabled,'Turn on account lockout and password rules? Wrong password tries will lock an account for a short time. Root is not locked and SSH keys still work. A locked account cannot use sudo with a password until the time ends. Before you do this, check that you can sign in with your SSH key.','Turn off account lockout and password rules?');
+  setOption('pam_policy','pam-policy-btn','Account lockout and password rules',enabled,'Turn on account lockout and password rules? Wrong password tries will lock an account for a short time. Root is not locked and SSH keys still work. A locked account cannot use sudo with a password until the time ends. While SSH keys only is off, anyone who can reach SSH on this server can lock an administrator account that uses a password for 15 minutes by sending wrong passwords. Before you do this, open a second terminal and check that you can sign in with your SSH key.','Turn off account lockout and password rules?');
 }
 function loadAssertions(){
   fetch('/api/hardening/assertions').then(function(r){return r.json();}).then(function(d){
@@ -205,8 +205,9 @@ function postFlip(url,confirmMsg){
   document.getElementById('action-log').textContent='';
   fetch(url,{method:'POST',headers:{'Content-Type':'application/json'}}).then(function(r){return r.json();}).then(function(d){
     setBusy(false);
-    msg.textContent=d.success?('Done — posture: '+d.posture):('Error: '+(d.error||'failed'));
-    msg.style.color=d.success?'var(--green)':'var(--red)';
+    var warn=(d.success&&d.warnings&&d.warnings.length)?d.warnings.join(' '):'';
+    msg.textContent=d.success?('Done — posture: '+d.posture+(warn?(' — but '+warn):'')):('Error: '+(d.error||'failed'));
+    msg.style.color=d.success?(warn?'var(--yellow)':'var(--green)'):'var(--red)';
     document.getElementById('action-log').textContent=(d.log||[]).join('\n');
     loadStatus();loadOptions();loadAssertions();loadAudit();
   }).catch(function(e){setBusy(false);msg.textContent='Request failed';msg.style.color='var(--red)';});
