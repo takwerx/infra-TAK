@@ -24,6 +24,8 @@ also marked every name behind a proxy as wrong in this mode.
 import pathlib
 import re
 
+import app_ns
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 PAGE = (REPO / 'templates' / 'caddy.html').read_text(encoding='utf-8')
@@ -36,13 +38,6 @@ def _src(name):
     return re.search(rf'^def {name}\(.*?(?=^\S)', APP, re.S | re.M).group(0)
 
 
-def _load(*names, **ns):
-    ns.setdefault('re', re)
-    for n in names:
-        exec(compile(_src(n), f'app.py:{n}', 'exec'), ns)
-    return ns
-
-
 def _domains(settings):
     fqdn = settings['fqdn']
     d = {'infratak': 'infratak', 'takportal': 'takportal', 'cloudtak_map': 'map',
@@ -51,8 +46,7 @@ def _domains(settings):
 
 
 def _uncovered(names, *installed):
-    ns = _load('_cert_name_matches', '_cert_uncovered_message', '_custom_cert_uncovered',
-               _get_all_service_domains=_domains)
+    ns = app_ns.load('_custom_cert_uncovered', _get_all_service_domains=_domains)
     return ns['_custom_cert_uncovered'](names, {'fqdn': 'example.com'},
                                         {m: {'installed': True} for m in installed})
 
@@ -118,11 +112,11 @@ def _connectivity(settings, ip):
         def which(name):
             return None
 
-    ns = _load('_diag_section_connectivity', socket=_Socket, shutil=_NoTools, time=__import__('time'),
-               _get_service_domain=lambda s, k: _domains(s).get(k, ''), _relay_public_ip=lambda s: '',
-               _box_local_ipv4s=lambda: set(), _diag_cmd=lambda *a, **k: '',
-               _firewall_status_local=lambda: {}, _fw_backend=lambda: 'ufw',
-               _caddy_https_port=lambda s: 443, _diag_caddy_cert_errors=lambda: [])
+    ns = app_ns.load('_diag_section_connectivity', socket=_Socket, shutil=_NoTools,
+                     _get_service_domain=lambda s, k: _domains(s).get(k, ''), _relay_public_ip=lambda s: '',
+                     _box_local_ipv4s=lambda: set(), _diag_cmd=lambda *a, **k: '',
+                     _firewall_status_local=lambda: {}, _fw_backend=lambda: 'ufw',
+                     _caddy_https_port=lambda s: 443, _diag_caddy_cert_errors=lambda: [])
     return '\n'.join(ns['_diag_section_connectivity'](settings))
 
 
