@@ -28,8 +28,10 @@ import types
 
 import pytest
 
+import app_ns
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
-APP = (REPO / 'app.py').read_text(encoding='utf-8')
+APP =(REPO / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
 
 
@@ -276,9 +278,7 @@ class Console:
               '_broker_request': request, 'BrokerError': BrokerError,
               'is_hardened': lambda: me.hardened, 'load_hardening': lambda: me.h,
               'save_hardening': save}
-        for node in TREE.body:
-            if isinstance(node, ast.FunctionDef) and node.name in _FUNCS:
-                exec(ast.get_source_segment(APP, node), ns)
+        app_ns.load(*_FUNCS, ns=ns)
         missing = [n for n in _FUNCS if n not in ns]
         assert not missing, f'ops #2977 auditd helpers missing from app.py: {missing}'
         return ns

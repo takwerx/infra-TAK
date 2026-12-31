@@ -28,6 +28,8 @@ import types
 
 import pytest
 
+import app_ns
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location('keys_only_tests_for_ops2977', REPO / 'tests' / 'test_ssh_keys_only_ops2977.py')
 K = importlib.util.module_from_spec(_spec)
@@ -607,10 +609,7 @@ def _revert_ns(reply):
     c = K.Console(reply)
     ns = c.ns()
     saved = []
-    for node in K.TREE.body:
-        import ast as _ast
-        if isinstance(node, _ast.FunctionDef) and node.name in ('_ac_revert', 'hardening_revert'):
-            exec(_ast.get_source_segment(K.APP, node), ns)
+    app_ns.load('_ac_revert', 'hardening_revert', ns=ns)
     ns['_hardening_registry'] = lambda: [{'key': 'W9_access', 'revert': ns['_ac_revert']}]
     ns['load_hardening'] = lambda: {'posture': 'hardened', 'applied': {'W9_access': {}}}
     ns['save_hardening'] = lambda h: saved.append(dict(h))

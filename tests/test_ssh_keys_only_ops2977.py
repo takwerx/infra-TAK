@@ -34,8 +34,10 @@ import types
 
 import pytest
 
+import app_ns
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
-APP = (REPO / 'app.py').read_text(encoding='utf-8')
+APP =(REPO / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
 
 
@@ -634,13 +636,8 @@ class Console:
               'is_hardened': lambda: me.hardened, 'load_hardening': lambda: {}, 'save_hardening': save,
               'jsonify': lambda d: d, 'request': types.SimpleNamespace(get_json=lambda silent=False: me.body),
               'audit': lambda *a, **k: me.audits.append(a),
-              '_hardening_history': lambda h, a, r: me.history.append((a, r)),
-              '_HARDENING_OPTIONS': None}
-        for node in TREE.body:
-            if isinstance(node, ast.Assign) and any(getattr(t, 'id', '') == '_HARDENING_OPTIONS' for t in node.targets):
-                exec(compile(ast.Module([node], []), 'app.py', 'exec'), ns)
-            if isinstance(node, ast.FunctionDef) and node.name in _FUNCS:
-                exec(ast.get_source_segment(APP, node), ns)
+              '_hardening_history': lambda h, a, r: me.history.append((a, r))}
+        app_ns.load(*_FUNCS, '_HARDENING_OPTIONS', ns=ns)
         missing = [n for n in _FUNCS if n not in ns]
         assert not missing, f'ops #2977 item 1 helpers missing from app.py: {missing}'
         assert ns['_HARDENING_OPTIONS'], 'option table missing from app.py'
