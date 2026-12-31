@@ -14507,6 +14507,8 @@ def _diag_section_connectivity(settings):
                     note = "   (this box's relay address)"
                 elif _box_local_ipv4s().intersection(ips):
                     note = "   (this box's own address: split-horizon DNS)"
+                elif settings.get('ssl_mode') == 'custom':  # ops #3106: no ACME, so a proxy is allowed
+                    note = f'   (not server_ip {sip}: a proxy or gateway in front can cause this)'
                 else:
                     note = '   <-- not server_ip ' + sip
                 out.append(f"dns {host}: {', '.join(ips)}{note}")
@@ -48260,6 +48262,28 @@ def _extract_cert_names(cert_file):
     return names
 
 
+def _cert_uncovered_message(names, host, key):
+    """Warning for a service name the uploaded certificate does not cover (ops #3106)."""
+    why = next((f' A wildcard covers one label only, so {n} does not cover it.' for n in sorted(names)
+                if n.startswith('*.') and host.lower().endswith(n[1:])), '')
+    return (f"Cert does not cover {host} ({key}).{why} Add {host} to the certificate, "
+            f"or that address shows a certificate error.")
+
+
+def _custom_cert_uncovered(names, settings, modules):
+    """Warnings for installed services whose name the stored certificate does not cover."""
+    if not names:          # certificate unreadable: say nothing rather than list every name
+        return []
+    out = {}
+    for key, host in _get_all_service_domains(settings).items():
+        module = 'cloudtak' if key.startswith('cloudtak_') else key
+        if not host or not (key == 'infratak' or modules.get(module, {}).get('installed')):
+            continue
+        if not any(_cert_name_matches(n, host) for n in names):
+            out.setdefault(host, _cert_uncovered_message(names, host, key))
+    return list(out.values())
+
+
 def _atak_chain_check(chain_pem, at_time=None):
     """Would ATAK accept this chain on 8446? (ops #2170, W2)
 
@@ -48349,8 +48373,7 @@ def _validate_custom_cert(cert_pem, key_pem, settings):
             return result
         for k, host in sd.items():
             if host and host != infratak_host and not _covered(host):
-                result['warnings'].append(
-                    f"Cert does not cover {host} ({k}) — that subdomain will show a TLS trust warning.")
+                result['warnings'].append(_cert_uncovered_message(names, host, k))
         if cert_pem.count('BEGIN CERTIFICATE') < 2:
             result['warnings'].append(
                 'Only one certificate in the file (no intermediate chain). If your CA issues via '
@@ -48702,6 +48725,7 @@ def caddy_custom_cert_info():
                             capture_output=True, text=True, timeout=10)
         info['not_after'] = ((ed.stdout or '').strip().split('=', 1)[-1].strip() or None)
         info['names'] = sorted(_extract_cert_names(cert_path))
+        info['uncovered'] = _custom_cert_uncovered(info['names'], load_settings(), detect_modules())
         # ops #2170 W2: would ATAK accept the stored chain on 8446? ok is null when the
         # check could not run (the page shows no banner then).
         try:
