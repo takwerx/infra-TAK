@@ -21,7 +21,9 @@ put any code in them. If root runs `java -jar` on such a file, root runs that co
 tests hold the code to:
 
   - On a root console, every local call runs the jar as tak (`runuser -u tak --`).
-  - A non-root console runs the jar as its own account, as before (no root step).
+  - A non-root console runs the jar as its own account, as before (no root step). One exception
+    (ops #3038): the local SchemaManager upgrade runs as tak through the broker, because only
+    tak can read CoreConfig.xml.
   - Docker TAK runs the jar in the TAK container, as before.
   - Over SSH (split deploy) the jar runs with `sudo -u tak`, never a bare `sudo java`.
   - The Node-RED bootstrap script (run as root) runs the jar with `sudo -u tak`.
@@ -52,6 +54,7 @@ def _ns(uid, container, run=None):
     return app_ns.load('_tak_jar_argv', '_tak_schema_upgrade_run', '_schema_manager_upgrade_sh',
                        os=fake_os, shlex=shlex, re=re, TAK_CONTAINER=CONTAINER,
                        _tak_is_container=lambda: container,
+                       _sudo_wrap=lambda argv: ['broker', '--'] + argv, _broker_env_for=lambda timeout: {},
                        subprocess=types.SimpleNamespace(run=run, PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT))
 
 
@@ -86,7 +89,7 @@ def test_a_word_stays_one_word():
 
 @pytest.mark.parametrize('uid,container,head', [
     (0, False, ['runuser', '-u', 'tak', '--', 'java']),
-    (1001, False, ['java']),
+    (1001, False, ['broker', '--', 'runuser', '-u', 'tak', '--', 'java']),
 ])
 def test_schema_upgrade_runs_from_opt_tak_and_never_as_root(uid, container, head):
     seen = {}

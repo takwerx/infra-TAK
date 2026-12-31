@@ -204,22 +204,23 @@ ACCESS_EXPRESSION_GROUPS_HARDENED = (
 # Admins only again, from the next Deploy, Update or console start.
 ACCESS_AUTO_KEY = 'meshrelay_access_auto'
 
-# The pinned release: Ryan's public v4.23.1 (RyanR3/MeshRelayServer, AGPL-3.0, published
-# Mon Dec 28, 2026, 8:44 PM PT; tag commit 3d1d18bbcf1ee055d016ababe72b979e67374558, not signed).
+# The pinned release: Ryan's public v4.25.1 (RyanR3/MeshRelayServer, AGPL-3.0, published
+# Wed Dec 30, 2026, 7:41 AM PT; tag commit 435bdd541305b786a7564c43c4f9916d62fbf1da, not signed).
+# Never pin v4.25.0: it can lock up inside while a group made in the app is on.
 # The SHA-256 values below were computed from files downloaded from the public release
 # (v4.20.0 was ops #2484, v4.16.0 ops #1864) and match the release's SHA256SUMS and GitHub's own asset
 # digests. Raise the pin only in a PR, with every value re-checked the same way. An empty or
 # wrong value makes the install refuse (pin_problem).
 RELEASE = {
-    'tag': 'v4.23.1',
+    'tag': 'v4.25.1',
     'assets': {
         # arch -> (file name in the release, sha256)
         'amd64': ('ptt-server-linux',
-                  'd75a74a7c495c7013ba0ac59c00db8ae74b75d60d63d7a3264e687b1a2a9d726'),
+                  'b3fa38355d892c88fce11411daf9e4b70c1891bbb93890d1226bd1979cd2cbc2'),
         'arm64': ('ptt-server-linux-arm64',
-                  'bb19b8068fb6cb9124988f4524908d6bf06030c94b2f25dda5505149b49881f0'),
+                  '8988369db4d7463edbe715c2272a54f76c6d43baa9ca27f4205797341d8ee07f'),
     },
-    'web': ('web.tar.gz', '5ae116bd21eeba96286d2b8cac3914ef327b02d91e01967541def333b2c45b0c'),
+    'web': ('web.tar.gz', '8c47299f02d064346eb385b0ca925af84311181466cc0ec2e9cd7d7475df8a78'),
 }
 
 # Vetted vs Available (ops #1739), the same two words TAK Portal shows. Vetted is RELEASE above: the
@@ -256,6 +257,16 @@ DEPLOY_NEWER_REPLY = ('This server already runs {have}, which is newer than {wan
 UPDATE_FAILED_REPLY = 'The update failed. The old version was put back where possible. The console log has the details.'
 ROLLBACK_FAILED_REPLY = 'The rollback failed. The console log has the details.'
 NO_BACKUP_REPLY = 'There is no backup to roll back to.'
+# The web guest setting (GUEST_KEY): the line on the page, and what the switch answers.
+GUEST_ON = 'The setting is on.'
+GUEST_OFF = 'The setting is off.'
+GUEST_OLD = 'The guest page needs MeshRelay {want} or later. The installed version is {have}.'
+GUEST_ON_FAILED = ('Not switched on: Caddy did not take the change. The guest page stays behind the sign-on. '
+                   'The console log has the details.')
+GUEST_MAYBE_OPEN = ('The setting is off, but Caddy did not take the change, so the guest page may still be open '
+                    'without the sign-on. On the Caddy page, click Save & Reload Caddy. '
+                    'The console log has the details.')
+GUEST_FAILED_REPLY = 'The setting could not be changed. The console log has the details.'
 
 _LOG = logging.getLogger('takwerx.meshrelay')
 
@@ -548,8 +559,7 @@ def _oidc_callback_lines():
 #   * Same path rules as /enroll: Caddy's `path` matcher compares the cleaned, decoded path
 #     (/setup/../api/users is /api/users; /setupx matches nothing). It is case-insensitive, so
 #     /SETUP passes; the server's routes are case-sensitive and answer it with its sign-in redirect.
-#   * /guest, /guest/* and /ws/guest (web guests, v4.17.0, off until an admin makes a guest event)
-#     are NOT opened. That is a separate decision.
+#   * The web guest paths (v4.17.0) are not part of this: see GUEST_PATHS below.
 SETUP_MIN_VERSION = 'v4.19.0'
 SETUP_MATCHER = '@meshrelay_setup'
 SETUP_PATHS = ('/setup', '/setup/*')
@@ -573,8 +583,176 @@ def _setup_lines():
             "        }"]
 
 
+# Web guests (MeshRelay v4.17.0 and later, the server's web_guest.go and docs/WEB_GUESTS.md). An admin
+# makes a guest event and hands out its QR code. Somebody with no app and no account opens the link
+# on a phone, types a name, and talks on the event's channels from the browser. A guest is by
+# definition not in Authentik, so behind forward_auth the feature cannot work at all. When an
+# administrator switches the guest page on (GUEST_KEY, off by default), two things skip it, the page and
+# its WebSocket, and that is all the page uses: it calls no /api/ route. Why this is safe:
+#   * /guest and /guest/*: a static page. The server answers exactly five files (the page, guest.js,
+#     guest-worklet.js, guest.css, logo.png), GET and HEAD only, and 404s every other /guest/ path.
+#     They hold no data, and the page may talk to its own server only (connect-src 'self').
+#   * /ws/guest: audio, channel, push-to-talk and position of one guest, all on this one socket. The
+#     server says nothing on it until the first message names a live event's code (256 random bits),
+#     within 10 seconds. It is off until an admin makes such an event, and ends with it. The code opens
+#     that event's channels only: it is no password, no phone enrolment and no dashboard session, and
+#     the server looks at no session here. 10 wrong codes lock an address out for 15 minutes (Caddy
+#     hands on the real address), and 50 guests can be in an event.
+#   * The code is in the part of the link after #, which a browser never sends, and then inside the
+#     socket: it is in no address and no log.
+#   * GET and HEAD for the page, GET for the socket (a WebSocket starts as a GET; Caddy passes the
+#     upgrade on by itself). Exact paths: /ws, /ws/dispatch and the guest event routes an admin uses
+#     (/api/guest-events) stay behind forward_auth.
+#   * Same path rules as /enroll: Caddy's `path` matcher compares the cleaned, decoded path and is
+#     case-insensitive, the server's routes are case-sensitive and answer /GUEST with a sign-in redirect.
+GUEST_MIN_VERSION = 'v4.17.0'
+# settings.json, set on the MeshRelay page. Only `true` is on: missing or anything else reads as off. It
+# is a key of its own, not part of the `meshrelay` record, which a Deploy, an Update and a Rollback write
+# anew. Uninstall removes it, so a new install starts closed.
+GUEST_KEY = 'meshrelay_guest_page'
+CADDYFILE = '/etc/caddy/Caddyfile'
+GUEST_MATCHER = '@meshrelay_guest'
+GUEST_PATHS = ('/guest', '/guest/*')
+GUEST_SOCKET_MATCHER = '@meshrelay_guest_socket'
+GUEST_SOCKET_PATH = '/ws/guest'
+
+
+def guest_version_ok(tag):
+    """True when MeshRelay `tag` has the web guest page (/guest, v4.17.0 and later)."""
+    t, want = _tpv.version_tuple(tag), _tpv.version_tuple(GUEST_MIN_VERSION)
+    return bool(t and t >= want)
+
+
+def guest_page_on(settings):
+    """The administrator's setting. Off unless it is exactly `true`."""
+    return isinstance(settings, dict) and settings.get(GUEST_KEY) is True
+
+
+def guest_page_ok(settings, tag):
+    """True when the guest page is switched on and MeshRelay `tag` has it. Every other install gets no
+    block for it, byte for byte. The caller hands the answer to append_caddy_vhost."""
+    return guest_page_on(settings) and guest_version_ok(tag)
+
+
+def guest_page_state(settings, tag):
+    """What the MeshRelay page shows: the setting, whether it can be changed, and one line about it.
+    A setting that is on can always be switched off, also when the installed version is too old."""
+    on, has = guest_page_on(settings), guest_version_ok(tag)
+    if not has:
+        line = GUEST_OLD.format(want=GUEST_MIN_VERSION, have=tag or 'unknown')
+        return {'on': on, 'can_change': on, 'line': ('The setting is on, but the guest page stays closed. ' if on else '') + line}
+    return {'on': on, 'can_change': True, 'line': GUEST_ON if on else GUEST_OFF}
+
+
+def _guest_lines():
+    return ["        # MeshRelay web guests: a guest event's page and its socket, the event's code lets people in",
+            f"        {GUEST_MATCHER} {{",
+            "            method GET HEAD",
+            f"            path {' '.join(GUEST_PATHS)}",
+            "        }",
+            f"        handle {GUEST_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }",
+            f"        {GUEST_SOCKET_MATCHER} {{",
+            "            method GET",
+            f"            path {GUEST_SOCKET_PATH}",
+            "        }",
+            f"        handle {GUEST_SOCKET_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }"]
+
+
+# Body cam videos from a handset (MeshRelay v4.25.0 and later, the server's handset_video_web.go and
+# docs/HANDSET_VIDEO.md). An admin asks a handset for its recordings, its user says yes on the
+# handset, and the handset sends the chosen ones with PUT /handset-upload to the dashboard host. A
+# handset has no browser session, so behind forward_auth it gets a sign-in redirect and no video ever
+# arrives. PUT on this one path skips forward_auth. Why this is safe:
+#   * The server lets an upload in by its one-time token alone (Authorization: Bearer, 32 random
+#     bytes). It makes one only after an admin asked and the user of that handset agreed, and sends it
+#     over the encrypted radio session on UDP 5000. It is good for 2 minutes and one request.
+#   * With no such token the answer is a 401 and the server reads no body. It looks at no session
+#     here, and the request can only store the announced file: nothing is shown or changed by it.
+#   * PUT only, exact path, no wildcard. A GET on it and every /handset-upload/ path stay behind
+#     forward_auth, and so does everything an admin does with the videos (/api/my-agency/handsets/video).
+#   * Same path rules as /enroll: Caddy's `path` matcher compares the cleaned, decoded path
+#     (/handset-upload/../api/users is /api/users). It is case-insensitive, so /HANDSET-UPLOAD passes;
+#     the server's routes are case-sensitive and answer it with its sign-in redirect.
+# A recording is up to 2 GB and takes minutes to hours. Caddy's reverse_proxy hands the body on as it
+# arrives, has no size limit, and sets no time limit on a whole request. Its one limit here is
+# `read_body_idle`, a minute without a byte (Caddy 2.11.6 and later, server-wide only, see app.py
+# _caddy_read_body_idle_lines). The app pauses for radio traffic, never longer than 55 seconds, so
+# the default stays: a pause of 58 seconds passes, one of 62 is cut (docs/PLATFORM_REFERENCE.md).
+# The recordings wait in DATA_DIR/handset_video (the app's default, inside the unit's
+# ReadWritePaths): 8 GB at most, each until 10 minutes after its download or 24 hours, all of them
+# removed at a restart. MESHRELAY_HANDSET_UPLOAD_URL is not set: without it the handset gets the
+# name the admin's browser uses, this site's public name, also after a domain or port change.
+UPLOAD_MIN_VERSION = 'v4.25.0'
+UPLOAD_MATCHER = '@meshrelay_handset_upload'
+UPLOAD_PATH = '/handset-upload'
+
+
+def handset_upload_ok(settings, tag):
+    """True when MeshRelay `tag` takes body cam videos from handsets (v4.25.0 and later). Older
+    installs get no block for it, byte for byte. The caller hands the answer to append_caddy_vhost."""
+    t, want = _tpv.version_tuple(tag), _tpv.version_tuple(UPLOAD_MIN_VERSION)
+    return bool(t and t >= want)
+
+
+def _upload_lines():
+    return ["        # MeshRelay body cam videos: a handset sends them with a one-time token, it has no sign-in",
+            f"        {UPLOAD_MATCHER} {{",
+            "            method PUT",
+            f"            path {UPLOAD_PATH}",
+            "        }",
+            f"        handle {UPLOAD_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }"]
+
+
+def _publish_guest_page(ctx, on, plog):
+    """Write the Caddyfile, read back that the guest block is there (or gone), and reload Caddy. The
+    read-back is needed: when Caddy refuses a file, the console puts the old one back and raises
+    nothing. True only when all of it worked. Never raises."""
+    try:
+        ctx['generate_caddyfile'](ctx['load_settings']())
+        if (f'{GUEST_MATCHER} {{' in (ctx['_read_priv'](CADDYFILE) or '')) is not on:
+            plog('⚠ The Caddyfile does not match the web guest setting')
+            return False
+        return bool(ctx['_caddy_reload'](plog))
+    except Exception as e:
+        _LOG.error('MeshRelay web guest setting: Caddy could not be updated: %s', e, exc_info=True)
+        return False
+
+
+def set_guest_page(ctx, on, plog=None):
+    """Switch the web guest page on or off, now. Returns (worked, error sentence). When switching on
+    fails, the setting goes back to off. When switching off fails, it stays off, so the next time the
+    Caddyfile is written the page closes."""
+    plog = plog or _plog
+    if on:
+        tag = installed_version(ctx)
+        if not guest_version_ok(tag):
+            return False, GUEST_OLD.format(want=GUEST_MIN_VERSION, have=tag or 'unknown')
+
+    def save(value):
+        s = ctx['load_settings']()
+        s[GUEST_KEY] = value
+        ctx['save_settings'](s)
+    save(on)
+    if _publish_guest_page(ctx, on, plog):
+        _audit(ctx, 'meshrelay_guest_page', 'on' if on else 'off')
+        plog('✓ Web guest page switched ' + ('on' if on else 'off'))
+        return True, ''
+    closed = False
+    if on:
+        save(False)
+        closed = _publish_guest_page(ctx, False, plog)
+    _audit(ctx, 'meshrelay_guest_page', 'switching %s failed' % ('on' if on else 'off'))
+    return False, GUEST_ON_FAILED if closed else GUEST_MAYBE_OPEN
+
+
 def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue, root_url, forward_auth_lines=(),
-                       enroll=False, setup=False):
+                       enroll=False, setup=False, upload=False, guest=False):
     """Append the dashboard's Caddy site block to `lines` (Security condition 3).
 
     Phones use UDP 5000 only (the app's web router has no route a phone calls), so the whole
@@ -592,7 +770,13 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
 
     `setup` (setup_page_ok()): the installed MeshRelay is v4.19.0 or later, so GET and HEAD on
     /setup and /setup/* skip forward_auth too (SETUP_PATHS). Same condition: only with Authentik.
-    /guest, /guest/* and /ws/guest stay behind forward_auth."""
+
+    `upload` (handset_upload_ok()): the installed MeshRelay is v4.25.0 or later, so PUT on
+    /handset-upload skips forward_auth too (UPLOAD_PATH). Same condition: only with Authentik.
+
+    `guest` (guest_page_ok()): an administrator switched the web guest page on and the installed
+    MeshRelay is v4.17.0 or later, so GET and HEAD on /guest and /guest/*, and GET on /ws/guest, skip
+    forward_auth too. Same condition: only with Authentik."""
     lines.append("# MeshRelay PTT server dashboard (ops #973)")
     lines.append(f"{host} {{")
     if authentik:
@@ -605,6 +789,10 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
             lines.extend(_oidc_callback_lines())
         if setup:
             lines.extend(_setup_lines())
+        if upload:
+            lines.extend(_upload_lines())
+        if guest:
+            lines.extend(_guest_lines())
         lines.extend(forward_auth_lines)
         lines.append(f"        reverse_proxy 127.0.0.1:{WEB_PORT}")
         lines.append("    }")
@@ -2074,7 +2262,8 @@ def transcribe_refresh_needed(old, new):
 
 def _refresh_caddy(ctx, plog):
     """After an Update or a Rollback: write the Caddyfile again, because the site block depends on
-    the installed version (the /enroll page, enroll_page_ok). Never fails the caller."""
+    the installed version (enroll_page_ok, setup_page_ok, handset_upload_ok,
+    guest_page_ok, which also needs the administrator's setting). Never fails the caller."""
     try:
         gen, reload_ = (ctx or {}).get('generate_caddyfile'), (ctx or {}).get('_caddy_reload')
         if not (gen and reload_):
@@ -2319,6 +2508,7 @@ def uninstall(ctx, job, params):
     s.pop('meshrelay', None)
     s.pop(DIR_KEY, None)
     s.pop(OIDC_KEY, None)
+    s.pop(GUEST_KEY, None)              # a new install starts with the guest page closed
     drop_first_password(s)
     ctx['save_settings'](s)
     ctx['generate_caddyfile'](s)        # the vhost goes: the module no longer detects as installed
@@ -2402,6 +2592,32 @@ def register(ctx):
         ctx['save_settings'](s)
         return jsonify({'success': True})
 
+    def guest_page_view():
+        """The web guest switch on the MeshRelay page: {"on": true} or {"on": false}, nothing else."""
+        data = request.get_json(silent=True)
+        on = data.get('on') if isinstance(data, dict) else None
+        if not isinstance(on, bool):
+            return jsonify({'success': False, 'error': 'Send on: true or false'}), 400
+        refused = _busy()
+        if refused:
+            return refused
+        try:
+            if not detect(ctx)['installed']:
+                return jsonify({'success': False, 'error': 'MeshRelay is not installed here'}), 409
+            if on and not guest_version_ok(installed_version(ctx)):
+                return jsonify({'success': False, 'on': guest_page_on(ctx['load_settings']()),
+                                'error': guest_page_state({}, installed_version(ctx))['line']}), 409
+            ok, why = set_guest_page(ctx, on)
+            now = guest_page_on(ctx['load_settings']())
+            if ok:
+                return jsonify({'success': True, 'on': now})
+            return jsonify({'success': False, 'on': now, 'error': why}), 500
+        except Exception as e:
+            _LOG.error('MeshRelay web guest setting failed: %s', e, exc_info=True)
+            return jsonify({'success': False, 'error': GUEST_FAILED_REPLY}), 500
+        finally:
+            _BUSY.release()
+
     def status_view():
         expire_first_password(ctx)
         ok, why = health(ctx) if detect(ctx)['installed'] else (False, 'not installed')
@@ -2436,6 +2652,8 @@ def register(ctx):
              'endpoint': 'meshrelay_rollback', 'view': rollback_view},
             {'url': '/api/meshrelay/forget-password', 'methods': ['POST'],
              'endpoint': 'meshrelay_forget_password', 'view': forget_password_view},
+            {'url': '/api/meshrelay/guest-page', 'methods': ['POST'],
+             'endpoint': 'meshrelay_guest_page', 'view': guest_page_view},
             {'url': '/api/meshrelay/status', 'methods': ['GET'],
              'endpoint': 'meshrelay_status', 'view': status_view},
         ],
@@ -2443,5 +2661,6 @@ def register(ctx):
         'ports': [f'{PTT_PORT}/udp'],   # the web port listens on 127.0.0.1 only (web_bind) + firewall deny rule
         'service_units': [UNIT],
         'settings_keys': ['meshrelay', 'meshrelay_github_token', FIRST_PW_KEY, FIRST_PW_AT_KEY,
-                          DIR_KEY, DIR_ANY_VERSION_KEY, ACCESS_AUTO_KEY, OIDC_KEY, OIDC_AUTO_KEY],
+                          DIR_KEY, DIR_ANY_VERSION_KEY, ACCESS_AUTO_KEY, GUEST_KEY,
+                          OIDC_KEY, OIDC_AUTO_KEY],
     })

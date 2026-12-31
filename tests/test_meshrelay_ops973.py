@@ -851,16 +851,16 @@ def test_an_empty_pin_fails_closed():
     assert M.pin_problem(empty) != ''
 
 
-def test_the_shipped_pin_is_ryans_public_v4231_with_the_hashes_of_its_files():
+def test_the_shipped_pin_is_ryans_public_v4251_with_the_hashes_of_its_files():
     """The values come from files downloaded from the public release and equal its
-    SHA256SUMS and the GitHub digests (Mon Dec 28, 2026). A drifted value would refuse every install."""
-    assert M.RELEASE['tag'] == 'v4.23.1'
+    SHA256SUMS and the GitHub digests (Wed Dec 30, 2026). A drifted value would refuse every install."""
+    assert M.RELEASE['tag'] == 'v4.25.1'
     assert M.RELEASE['assets']['amd64'] == (
-        'ptt-server-linux', 'd75a74a7c495c7013ba0ac59c00db8ae74b75d60d63d7a3264e687b1a2a9d726')
+        'ptt-server-linux', 'b3fa38355d892c88fce11411daf9e4b70c1891bbb93890d1226bd1979cd2cbc2')
     assert M.RELEASE['assets']['arm64'] == (
-        'ptt-server-linux-arm64', 'bb19b8068fb6cb9124988f4524908d6bf06030c94b2f25dda5505149b49881f0')
+        'ptt-server-linux-arm64', '8988369db4d7463edbe715c2272a54f76c6d43baa9ca27f4205797341d8ee07f')
     assert M.RELEASE['web'] == (
-        'web.tar.gz', '5ae116bd21eeba96286d2b8cac3914ef327b02d91e01967541def333b2c45b0c')
+        'web.tar.gz', '8c47299f02d064346eb385b0ca925af84311181466cc0ec2e9cd7d7475df8a78')
     assert M.pin_problem(arch='amd64') == '' and M.pin_problem(arch='arm64') == ''
 
 
