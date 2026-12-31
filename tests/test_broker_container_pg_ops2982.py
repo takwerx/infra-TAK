@@ -196,6 +196,23 @@ SENT = [
 C_PG, C_AK, C_CT = PG('psql', '-tAc', SQL), AKP('-tAc', SQL), CTP('-tAc', SQL)
 OWN = X(TAK, 'cat', '/tmp/cot_export.rc')
 H_WRITE = X(TAK, 'bash', '-c', WRITE, '_', LIST_BODY, HEALTH + 'list.txt')
+
+
+def _sql(what, sql):
+    return (what, PG('psql', '-tAc', sql), None, C_PG)
+
+
+def _health(what, line, name='list.txt', body=LIST_BODY):
+    def call(text):
+        return X(TAK, 'bash', '-c', WRITE, '_', text, HEALTH + name)
+    return (f'health: {what}, {name}', call(body + line + '\n'), None, call(body + '# files, 2 of them\n'))
+
+
+def _sum(what, path):
+    return (f'sha256sum: {what}', X(TAK, 'sha256sum', '-b', path), None,
+            X(TAK, 'sha256sum', '-b', '/usr/share/crypto-policies/x.config'))
+
+
 REFUSED = [
     ('shell as postgres', PG('bash', '-c', 'id'), None, C_PG),
     ('sh as postgres', PG('sh', '-c', 'id'), None, C_PG),
@@ -267,6 +284,50 @@ REFUSED = [
     ('CloudTAK: stdin, other SQL', CT_PW, b"COPY (select 1) TO PROGRAM 'id';\n", C_CT),
     ('CloudTAK: stdin, second statement', CT_PW, ALTER + b'\\! id\n', C_CT),
     ('CloudTAK: stdin, none', CT_PW, None, C_CT),
+    # Security's follow-ups on PR 1355: SQL that loads code or changes the server's settings
+    _sql('CREATE EXTENSION', 'CREATE EXTENSION adminpack'),
+    _sql('CREATE EXTENSION, any name', 'create\n extension if not exists x'),
+    _sql('CREATE EXTENSION, comment', 'create/**/extension x'),
+    _sql('CREATE EXTENSION, line comment', 'create --x\nextension x'),
+    _sql('CREATE EXTENSION after a comment mark in a string', "select '--'; create extension x"),
+    _sql('CREATE EXTENSION between two marks in strings', "select '/*'; create extension x; select '*/'"),
+    _sql('CREATE EXTENSION in a DO block', "do $$ begin execute 'create extension x'; end $$"),
+    _sql('ALTER EXTENSION', 'alter extension x update'),
+    _sql('LOAD', "LOAD '/tmp/x.so'"), _sql('LOAD, no space', "load'/tmp/x.so'"), _sql('LOAD, E string', "load E'/tmp/x'"),
+    _sql('LOAD, dollar quotes', 'load $$/tmp/x$$'), _sql('LOAD, comment', "load/**/'/tmp/x'"),
+    _sql('LOAD in a DO block', "do $$ begin execute 'load ''/tmp/x'''; end $$"),
+    _sql('ALTER SYSTEM, comment', "alter system/**/set archive_command = 'id'"),
+    _sql('ALTER SYSTEM, comment before SYSTEM', "alter/**/system set archive_command = 'id'"),
+    _sql('ALTER SYSTEM RESET in the TAK database', 'ALTER SYSTEM RESET ALL'),
+    _sql('SET dynamic_library_path', "set dynamic_library_path = '/tmp'"),
+    _sql('set_config', "select set_config('dynamic_library_path', '/tmp', false)"),
+    _sql('preload for a role', "alter role martiuser set session_preload_libraries = 'x'"),
+    _sql('preload, local', "set local_preload_libraries = 'x'"),
+    _sql('adminpack function', "select adminpack.pg_file_write('/tmp/x', 'y', false)"),
+    _sql('pg_file_write', "select pg_file_write('/tmp/x', 'y', false)"),
+    _sql('file_fdw', 'create server s foreign data wrapper file_fdw'),
+    _sql('pltclu', "do language pltclu 'exec id'"), _sql('pg_stat_file', "select pg_stat_file('/etc/passwd')"),
+    _sql('pg_ls_*', 'select pg_ls_logdir()'),
+    _sql('LANGUAGE C', "create function f() returns int as '/tmp/x', 'f' language c"),
+    _sql('LANGUAGE C, quoted', "create function f() returns int as '/tmp/x', 'f' language'C'"),
+    _sql('LANGUAGE C, name in quotes', "create function f() returns int as '/tmp/x', 'f' language\"c\""),
+    _sql('LANGUAGE C, comment', "create function f() returns int as '/tmp/x', 'f' language/**/c"),
+    _sql('LANGUAGE internal', "create function f(oid, text) returns int language internal as 'be_lo_export'"),
+    _sql('replication slot', "select pg_create_logical_replication_slot('s', '/tmp/x')"),
+    ('Authentik: CREATE EXTENSION', AKP('-c', 'create extension x'), None, C_AK),
+    ('Authentik: ALTER SYSTEM RESET and more', AKP('-c', "ALTER SYSTEM RESET ALL; ALTER SYSTEM SET x = 'y'"), None,
+     AKP('-c', 'ALTER SYSTEM RESET ALL')),
+    ('Authentik: ALTER SYSTEM RESET, one setting', AKP('-c', 'ALTER SYSTEM RESET x'), None, AKP('-c', 'ALTER SYSTEM RESET ALL')),
+    ('CloudTAK: LOAD', CTP('-c', "load '/tmp/x'"), None, C_CT),
+    ('CloudTAK: ALTER SYSTEM RESET', CTP('-c', 'ALTER SYSTEM RESET ALL'), None, C_CT),
+    # a comment line of the health files holds no shell characters
+    *[_health(f'comment with {c}', f'# a {c} b', n, b) for c in ('$(id)', '`id`', '"', "'", ';', '&', '|', '<', '>', '(', ')', '\t', '\u00e9')
+      for n, b in (('list.txt', LIST_BODY), ('checksums.txt', SUMS_BODY))],
+    # sha256sum -b: a file of the image, not of /opt/tak
+    _sum('/opt/tak', '/opt/tak/x'), _sum('/opt/tak itself', '/opt/tak'), _sum('two slashes', '//opt/tak/x'),
+    _sum('two slashes inside', '/opt//tak/x'), _sum('parent', '/../opt/tak/x'), _sum('parent inside', '/usr/../opt/tak/x'),
+    _sum('dot', '/./opt/tak/x'), _sum('dot inside', '/opt/./tak/x'), _sum('/proc', '/proc/self/root/opt/tak/x'),
+    _sum('not absolute', 'opt/tak/x'),
 ]
 
 
@@ -303,8 +364,12 @@ def test_refusal_does_not_repeat_sql_or_a_password():
 
 def test_sql_check_is_fast_on_long_text():
     t = time.monotonic()
-    for text in ('copy ' * 25000, 'copy t from ' + '/**/ ' * 25000, 'copy ' + 'to   ' * 25000, 'copy to' + ' ' * 120000):
+    for text in ('copy ' * 25000, 'copy t from ' + '/**/ ' * 25000, 'copy ' + 'to   ' * 25000, 'copy to' + ' ' * 120000,
+                 *['/**/' + w * 25000 for w in ('create ', 'alter ', 'load ', 'language ', '/**/', '-- ')],
+                 *[w + ' ' * 120000 for w in ('create', 'alter', 'load', 'language')]):
         B._pgx_sql_denied(text)
+    _verdict(X(TAK, 'sha256sum', '-b', '/a/.' * 30000))
+    _verdict(X(TAK, 'bash', '-c', WRITE, '_', '# ' + 'a ' * 60000 + '$', HEALTH + 'list.txt'))
     assert time.monotonic() - t < 2
 
 
