@@ -49,7 +49,17 @@ def test_broker_allows_exactly_the_new_path_and_still_denies_its_folder():
     spec.loader.exec_module(b)
     assert b._path_allowed(NEW) == NEW
     assert b._path_allowed(NEW, readonly=True) == NEW
-    assert b._path_allowed(OLD) == OLD               # the `rm -f` of the old copy
+    # ops #3045: the old copy can be removed but never written (an old unit may run it as root)
+    b.check_exec(['rm', '-f', OLD])
+    for argv in (['cp', '/home/takwerx/x', OLD], ['install', '-m', '755', '/home/takwerx/x', OLD],
+                 ['tee', OLD], ['mv', '/home/takwerx/x', OLD], ['chmod', '755', OLD]):
+        try:
+            b.check_exec(argv)
+        except b.Denied:
+            pass
+        else:
+            raise AssertionError(f'{argv} must stay denied')
+    assert b._evaluate({'op': 'write', 'path': OLD, 'content_b64': 'eAo='})[0] == 'DENY'
     try:
         b._path_allowed('/usr/local/sbin/anything-else.sh')
     except b.Denied:
