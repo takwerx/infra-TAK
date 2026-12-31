@@ -89,6 +89,14 @@ _cp_into() {   # $1 = host file   $2 = absolute dest path inside container
   # /data/flows.json writable by the editor's Deploy).
   docker exec -i "$CONTAINER" sh -c "rm -f \"$2\" 2>/dev/null; cat > \"$2\"" < "$1"
 }
+# For mode-600 files only. docker cp makes the copy root-owned, so Node-RED (uid 1000) could not
+# read it: the merge kept no user flows and the passphrase seed dropped every saved password.
+_cp_private_into() {   # $1 = host file   $2 = absolute dest path inside container
+  # /tmp is sticky: only root can remove the root-owned copy an earlier run left there.
+  # Not for /data: there the mv replaces the file in one step, so it is never missing.
+  case "$2" in /tmp/*) docker exec --user root "$CONTAINER" rm -f "$2" 2>/dev/null || true ;; esac
+  docker exec -i "$CONTAINER" sh -c 'umask 077; rm -f "$1.new"; cat > "$1.new" && mv -f "$1.new" "$1"' sh "$2" < "$1"
+}
 _cp_outof() {  # $1 = absolute path inside container   $2 = host dest file
   # Copies OUT of a running container hit the same RO-mount failure as copies in.
   # Fallback reads the file through the running process instead. Returns nonzero
@@ -612,7 +620,7 @@ fi
 # Run merge inside the container (node is available there)
 _cp_into "$NEW_FLOWS" /tmp/flows_new.json
 if [ "$HAS_EXISTING" = true ]; then
-  _cp_into "/tmp/flows_current.json" /tmp/flows_current.json
+  _cp_private_into "/tmp/flows_current.json" /tmp/flows_current.json
 fi
 
 docker exec "$CONTAINER" node -e "
@@ -621,7 +629,8 @@ docker exec "$CONTAINER" node -e "
 
   // Read existing flows
   var cur = [];
-  try { cur = JSON.parse(fs.readFileSync('/tmp/flows_current.json', 'utf8')); } catch(e) {}
+  // A file we cannot read must stop the deploy: going on would drop every user flow.
+  try { cur = JSON.parse(fs.readFileSync('/tmp/flows_current.json', 'utf8')); } catch(e) { if (e.code && e.code !== 'ENOENT') throw e; }
 
   // Build lookup of new node IDs (infra-TAK managed nodes)
   var updIds = {};
@@ -1148,7 +1157,7 @@ fi
 _cp_into "/tmp/flows_merged.json" /data/flows.json
 # Restore credentials file so TLS cert data survives the deploy
 if [ -f "/tmp/flows_cred_backup.json" ]; then
-  _cp_into "/tmp/flows_cred_backup.json" /data/flows_cred.json
+  _cp_private_into "/tmp/flows_cred_backup.json" /data/flows_cred.json
   echo "    Credentials: restored"
 fi
 
@@ -1190,7 +1199,10 @@ process.stdin.on('end', function(){
   }
   var key = crypto.createHash('sha256').update(secret).digest();
   var raw = null;
-  try { raw = JSON.parse(fs.readFileSync(CRED, 'utf8')); } catch(e) { raw = null; }
+  try { raw = JSON.parse(fs.readFileSync(CRED, 'utf8')); } catch(e) {
+    if (e.code && e.code !== 'ENOENT') { console.log('tls_tak passphrase seed skipped: cannot read flows_cred.json (' + e.code + ')'); return; }
+    raw = null;
+  }
   var creds = {};
   var undecryptable = false;
   var plaintext = false;
@@ -1266,8 +1278,12 @@ if [ "$NR_READY" = "true" ] && [ -f "$NR_CTX_GLOBAL" ]; then
   # v10.1.6: exec-pipe transport (RO-cert boxes fail docker-cp-into-running-container).
   # ops #2548 (Security): the file holds the Skydio token and viewer password, so it is mode 600
   # inside the container too. Pipe it in as the node-red user (never docker cp: that makes a
-  # root-owned 600 file the in-container curl, also node-red, could not read). rm first so a
-  # leftover file of another owner cannot block the write.
+  # root-owned 600 file the in-container curl, also node-red, could not read).
+  # ops #3013: 10.5.1 pushed this same name with docker cp, so an update from 10.5.1 finds a
+  # root-owned (and 644) file. Container /tmp is sticky and the container drops all caps, so
+  # node-red cannot rm or overwrite it; `set -e` then stopped this script and skipped the restore
+  # and the latest.json snapshot. Remove it as root first (root owns it, so the sticky bit allows it).
+  docker exec --user root "$CONTAINER" rm -f /tmp/ctx_deploy_restore.json 2>/dev/null || true
   docker exec -i "$CONTAINER" sh -c 'umask 077; rm -f /tmp/ctx_deploy_restore.json; cat > /tmp/ctx_deploy_restore.json' < "$NR_CTX_GLOBAL"
   _RESTORE_RESP=$(docker exec "$CONTAINER" curl -sf --max-time 15 \
     -X POST http://localhost:1880/config/deploy-restore \

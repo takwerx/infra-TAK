@@ -93,7 +93,7 @@ def _sweep_ns(console, state, relay_fails=False):
         '_console_pending_update': console_pending,
         'detect_modules': lambda: {},
         '_takserver_tested_items': none, '_module_update_items': none, '_os_security_items': none,
-        '_postgres_security_items': none, '_java_restart_items': none, '_java_image_items': none,
+        '_postgres_security_items': none, '_java_restart_items': none, '_java_image_items': none, '_java_floor_items': none,
         '_tak_db_refresh_items': none, '_postgres_remote_security_items': none,
         '_node_container_versions': lambda: {}, '_node_security_items': none,
         'NODE_MODULE_CONTAINERS': (), '_detect_cloudtak_plugins': none,

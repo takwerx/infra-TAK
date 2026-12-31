@@ -17,7 +17,7 @@ speculative fix.
 
 ## Ground rules for code
 
-- **Multiplatform is mandatory.** Ubuntu 22.04, Rocky/RHEL 9, and ARM64 are all
+- **Multiplatform is mandatory.** Ubuntu 22.04/24.04 LTS, Rocky/RHEL 9, and ARM64 are all
   first-class targets. Package installs go through the `apt`/`dnf` shim, firewall
   changes through the `ufw`/`firewalld` shim. "Works on my Ubuntu box" is not done.
 - **No hardcoded secrets, and no new unauthenticated surface.** Every new route

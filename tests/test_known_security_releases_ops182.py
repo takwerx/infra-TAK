@@ -110,6 +110,7 @@ def _collect(installed, latest, ghsa):
         '_postgres_security_items': lambda unknown: [],   # ops #754
         '_java_restart_items': lambda unknown: [],   # ops #963
         '_java_image_items': lambda unknown: [],   # ops #968
+        '_java_floor_items': lambda unknown: [],   # ops #2981
         '_postgres_remote_security_items': lambda unknown: [],   # ops #760
         '_node_container_versions': lambda: {},   # ops #296: no Node containers here
         '_node_security_items': lambda versions: [],
