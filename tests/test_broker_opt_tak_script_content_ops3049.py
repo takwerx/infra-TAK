@@ -28,13 +28,15 @@ has `if [ -z ... ]; then` guards). cp, mv, install, tee and ln cannot reach thes
 test_broker_opt_tak_exact_ops3045.py.
 """
 
-import ast
 import base64
 import importlib.util
 import pathlib
+import re
 import shlex
 
 import pytest
+
+import app_ns
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 H = '/home/takwerx'
@@ -295,22 +297,12 @@ def test_cert_names_outside_the_list_are_refused(files):
 # --- the real console helpers write text the broker takes -------------------------------
 
 _APP = (REPO / 'app.py').read_text(encoding='utf-8')
-_TREE = ast.parse(_APP)
 
-
-def _segment(name):
-    for node in _TREE.body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return ast.get_source_segment(_APP, node)
-        if isinstance(node, ast.Assign) and any(getattr(t, 'id', None) == name for t in node.targets):
-            return ast.get_source_segment(_APP, node)
-    raise AssertionError(f'{name} not found at module level in app.py')
-
-
-NS = {'re': __import__('re'), 'shlex': shlex}
-exec(compile('\n\n'.join(_segment(n) for n in (
-    '_CERT_META_VARS', '_CERT_META_REQUIRED', '_CERT_META_SAFE', '_cert_metadata_literals',
-    '_cert_metadata_fill', '_fedhub_cert_metadata_patch')), 'app.py', 'exec'), NS)
+# the shared loader (ops #2816): the helpers are cut out of app.py by name, so a new helper call in
+# app.py needs no stub here
+NS = app_ns.load('_CERT_META_VARS', '_CERT_META_REQUIRED', '_CERT_META_SAFE', '_cert_metadata_literals',
+                 '_cert_metadata_fill', '_fedhub_cert_metadata_patch', '_sh_single_quote',
+                 re=re, shlex=shlex)
 
 
 def test_cert_metadata_fill_output_is_accepted(files):
@@ -395,7 +387,6 @@ def test_a_quoted_validity_that_is_not_a_number_is_refused(files, line):
 def test_a_dn_value_as_the_console_writes_it(files, dn, verdict):
     # the two deploy sites in app.py write VAR=<_sh_single_quote(value)>: a quote or a backslash
     # is data. A value with `$(` or a backtick is refused (a clear error, never a command).
-    exec(_segment('_sh_single_quote'), NS)
     files[CM] = STOCK_CM
     text = STOCK_CM + 'ORGANIZATION=' + NS['_sh_single_quote'](dn) + '\n'
     assert _verdict(CM, text) == verdict, text
