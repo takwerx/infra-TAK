@@ -108494,6 +108494,98 @@ def _record_ldap_sa_heal_failure(msg):
         pass
 
 
+def _ak_cookie_domain_covers(cookie_domain, host):
+    """True when a cookie set with Domain=`cookie_domain` is kept by a client that talks to `host`."""
+    cd = (cookie_domain or '').strip().strip('\'"').lstrip('.').lower()
+    h = (host or '').split(':')[0].strip().lower()
+    return bool(cd) and bool(h) and (h == cd or h.endswith('.' + cd))
+
+
+def _ak_cookie_domain_drift(current, ak_host, fqdn):
+    """ops #3097: (current, expected) when AUTHENTIK_COOKIE_DOMAIN is set but belongs to
+    another domain than this box's; None when it is fine, not set, or unreadable.
+
+    A cookie whose Domain does not cover the host the client used is dropped by a client
+    with a cookie jar, and the LDAP outpost is one: every step of its login flow starts a
+    new session, the flow loops ("exceeded stage recursion depth") and every service-account
+    bind answers 49. A parent of the host (".example.com" for tak.example.com) is fine."""
+    base = (fqdn or '').split(':')[0].strip().lower()
+    cur = (current or '').strip().strip('\'"')
+    if not base or not cur:
+        return None
+    if _ak_cookie_domain_covers(cur, ak_host) or _ak_cookie_domain_covers(cur, base):
+        return None
+    return cur, f'.{base}'
+
+
+def _ak_cookie_domain_find_drift(settings):
+    """ops #3097: (current, expected, env_needs_rewrite) when ~/authentik/.env or the running
+    server container carries a cookie domain that does not match this box; None otherwise."""
+    fqdn = (settings.get('fqdn') or '').strip()
+    env_path = os.path.expanduser('~/authentik/.env')
+    if not fqdn or not os.path.exists(env_path):
+        return None
+    ak_host = _get_authentik_host(settings) or ''
+    env_val = None
+    try:
+        with open(env_path) as f:
+            for line in f:
+                if line.strip().startswith('AUTHENTIK_COOKIE_DOMAIN='):
+                    env_val = line.strip().split('=', 1)[1]
+    except OSError:
+        return None
+    d = _ak_cookie_domain_drift(env_val, ak_host, fqdn)
+    if d:
+        return d[0], d[1], True
+    # .env is right but the server was never recreated with it (a plain `restart` keeps the old env).
+    d = _ak_cookie_domain_drift(_ak_container_env_value('authentik-server-1', 'AUTHENTIK_COOKIE_DOMAIN'), ak_host, fqdn)
+    if d:
+        return d[0], d[1], False
+    return None
+
+
+def _ak_converge_cookie_domain(settings, plog=None):
+    """ops #3097: put AUTHENTIK_COOKIE_DOMAIN back to `.<fqdn>`, recreate Authentik's server and
+    worker so they run with it, then recreate the LDAP outpost (its cached refusal dies with
+    the old process). Returns (changed, message); (False, '') when nothing was wrong."""
+    _log = plog or (lambda m: print(f"[ak-cookie-domain] {m}", flush=True))
+    drift = _ak_cookie_domain_find_drift(settings)
+    if not drift:
+        return False, ''
+    current, expected, rewrite = drift
+    ak_dir = os.path.expanduser('~/authentik')
+    env_path = os.path.join(ak_dir, '.env')
+    _log(f"AUTHENTIK_COOKIE_DOMAIN is {current} but this box is {expected}: Authentik's session cookie "
+         f"is dropped by the LDAP outpost and every service-account bind fails — fixing it")
+    if rewrite:
+        with open(env_path) as f:
+            env_lines = f.readlines()
+        with _open_secret_w(f"{env_path}.bak.cookie-domain.{int(time.time())}") as f:
+            f.write(''.join(env_lines))
+        new_lines = [f'AUTHENTIK_COOKIE_DOMAIN={expected}\n' if l.strip().startswith('AUTHENTIK_COOKIE_DOMAIN=') else l
+                     for l in env_lines]
+        with _open_secret_w(env_path) as f:
+            f.writelines(new_lines)
+    # `up -d`, not `restart`: only a recreate gives the container the new .env.
+    r = _ak_compose_run_locked(['up', '-d'], 'cookie-domain-converge', _log, ak_dir,
+                               timeout=180, wait=_AK_COMPOSE_LOCK_WAIT_LONG_S)
+    if r is None:
+        return False, 'compose lock busy; the next check retries'
+    if r.returncode != 0:
+        return False, f"docker compose up -d failed: {(r.stdout or '')[-160:].strip()}"
+    ak_token = (_get_authentik_env_value(settings, 'AUTHENTIK_TOKEN')
+                or _get_authentik_env_value(settings, 'AUTHENTIK_BOOTSTRAP_TOKEN'))
+    if ak_token:
+        _wait_for_authentik_api(_get_authentik_api_url(settings),
+                                {'Authorization': f'Bearer {ak_token}', 'Content-Type': 'application/json'},
+                                max_attempts=36, plog=_log, require_200=True)
+    r = _ak_compose_run_locked(['up', '-d', '--force-recreate', 'ldap'], 'cookie-domain-converge-ldap', _log,
+                               ak_dir, timeout=90, wait=_AK_COMPOSE_LOCK_WAIT_LONG_S)
+    if r is None or r.returncode != 0:
+        return False, 'cookie domain fixed, but the LDAP outpost recreate did not run; the normal heal recreates it'
+    return True, f'AUTHENTIK_COOKIE_DOMAIN {current} -> {expected}'
+
+
 def _authentik_ldap_sa_bind_watchdog_loop():
     """v0.9.23 (Item 1+2 of PLAN-v0.9.23-alpha.md). Background daemon — periodic
     LDAP SA bind verification + webadmin admin-role drift heal.
@@ -108621,6 +108713,30 @@ def _authentik_ldap_sa_bind_watchdog_loop():
                     else:
                         print(f"[ldap-sa-watchdog] LDAP outpost token repair FAILED: {_tok_msg}", flush=True)
                         _record_ldap_sa_heal_failure(f'outpost token repair failed: {_tok_msg}')
+                elif _ak_cookie_domain_find_drift(_settings):
+                    # ops #3097: a cookie domain from another domain (test12 after the DDNS
+                    # trial) makes the outpost's flow loop and every bind answer 49 with the
+                    # password right. Resetting it and recreating the outpost, as the branch
+                    # below does, never helps and was repeated every 5-12 minutes, forever.
+                    print("[ldap-sa-watchdog] AUTHENTIK_COOKIE_DOMAIN does not match this box — "
+                          "repairing it, not the service-account password", flush=True)
+                    try:
+                        _cd_ok, _cd_msg = _ak_converge_cookie_domain(
+                            _settings, plog=lambda m: print(f"[ldap-sa-watchdog] {m}", flush=True))
+                    except Exception as _ce:
+                        _cd_ok, _cd_msg = False, str(_ce)[:160]
+                    if _cd_ok:
+                        print(f"[ldap-sa-watchdog] {_cd_msg} — re-verifying next tick", flush=True)
+                        try:
+                            _s5 = load_settings()
+                            _s5['authentik_ldap_sa_heal_failures'] = 0
+                            _s5['authentik_ldap_sa_heal_next_attempt'] = 0
+                            save_settings(_s5)
+                        except Exception:
+                            pass
+                    else:
+                        print(f"[ldap-sa-watchdog] cookie domain repair FAILED: {_cd_msg}", flush=True)
+                        _record_ldap_sa_heal_failure(f'cookie domain repair failed: {_cd_msg}')
                 else:
                     print("[ldap-sa-watchdog] adm_ldapservice bind drift DETECTED — auto-resyncing", flush=True)
                     try:
@@ -110645,6 +110761,18 @@ def run_authentik_deploy(reconfigure=False):
                     plog("  Set AUTHENTIK_COOKIE_DOMAIN for subdomain shared session; restarting Authentik...")
                     _ak_compose_run_locked(['restart'], 'reconfigure-cookie-domain', plog, ak_dir,
                                            wait=_AK_COMPOSE_LOCK_WAIT_LONG_S)
+                else:
+                    # ops #3097: "set" is not "right". A cookie domain left from another domain
+                    # (the domain sync wrote the old one, a later step wrote only AUTHENTIK_HOST)
+                    # made the LDAP outpost's login flow loop on test12 for hours.
+                    try:
+                        _cd_changed, _cd_msg = _ak_converge_cookie_domain(settings, plog)
+                        if _cd_changed:
+                            plog(f"  ✓ {_cd_msg}; Authentik and the LDAP outpost recreated")
+                        elif _cd_msg:
+                            plog(f"  ⚠ Cookie domain: {_cd_msg}")
+                    except Exception as _cde:
+                        plog(f"  ⚠ Cookie domain check: {str(_cde)[:80]}")
             # Apply app access policies so only authentik Admins see infra-TAK/Node-RED
             if fqdn:
                 ak_token = ''
