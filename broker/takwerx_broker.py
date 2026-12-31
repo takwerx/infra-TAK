@@ -9343,6 +9343,185 @@ def _do_unload_tls(req):
             **({} if r.returncode == 0 else {'error': out or f'rc={r.returncode}'})}
 
 
+# ── CloudTAK video port guard (ops #2978) ──
+# Docker publishes these ports with its own NAT and FORWARD rules, so closing them in ufw or firewalld
+# does nothing. A closed or limited port is held in DOCKER-USER instead
+# (https://docs.docker.com/engine/network/packet-filtering-firewalls/). The request names only a port from
+# the fixed set, a flag and addresses; this file writes the script and the unit.
+VPG_PORTS = ((8189, 'tcp'), (8189, 'udp'), (8190, 'tcp'), (8190, 'udp'),
+             (11935, 'tcp'), (18554, 'tcp'), (18554, 'udp'), (18890, 'udp'))
+VPG_SCRIPT = '/usr/local/sbin/infratak-video-port-guard'
+VPG_UNIT_NAME = 'infratak-video-port-guard.service'
+VPG_UNIT = '/etc/systemd/system/' + VPG_UNIT_NAME
+VPG_MAX_ADDRESSES = 64
+
+
+def _vpg_net(value):
+    """(family, canonical CIDR) of one address the request carries. The canonical text is what goes in the script."""
+    if not isinstance(value, str) or len(value) > 50 or '%' in value:
+        raise Denied('video_port_guard: bad address')
+    try:
+        net = ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        raise Denied('video_port_guard: bad address')
+    return net.version, str(net)
+
+
+def _vpg_rules(req):
+    """{(port, proto): (closed, allow, deny)} for the rules that change something at Docker."""
+    if set(req) - {'op', 'rules'}:
+        raise Denied('video_port_guard: takes only rules')
+    rules = req.get('rules')
+    if not isinstance(rules, list) or len(rules) > len(VPG_PORTS):
+        raise Denied('video_port_guard: rules must be a list, one entry for each port at most')
+    out = {}
+    for rule in rules:
+        if not isinstance(rule, dict) or set(rule) != {'port', 'proto', 'closed', 'allow', 'deny'}:
+            raise Denied('video_port_guard: a rule is port, proto, closed, allow and deny')
+        port, proto, closed = rule['port'], rule['proto'], rule['closed']
+        if type(port) is not int or (port, proto) not in VPG_PORTS:
+            raise Denied('video_port_guard: not a CloudTAK video port')
+        if type(closed) is not bool or (port, proto) in out:
+            raise Denied('video_port_guard: bad or repeated rule')
+        nets = {}
+        for key in ('allow', 'deny'):
+            if not isinstance(rule[key], list) or len(rule[key]) > VPG_MAX_ADDRESSES:
+                raise Denied(f'video_port_guard: {key} must be a list of at most {VPG_MAX_ADDRESSES} addresses')
+            nets[key] = sorted({_vpg_net(v) for v in rule[key]})
+        out[(port, proto)] = (closed, nets['allow'], nets['deny'])
+    return {k: v for k, v in out.items() if v[0] or v[2]}
+
+
+def _vpg_chain_lines(tool, chain, closed, allow, deny, refuse):
+    lines = [f'{tool} -N {chain} 2>/dev/null || {tool} -F {chain} || exit 1']
+    lines += [f'{tool} -A {chain} -s {ip} -j DROP || exit 1' for ip in deny]
+    if closed:
+        lines += [f'{tool} -A {chain} -s {ip} -j RETURN || exit 1' for ip in allow]
+        # A br-* that is not Docker's (an operator's LAN bridge) is outside traffic; containers are not.
+        lines.append(f'for i in $NOTDOCKER; do {tool} -A {chain} -i "$i" {refuse} || exit 1; done')
+        lines.append(f'{tool} -A {chain} -i docker0 -j RETURN || exit 1')
+        lines.append(f'{tool} -A {chain} -i br-+ -j RETURN || exit 1')
+        lines.append(f'{tool} -A {chain} {refuse} || exit 1')
+    return lines
+
+
+def _vpg_jump(tool, parent, match):
+    return f'{tool} -C {parent} {match} 2>/dev/null || {tool} -I {parent} {match} || exit 1'
+
+
+def _vpg_unjump(tool, parent, match):
+    return [f'while {tool} -C {parent} {match} 2>/dev/null; do {tool} -D {parent} {match} || exit 1; done']
+
+
+def _vpg_drop_chain(tool, chain):
+    return [f'{tool} -F {chain} 2>/dev/null', f'{tool} -X {chain} 2>/dev/null']
+
+
+def _vpg_files(rules):
+    """(script, unit). Every port of the fixed set gets its rules, or the removal of them.
+
+    DOCKER-USER matches the port before NAT. `raw` PREROUTING holds the same list, because a firewalld
+    reload makes Docker skip DOCKER-USER for about 0.65 s (ops #1422); `--dst-type LOCAL` keeps it to
+    packets for this server. IPv6 has no Docker NAT here: docker-proxy takes it through INPUT (ops #672)."""
+    v4, raw, v6 = 'iptables -w', 'iptables -w -t raw', 'ip6tables -w'
+    lines = ['#!/bin/sh',
+             '# Written by infra-TAK (Firewall page). A closed or limited CloudTAK video port stays that way.',
+             'command -v iptables >/dev/null 2>&1 || { echo "infratak-video-port-guard: iptables not found" >&2; exit 1; }',
+             f'{v4} -N DOCKER-USER 2>/dev/null || true',
+             'NOTDOCKER=""',
+             'for d in /sys/class/net/br-*; do',
+             '  [ -e "$d" ] || continue',
+             '  i=${d##*/}',
+             '  [ "$i" = br-cloudtak-etl ] && continue',
+             "  printf '%s\\n' \"$i\" | grep -Eq '^br-[0-9a-f]{12}$' && continue",
+             '  NOTDOCKER="$NOTDOCKER $i"',
+             'done',
+             'set -f',
+             f'RAW=""; {raw} -S PREROUTING >/dev/null 2>&1 && RAW=1',
+             f'V6=""; [ -e /proc/net/if_inet6 ] && {v6} -S INPUT >/dev/null 2>&1 && V6=1']
+    for port, proto in VPG_PORTS:
+        chain = f'INFRATAK-V{port}{proto[0].upper()}'
+        flags = ' --tcp-flags SYN,RST,ACK SYN' if proto == 'tcp' else ''
+        fwd = f'-p {proto} -m conntrack --ctorigdstport {port} --ctdir ORIGINAL -j {chain}'
+        pre = f'-p {proto} --dport {port}{flags} -m addrtype --dst-type LOCAL ! -i lo -j {chain}-RAW'
+        inp = f'-p {proto} --dport {port} -j {chain}'
+        closed, allow, deny = rules.get((port, proto), (False, [], []))
+        allow4, allow6 = ([ip for v, ip in allow if v == fam] for fam in (4, 6))
+        deny4, deny6 = ([ip for v, ip in deny if v == fam] for fam in (4, 6))
+        if closed or deny4:
+            lines += _vpg_chain_lines(v4, chain, closed, allow4, deny4, '-j DROP')
+            lines.append(_vpg_jump(v4, 'DOCKER-USER', fwd))
+            lines.append('if [ -n "$RAW" ]; then')
+            lines += _vpg_chain_lines(raw, f'{chain}-RAW', closed, allow4, deny4, '-j DROP')
+            lines.append(_vpg_jump(raw, 'PREROUTING', pre))
+            lines.append('fi')
+        else:
+            lines += _vpg_unjump(v4, 'DOCKER-USER', fwd) + _vpg_drop_chain(v4, chain)
+            lines += _vpg_unjump(raw, 'PREROUTING', pre) + _vpg_drop_chain(raw, f'{chain}-RAW')
+        if closed or deny6:
+            # The kernel takes a TCP reset only on a rule that also matches TCP.
+            refuse = '-p tcp -j REJECT --reject-with tcp-reset' if proto == 'tcp' else '-j DROP'
+            lines.append('if [ -n "$V6" ]; then')
+            body = _vpg_chain_lines(v6, chain, closed, allow6, deny6, refuse)
+            lines += [body[0], f'{v6} -A {chain} -i lo -j RETURN || exit 1'] + body[1:]
+            lines.append(_vpg_jump(v6, 'INPUT', inp))
+            lines.append(f'if {v6} -S DOCKER-USER >/dev/null 2>&1; then')
+            lines.append(_vpg_jump(v6, 'DOCKER-USER', fwd))
+            lines.append('fi')
+            lines.append('fi')
+        else:
+            lines += _vpg_unjump(v6, 'INPUT', inp) + _vpg_unjump(v6, 'DOCKER-USER', fwd) + _vpg_drop_chain(v6, chain)
+    lines.append('exit 0')
+    unit = ('[Unit]\n'
+            'Description=infra-TAK video port guard: closed or limited CloudTAK video ports stay that way\n'
+            'After=ufw.service firewalld.service netfilter-persistent.service\n'
+            'Before=docker.service\n'
+            'PartOf=docker.service\n\n'
+            '[Service]\n'
+            'Type=oneshot\n'
+            'RemainAfterExit=yes\n'
+            f'ExecStart={VPG_SCRIPT}\n\n'
+            '[Install]\n'
+            'WantedBy=docker.service multi-user.target\n')
+    return '\n'.join(lines) + '\n', unit
+
+
+def _check_video_port_guard(req):
+    _vpg_rules(req)
+
+
+def _do_video_port_guard(req):
+    rules = _vpg_rules(req)
+    if not rules and not (os.path.lexists(VPG_SCRIPT) or os.path.lexists(VPG_UNIT)):
+        return {'ok': True, 'active': []}       # nothing is limited, and nothing was: leave the server alone
+    if rules:
+        if not shutil.which('iptables', path=BROKER_TRUSTED_PATH):
+            return {'ok': False, 'error': 'the iptables command is missing on this server'}
+        fb, _ = _wsrv_docker(['info', '--format', '{{.FirewallBackend.Driver}}'], 30)
+        if fb is not None and fb.returncode == 0 and (fb.stdout or '').strip().lower().startswith('nft'):
+            return {'ok': False, 'error': 'Docker on this server uses the nftables firewall, which this guard does not cover'}
+    script, unit = _vpg_files(rules)
+    try:
+        _wsrv_atomic_root_file(VPG_SCRIPT, script, 0o750)
+        _wsrv_atomic_root_file(VPG_UNIT, unit, 0o644)
+    except OSError as e:
+        return {'ok': False, 'error': f'could not write the guard: {e}'[:300]}
+    _wazuh_run(['systemctl', 'daemon-reload'], 60)
+    for verb in (('enable', 'restart') if rules else ('restart',)):
+        r, err = _wazuh_run(['systemctl', verb, VPG_UNIT_NAME], 120)
+        if r is None or r.returncode != 0:
+            return {'ok': False, 'error': (err or (r.stderr or '').strip() or f'systemctl {verb} failed')[-300:]}
+    if not rules:
+        _wazuh_run(['systemctl', 'disable', VPG_UNIT_NAME], 60)
+        for path in (VPG_SCRIPT, VPG_UNIT):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        _wazuh_run(['systemctl', 'daemon-reload'], 60)
+    return {'ok': True, 'active': [f'{p}/{pr}' for p, pr in sorted(rules)]}
+
+
 # ── Wazuh agent (ops #1421; Security review ops #1422, conditions C1 to C12) ──
 # ONE op, fixed actions, no generic exec. The console never sends config text: this
 # file builds ossec.conf from a fixed template and validated fields, so a hacked
@@ -11556,7 +11735,7 @@ def _wsrv_guard_files(ev_ips, enr_ips):
 def _wsrv_atomic_root_file(path, data, mode):
     """Write a root-owned file at one of our two fixed system paths (guard script, guard unit,
     sysctl file), never through a link."""
-    if path not in (WSRV_GUARD_SCRIPT, WSRV_GUARD_UNIT, WSRV_SYSCTL):
+    if path not in (WSRV_GUARD_SCRIPT, WSRV_GUARD_UNIT, WSRV_SYSCTL, VPG_SCRIPT, VPG_UNIT):
         raise Denied(f'wazuh_server: {path} is not a file this op writes')
     d = os.path.dirname(path)
     fd, tmp = tempfile.mkstemp(dir=d, prefix='.infratak-')
@@ -13196,6 +13375,8 @@ def _evaluate(req):
             _check_caddy_reload(req)        # ops #814
         elif op == 'unload_tls':
             _check_unload_tls(req)          # ops #2412
+        elif op == 'video_port_guard':
+            _check_video_port_guard(req)    # ops #2978
         elif op == 'wazuh_agent':
             _check_wazuh_agent(req)         # ops #1421
         elif op == 'wazuh_server':
@@ -13315,7 +13496,8 @@ def _dispatch(req, peer):
     if op in ('pg_dump', 'stack_pg_dump', 'stack_nodered_tar', 'stack_pg_restore', 'pg_restore', 'pgminer_scan', 'disk_reclaim',
               'takportal_sudoers', 'tak58_upgrade_db', 'tak58_setup_db', 'tak_check_coreconfig', 'tak_java_default', 'java_cacerts_sync', 'certifi_upgrade',
               'rpm_import_key', 'pg_old_cluster', 'mediamtx_account', 'meshrelay_account', 'gd_render', 'gd_remove', 'caddy_reload',
-              'relay_return_routes', 'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls'):
+              'relay_return_routes', 'access_harden', 'wazuh_agent', 'wazuh_server', 'unload_tls',
+              'video_port_guard'):
         verdict, reason = _evaluate(req)
         if op == 'pgminer_scan':
             summary = req.get('container', '')
@@ -13357,6 +13539,10 @@ def _dispatch(req, peer):
             summary = CADDY_RELOAD_FILE
         elif op == 'unload_tls':
             summary = 'modprobe -r tls'
+        elif op == 'video_port_guard':
+            _r = req.get('rules') if isinstance(req.get('rules'), list) else []
+            summary = ('video port guard: ' + (', '.join(
+                f"{x.get('port')}/{x.get('proto')}" for x in _r[:8] if isinstance(x, dict)) or 'none'))[:160]
         elif op == 'wazuh_agent':
             # never the password, the certificate text or any file text (ops #1421 C3)
             summary = f"action={str(req.get('action'))[:20]} server={str(req.get('server', '-'))[:80]}"
@@ -13420,6 +13606,8 @@ def _dispatch(req, peer):
             return _do_caddy_reload(req)
         if op == 'unload_tls':
             return _do_unload_tls(req)
+        if op == 'video_port_guard':
+            return _do_video_port_guard(req)
         if op == 'wazuh_agent':
             return _do_wazuh_agent(req)
         if op == 'wazuh_server':

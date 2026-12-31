@@ -2359,6 +2359,23 @@ def _coreconfig_db_password(cc):
     return html.unescape(m.group(2)) if m else None
 
 
+# ops #2980: a URL option such as ?sslmode=require is the operator's. Only HOST:PORT/DB is ours.
+_JDBC_URL_RE = re.compile(r'jdbc:postgresql://[^"\'?]*(\?[^"\']*)?')
+
+
+def _coreconfig_jdbc_options(cc):
+    """The `?...` part of the first JDBC URL in CoreConfig text `cc`, in its XML form ('' if none)."""
+    m = _JDBC_URL_RE.search(cc or '')
+    return (m.group(1) or '') if m else ''
+
+
+def _coreconfig_set_jdbc_url(cc, host, port, db='cot', options='', count=0):
+    """Point the JDBC URL in `cc` at host:port/db and keep its options. `options` is used only
+    when the URL has none: the copy TAK Server writes back at shutdown can lack them."""
+    url = f'jdbc:postgresql://{host}:{port}/{db}'
+    return _JDBC_URL_RE.sub(lambda m: url + (m.group(1) or options), cc, count=count)
+
+
 def _read_coreconfig(path=CORECONFIG_PATH):
     """Read CoreConfig.xml as text — the ONE way the console is allowed to read it.
 
@@ -5358,6 +5375,43 @@ def _temurin17_fixed_tag():
     """The Temurin 17 tag every host builds on: one fleet constant, the same on amd64 and arm64.
     Kept as a function so the build patch and the console notice read the same single answer."""
     return _TEMURIN17_FIXED_TAG
+
+
+# ops #2981: one floor per Java major, used by every Java check (Docker image, native install,
+# Guard Dog JVM watcher). CVE-2026-114938 ("Java4Shell") is a heap overflow in the OpenJDK
+# AVX-512 VBMI Base64 decoder. Java 25.0.5.0.3 is affected; 25.0.5.1 has the fix (Ubuntu
+# USN-9157-1 25.0.5.1+2-1~22.04.1 / ~24.04.1; Rocky 9 java-25-openjdk 25.0.5.1.2). TAK Server
+# 5.7 and 5.8 start with -XX:-UseBASE64Intrinsics; 5.9 does not, so the JDK is its only guard.
+# 17.0.21.1 is the ops #963 floor. scripts/guarddog/tak-jvm-watch.sh carries the same two numbers
+# (tests/test_java_floor_ops2981.py keeps them equal). A major not listed here has no floor.
+_JAVA_FLOORS = {17: (17, 0, 21, 1), 25: (25, 0, 5, 1)}
+# The newest Temurin 25 jdk-ubi10-minimal tag the 5.9 hardened bundle pins
+# (Dockerfile.hardened-takserver, RELEASE-24/-39/-43: ARG BASE_DEPLOY_TAG=25.0.5.1_2-jdk-ubi10-minimal).
+_TEMURIN25_FIXED_TAG = '25.0.5.1_2-jdk-ubi10-minimal'
+
+
+def _temurin_fixed_tag(major):
+    """The Temurin tag a Docker TAK Server of Java `major` should run, or '' when we pin none."""
+    return {17: _TEMURIN17_FIXED_TAG, 25: _TEMURIN25_FIXED_TAG}.get(major, '')
+
+
+def _java_version_tuple(version):
+    """(major, minor, update, patch) from a Java version text such as '25.0.5.1', '17.0.21.1+2'
+    or the 5-part '25.0.5.0.3' (only the first four parts count), or None when it is not a
+    modern Java version (for example '1.8.0_402')."""
+    m = re.match(r'(\d+(?:\.\d+){0,5})', (version or '').strip())
+    if not m:
+        return None
+    parts = [int(x) for x in m.group(1).split('.')][:4]
+    return tuple(parts + [0] * (4 - len(parts)))
+
+
+def _java_below_floor(version):
+    """The floor (a tuple) when `version` is a Java whose major has a floor and it is older than
+    that floor, else None. A version we cannot read, or a major with no floor, claims nothing."""
+    t = _java_version_tuple(version)
+    floor = _JAVA_FLOORS.get(t[0]) if t else None
+    return floor if floor and t < floor else None
 
 
 def _patch_tak_hardened_java_pin(build_ctx, app_dockerfile, log_fn=None):
@@ -9885,11 +9939,14 @@ def os_updates_api():
     # ops #963: same idea for Java: the new JDK is on disk but TAK Server still runs the old one.
     # A /proc read and a stat, so it is read fresh on every call like the kernel state.
     data['java_restart'] = _java_restart_state()
+    # ops #2981: the Java under TAK Server is older than the first fixed build for its major.
+    data['java_floor'] = _java_floor_state()
     # ops #968: Docker installs: the Java inside the TAK Server image is older than the newest we build.
     # Cached 5 minutes (a `docker exec`); never raises, claims nothing it could not read.
     _jf = _tak_container_java_facts_cached()
     data['java_image'] = {'stale': bool(_jf['applicable'] and _jf['stale']), 'running': _jf['running'],
-                          'newest': _jf['newest'], 'sig': _jf['sig'], 'how': _JAVA_IMAGE_HOW}
+                          'newest': _jf['newest'], 'sig': _jf['sig'], 'how': _JAVA_IMAGE_HOW,
+                          'security': bool(_jf.get('security'))}      # ops #2981: Java 25 below its floor
     return jsonify(data)
 
 
@@ -21158,14 +21215,16 @@ def _migrate_split_db_tls_run(settle_s=90):
     thread from _startup_migrations. Ordered so a failure can never sever a working DB link:
       1. enable TLS server-side (hostssl inserted ABOVE the existing plaintext line)
       2. stamp CoreConfig ssl attrs, restart takserver
-      3. VERIFY live: pg_stat_ssl shows the martiuser connection encrypted
+      3. VERIFY live: pg_stat_ssl shows TAK Server and every other martiuser connection from
+         this box encrypted
       4. only then remove the plaintext pg_hba line and mark split_db_tls_state=enabled
     On verify failure: CoreConfig rolled back, takserver restarted on the plaintext path,
     attempt recorded (held after 3 — clear split_db_tls_attempts in settings to re-arm).
 
     Returns a word the caller can act on (ops #1661): 'done' (finished, or nothing to do),
-    'retry' (stopped for a reason that can pass by itself — SSH, TLS enable, TAK not up — with
-    the link left as it was), 'held' (3 failed attempts) or 'rolled-back' (verify failed; the
+    'retry' (stopped for a reason that can pass by itself — SSH, TLS enable, TAK not up, or
+    another program still plain while TAK is on TLS — with the plaintext rule kept),
+    'held' (3 failed attempts) or 'rolled-back' (verify failed; the
     caller must NOT loop on this, it restarts takserver)."""
     _p = lambda m: print(f"Split DB TLS retrofit: {m}", flush=True)
     try:
@@ -21248,22 +21307,35 @@ def _migrate_split_db_tls_run(settle_s=90):
             subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, timeout=180)
 
         # Verify the live link is actually TLS (TAK's pool comes up over ~1-3 min).
-        q = ('sudo -u postgres psql -tAc "SELECT (bool_or(s.ssl))::text || \'/\' || count(*)::text '
+        # ops #2980: removing the plain rule cuts every plain client at the core's address, so
+        # every one must be on TLS, and TAK Server (the JDBC driver) must be one of them. One
+        # TLS session, a console psql for example, proves nothing about TAK Server.
+        addrs = ', '.join("'%s'" % ip for ip in _server_one_core_ips(s1, core_ip))  # validated IPv4
+        q = ('sudo -u postgres psql -tAc "SELECT count(*)::text || \'/\' || '
+             '(count(*) FILTER (WHERE s.ssl))::text || \'/\' || '
+             '(count(*) FILTER (WHERE s.ssl AND a.application_name = \'PostgreSQL JDBC Driver\'))::text '
              'FROM pg_stat_ssl s JOIN pg_stat_activity a USING(pid) '
-             'WHERE a.usename=\'martiuser\' AND a.client_addr IS NOT NULL"')
+             f'WHERE a.usename=\'martiuser\' AND a.client_addr IN ({addrs}) '
+             'AND coalesce(a.application_name, \'\') NOT LIKE \'psql%\' '
+             'AND coalesce(a.application_name, \'\') NOT LIKE \'pg_dump%\'"')
         verified = False
         saw_plain = False
+        total = enc = tak = 0
         for _ in range(24):  # ~4 min
             time.sleep(10)
             vok, vout = _ssh_probe(s1, q, timeout=25)
-            vout = (vout or '').strip()
-            if vok and '/' in vout:
-                flag, cnt = vout.split('/', 1)
-                if cnt.strip().isdigit() and int(cnt.strip()) > 0:
-                    if flag.strip() == 'true':
-                        verified = True
-                        break
-                    saw_plain = True
+            m = re.fullmatch(r'(\d+)/(\d+)/(\d+)', (vout or '').strip())
+            if vok and m:
+                total, enc, tak = (int(n) for n in m.groups())
+                saw_plain = saw_plain or enc < total
+                if tak and enc == total:
+                    verified = True
+                    break
+        if not verified and tak:
+            _p(f"TAK Server uses TLS, but {total - enc} other martiuser connection(s) from this server "
+               "do not. The plaintext rule stays, so they keep their database. Set them to use TLS. "
+               "The console checks again at its next start.")
+            return 'retry'
         if verified:
             rm_ok, rm_log, _pem2 = _enable_server_one_db_tls(s1, core_ip, db_password=db_password,
                                                              remove_plaintext=True)
@@ -30594,11 +30666,195 @@ def firewall_preflight_api(module_key):
                     'clear': not conflicts})
 
 
+# ── CloudTAK video ports that Docker publishes (ops #2978) ──
+# Docker's own NAT and FORWARD rules take these ports past ufw and firewalld, so a closed or limited
+# port is also saved here and sent to the broker's `video_port_guard`. Nothing saved = nothing changes.
+_VIDEO_LIMITS_KEY = 'cloudtak_video_port_limits'
+_VIDEO_ERROR_KEY = 'cloudtak_video_port_guard_error'
+
+
+def _video_docker_ports():
+    return CLOUDTAK_FW_STREAM + CLOUDTAK_FW_WEBRTC + CLOUDTAK_FW_WEBRTC_ALT
+
+
+def _video_port_limits(settings):
+    """{(port, proto): {'closed', 'allow', 'deny'}} as saved."""
+    raw = settings.get(_VIDEO_LIMITS_KEY)
+    out = {}
+    for port, proto in _video_docker_ports():
+        v = raw.get(f'{port}/{proto}') if isinstance(raw, dict) else None
+        if isinstance(v, dict):
+            out[(port, proto)] = {'closed': v.get('closed') is True,
+                                  'allow': [str(a) for a in (v.get('allow') or [])],
+                                  'deny': [str(a) for a in (v.get('deny') or [])]}
+    return out
+
+
+def _video_ports_closed(settings):
+    return {k for k, v in _video_port_limits(settings).items() if v['closed']}
+
+
+def _video_guard_call(limits):
+    """Send the whole saved choice to the root broker. Returns (ok, text). Never raises."""
+    req = {'op': 'video_port_guard',
+           'rules': [{'port': p, 'proto': pr, **v} for (p, pr), v in sorted(limits.items())]}
+    try:
+        if _broker_should_route() and _broker_available():
+            r = _broker_request(req, timeout=180)
+        elif os.getuid() == 0:
+            m = _broker_module()
+            m._check_video_port_guard(req)
+            r = m._do_video_port_guard(req)
+        else:
+            return False, 'the privileged broker is not running'
+    except Exception as e:
+        print(f'video port guard: {str(e)[:300]}', flush=True)
+        return False, 'the privileged broker did not answer'
+    if r.get('ok'):
+        return True, ''
+    err = str(r.get('error') or 'the broker refused the request')[:200]
+    if 'unknown op' in err:
+        err = 'the privileged broker is older than this console: restart the server, then try again'
+    return False, err
+
+
+def _video_port_apply(port, proto, change):
+    """Edit one port's saved choice and set the Docker guard to match. None when this is not a port
+    Docker publishes for a CloudTAK on this server."""
+    if (port, proto) not in _video_docker_ports():
+        return None
+    s = load_settings()
+    if _get_cloudtak_deployment_config(s).get('target_mode') == 'remote':
+        return None
+    if not detect_modules().get('cloudtak', {}).get('installed'):
+        return None
+    limits = _video_port_limits(s)
+    entry = limits.get((port, proto)) or {'closed': False, 'allow': [], 'deny': []}
+    had_limit = bool(entry['closed'] or entry['deny'])
+    change(entry)
+    if entry['closed'] or entry['allow'] or entry['deny']:
+        limits[(port, proto)] = entry
+    else:
+        limits.pop((port, proto), None)
+    s[_VIDEO_LIMITS_KEY] = {f'{p}/{pr}': v for (p, pr), v in limits.items()}
+    save_settings(s)
+    ok, text = _video_guard_call(limits)
+    if not ok and not had_limit and not (entry['closed'] or entry['deny']):
+        ok, text = True, ''     # this port never had a limit at Docker, so there is nothing to warn about
+    s = load_settings()
+    s[_VIDEO_ERROR_KEY] = '' if ok else text
+    save_settings(s)
+    return {'ok': ok, 'error': text, 'entry': entry, 'had_limit': had_limit}
+
+
+def _video_port_reply(message, port, proto, res, st2):
+    """The route's answer, with what happened at Docker added to the message."""
+    note, warning = '', False
+    if res is not None:
+        e = res['entry']
+        allowed, denied = ', '.join(a for a in e['allow'] if a not in e['deny']), ', '.join(e['deny'])
+        both = ', '.join(a for a in e['allow'] if a in e['deny'])
+        if not res['ok']:
+            warning = True
+            if e['closed'] or e['deny']:
+                note = (f'But {port}/{proto} STAYS OPEN: Docker publishes this port and the guard could not be '
+                        f'set ({res["error"]}).')
+            else:
+                note = f'But an earlier limit on Docker\'s video port may still apply ({res["error"]}).'
+        elif e['closed']:
+            note = (f'Docker\'s video port is closed to all addresses except {allowed}.' if allowed
+                    else 'Docker\'s video port is closed too.')
+            if both:
+                note += f' {both} stays refused until you delete its Deny rule.'
+        elif e['deny']:
+            note = f'Docker\'s video port now refuses {denied}.'
+        elif res['had_limit']:
+            note = 'Docker\'s video port is open again.'
+        elif e['allow']:
+            warning = True
+            note = ('This video port is still open to every address. Close it first, then the allowed '
+                    'addresses are the only ones that can use it.')
+    body = {'success': True, 'message': f'{message}. {note}' if note else message, 'status': st2}
+    if warning:
+        body['warning'] = True
+    return jsonify(body)
+
+
+def _video_source_change(source, action, backend):
+    """The edit for Restrict Source. ufw replaces the address's other rule. firewalld keeps both, and
+    the refusal wins there as it does in the guard."""
+    mine, other = ('allow', 'deny') if action == 'allow' else ('deny', 'allow')
+
+    def change(entry):
+        if source not in entry[mine]:
+            entry[mine].append(source)
+        if backend != 'firewalld' and source in entry[other]:
+            entry[other].remove(source)
+    return change
+
+
+def _video_rule_parse(line):
+    """(port, proto, change) for a numbered rule row the operator deletes, or None. Both backends print
+    '[ N] 8189/udp  ALLOW IN  Anywhere'. An IPv6 copy '(v6)' is left alone."""
+    import ipaddress
+    import re
+    m = re.match(r'^\[\s*\d+\]\s+(\d+)/(tcp|udp)\s+(ALLOW|DENY|REJECT) IN\s+(\S+)', str(line or '').strip())
+    if not m:
+        return None
+    port, proto, action, source = int(m.group(1)), m.group(2), m.group(3), m.group(4)
+    everyone = str(ipaddress.ip_network((0, 0)))
+    try:
+        source = everyone if source == 'Anywhere' else str(ipaddress.ip_network(source, strict=False))
+    except ValueError:
+        return None
+
+    def change(entry):
+        if action == 'ALLOW' and source == everyone:
+            entry['closed'] = True          # the rule that opened the port to everyone is gone
+            return
+        key = 'allow' if action == 'ALLOW' else 'deny'
+        if source in entry[key]:
+            entry[key].remove(source)
+    return port, proto, change
+
+
+def _video_port_limits_clear(log):
+    """CloudTAK uninstall: forget the saved choice and remove the guard."""
+    s = load_settings()
+    if not s.get(_VIDEO_LIMITS_KEY):
+        return
+    s[_VIDEO_LIMITS_KEY] = {}
+    s[_VIDEO_ERROR_KEY] = ''
+    save_settings(s)
+    ok, text = _video_guard_call({})
+    log('cloudtak uninstall: video port guard removed' if ok
+        else f'cloudtak uninstall: ⚠ video port guard not removed: {text}')
+
+
+def _video_port_lines(settings):
+    """What the Firewall page lists for ports held at Docker."""
+    failed = settings.get(_VIDEO_ERROR_KEY) or ''
+    lines = []
+    for (port, proto), e in sorted(_video_port_limits(settings).items()):
+        if e['closed']:
+            allowed = [a for a in e['allow'] if a not in e['deny']]
+            text = 'closed' + (f' except {", ".join(allowed)}' if allowed else '')
+        elif e['deny']:
+            text = f'refuses {", ".join(e["deny"])}'
+        else:
+            continue
+        lines.append(f'{port}/{proto}  {text}')
+    if failed:
+        lines.append(f'WARNING: the last change was not applied at Docker: {failed}')
+    return lines
+
+
 @app.route('/api/firewall/status')
 @login_required
 def firewall_status_api():
     st = _firewall_status_local()
     st['labels'] = _fw_labels_load()   # ops #2175: operator labels, shown next to each rule
+    st['video_ports'] = _video_port_lines(load_settings())   # ops #2978
     return jsonify(st)
 
 
@@ -30625,7 +30881,8 @@ def firewall_open_port_api():
             return jsonify({'success': False, 'error': (msg or 'firewall command failed')[:160], 'status': st2}), 500
         if comment:
             _fw_label_set(port, proto, comment)
-        return jsonify({'success': True, 'message': f'Opened {port}/{proto}', 'status': st2})
+        res = _video_port_apply(port, proto, lambda e: e.update(closed=False))
+        return _video_port_reply(f'Opened {port}/{proto}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -30649,7 +30906,8 @@ def firewall_close_port_api():
         if not ok:
             return jsonify({'success': False, 'error': (msg or 'firewall command failed')[:160], 'status': st2}), 500
         _fw_labels_prune(st2)
-        return jsonify({'success': True, 'message': f'Closed {port}/{proto}', 'status': st2})
+        res = _video_port_apply(port, proto, lambda e: e.update(closed=True))
+        return _video_port_reply(f'Closed {port}/{proto}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -30696,7 +30954,9 @@ def firewall_restrict_source_api():
             subprocess.run(_sudo_wrap(['ufw', action, 'from', source, 'to', 'any', 'port', str(port), 'proto', proto]),
                            capture_output=True, text=True, timeout=12)
         st2 = _firewall_status_local()
-        return jsonify({'success': True, 'message': f'{action.upper()} from {source} to {port}/{proto}', 'status': st2})
+        res = _video_port_apply(port, proto, _video_source_change(
+            str(ipaddress.ip_network(source, strict=False)), action, be))
+        return _video_port_reply(f'{action.upper()} from {source} to {port}/{proto}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -30713,6 +30973,9 @@ def firewall_delete_rule_api():
         return jsonify({'success': False, 'error': st.get('error') or 'No supported firewall (UFW/firewalld) available'}), 400
     try:
         be = _fw_backend()
+        rows = st.get('rules_numbered') or []       # read before the delete: the numbers move
+        video = next((_video_rule_parse(r) for r in rows
+                      if str(r).replace(' ', '').startswith(f'[{number}]')), None)
         if be == 'firewalld':
             # firewalld has no rule numbering — map the displayed [ N] to the Nth entry
             # of rules_meta (same order as the rendered rows) and remove the precise
@@ -30736,7 +30999,9 @@ def firewall_delete_rule_api():
             subprocess.run(_sudo_wrap(['ufw', '--force', 'delete', str(number)]), capture_output=True, text=True, timeout=12)
         st2 = _firewall_status_local()
         _fw_labels_prune(st2)
-        return jsonify({'success': True, 'message': f'Deleted rule #{number}', 'status': st2})
+        res = _video_port_apply(*video) if video else None
+        port, proto = video[:2] if video else (None, None)
+        return _video_port_reply(f'Deleted rule #{number}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -31835,8 +32100,13 @@ def _ufw_ipv4_parity_heal(plog=None):
                 v6.add(key)
         elif not m.group('src').endswith('(v6)'):
             v4.append(key)
+    try:
+        # ops #2978: Delete rule removes one family only, so a closed video port can keep its (v6) row.
+        closed = {('allow', f'{p}/{pr}') for p, pr in _video_ports_closed(load_settings())}
+    except Exception:
+        closed = set()
     added = []
-    for action, to in sorted(v6 - set(v4)):
+    for action, to in sorted(v6 - set(v4) - closed):
         rr = subprocess.run(_sudo_wrap(['ufw', action, to]), capture_output=True, text=True, timeout=120)
         if rr.returncode == 0:
             added.append(f'{action} {to}')
@@ -39319,6 +39589,13 @@ KNOWN_SECURITY_RELEASES = (
     {'component': 'takportal', 'fixed_in': '2.1.9',
      'reason': 'denial-of-service fixes in a library TAK Portal uses (protobufjs), and Live Map '
                "and Data Packages now limited to the user's own channels"},
+    # ops #2834: MediaMTX web editor 2.1.29 is a security release. The component is the row
+    # key `mediamtx`, which the MediaMTX binary item uses too: binary versions are 1.x, so
+    # they stay below 2.1.29 and never match (tests/test_mediamtx_editor_security_ops2834.py
+    # fails if the binary we ship ever reaches a row here). Does nothing until an editor
+    # release 2.1.29 or newer is on offer.
+    {'component': 'mediamtx', 'fixed_in': '2.1.29',
+     'reason': "the web editor's access levels and limits, and how it shows page text"},
 )
 
 
@@ -39858,7 +40135,18 @@ def _java_restart_items(unknown):
         print(f"[update-notify] Java restart check failed: {e}", flush=True)
         return []
     if not sec:
-        return []
+        # ops #2981: no advisory in the package lists (a build the distro has not tagged, or a
+        # list we cannot match), but the Java floor proves it: the running Java is older than the
+        # first fixed build and the installed one is not. That is positive evidence too.
+        try:
+            fl = _java_floor_state()
+        except Exception:
+            fl = {}
+        if fl.get('action') != 'restart':
+            return []
+        sec = {'pkg': 'Java', 'version': fl['installed'],
+               'how_known': 'the running Java %s is older than the first fixed build %s'
+                            % (fl['running'], fl['floor'])}
     return [{'key': 'java-restart', 'label': 'Java (TAK Server)',
              'installed': 'TAK Server is running the old Java',
              'target': f"{sec['pkg']} {sec['version']}",
@@ -39869,6 +40157,87 @@ def _java_restart_items(unknown):
                           f"It fixes Java security flaws, including in the TLS code behind the client "
                           f"ports ({sec['how_known']}: {sec['pkg']} {sec['version']})."],
              'how': _JAVA_RESTART_HOW}]
+
+
+# ── ops #2981: the Java floor on a native install ───────────────────────────────────────────
+# The restart check above speaks only when a newer Java is ALREADY installed. Nothing said that
+# the installed Java itself is older than the first fixed build (a box with no unattended-upgrades
+# or dnf-automatic that nobody updated). _JAVA_FLOORS has that build for each Java major.
+# Read only: the running JVM's version (_running_tak_jvm_version: the live process, or the Guard
+# Dog watcher's reading on a non-root console), and the JAVA_VERSION line in the `release` file of
+# the JDK the process was started from. No package manager call, no change, no restart.
+def _java_release_version(java):
+    """JAVA_VERSION from the `release` file of the JDK behind `java` (a path to bin/java), or ''."""
+    try:
+        real = os.path.realpath(java if os.path.isabs(java) else (shutil.which(java or 'java') or ''))
+        if not real:
+            return ''
+        with open(os.path.join(os.path.dirname(os.path.dirname(real)), 'release')) as f:
+            m = re.search(r'(?m)^JAVA_VERSION="([^"]+)"', f.read())
+        return m.group(1) if m else ''
+    except Exception:
+        return ''
+
+
+def _java_floor_state():
+    """Is the Java under a native TAK Server older than its major's floor? Never raises.
+    {'applicable': TAK runs natively and its running Java is below the floor,
+     'readable': False when TAK's JVM runs but its version could not be read,
+     'action': 'update' (the installed Java is older than the floor too: update Java, then
+               restart TAK Server), 'restart' (the installed Java is fixed, TAK still runs the
+               old one: restart), or '' (nothing claimed),
+     'running', 'installed', 'floor': version texts, 'major': int, 'sig': identity of this gap}."""
+    st = {'applicable': False, 'readable': True, 'action': '', 'running': '', 'installed': '',
+          'floor': '', 'major': 0, 'sig': ''}
+    try:
+        procs = _tak_native_java_procs()
+        if not procs:
+            return st                         # Docker, or TAK Server is not running
+        running = _running_tak_jvm_version()
+        if not running:
+            st['readable'] = False
+            return st
+        floor = _java_below_floor(running)
+        if not floor:
+            return st
+        installed = _java_release_version(procs[0]['java'])
+        fixed_here = bool(installed) and _java_version_tuple(installed) is not None \
+            and not _java_below_floor(installed)
+        st.update({'applicable': True, 'running': running, 'installed': installed,
+                   'floor': '.'.join(str(x) for x in floor), 'major': floor[0],
+                   'action': 'restart' if fixed_here else 'update'})
+        st['sig'] = 'java-floor@%s>%s:%s' % (running, st['floor'], st['action'])
+    except Exception:
+        st['readable'] = False
+    return st
+
+
+def _java_floor_items(unknown):
+    """Update-email item (ops #2981): TAK Server runs a Java older than the first fixed build,
+    and the installed Java is older too, so a restart alone changes nothing: update Java, then
+    restart. Marked a security update on positive evidence: the version itself, against the floor
+    (CVE-2026-114938 for Java 25). One mail per gap (the identity names both versions), gone
+    once the Java is fixed. The 'restart' case (the fix is installed) is _java_restart_items's."""
+    st = _java_floor_state()
+    if not st['readable']:
+        unknown.add('java-floor')
+        return []
+    if st['action'] != 'update':
+        return []
+    major = st['major']
+    mgr = _pkg_mgr()
+    pkg = f'java-{major}-openjdk-headless' if mgr == 'dnf' else f'openjdk-{major}-jre-headless'
+    cmd = f'sudo dnf upgrade {pkg}' if mgr == 'dnf' else f'sudo apt-get install --only-upgrade {pkg}'
+    return [{'key': 'java-floor', 'label': 'Java (TAK Server)',
+             'installed': 'Java ' + st['running'], 'target': 'Java ' + st['floor'] + ' or newer',
+             'summary': 'Java security update needed: update Java, then restart TAK Server',
+             'identity': st['sig'],
+             'security': [f"TAK Server runs Java {st['running']}. Java {st['floor']} is the first build "
+                          f"with the security fixes.",
+                          'The older Java has a flaw in its Base64 decoder (CVE-2026-114938) '
+                          'and older TLS flaws.'],
+             'how': f"Update Java on this machine ({cmd}), then TAK Server page → Restart TAK Server. "
+                    f"Clients reconnect by themselves; pick a quiet moment if you are mid-operation."}]
 
 
 # ── ops #968: Docker TAK Server, the Java inside the image ──────────────────────────────────
@@ -39907,7 +40276,7 @@ def _tak_container_java_facts():
     {'applicable': a Docker install whose running container we could ask,
      'readable': False when it should have been answerable but was not (the email then carries
                  its earlier state instead of guessing),
-     'stale': its Temurin 17 is OLDER than the newest we pin, 'running': '17.0.19+10',
+     'stale': its Temurin (17 or 25) is OLDER than the newest we pin for that major, 'running': '17.0.19+10',
      'newest': '17.0.21+9', 'sig': identity of this gap, 'why': when nothing is claimed}."""
     f = {'applicable': False, 'readable': True, 'stale': False, 'running': '', 'newest': '',
          'sig': '', 'why': ''}
@@ -39927,14 +40296,23 @@ def _tak_container_java_facts():
             f['why'] = 'could not ask the container for its Java'
             return f
         running, rkey = _temurin_runtime_build(out)
-        fixed_tag = _temurin17_fixed_tag()
+        # ops #2981: the pin is chosen by the runtime's own Java major (17 or 25), so a 5.9
+        # container on Java 25 is compared with the 25 pin, not skipped.
+        fixed_tag = _temurin_fixed_tag(rkey[0]) if rkey else ''
         newest = _temurin_tag_build(fixed_tag)
         fkey = _temurin_tag_key(fixed_tag)
         if not running or not newest or not fkey:
             f['why'] = 'the container does not run a Temurin Java we can compare'
             return f
-        f.update({'applicable': True, 'running': running, 'newest': newest})
-        if rkey[0] == fkey[0] and rkey < fkey:        # same Java line (17), older build
+        f.update({'applicable': True, 'running': running, 'newest': newest, 'major': rkey[0]})
+        if rkey[0] == 25:
+            # Java 25: the floor is the CVE-2026-114938 fix, so below it is a proven security gap
+            # (the build number after "+" does not matter).
+            f['security'] = True
+            stale = rkey[:4] < fkey[:4]
+        else:
+            stale = rkey[0] == fkey[0] and rkey < fkey    # same Java line (17), older build
+        if stale:
             f['stale'] = True
             f['sig'] = 'java-image@%s>%s' % (running, newest)
     except Exception as e:
@@ -39972,14 +40350,22 @@ def _java_image_items(unknown):
         return []
     if not (f['applicable'] and f['stale']):
         return []
-    return [{'key': 'java-image', 'label': 'Java (TAK Server container)',
-             'installed': 'Java ' + f['running'], 'target': 'Java ' + f['newest'],
-             'summary': 'Java inside the TAK Server container: a newer Java is available',
-             'identity': f['sig'],
-             'detail': [f"TAK Server runs Java {f['running']}. Java {f['newest']} is available.",
-                        'TAK Server in Docker carries its own Java inside its image, so system updates '
-                        'never change it. New Java releases include fixes for Java security flaws.'],
-             'how': _JAVA_IMAGE_HOW}]
+    item = {'key': 'java-image', 'label': 'Java (TAK Server container)',
+            'installed': 'Java ' + f['running'], 'target': 'Java ' + f['newest'],
+            'summary': 'Java inside the TAK Server container: a newer Java is available',
+            'identity': f['sig'],
+            'detail': [f"TAK Server runs Java {f['running']}. Java {f['newest']} is available.",
+                       'TAK Server in Docker carries its own Java inside its image, so system updates '
+                       'never change it. New Java releases include fixes for Java security flaws.'],
+            'how': _JAVA_IMAGE_HOW}
+    if f.get('security'):
+        # ops #2981: a Java 25 image below its floor is a proven security gap (CVE-2026-114938),
+        # so it goes out as the "Security update pending" mail.
+        item['summary'] = 'Java security update needed inside the TAK Server container'
+        item['security'] = [f"TAK Server runs Java {f['running']}. Java {f['newest']} is the first build "
+                            f"with the security fixes.",
+                            'The older Java has a flaw in its Base64 decoder (CVE-2026-114938).']
+    return [item]
 
 
 # ops #760: TAK Server's database on ANOTHER machine. The host check above only sees PostgreSQL
@@ -41598,6 +41984,8 @@ def _collect_pending_updates(settings, seen=None, unknown=None, etl=None):
     pending.extend(_postgres_security_items(unknown))
     # ops #963: a Java security update that is installed but that TAK Server has not restarted onto
     pending.extend(_java_restart_items(unknown))
+    # ops #2981: the Java itself is older than the first fixed build (update it, then restart)
+    pending.extend(_java_floor_items(unknown))
     # ops #968: the Java INSIDE the Docker TAK Server image (native installs are the line above)
     pending.extend(_java_image_items(unknown))
     # ops #755: ...and the TAK Server database CONTAINER (built once at install, never refreshed)
@@ -45054,6 +45442,7 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
         if proxy_app_failed:
             plog("✗ Federation Hub runs, but the Authentik application 'Federation Hub' was not made, so the site answers 404.")
             plog('  Run Deploy again when Authentik is healthy.')
+        _fedhub_ui_tls_refresh(cfg, plog)
         status_dict.update({'running': False, 'complete': True, 'error': proxy_app_failed})
         _caddy_regenerate_if_fqdn()
     except Exception as e:
@@ -45633,6 +46022,8 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
         save_settings(settings)
 
         plog('✓ federation-hub is active')
+        _fedhub_ui_tls_refresh(cfg, plog)
+        _caddy_regenerate_if_fqdn()
         plog('━━━ Rotation complete ━━━')
         plog('Import the new webadmin-fed.p12 in your browser before next login.')
         fedhub_rotate_status.update({'running': False, 'complete': True, 'error': False})
@@ -55452,6 +55843,94 @@ def _nodered_no_sso_lines(nodered_up, login):
             '    }']
 
 
+# ops #3006: Caddy checks the Federation Hub certificate on the HTTPS web ports. The hub has its
+# own CA, and its certificate names the host name the hub had at deploy time, so the console reads
+# the CA chain and that name over its SSH link to the hub.
+_FEDHUB_UI_HTTPS_PORTS = (9100, 8446)
+# The content hash in the name changes the Caddyfile text, so Caddy reloads a new CA.
+_FEDHUB_UI_CA_PATH = '/etc/caddy/infratak-fedhub-ca-{}.pem'
+_fedhub_ui_tls_missed = {}
+
+
+def _fedhub_ui_served_chain(cfg, port):
+    """The PEM certificates the hub serves on `port`, leaf first, read on the hub itself."""
+    _, out = _module_run(
+        cfg, f'timeout 10 openssl s_client -connect 127.0.0.1:{int(port)} -showcerts </dev/null 2>/dev/null',
+        timeout=25)
+    return re.findall(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', out or '', re.S)
+
+
+def _fedhub_ui_cert_name(leaf_pem):
+    """The first usable name in the certificate's subjectAltName, or ''."""
+    r = subprocess.run(['openssl', 'x509', '-noout', '-ext', 'subjectAltName'],
+                       input=leaf_pem, capture_output=True, text=True, timeout=10)
+    for name in re.findall(r'(?:DNS|IP Address):([^,\n]*)', r.stdout or ''):
+        name = name.strip()
+        # The name goes into the Caddyfile: a host name or an address, nothing else.
+        if re.fullmatch(r'[A-Za-z0-9._:-]+', name):
+            return name
+    return ''
+
+
+def _fedhub_ui_tls_pin(cfg, refresh=False, wait=0):
+    """{'host', 'port', 'name', 'ca_path'} for Caddy's check of the hub's HTTPS web port, or None.
+
+    The stored value is used until the hub's address or port changes. `refresh` reads the hub
+    again; `wait` gives a restarted hub that many seconds to answer. A failed read keeps the
+    stored value. Never raises."""
+    try:
+        host = (cfg.get('remote', {}).get('host') or '').strip()
+        port = int(cfg.get('web_ui_port') or 8080)
+        if cfg.get('target_mode') != 'remote' or not host or port not in _FEDHUB_UI_HTTPS_PORTS:
+            return None
+        state_path = os.path.join(CONFIG_DIR, 'fedhub_ui_tls.json')
+        pin = None
+        try:
+            with open(state_path) as f:
+                stored = json.load(f)
+            if (stored['host'], stored['port']) == (host, port) and os.path.exists(stored['ca_path']):
+                pin = stored
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        if pin and not refresh:
+            return pin
+        if not refresh and time.time() - _fedhub_ui_tls_missed.get((host, port), 0) < 60:
+            return None
+        deadline = time.time() + wait
+        chain = _fedhub_ui_served_chain(cfg, port)
+        while not chain and time.time() < deadline:
+            time.sleep(5)
+            chain = _fedhub_ui_served_chain(cfg, port)
+        name = _fedhub_ui_cert_name(chain[0]) if chain else ''
+        if not name:
+            _fedhub_ui_tls_missed[(host, port)] = time.time()
+            why = 'its certificate has no usable name' if chain else 'no certificate came back'
+            print(f'Federation Hub web certificate on port {port}: {why}', flush=True)
+            return pin
+        ca = '\n'.join(chain[1:] or chain) + '\n'
+        ca_path = _FEDHUB_UI_CA_PATH.format(hashlib.sha256(ca.encode()).hexdigest()[:12])
+        _write_priv(ca_path, ca, perm=0o644)
+        pin = {'host': host, 'port': port, 'name': name, 'ca_path': ca_path}
+        with open(state_path, 'w') as f:
+            json.dump(pin, f)
+        _fedhub_ui_tls_missed.pop((host, port), None)
+        return pin
+    except Exception as e:
+        print(f'Federation Hub web certificate could not be read: {e}', flush=True)
+        return None
+
+
+def _fedhub_ui_tls_refresh(cfg, plog):
+    """After a step that restarted the hub, read its certificate again for Caddy."""
+    if cfg.get('target_mode') != 'remote' or int(cfg.get('web_ui_port') or 8080) not in _FEDHUB_UI_HTTPS_PORTS:
+        return
+    if _fedhub_ui_tls_pin(cfg, refresh=True, wait=120):
+        plog('✓ Caddy checks the Federation Hub web certificate')
+    else:
+        plog('⚠ Could not read the Federation Hub web certificate. The public Fed Hub page stays '
+             'closed until it can; restart the console to try again.')
+
+
 def _caddy_save_first_copy(prev_text):
     """Keep the Caddyfile an operator had before infra-TAK first replaced it (ops #1343).
 
@@ -56023,7 +56502,12 @@ def generate_caddyfile(settings=None):
             fh_rp_block.append(f"    transport http {{")
             if fh_upstream_scheme == 'https':
                 fh_rp_block.append(f"        tls")
-                fh_rp_block.append(f"        tls_insecure_skip_verify")
+                # ops #3006: with no pin Caddy checks against the system CAs and refuses the hub.
+                fh_tls = _fedhub_ui_tls_pin(fhcfg)
+                if fh_tls:
+                    fh_trust = 'tls_trust_pool file' if _caddy_supports_trust_pool() else 'tls_trusted_ca_certs'
+                    fh_rp_block.append(f"        tls_server_name {fh_tls['name']}")
+                    fh_rp_block.append(f"        {fh_trust} {fh_tls['ca_path']}")
             fh_rp_block.append(f"        read_timeout 120s")
             fh_rp_block.append(f"        write_timeout 120s")
             fh_rp_block.append(f"    }}")
@@ -71637,6 +72121,11 @@ def _cloudtak_close_firewall(cfg, log=None):
                                capture_output=True, text=True, timeout=20)
             except Exception:
                 pass
+    if cfg.get('target_mode') != 'remote':
+        try:
+            _video_port_limits_clear(_log)      # ops #2978
+        except Exception as e:
+            _log(f"cloudtak uninstall: ⚠ video port guard not removed: {str(e)[:100]}")
     if closed:
         _log(f"cloudtak uninstall: firewall closed {', '.join(closed)}")
     if failed:
@@ -71662,6 +72151,12 @@ def _cloudtak_open_stream_ports(log=None):
         if _cloudtak_webrtc_wanted(_s) and not _cloudtak_webrtc_remote_video(_s):
             ports += list(CLOUDTAK_FW_WEBRTC_ALT if _cloudtak_webrtc_ice_port() != CLOUDTAK_WEBRTC_ICE_PORT
                           else CLOUDTAK_FW_WEBRTC)
+    except Exception:
+        pass
+    try:
+        # ops #2978: a port the operator closed is not opened again by a deploy or an update.
+        _closed = _video_ports_closed(load_settings())
+        ports = [p for p in ports if p not in _closed]
     except Exception:
         pass
     for port, proto in ports:
@@ -126634,6 +127129,13 @@ def run_takserver_59_rollback(label, pkg_name):
         if not _tak_precheck_coreconfig(plog, what='Roll back'):      # ops #2776: the older package runs the DB scripts too
             _rollback_status = {'running': False, 'complete': False, 'error': True}
             return
+        # ops #2958: a managed database that cannot take the snapshot must stop this before the package swap.
+        ok, safe_label = _validate_snapshot_label(label)
+        why = _tak_rollback_external_precheck(os.path.join(SNAPSHOT_DIR, safe_label), plog)[1] if ok else None
+        if why:
+            plog(f"✗ {why} Nothing was changed.")
+            _rollback_status = {'running': False, 'complete': False, 'error': True}
+            return
         if not _tak_ensure_java_major(17, plog):
             plog("✗ Java 17 is not ready. Nothing was changed.")
             _rollback_status = {'running': False, 'complete': False, 'error': True}
@@ -127219,6 +127721,213 @@ def _tak_rollback_prepare_local_db(plog, who='rollback'):
     return True
 
 
+# A restore into a managed database does not replay what its admin user owns: the database user is
+# not a superuser and may not. --clean never drops any of these, so they stay as they are.
+_PG_TOC_KEEP_AS_IS_RE = re.compile(
+    r'^\d+; \d+ \d+ (EXTENSION - |COMMENT - EXTENSION |SCHEMA - public |COMMENT - SCHEMA public '
+    r'|ACL - SCHEMA public |ACL public TABLE spatial_ref_sys |ACL pg_catalog |DEFAULT ACL '
+    r'|TABLE DATA public spatial_ref_sys )')
+
+
+def _tak_external_psql(external_db, sql, password=None, psql='psql'):
+    """One query against the managed database over TCP. Returns the completed process."""
+    env = dict(os.environ, PGCONNECT_TIMEOUT='15',
+               PGPASSWORD=(external_db.get('password') or '') if password is None else password)
+    return subprocess.run([psql, '-h', external_db['host'], '-p', str(external_db.get('port') or 5432),
+                           '-U', external_db.get('user') or 'martiuser', '-d', external_db.get('name') or 'cot',
+                           '-X', '-w', '-t', '-A', '-c', sql],
+                          capture_output=True, text=True, timeout=30, env=env)
+
+
+def _tak_external_cot_table_oid(external_db):
+    """The id of the managed database's schema_version table, or None."""
+    try:
+        r = _tak_external_psql(external_db, "select oid from pg_class where relname='schema_version' "
+                                            "and relkind='r' and relnamespace='public'::regnamespace")
+        return int(r.stdout.strip()) if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def _tak_rollback_external_precheck(snap_path, plog):
+    """ops #2958: what a restore into an External / Managed DB needs, asked before anything changes.
+
+    Returns (target, None), (None, why), or (None, None) when this box is not in that mode. The
+    local PostgreSQL is never a fallback."""
+    cfg = _get_tak_deployment_config(load_settings())
+    if cfg.get('mode') != 'external_db':
+        return None, None
+    edb = dict(cfg.get('external_db') or {})
+    edb['host'] = (edb.get('host') or '').strip()
+    major, why = _tak58_managed_pg_major(edb)
+    if major is None:
+        return None, f"The managed database did not answer, so this snapshot cannot be restored: {why}."
+    pg_restore = _pg_client_bin('pg_restore', major, plog)
+    if not pg_restore or not os.path.exists(os.path.join(os.path.dirname(pg_restore), 'psql')):
+        return None, (f"No PostgreSQL {major} (or newer) client is installed and it could not be installed, "
+                      f"so the managed database cannot be restored.")
+    # psql runs what pg_restore writes: without \restrict a crafted object name in the dump can run a command here.
+    try:
+        probe = _tak_external_psql(edb, '\\restrict probe', psql=os.path.join(os.path.dirname(pg_restore), 'psql'))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"The managed database did not answer, so this snapshot cannot be restored: {str(e)[:120]}."
+    if probe.returncode != 0:
+        said = (probe.stderr or '').strip()
+        if 'restrict' in said:
+            return None, ("The PostgreSQL client on this server is too old to restore a snapshot safely. "
+                          "Update the postgresql-client packages, then restore again.")
+        return None, f"The managed database refused the connection, so this snapshot cannot be restored: {said[:160]}."
+
+    cc_path = os.path.join(snap_path, 'CoreConfig.xml')
+    if os.path.exists(cc_path):
+        try:
+            conn = re.search(r'<connection\b[^>]*>', _read_coreconfig(cc_path))
+        except OSError as e:
+            return None, f"The snapshot's CoreConfig.xml could not be read ({str(e)[:120]})."
+        conn = conn.group(0) if conn else ''
+        url = re.search(r'jdbc:postgresql://([^:/"\'?]+)(?::(\d+))?/([A-Za-z0-9_]+)', conn)
+        if not url:
+            return None, "The snapshot's CoreConfig.xml does not name a database that can be checked."
+        port, name = int(edb.get('port') or 5432), edb.get('name') or 'cot'
+        snap_db = (url.group(1).lower().rstrip('.'), int(url.group(2) or 5432), url.group(3))
+        if snap_db != (edb['host'].lower().rstrip('.'), port, name):
+            return None, (f"The snapshot's CoreConfig.xml connects TAK Server to {url.group(1)}:{snap_db[1]}/"
+                          f"{snap_db[2]}, but this install uses the managed database {edb['host']}:{port}/{name}. "
+                          f"This snapshot belongs to another database.")
+        pm = re.search(r'\bpassword\s*=\s*["\']([^"\']*)["\']', conn)
+        old_password = html.unescape(pm.group(1)) if pm else ''
+        if old_password != (edb.get('password') or ''):
+            try:
+                login_ok = _tak_external_psql(edb, 'select 1', password=old_password).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                login_ok = False
+            if not login_ok:
+                return None, ("The snapshot's CoreConfig.xml holds a database password that the managed "
+                              "database does not accept, so TAK Server could not connect after the restore.")
+    return {'edb': edb, 'pg_restore': pg_restore}, None
+
+
+def _tak_restore_dump_over_tcp(dump_path, external_db, pg_restore):
+    """Restore a custom-format dump into a managed database in ONE transaction. Returns None, or why not.
+
+    pg_restore writes SQL into psql, and COMMIT is sent only after pg_restore read the whole dump.
+    `pg_restore --single-transaction` cannot be used: a client from PostgreSQL 17 on sets
+    transaction_timeout, which an older server rejects."""
+    psql = os.path.join(os.path.dirname(pg_restore), 'psql')
+    toc = subprocess.run([pg_restore, '-l', dump_path], capture_output=True, text=True, timeout=600)
+    if toc.returncode != 0:
+        return f"the dump could not be read: {(toc.stderr or '').strip()[:200]}"
+    env = dict(os.environ, PGCONNECT_TIMEOUT='15', PGPASSWORD=external_db.get('password') or '')
+    limit = _cot_dump_timeout(os.path.getsize(dump_path) * 10)
+    with tempfile.TemporaryDirectory() as tmp:
+        list_path = os.path.join(tmp, 'toc.list')
+        with open(list_path, 'w') as f:
+            f.writelines(ln + '\n' for ln in toc.stdout.splitlines() if not _PG_TOC_KEEP_AS_IS_RE.match(ln))
+        with open(os.path.join(tmp, 'restore.err'), 'w+b') as rerr, open(os.path.join(tmp, 'psql.err'), 'w+b') as perr:
+            src = subprocess.Popen([pg_restore, '-f', '-', '--clean', '--if-exists', '-L', list_path, dump_path],
+                                   stdout=subprocess.PIPE, stderr=rerr)
+            dst = subprocess.Popen([psql, '-h', external_db['host'], '-p', str(external_db.get('port') or 5432),
+                                    '-U', external_db.get('user') or 'martiuser',
+                                    '-d', external_db.get('name') or 'cot',
+                                    '-X', '-q', '-w', '-v', 'ON_ERROR_STOP=1'],
+                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=perr, env=env)
+            timed_out = threading.Event()
+
+            def _stop():
+                timed_out.set()
+                src.kill()
+                dst.kill()
+
+            timer = threading.Timer(limit, _stop)
+            timer.start()
+            try:
+                dst.stdin.write(b'BEGIN;\n')
+                # Only the settings at the top are edited; table data passes through untouched.
+                for line in src.stdout:
+                    if line.startswith(b'SET transaction_timeout'):
+                        continue
+                    if line.startswith(b'SET lock_timeout'):
+                        line = b"SET lock_timeout = '10min';\n"
+                    dst.stdin.write(line)
+                    if line.startswith((b'DROP ', b'ALTER ', b'CREATE ', b'COPY ')):
+                        break
+                shutil.copyfileobj(src.stdout, dst.stdin)
+                if src.wait() == 0 and not timed_out.is_set():
+                    dst.stdin.write(b'COMMIT;\n')
+            except BrokenPipeError:
+                pass  # psql stopped at an error; it is read below
+            finally:
+                try:
+                    dst.stdin.close()
+                except BrokenPipeError:
+                    pass
+                src.stdout.close()
+                src.wait()
+                dst.wait()
+                timer.cancel()
+            if timed_out.is_set():
+                return f'it did not finish in {limit // 60} minutes'
+            if src.returncode == 0 and dst.returncode == 0:
+                return None
+
+            def _first_error(f):
+                f.seek(0)
+                for ln in f:
+                    if b'ERROR' in ln or b'FATAL' in ln or b'error:' in ln:
+                        return ln.decode('utf-8', 'replace').strip()[:240]
+                return ''
+
+            return ((dst.returncode != 0 and _first_error(perr)) or _first_error(rerr)
+                    or f'pg_restore exit {src.returncode}, psql exit {dst.returncode}')
+
+
+def _tak_rollback_external_db(target, dump_path, plog):
+    """ops #2958: restore the snapshot's dump into the managed database, check it, and bring its schema
+    up to the installed TAK Server. Returns None, or why the database was not restored."""
+    edb = target['edb']
+    readable = dump_path
+    try:
+        if _broker_should_route() and _broker_available():
+            # the dump is root-only; give the console a copy it can read
+            readable = os.path.join(os.path.dirname(dump_path), '.cot.pgdump.staged')
+            copied, why = _cot_copy_into_snapshot(dump_path, readable)
+            if not copied:
+                plog(f"  rollback: managed database restore failed: {why}")
+                return f'the managed database was not restored: {why}'
+            subprocess.run(_sudo_wrap(['chown', f'{os.getuid()}:{os.getgid()}', readable]),
+                           capture_output=True, check=True, timeout=30)
+        oid_before = _tak_external_cot_table_oid(edb)
+        plog(f"  rollback: restoring the managed database at {edb['host']} (one transaction)…")
+        why = _tak_restore_dump_over_tcp(readable, edb, target['pg_restore'])
+    finally:
+        if readable != dump_path:
+            try:
+                subprocess.run(_sudo_wrap(['rm', '-f', readable]), capture_output=True, timeout=30)
+            except Exception:
+                pass
+    if why:
+        plog(f"  rollback: managed database restore failed: {why}")
+        return f'the managed database was not restored: {why}'
+
+    sv = _tak58_external_schema_version(edb)
+    if not sv:
+        return 'the managed database has no readable TAK schema after the restore'
+    if oid_before is not None and _tak_external_cot_table_oid(edb) == oid_before:
+        return 'the restore changed nothing in the managed database (its tables are the same ones as before)'
+    plog(f"  rollback: managed database restored (schema_version {sv})")
+    inst = _tak_artifact_version('takserver_' + (_get_takserver_version_info().get('version') or ''))
+    if (not _tak_is_container() and inst and inst >= TAK_GATE_BLOCK_FROM
+            and sv < _tak_min_schema_version(inst)):
+        plog(f"  rollback: this snapshot predates TAK Server {inst[0]}.{inst[1]} — applying its schema updates…")
+        lines = []
+        why = _tak_external_schema_update(edb, '%d.%d' % inst[:2], plog, lines)
+        for ln in lines:
+            plog(ln)
+        if why:
+            return f'the TAK Server {inst[0]}.{inst[1]} schema update did not apply: {why}'
+    return None
+
+
 def _tak_rollback(label, plog=None):
     """Restore TAK Server from snapshot at /opt/tak/snapshots/<label>/.
 
@@ -127229,6 +127938,8 @@ def _tak_rollback(label, plog=None):
       4. Local DB: make sure martiuser + cot exist (_tak_rollback_prepare_local_db)
       5. pg_restore --clean -d cot from snapshot; check the schema landed, and bring it up
          to the installed TAK Server's schema if the snapshot is older
+         (External / Managed DB: 4 and 5 are _tak_rollback_external_db, over TCP, and
+         what it needs is checked before step 2)
       6. systemctl start takserver
 
     Returns (True, None) on success, (False, error_str) on failure — including a database
@@ -127274,6 +127985,12 @@ def _tak_rollback(label, plog=None):
         if _too_new:
             plog(f"  rollback [{label}]: refused — {_too_new}")
             return False, _too_new
+    _ext_target = None
+    if _rb_cfg0.get('mode') == 'external_db':
+        _ext_target, _ext_why = _tak_rollback_external_precheck(snap_path, plog)
+        if _ext_why:
+            plog(f"  rollback [{label}]: refused — {_ext_why}")
+            return False, f"{_ext_why} Nothing was changed."
 
     # ops #1337: a rollback is the one action that deletes the current state. Take a snapshot of
     # it first, so a bad rollback can itself be undone. Best effort: a database that cannot be
@@ -127444,15 +128161,18 @@ def _tak_rollback(label, plog=None):
     # (both are 1), so on a local database the result is judged by asking the database
     # afterwards, and a failure is returned as one instead of "complete".
     _db_err = None
-    if not _rb_two_server and not _tak_rollback_prepare_local_db(plog):
+    _rb_local = not _rb_two_server and not _ext_target
+    if _rb_local and not _tak_rollback_prepare_local_db(plog):
         _db_err = 'the local database could not be prepared for the restore (see above)'
     # ops #1337: the id of one table, read before the restore. pg_restore --clean makes a new one.
-    _rb_oid_before = _tak_cot_table_oid() if (not _rb_two_server and not _db_err) else None
+    _rb_oid_before = _tak_cot_table_oid() if (_rb_local and not _db_err) else None
     plog("  rollback: restoring PostgreSQL cot database…")
     try:
         _rb_s1 = _rb_tak_cfg.get('server_one', {})
         if _db_err:
             plog("  rollback: skipping pg_restore")
+        elif _ext_target:
+            _db_err = _tak_rollback_external_db(_ext_target, pg_dump_path, plog)
         elif _rb_two_server:
             plog("  rollback: two-server mode — streaming pg_restore to Server One via SSH")
             _rb_host = (_rb_s1.get('host') or '').strip()
@@ -127559,7 +128279,7 @@ def _tak_rollback(label, plog=None):
     # taken before a 5.8 upgrade (pre-58-*) carries the 5.7 schema; 5.8 must not run on it
     # (see _TAK58_MIN_SCHEMA_VERSION), so apply TAK's own schema update, as the 5.8
     # migration does.
-    if not _rb_two_server and not _db_err:
+    if _rb_local and not _db_err:
         _sv = _tak58_schema_version()
         _want_sv = _rb_meta.get('db_schema_version')
         _oid_after = _tak_cot_table_oid()
@@ -131900,9 +132620,8 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
             import re as _re
             try:
                 cc = _read_coreconfig()
-                jdbc_url = f'jdbc:postgresql://{db_host}:{db_port}/cot'
                 if '127.0.0.1' in cc and db_host not in cc:
-                    cc = _re.sub(r'jdbc:postgresql://[^"]*', jdbc_url, cc)
+                    cc = _coreconfig_set_jdbc_url(cc, db_host, db_port)
                     if db_password:
                         cc = _coreconfig_set_db_password(cc, db_password)   # ops #2255: XML form
                     cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: re-stamp ssl attrs the upgrade reset
@@ -132184,9 +132903,8 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         if s1_host:
             try:
                 cc = _read_priv('/opt/tak/CoreConfig.xml')
-                jdbc_url = f'jdbc:postgresql://{s1_host}:{db_port}/cot'
                 if cc and '127.0.0.1' in cc and s1_host not in cc:
-                    cc = _re.sub(r'jdbc:postgresql://[^"]*', jdbc_url, cc)
+                    cc = _coreconfig_set_jdbc_url(cc, s1_host, db_port)
                     if db_password:
                         cc = _coreconfig_set_db_password(cc, db_password)   # ops #2255: XML form
                     cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: re-stamp ssl attrs the upgrade reset
@@ -132700,7 +133418,6 @@ def run_takserver_two_server_db_migrate(
             return
         mlog('✓ martiuser can connect to cot on new Server One')
 
-        jdbc_url = f'jdbc:postgresql://{new_host}:{db_port}/{db_name}'
         mlog('')
         mlog('━━━ Updating CoreConfig.xml (this host) ━━━')
         try:
@@ -132708,7 +133425,7 @@ def run_takserver_two_server_db_migrate(
             cc = r.stdout or ''
             if not cc.strip():
                 raise RuntimeError('empty CoreConfig')
-            cc = re.sub(r'jdbc:postgresql://[^"\']+', jdbc_url, cc, count=1)
+            cc = _coreconfig_set_jdbc_url(cc, new_host, db_port, db=db_name, count=1)
             cc = _coreconfig_set_db_password(cc, pw_verify, count=1)   # ops #2255: XML form
             _write_priv('/opt/tak/CoreConfig.xml', cc)   # v10.0.5 non-root: broker (was literal `sudo tee`)
             mlog(f'✓ JDBC → {new_host}:{db_port}')
@@ -135445,6 +136162,7 @@ def run_takserver_deploy(config):
 
         # For external_db: patch CoreConfig JDBC URL NOW, before first start,
         # so TAKServer's own SchemaManager (triggered by systemd) targets the right DB.
+        _edb_jdbc_opts = ''  # ops #2980: TAK's write-back on shutdown drops the operator's URL options
         if config.get('external_db') and config.get('tak_deploy_cfg'):
             _edb_early = config['tak_deploy_cfg'].get('external_db', {})
             _edb_host_early = (_edb_early.get('host') or '').strip()
@@ -135478,8 +136196,8 @@ def run_takserver_deploy(config):
                 try:
                     import re as _re_early
                     _cc = _read_coreconfig()
-                    _jdbc_early = f'jdbc:postgresql://{_edb_host_early}:{_edb_port_early}/cot'
-                    _cc = _re_early.sub(r'jdbc:postgresql://[^"]*', _jdbc_early, _cc)
+                    _edb_jdbc_opts = _coreconfig_jdbc_options(_cc)
+                    _cc = _coreconfig_set_jdbc_url(_cc, _edb_host_early, _edb_port_early)
                     _cc = _re_early.sub(r'(<connection[^>]*username=")[^"]*(")', lambda m: m.group(1) + _edb_user_early + m.group(2), _cc)
                     if _edb_pass_early:
                         _cc = _coreconfig_set_db_password(_cc, _edb_pass_early)
@@ -135766,11 +136484,10 @@ def run_takserver_deploy(config):
                     if not db_pass:
                         log_step("⚠ Could not fetch DB password from Server One — TAK Server may not authenticate to PostgreSQL")
             if db_host:
-                jdbc_url = f'jdbc:postgresql://{db_host}:{db_port}/cot'
                 log_step(f"{mode_label}: ensuring JDBC points to {db_host}:{db_port}...")
                 try:
-                    r = subprocess.run(['cat', '/opt/tak/CoreConfig.xml'], capture_output=True, text=True, timeout=5)
-                    cc = r.stdout or ''
+                    # ops #2980: a plain `cat` of the 640 file returns nothing, and that was written back.
+                    cc = _read_coreconfig()
                     needs_patch = 'jdbc:postgresql://127.0.0.1' in cc or db_host not in cc
                     # Also patch if password in file is empty
                     if not needs_patch and db_pass:
@@ -135778,7 +136495,7 @@ def run_takserver_deploy(config):
                         if pw_match and not pw_match.group(1):
                             needs_patch = True
                     if needs_patch:
-                        cc = re.sub(r'jdbc:postgresql://[^"]*', jdbc_url, cc)
+                        cc = _coreconfig_set_jdbc_url(cc, db_host, db_port, options=_edb_jdbc_opts)
                         if db_pass:
                             cc = _coreconfig_set_db_password(cc, db_pass)
                         cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: stamp ssl attrs on the split link
@@ -135866,13 +136583,12 @@ def run_takserver_deploy(config):
             _pw_late = (_edb_late.get('password') or '').strip()
             if _h_late:
                 try:
-                    _cc_late = subprocess.run(['cat', '/opt/tak/CoreConfig.xml'],
-                                              capture_output=True, text=True, timeout=5).stdout or ''
+                    _cc_late = _read_coreconfig()
                     if _cc_late and f'//{_h_late}:{_p_late}/' not in _cc_late:
                         log_step(f"External DB: CoreConfig was rewritten by TAK on shutdown — "
                                  f"re-pointing JDBC at {_h_late}:{_p_late} with the server stopped...")
-                        _cc_late = re.sub(r'jdbc:postgresql://[^"]*',
-                                          f'jdbc:postgresql://{_h_late}:{_p_late}/cot', _cc_late)
+                        _cc_late = _coreconfig_set_jdbc_url(_cc_late, _h_late, _p_late,
+                                                            options=_edb_jdbc_opts)
                         if _pw_late:
                             _cc_late = _coreconfig_set_db_password(_cc_late, _pw_late)
                         _cc_late = _coreconfig_db_tls_converge(_cc_late)
@@ -155175,6 +155891,7 @@ def _startup_migrations():
 
             # Always regenerate Caddyfile when Fed Hub is deployed (port fixes, Fed Hub vhost, etc.)
             if fh_cfg.get('deployed') and (s.get('fqdn') or '').strip():
+                _fedhub_ui_tls_pin(fh_cfg, refresh=True)   # ops #3006: a changed hub certificate
                 generate_caddyfile(s)
                 _caddy_reload()
                 print("Startup migration: Caddyfile regenerated + Caddy reloaded")

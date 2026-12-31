@@ -33,7 +33,8 @@ REQUEST_TIMEOUT_S = 5      # per read or write on a connection
 REQUEST_DEADLINE_S = 10    # per connection, from accept to the end of the answer
 CHECK_TIMEOUT_S = 5        # per command
 # TAK Server run by another tool (the console's TAK_MANAGED_EXTERNALLY_FILE, app.py): this
-# endpoint then answers for the host only. It does not say which tool: /health needs no sign-in.
+# endpoint then checks only that 8089 is listening, not how TAK Server is run. It does not say
+# which tool: /health needs no sign-in.
 TAK_MANAGED_EXTERNALLY_FILE = '/etc/infratak/tak-managed-externally'
 TAK_MANAGED_OWNER_UID = 0
 CACHE_TTL_S = 3            # one set of checks answers every caller for this long
@@ -101,15 +102,17 @@ def tak_managed_externally():
 def run_checks():
     checks = {}
 
-    if tak_managed_externally():
+    managed = tak_managed_externally()
+    if managed:
         checks['tak'] = 'managed externally'
     else:
         r = _run(['systemctl', 'is-active', 'takserver'])
         checks['takserver'] = bool(r) and r.returncode == 0
 
-        r = _run(['ss', '-ltn', 'sport = :8089'], text=True)
-        checks['port_8089'] = bool(r) and 'LISTEN' in (r.stdout or '')
+    r = _run(['ss', '-ltn', 'sport = :8089'], text=True)
+    checks['port_8089'] = bool(r) and 'LISTEN' in (r.stdout or '')
 
+    if not managed:
         r = _run(['pgrep', '-f', 'spring.profiles.active=messaging'])
         checks['messaging'] = bool(r) and r.returncode == 0
 
