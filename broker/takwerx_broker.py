@@ -1497,15 +1497,38 @@ def _opt_tak_dir_landing(dst, verb):
     raise Denied(f'{verb}: a file may not land inside {p} (name it in full): {dst}')
 
 
+def _opt_tak_real(p):
+    """Where the normalised path `p` really is, written below /opt/tak again, or None
+    when a link inside /opt/tak sends it somewhere else (ops #3055, Security's follow-up
+    to PR 1378). /opt/tak is itself a link on a container install, so its real path is
+    the base here, not the text '/opt/tak'."""
+    try:
+        root = os.path.realpath('/opt/tak')
+        rp = os.path.realpath(p)
+    except (OSError, ValueError):
+        return None
+    if rp == root:
+        return '/opt/tak'
+    if root != '/' and rp.startswith(root + '/'):
+        return '/opt/tak' + rp[len(root):]
+    return None
+
+
 def _opt_tak_verb_exception(base, p):
     """True when the one verb `base` may touch the normalised path `p` below /opt/tak
     although the write list does not name it. Deny lists are checked again here."""
     if p in PATH_DENY_EXACT or any(p.startswith(d) for d in PATH_DENY_PREFIX):
         return False
-    if base == 'cat':
-        return p.startswith('/opt/tak/')              # read-only, as before ops #3045
-    if base == 'mkdir':
-        return p.startswith('/opt/tak/')              # makes a new folder, no file content
+    if base in ('cat', 'mkdir'):
+        # cat only reads (as before ops #3045); mkdir makes a new folder, no file content.
+        # A link below /opt/tak (certs/files/x -> /etc) must not take either one outside
+        # it, so the real path has to stay below /opt/tak and pass the deny lists too.
+        if not p.startswith('/opt/tak/'):
+            return False
+        real = _opt_tak_real(p)
+        return (real is not None and real.startswith('/opt/tak/')
+                and real not in PATH_DENY_EXACT
+                and not any(real.startswith(d) for d in PATH_DENY_PREFIX))
     if base == 'rm':
         return p in _OPT_TAK_RM_ONLY                  # removing the legacy root-run script
     return False
