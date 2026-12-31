@@ -13,7 +13,13 @@ console does), checks the signature with modules/etlrunner/catalog_signing.pub, 
 serials. It runs daily from .github/workflows/etl-catalog-freshness.yml. It is not a PR check:
 the live catalog moves on its own and would turn every open PR red.
 
-    python3 tools/etl_catalog_freshness.py
+    python3 tools/etl_catalog_freshness.py [--bundled-ref BRANCH]
+
+With no option it reads the bundled catalog from this checkout. The workflow runs from main (a
+schedule runs only from the default branch), and main changes only at a release, so main's own copy
+is behind the live catalog most of the time and the check was red for weeks without anyone able to
+fix it (ops #2257). With --bundled-ref dev it reads modules/etlrunner/catalog.json on that branch
+instead: the catalog the NEXT release would ship. Red then means "fix it now" (merge the copy PR).
 
 Exit codes: 0 bundled is current (or ahead), 1 bundled is behind, 2 the live signature does not
 verify (never trust that catalog), 3 the live catalog could not be fetched or read.
@@ -37,6 +43,8 @@ BUNDLED = os.path.join(ROOT, 'modules', 'etlrunner', 'catalog.json')
 PUBKEY = os.path.join(ROOT, 'modules', 'etlrunner', 'catalog_signing.pub')
 REPO = 'takwerx/infratak-etl-catalog'
 BRANCH = 'main'
+SELF_REPO = 'takwerx/infra-TAK'
+REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$')
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 
 OK, BEHIND, BAD_SIG, NO_FETCH = 0, 1, 2, 3
@@ -112,7 +120,25 @@ def _live_commit():
     return sha
 
 
+def _bundled_on(ref):
+    """modules/etlrunner/catalog.json as it is on branch `ref` of this repo (public raw URL, no token)."""
+    if not REF_RE.match(ref) or '..' in ref:
+        raise ValueError(f'not a branch name: {ref!r}')
+    url = f'https://raw.githubusercontent.com/{SELF_REPO}/{ref}/modules/etlrunner/catalog.json'
+    try:
+        return _get(url, _load_etlrunner().CATALOG_MAX_BYTES)
+    except RuntimeError as e:
+        raise RuntimeError(f'could not read the bundled catalog on branch {ref}: {e}')
+
+
 def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    ref = ''
+    if args[:1] == ['--bundled-ref'] and len(args) == 2:
+        ref = args[1]
+    elif args:
+        print('usage: etl_catalog_freshness.py [--bundled-ref BRANCH]')
+        return NO_FETCH
     etl = _load_etlrunner()
     try:
         sha = _live_commit()
@@ -122,9 +148,18 @@ def main(argv=None):
     except Exception as e:
         code, msg, sha = NO_FETCH, str(e), ''
     else:
-        with open(BUNDLED, 'rb') as f:
-            bundled_raw = f.read()
-        code, msg = judge(etl, live_raw, live_sig, bundled_raw, PUBKEY)
+        try:
+            if ref:
+                bundled_raw = _bundled_on(ref)
+            else:
+                with open(BUNDLED, 'rb') as f:
+                    bundled_raw = f.read()
+        except Exception as e:
+            code, msg, sha = NO_FETCH, str(e), ''
+        else:
+            code, msg = judge(etl, live_raw, live_sig, bundled_raw, PUBKEY)
+            if ref:
+                msg = f'[bundled catalog on branch {ref}] ' + msg
     line = f'{msg}' + (f' (live commit {sha[:12]})' if sha else '')
     print(line)
     summary = os.environ.get('GITHUB_STEP_SUMMARY')
