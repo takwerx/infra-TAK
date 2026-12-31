@@ -447,14 +447,28 @@ def test_depth_one_guarddog_scripts_and_exact_assets_still_run_from_units():
         assert v[0] == 'ALLOW', (cmd, v)
 
 
+# Names app.py uses in /opt/tak-guarddog on SERVER ONE only. The console writes them over
+# SSH on the database server, never on its own host, so the broker must not open them here.
+_SERVER_ONE_ONLY = frozenset({'db-health-agent.conf'})
+
+
 def test_state_file_list_matches_the_console_code():
     """Every non-script name app.py uses in /opt/tak-guarddog is a state file the
     console may still write, and every listed state file is used by app.py."""
     app = (REPO / 'app.py').read_text()
     names = set(re.findall(r'/opt/tak-guarddog/([A-Za-z0-9_.-]+)', app))
     names = {n for n in names if not re.search(r'\.(sh|py)$', n)}
+    names -= _SERVER_ONE_ONLY
     assert names == set(B._GD_STATE_FILES), (sorted(names - B._GD_STATE_FILES),
                                              sorted(B._GD_STATE_FILES - names))
+
+
+def test_a_server_one_file_is_not_a_console_state_file(monkeypatch):
+    """A file that lives only on Server One stays locked on the console host."""
+    assert not (_SERVER_ONE_ONLY & set(B._GD_STATE_FILES))
+    monkeypatch.setattr(B, '_installed_commit', lambda: COMMIT)
+    for n in sorted(_SERVER_ONE_ONLY):
+        assert verdict(write_req('/opt/tak-guarddog/' + n))[0] == 'DENY', n
 
 
 def test_console_state_file_shapes_still_pass(monkeypatch):

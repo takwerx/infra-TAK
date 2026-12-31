@@ -81,6 +81,7 @@ class _Harness:
             'load_auth': lambda: auth, 'check_password_hash': werk.check_password_hash,
             'stored_hash_unusable': lambda h: '',
             'audit': lambda ev, detail='', **kw: None,
+            '_backup_encryption_prepare': lambda: (None, None),   # ops #2979: no key saved
         }
         for name in ('_validate_snapshot_label', '_require_admin_password',
                      '_registered_snapshot_label', 'takserver_snapshot_download_api'):

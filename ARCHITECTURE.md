@@ -88,7 +88,7 @@ high-level code must not know platform or privilege details
 | `load_settings()` / `save_settings()` | all state reads/writes | hand-rolled JSON I/O |
 | `_ssh_probe(...)` | remote-box execution (split-server deploys) | ad-hoc ssh |
 
-These seams are why one codebase ships identically to **Ubuntu 22.04,
+These seams are why one codebase ships identically to **Ubuntu 22.04/24.04 LTS,
 Rocky/RHEL 9, and ARM64**. A mechanical pre-merge ratchet enforces that the
 count of seam bypasses only ever goes down.
 

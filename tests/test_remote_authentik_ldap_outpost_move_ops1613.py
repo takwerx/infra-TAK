@@ -14,7 +14,14 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Authentik on a SECOND server: its LDAP outpost moves to the public name too (ops #1613).
+"""Authentik on a SECOND server: its LDAP outpost moves to the public name too (ops #1613, #2756).
+
+ops #2756: the first move went to `https://<name>` through the console's Caddy. That needs DNS and
+a trusted certificate, so on a self-signed or new name it was skipped and every bind kept failing
+(rc=49, 'exceeded stage recursion depth'). The move now stays inside the Authentik host:
+`links: - server:<name>` plus `AUTHENTIK_HOST: http://<name>:9000`. It needs no DNS, no Caddy and
+no certificate, so a box with none of them moves too (checked by hand on Authentik 2026.8.7: a
+good password rc=0, a wrong one rc=49).
 
 The remote compose is written with the outpost on the inside route
 (`AUTHENTIK_HOST: http://authentik-server-1:9000`). On Authentik 2026.x that route fails every
@@ -46,6 +53,7 @@ TREE = ast.parse(APP)
 FQDN = 'tak.example.org'
 HOST = '10.0.0.7'
 INTERNAL = 'AUTHENTIK_HOST: http://authentik-server-1:9000'
+LINKED = f'AUTHENTIK_HOST: http://{FQDN}:9000'
 COMPOSE_PATH = '~/authentik/docker-compose.yml'
 COMPOSE = ('services:\n'
            '  server:\n'
@@ -63,7 +71,7 @@ COMPOSE = ('services:\n'
 GOOD_LOG = 'time=x level=info msg="successfully connected websocket"'
 SPIRAL_LOG = 'level=warning event="failed to execute flow" error="exceeded stage recursion depth"'
 
-NAMES = ('_LDAP_FQDN_MOVE_BACKOFF_S', '_LDAP_FQDN_MOVE_BACKOFF_MAX_S', '_LDAP_UNTRUSTED_CHAIN_CODES',
+NAMES = ('_ldap_block_route', '_LDAP_FQDN_MOVE_BACKOFF_S', '_LDAP_FQDN_MOVE_BACKOFF_MAX_S', '_LDAP_UNTRUSTED_CHAIN_CODES',
          '_LDAP_INTERNAL_ROUTE_LINE', '_ldap_outpost_skips_tls_verify', '_ldap_outpost_fqdn_precheck',
          '_ldap_fqdn_move_backoff', '_ldap_fqdn_move_failed', '_rewrite_ldap_compose_to_fqdn',
          '_remote_authentik_cfg', '_remote_ldap_route_hint', '_REMOTE_LDAP_MOVE_LOCK', '_FQDN_SAFE_RE',
@@ -144,9 +152,6 @@ class SecondServer:
         self.cmds.append(cmd)
         if cmd == f'cat {COMPOSE_PATH}':
             return True, self.files[COMPOSE_PATH].strip()
-        if cmd.startswith('curl -s '):
-            assert ' -k' not in cmd and '-sk' not in cmd, cmd      # the certificate must be checked
-            return (self.reach != '000'), self.reach
         if cmd.startswith(f'(umask 077; cp {COMPOSE_PATH} '):
             self.files[cmd.split()[-1].rstrip(')')] = self.files[COMPOSE_PATH]
             self.backup_modes.append('600')
@@ -241,22 +246,59 @@ def test_second_server_outpost_moves_to_the_public_name(load):
     box = load()
     box.move()
     moved = box.files[COMPOSE_PATH]
-    assert f'AUTHENTIK_HOST: https://{FQDN}' in moved and INTERNAL not in moved, box.log
-    assert len(box.recreates) == 1 and f'https://{FQDN}' in box.recreates[0]
+    assert LINKED in moved and INTERNAL not in moved, box.log
+    assert f'      - server:{FQDN}' in moved
+    assert len(box.recreates) == 1 and LINKED in box.recreates[0]
     assert _state(box)['outcome'] == 'success'
 
 
-def test_only_the_host_and_verify_lines_change_and_no_extra_hosts_line(load):
-    # Caddy is on the console, not on that host: a `<name>:host-gateway` mapping would send the
-    # outpost to the second server's own docker gateway, where nothing listens on 443. The hop
-    # now crosses the network, so the outpost checks Caddy's certificate.
+def test_a_box_with_no_dns_and_a_self_signed_certificate_still_moves(load):
+    # ops #2756: the fresh-install cell has no DNS record and a self-signed certificate. The
+    # first fix skipped it ("has no DNS A record"), so the compose kept the inside route and
+    # every bind failed with rc=49. The link route needs neither, so it must run.
+    box = load(dns='missing', tls='no-cert', reach='000')
+    box.move()
+    assert LINKED in box.files[COMPOSE_PATH] and INTERNAL not in box.files[COMPOSE_PATH], box.log
+    assert len(box.recreates) == 1 and _state(box)['outcome'] == 'success'
+    assert not any(c.startswith('curl') for c in box.cmds)         # nothing is probed over the network
+
+
+def test_only_the_host_line_and_a_links_block_change_and_nothing_else(load):
+    # Caddy is not on that host and the hop never leaves it: no `<name>:host-gateway` mapping, no
+    # https, and the token and AUTHENTIK_INSECURE lines stay exactly as they were.
     box = load()
     box.move()
     before, after = COMPOSE.splitlines(), box.files[COMPOSE_PATH].splitlines()
-    assert 'extra_hosts' not in box.files[COMPOSE_PATH]
-    assert [a for a, b in zip(after, before) if a != b] == [f'      AUTHENTIK_HOST: https://{FQDN}',
-                                                            '      AUTHENTIK_INSECURE: "false"']
-    assert len(after) == len(before)
+    assert 'extra_hosts' not in box.files[COMPOSE_PATH] and 'https://' not in box.files[COMPOSE_PATH]
+    assert '      AUTHENTIK_INSECURE: "true"' in after and '      AUTHENTIK_TOKEN: secret-token' in after
+    assert [l for l in after if l not in before] == ['    links:', f'      - server:{FQDN}', f'      {LINKED}']
+    assert [l for l in before if l not in after] == [f'      {INTERNAL}']
+    assert len(after) == len(before) + 2
+    assert after.index('    links:') == after.index('    image: ghcr.io/goauthentik/ldap:2026.8.7') + 1
+
+
+def test_the_domain_changed_the_old_link_route_moves_to_the_new_name(load):
+    old = COMPOSE.replace(f'      {INTERNAL}', '      AUTHENTIK_HOST: http://old.example.org:9000'
+                          ).replace('    ports:', '    links:\n      - server:old.example.org\n    ports:')
+    box = load(compose=old)
+    box.move()
+    moved = box.files[COMPOSE_PATH]
+    assert LINKED in moved and f'- server:{FQDN}' in moved and 'old.example.org' not in moved, box.log
+    assert moved.count('links:') == 1 and len(box.recreates) == 1
+
+
+def test_a_box_already_on_the_link_route_is_left_alone(load):
+    box = load()
+    box.move()
+    n = len(box.recreates)
+    box.move()                                          # the next monitor tick
+    assert len(box.recreates) == n and any('already correct' in l for l in box.log)
+
+
+def test_a_compose_with_no_server_service_is_not_touched(load):
+    box = load(compose=COMPOSE.replace('  server:\n    image: ghcr.io/goauthentik/server:2026.8.7\n', ''))
+    box.move()
+    assert box.recreates == [] and any('no `server` service' in l for l in box.log)
 
 
 def test_a_private_backup_of_the_old_compose_stays_on_the_second_server(load):
@@ -295,28 +337,7 @@ def test_an_operators_own_https_line_is_left_alone(load):
     box = load(compose=mine)
     box.move()
     assert box.recreates == [] and box.files[COMPOSE_PATH] == mine
-    assert any('already on FQDN' in l for l in box.log)
-
-
-def test_no_dns_record_restarts_nothing(load):
-    box = load(dns='missing')
-    box.move()
-    assert box.recreates == [] and box.files[COMPOSE_PATH] == COMPOSE
-    assert any(f'{FQDN} has no DNS A record' in l for l in box.log)
-    assert _state(box) == {}                            # a check that failed is not a failed move
-
-
-def test_no_certificate_restarts_nothing(load):
-    box = load(tls='no-cert')
-    box.move()
-    assert box.recreates == [] and box.files[COMPOSE_PATH] == COMPOSE
-
-
-def test_a_second_server_that_cannot_reach_the_name_restarts_nothing(load):
-    box = load(reach='000')
-    box.move()
-    assert box.recreates == [] and box.files[COMPOSE_PATH] == COMPOSE
-    assert any('cannot reach' in l and HOST in l and 'trusted certificate' in l for l in box.log)
+    assert any('already on its own FQDN route' in l for l in box.log)
 
 
 def test_without_tak_installed_the_automatic_pass_waits(load):
@@ -402,12 +423,64 @@ def test_rewrite_adds_the_host_gateway_line_only_when_asked():
     ns = {'_pub_url': lambda h, s=None: f'https://{h}'}
     exec(compile(_segment('_rewrite_ldap_compose_to_fqdn'), 'app.py', 'exec'), ns)
     one_server, _ = ns['_rewrite_ldap_compose_to_fqdn'](COMPOSE, FQDN)
-    assert f'"{FQDN}:host-gateway"' in one_server
+    assert f'"{FQDN}:host-gateway"' in one_server and 'links:' not in one_server
     second_server, seen = ns['_rewrite_ldap_compose_to_fqdn'](COMPOSE, FQDN, host_gateway=False)
     assert seen and 'host-gateway' not in second_server and 'AUTHENTIK_INSECURE: "true"' in second_server
     verified, _ = ns['_rewrite_ldap_compose_to_fqdn'](COMPOSE, FQDN, host_gateway=False, verify_tls=True)
     assert 'AUTHENTIK_INSECURE: "false"' in verified and 'AUTHENTIK_INSECURE: "true"' not in verified
     assert verified.split('  ldap:')[0] == COMPOSE.split('  ldap:')[0]       # only the ldap service is touched
+
+
+def test_rewrite_link_name_is_idempotent_and_keeps_other_links():
+    ns = {'_pub_url': lambda h, s=None: f'https://{h}'}
+    exec(compile(_segment('_rewrite_ldap_compose_to_fqdn'), 'app.py', 'exec'), ns)
+    rw = ns['_rewrite_ldap_compose_to_fqdn']
+    once, seen = rw(COMPOSE, FQDN, host_gateway=False, link_name=True)
+    twice, _ = rw(once, FQDN, host_gateway=False, link_name=True)
+    assert seen and once == twice and once.count('links:') == 1
+    other = COMPOSE.replace('    ports:', '    links:\n      - redis:cache\n      - server\n    ports:')
+    kept, _ = rw(other, FQDN, host_gateway=False, link_name=True)
+    assert kept.count('links:') == 1 and '- redis:cache' in kept and f'- server:{FQDN}' in kept
+    assert kept.count('- server') == 1                                    # the bare `server` link is replaced
+    assert kept.split('  ldap:')[0] == COMPOSE.split('  ldap:')[0]
+    assert kept.split('  redis:')[1] == COMPOSE.split('  redis:')[1]
+
+
+def test_rewrite_leaves_an_inline_links_list_alone():
+    # `links: [redis]` plus a second `links:` key would be invalid YAML: do not rewrite it.
+    ns = {'_pub_url': lambda h, s=None: f'https://{h}'}
+    exec(compile(_segment('_rewrite_ldap_compose_to_fqdn'), 'app.py', 'exec'), ns)
+    inline = COMPOSE.replace('    ports:', '    links: [redis]\n    ports:')
+    out, seen = ns['_rewrite_ldap_compose_to_fqdn'](inline, FQDN, host_gateway=False, link_name=True)
+    assert out == inline and not seen
+
+
+def test_rewrite_moves_other_links_that_sit_after_ports_into_the_one_block():
+    ns = {'_pub_url': lambda h, s=None: f'https://{h}'}
+    exec(compile(_segment('_rewrite_ldap_compose_to_fqdn'), 'app.py', 'exec'), ns)
+    late = COMPOSE.replace('      AUTHENTIK_TOKEN: secret-token\n',
+                           '      AUTHENTIK_TOKEN: secret-token\n    links:\n      - redis:cache\n      - server:old.example.org\n')
+    out, seen = ns['_rewrite_ldap_compose_to_fqdn'](late, FQDN, host_gateway=False, link_name=True)
+    assert seen and out.count('links:') == 1 and 'old.example.org' not in out
+    ldap = out.split('  ldap:')[1].split('  redis:')[0].splitlines()
+    assert ldap[2:5] == ['    links:', f'      - server:{FQDN}', '      - redis:cache']
+
+
+@pytest.mark.parametrize('host_line, links, want', [
+    (INTERNAL, [], 'internal'),
+    (LINKED, [FQDN], 'link'),
+    ('AUTHENTIK_HOST: http://old.example.org:9000', ['old.example.org'], 'link-old'),
+    (f'AUTHENTIK_HOST: https://{FQDN}', [], 'other'),
+    (LINKED, [], 'other'),                      # an http name with no link of ours: the operator's own line
+])
+def test_the_route_of_the_ldap_block_is_told_apart(host_line, links, want):
+    ns = {}
+    exec(compile(_segment('_ldap_block_route'), 'app.py', 'exec'), ns)
+    text = COMPOSE.replace(INTERNAL, host_line)
+    if links:
+        text = text.replace('    ports:', '    links:\n' + ''.join(f'      - server:{n}\n' for n in links) + '    ports:')
+    assert ns['_ldap_block_route'](text, FQDN) == want
+    assert ns['_ldap_block_route']('services:\n  server:\n    image: x\n', FQDN) == ''
 
 
 def test_the_monitor_runs_the_move_for_a_second_server_after_the_busy_check():
@@ -435,6 +508,7 @@ def test_the_failure_text_names_the_real_cause(load, internal, hint):
     assert bool(text) is hint
     if hint:
         assert HOST in text and FQDN in text and 'inside route' in text and 'Resync LDAP to TAK Server' in text
+        assert 'no DNS record or certificate needed' in text
 
 
 def test_the_failure_text_is_empty_for_a_one_server_box(load):

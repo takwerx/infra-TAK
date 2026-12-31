@@ -29,6 +29,9 @@ def load_fedhub_tree_helpers(ns, replace=None):
     /opt/tak passes {'/opt/tak': <folder>}). Base code without the helpers: nothing is added."""
     for k, v in (('os', 'os'), ('re', 're'), ('shlex', 'shlex'), ('subprocess', 'subprocess')):
         ns.setdefault(k, __import__(v))
+    # ops #3006: the hub functions end with the certificate read and a Caddyfile build; no Caddy here.
+    ns.setdefault('_fedhub_ui_tls_refresh', lambda cfg, plog: None)
+    ns.setdefault('_caddy_regenerate_if_fqdn', lambda: None)
     for n in _TREE.body:
         name = None
         if isinstance(n, ast.Assign) and len(n.targets) == 1:
