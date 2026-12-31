@@ -2340,14 +2340,16 @@ _PGX_TAK_SCRIPTS = tuple(re.compile(p) for p in (
 
 # The repair of the hardened 5.8 image's own health check (`_tak_repair_container_healthchecks`):
 # two text files. The image's check script puts each line of the list unquoted into `[ -r ... ]`,
-# so a line must be a plain path or a comment.
+# so a line must be a plain path or a comment. A comment holds no shell characters: a later
+# version of the image's script may read it in another way.
 _PGX_HEALTH_LIST = '/opt/tak/health/takserver-db/critical_file_list.txt'
 _PGX_HEALTH_SUMS = '/opt/tak/health/takserver-db/critical_file_checksums.txt'
 _PGX_HEALTH_READABLE = 'for f; do [ -r "$f" ] || echo "$f"; done'
 _PGX_HEALTH_WRITE = 'printf "%s" "$1" > "$2"'
+_PGX_HEALTH_COMMENT = r'#(?:(?![$`\'";&|<>()])[ -~])*'
 _PGX_HEALTH_LINE = {
-    _PGX_HEALTH_LIST: re.compile(r'[ \t]*(?:#.*|/[A-Za-z0-9_./+@-]*)?[ \t]*'),
-    _PGX_HEALTH_SUMS: re.compile(r'(?:#.*|\\?[0-9a-f]{64} [ *].+)?'),
+    _PGX_HEALTH_LIST: re.compile(rf'[ \t]*(?:{_PGX_HEALTH_COMMENT}|/[A-Za-z0-9_./+@-]*)?[ \t]*'),
+    _PGX_HEALTH_SUMS: re.compile(rf'(?:{_PGX_HEALTH_COMMENT}|\\?[0-9a-f]{{64}} [ *].+)?'),
 }
 
 
@@ -2406,7 +2408,8 @@ _PGX_COMMANDS = {
         ('cat', re.escape(_PGX_HEALTH_LIST)),
         ('cat', re.escape(_PGX_HEALTH_SUMS)),
         ('sha256sum', '-c', re.escape(_PGX_HEALTH_SUMS)),
-        ('sha256sum', '-b', r'/(?!opt/tak/).+'),
+        # a file of the image, not of /opt/tak: no `//`, `/./` or `/../`, not through /proc/*/root
+        ('sha256sum', '-b', r'(?!.*//|.*/\.\.?(?:/|$))/(?!opt/tak(?:/|$)|proc/).+'),
     ),
     'authentik': (
         ('pg_isready',),
@@ -2435,19 +2438,43 @@ _PGX_ENV = {
 
 # SQL that reads or writes a file, starts a program or loads code in the container. The
 # console sends none of it. Searches only, no nested repeats: the text is the caller's.
+# Not a boundary: SQL can build its text when it runs (DO ... EXECUTE), and no list of words
+# stops that.
 _PGX_SQL_FORBIDDEN = re.compile(
-    r'\blo_(?:import|export)\b|\bpg_read_(?:binary_)?file\b|\bpg_ls_dir\b'
+    r'\blo_(?:import|export)\b|\bpg_read_(?:binary_)?file\b|\bpg_stat_file\b|\bpg_ls_|\bpg_logdir_ls\b'
+    r'|\bpg_file_(?:read|write|rename|unlink|sync)\b'
     r'|\bpg_(?:read|write)_server_files\b|\bpg_execute_server_program\b'
-    r'|\bplpython|\bplperlu\b|\blanguage\s+[\'"]?c\b|\balter\s+system\s+set\b'
+    r'|\bplpython|\bplperlu\b|\bpltclu\b|\badminpack\b|\bfile_fdw\b'
+    r'|\bdynamic_library_path\b|\b(?:session|local|shared)_preload_libraries\b'
+    r'|\b(?:create|alter)\s+extension\b|\balter\s+system\b'
+    r'|\blanguage(?:\s+|\s*")(?:c|internal)\b|\b(?:language|load)\s*(?:e|u&)?[\'$]'
+    r'|\bpg_create_logical_replication_slot\b'          # its plugin is a library
     r'|\bu&"', re.I)                # U&"..." can spell any of these names in escapes
 _PGX_SQL_COPY = re.compile(r'\bcopy\b', re.I)
 _PGX_SQL_COPY_FILE = re.compile(r"\bprogram\b|\b(?:to|from)\s*(?:e|u&)?['$]|/\*|--", re.I)
+# A comment between two words hides the pair from the list above. Do not remove comments
+# here: `select '--'; create extension x` would lose its second statement. When the text has
+# a comment mark, the first word with the second word anywhere after it is enough to refuse.
+_PGX_SQL_COMMENT = re.compile(r'/\*|--')
+_PGX_SQL_PAIRS = tuple((re.compile(a, re.I), re.compile(b, re.I)) for a, b in (
+    (r'\b(?:create|alter)\b', r'\bextension\b'),
+    (r'\balter\b', r'\bsystem\b'),
+    (r'\blanguage\b', r"\b(?:c|internal)\b|['$]"),
+    (r'\bload\b', r"['$]"),
+))
+# The one ALTER SYSTEM the console sends: it clears old settings, only in Authentik's database.
+_PGX_AK_RESET = re.compile(r'ALTER SYSTEM RESET ALL;?')
 
 
 def _pgx_sql_denied(sql):
     """True for SQL text no console call sends (defence in depth, not an SQL parser)."""
     if _PGX_SQL_FORBIDDEN.search(sql):
         return True
+    if _PGX_SQL_COMMENT.search(sql):
+        for first, second in _PGX_SQL_PAIRS:
+            m = first.search(sql)
+            if m and second.search(sql, m.end()):
+                return True
     m = _PGX_SQL_COPY.search(sql)       # COPY ... PROGRAM / TO 'file' / FROM 'file'; a
     return bool(m and _PGX_SQL_COPY_FILE.search(sql, m.end()))      # comment can hide the quote
 
@@ -2523,7 +2550,7 @@ def _check_pgx_psql(args, kind, what):
             if ch == 'c':
                 if v.lstrip().startswith('\\'):
                     raise Denied(f'{what}: psql meta-command denied')
-                if _pgx_sql_denied(v):
+                if _pgx_sql_denied(v) and not (kind == 'authentik' and _PGX_AK_RESET.fullmatch(v)):
                     raise Denied(f'{what}: psql SQL that uses a server file or program denied')
             elif (ch == 'd' and not _PSQL_NAME_RE.fullmatch(v)
                   or ch == 'p' and not re.fullmatch(r'[0-9]{1,5}', v)
