@@ -27,7 +27,9 @@ import types
 
 import pytest
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+import app_ns
+
+ROOT =pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from modules import ddns  # noqa: E402
 from test_ddns_ops2555 import APP, TOKEN, _call, _cfg, _routes  # noqa: E402
@@ -341,7 +343,6 @@ def test_configure_with_a_name_never_calls_the_domain_change(tmp_path, monkeypat
 
 def _helper(settings, gate=None):
     """The real _caddy_apply_domain text, run with a fake box. Returns (fn, record)."""
-    m = re.search(r'^def _caddy_apply_domain\(.*?(?=^def _caddy_resync_public_urls)', APP, re.S | re.M)
     rec = {'saved': [], 'caddyfile': [], 'order': []}
 
     class _Rsp(dict):
@@ -354,12 +355,13 @@ def _helper(settings, gate=None):
     def gate_fn(s, data, ssl_mode=None):
         rec['order'].append('gate')
         return gate, None
-    ns = {'re': re, 'jsonify': lambda d: d, 'load_settings': lambda: dict(settings), 'save_settings': save,
-          '_dns_precheck_gate': gate_fn, 'generate_caddyfile': lambda s: rec['caddyfile'].append(s.get('fqdn')),
-          'detect_modules': lambda fresh=False: {}, 'time': types.SimpleNamespace(sleep=lambda s: None),
-          'threading': types.SimpleNamespace(Thread=lambda target=None, daemon=None: types.SimpleNamespace(start=lambda: None)),
-          'subprocess': types.SimpleNamespace(run=lambda *a, **k: None, PIPE=-1, STDOUT=-2), '_sudo_wrap': lambda c: c}
-    exec(compile(m.group(0), 'app.py(domain helper)', 'exec'), ns)
+    ns = app_ns.load(
+        '_caddy_apply_domain', re=re, jsonify=lambda d: d, load_settings=lambda: dict(settings),
+        save_settings=save, _dns_precheck_gate=gate_fn,
+        generate_caddyfile=lambda s: rec['caddyfile'].append(s.get('fqdn')),
+        detect_modules=lambda fresh=False: {}, time=types.SimpleNamespace(sleep=lambda s: None),
+        threading=types.SimpleNamespace(Thread=lambda target=None, daemon=None: types.SimpleNamespace(start=lambda: None)),
+        subprocess=types.SimpleNamespace(run=lambda *a, **k: None, PIPE=-1, STDOUT=-2), _sudo_wrap=lambda c: c)
     return ns['_caddy_apply_domain'], rec
 
 
