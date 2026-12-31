@@ -56987,6 +56987,10 @@ def generate_caddyfile(settings=None):
             enroll=mod_registry.meshrelay.enroll_page_ok(
                 settings, (settings.get('meshrelay') or {}).get('tag', '')),
             setup=mod_registry.meshrelay.setup_page_ok(
+                settings, (settings.get('meshrelay') or {}).get('tag', '')),
+            upload=mod_registry.meshrelay.handset_upload_ok(
+                settings, (settings.get('meshrelay') or {}).get('tag', '')),
+            guest=mod_registry.meshrelay.guest_page_ok(
                 settings, (settings.get('meshrelay') or {}).get('tag', '')))
         _emit_alias_redirect(_get_service_alias(settings, 'meshrelay'), mr_host)
 
@@ -161916,6 +161920,7 @@ def meshrelay_page():
                            mr_pinned=mr.RELEASE['tag'], mr_pin_problem=mr.pin_problem(arch=_host_arch()),
                            mr_ptt_port=mr.PTT_PORT, mr_first_password=settings.get(mr.FIRST_PW_KEY, ''),
                            mr_directory=mr.directory_status(settings, _mr_installed),
+                           mr_guest=mr.guest_page_state(settings, _mr_installed),
                            mr_notice=mr.NOTICE, mr_source=mr.NOTICE_SOURCE,
                            deploying=_job.get('running', False), version=VERSION)
 
