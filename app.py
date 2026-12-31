@@ -53856,7 +53856,24 @@ def _normalize_tak_deployment_config(cfg):
     return c
 
 def _get_tak_deployment_config(settings):
-    return _normalize_tak_deployment_config(settings.get('tak_deployment', {}))
+    """The deployment config to use at run time.
+
+    ops #3065: a container TAK Server box (ARM64, or the docker zip) always runs its own local
+    `takserver-db`. A box that saved Split Server or External / Managed DB before the refusal
+    (ops #2947, PR 1324) still holds that mode in settings.json. Read it as `single_server`, so
+    the page, Guard Dog and the database helpers do not point at another server. The saved
+    server_one / external_db fields stay as they are. A native box is not changed."""
+    cfg = _normalize_tak_deployment_config(settings.get('tak_deployment', {}))
+    if cfg.get('mode') in ('two_server', 'external_db'):
+        method = settings.get('tak_install_method')
+        if method not in ('native', 'container'):
+            try:
+                method = _tak_install_method()
+            except Exception:
+                method = 'native'  # cannot tell: keep the saved mode, as before
+        if method == 'container':
+            cfg['mode'] = 'single_server'
+    return cfg
 
 _SSH_USER_RE = re.compile(r'^[a-z_][a-z0-9_-]{0,31}\$?$')
 
