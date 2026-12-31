@@ -29,14 +29,16 @@ import json
 import pathlib
 import re
 import subprocess as _real_subprocess
+import sys
 import time
 import types
-import urllib.error
 import urllib.request
 
 import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+from modules import patch_now_signed as _pns  # noqa: E402
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 
 
@@ -55,7 +57,7 @@ def _exec(n, *names, consts=()):
     return n
 
 
-PN_CONSTS = ('PATCH_NOW_FEED_URL', 'PATCH_NOW_CHECK_INTERVAL_S', 'PATCH_NOW_REPEAT_S',
+PN_CONSTS = ('PATCH_NOW_CHECK_INTERVAL_S', 'PATCH_NOW_REPEAT_S',
              'PATCH_NOW_FEED_MAX_AGE_S', 'PATCH_NOW_BUILTIN', '_PN_ID_RE', '_PN_PKG_RE',
              '_PN_VER_RE', '_PN_OS_RE', 'THIRD_PARTY_ADVISORY_REPOS',
              'THIRD_PARTY_ADVISORY_CACHE_S', '_third_party_adv_cache', '_OS_INSTALL_HOW',
@@ -78,7 +80,10 @@ def _impact():
 def _ns(**extra):
     n = {'re': re, 'json': json, 'time': time, 'print': lambda *a, **k: None,
          '_MANAGED_PKG_IMPACT': _impact(), '_pkg_mgr': lambda: 'apt',
-         '_real_bin': lambda name: '/usr/bin/' + name}
+         '_real_bin': lambda name: '/usr/bin/' + name,
+         # ops #2856: the list is the signed one; with no fetch and no cache it is unknown.
+         # tests/test_patch_now_signed_ops2856.py covers the fetch, the signature and the cache.
+         '_pns': _pns, '_PATCH_NOW_CACHE': None, '_patch_now_refresh': lambda: None}
     n.update(extra)
     _exec(n, *PN_FUNCS, consts=PN_CONSTS)
     n.update(extra)          # fakes win over the real functions cut above
@@ -154,14 +159,14 @@ def test_parse_keeps_good_and_drops_bad_whole():
 
 
 def test_repo_patch_now_file_is_valid():
-    """The shipped list holds only entries the parser accepts whole (a malformed entry is
+    """The copy in this repo holds only entries the parser accepts whole (a malformed entry is
     dropped silently by the box, so a typo here would warn nobody). ops #1084 put the first
-    real entry in it; tests/test_cve_2026_98432_ops1084.py covers what it says."""
+    real entry in it; tests/test_cve_2026_98432_ops1084.py covers what it says. Since ops #2856
+    boxes read the signed list in the catalog repo; this copy stays for older versions."""
     doc = json.loads((REPO / 'security' / 'patch-now.json').read_text())
     assert isinstance(doc.get('advisories'), list)
     assert len(_ns()['_patch_now_parse'](doc)) == len(doc['advisories'])
-    assert _const('PATCH_NOW_FEED_URL').strip().endswith(
-        "'https://raw.githubusercontent.com/takwerx/infra-TAK/main/security/patch-now.json'")
+    assert 'PATCH_NOW_FEED_URL' not in APP, 'boxes must not read the unsigned copy'
 
 
 class _Resp(io.BytesIO):
@@ -170,36 +175,6 @@ class _Resp(io.BytesIO):
 
     def __exit__(self, *a):
         return False
-
-
-def _fetch(monkeypatch, answer, feed, now=1000.0):
-    def urlopen(req, timeout=None):
-        assert req.full_url.endswith('/security/patch-now.json')
-        if isinstance(answer, BaseException):
-            raise answer
-        return _Resp(json.dumps(answer).encode())
-    monkeypatch.setattr(urllib.request, 'urlopen', urlopen)
-    return _ns()['_patch_now_advisories'](feed, now)
-
-
-def test_feed_fetched_and_cached(monkeypatch):
-    advs, feed, ok = _fetch(monkeypatch, {'advisories': [GOOD]}, None)
-    assert ok and [a['id'] for a in advs] == ['CVE-2026-12345'] and feed['at'] == 1000.0
-
-
-def test_feed_404_is_a_real_empty(monkeypatch):
-    err = urllib.error.HTTPError('u', 404, 'Not Found', {}, None)
-    advs, feed, ok = _fetch(monkeypatch, err, {'at': 900.0, 'advisories': [GOOD]})
-    assert ok and advs == [] and feed == {'at': 1000.0, 'advisories': []}
-
-
-def test_feed_outage_uses_last_good_copy_then_goes_unknown(monkeypatch):
-    cached = {'at': 1000.0, 'advisories': [GOOD]}
-    advs, feed, ok = _fetch(monkeypatch, OSError('timed out'), cached, now=1000.0 + 6 * 86400)
-    assert ok and [a['id'] for a in advs] == ['CVE-2026-12345'] and feed is cached
-    advs, feed, ok = _fetch(monkeypatch, urllib.error.HTTPError('u', 503, 'x', {}, None), cached,
-                            now=1000.0 + 8 * 86400)
-    assert not ok and advs == []
 
 
 # ── installed versions come from the package database ─────────────────────────

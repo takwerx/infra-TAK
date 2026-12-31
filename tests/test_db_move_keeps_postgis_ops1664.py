@@ -385,8 +385,10 @@ def test_plain_names_pass_and_everything_else_is_named():
 
 def _save_client(saved):
     import flask
-    ns = _load('_PG_IDENT_RE', '_tak_db_ident_error', 'takserver_save_deployment_config')
+    ns = _load('_PG_IDENT_RE', '_tak_db_ident_error', '_tak_container_external_db_error',
+               'takserver_save_deployment_config')
     ns.update({'jsonify': flask.jsonify, 'request': flask.request,
+               '_tak_install_method': lambda: 'native',      # ops #2927: the save route asks the box type
                '_normalize_tak_deployment_config': lambda c: c,
                'load_settings': lambda: dict(saved), 'save_settings': saved.update})
     app = flask.Flask('ops1664')

@@ -137,6 +137,14 @@ body{display:flex;flex-direction:row;min-height:100vh}
 <div style="display:flex;gap:8px;flex-wrap:wrap">
 <button onclick="dismissJavaImage()" style="padding:5px 12px;background:none;border:1px solid rgba(234,179,8,0.3);color:var(--text-dim);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:11px;cursor:pointer">Dismiss for a day</button>
 </div></div></div>
+<div id="java-floor-banner" style="display:none;background:linear-gradient(135deg,rgba(220,38,38,0.12),rgba(234,179,8,0.06));border:1px solid rgba(220,38,38,0.35);border-radius:12px;padding:14px 20px;margin-bottom:16px;font-family:'JetBrains Mono',monospace">
+<div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:12px">
+<div style="flex:1;min-width:260px"><div style="font-size:13px;font-weight:600;color:var(--yellow)">&#9888; Security update needed: TAK Server runs an old Java</div>
+<div id="java-floor-body" style="font-size:11px;color:var(--text-dim);margin-top:5px;line-height:1.6"></div>
+<div id="java-floor-how" style="font-size:11px;color:var(--text-dim);margin-top:5px;line-height:1.6"></div></div>
+<div style="display:flex;gap:8px;flex-wrap:wrap">
+<button onclick="dismissJavaFloor()" style="padding:5px 12px;background:none;border:1px solid rgba(234,179,8,0.3);color:var(--text-dim);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:11px;cursor:pointer">Dismiss for a day</button>
+</div></div></div>
 <div id="kernel-patch-banner" style="display:none;background:linear-gradient(135deg,rgba(234,179,8,0.1),rgba(234,179,8,0.05));border:1px solid rgba(234,179,8,0.3);border-radius:12px;padding:14px 20px;margin-bottom:16px;font-family:'JetBrains Mono',monospace">
 <div id="kpatch-idle">
 <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:12px">
@@ -379,6 +387,7 @@ body{display:flex;flex-direction:row;min-height:100vh}
 </div>
 {% endfor %}
 </div>
+{% include '_links_panel.html' %}
 <div class="section-title">Console</div>
 <div class="meta-line" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">v{{ version }} | <a href="{{ source_url }}" rel="noopener" target="_blank" title="infra-TAK is free software under the AGPL-3.0 — this is the complete corresponding source for the version you are running" style="color:inherit;text-decoration:underline">source</a> | {{ settings.get('os_name', 'Unknown OS') }} | {{ settings.get('server_ip', 'N/A') }}{% if settings.get('fqdn') %} | {{ settings.get('fqdn') }}{% endif %}<div style="display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden;margin-left:2px" title="Update channel"><button id="ch-main-btn" onclick="setUpdateChannel('main')" style="padding:3px 10px;font-family:'JetBrains Mono',monospace;font-size:10px;font-weight:600;border:none;cursor:pointer;transition:background .15s,color .15s;{% if settings.get('update_channel','main')=='main' %}background:#22c55e;color:#0f172a;{% else %}background:transparent;color:#64748b;{% endif %}">main</button><button id="ch-dev-btn" onclick="promptDevChannel()" style="padding:3px 10px;font-family:'JetBrains Mono',monospace;font-size:10px;font-weight:600;border:none;border-left:1px solid var(--border);cursor:pointer;transition:background .15s,color .15s;{% if settings.get('update_channel','main')=='dev' %}background:#eab308;color:#0f172a;{% else %}background:transparent;color:#64748b;{% endif %}">dev</button></div><span id="ch-status" style="font-size:10px;opacity:0.7"></span><button type="button" id="check-release-btn" onclick="checkUpdate(true)" style="padding:4px 10px;background:rgba(59,130,246,0.15);color:var(--cyan);border:1px solid var(--border);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">Check for new release</button><span id="ahead-note" style="display:none;flex-basis:100%;font-size:11px;color:var(--yellow)"></span><button type="button" onclick="promptPower('reboot')" title="Reboot this box (asks for your console password)" style="padding:4px 10px;background:rgba(59,130,246,0.15);color:var(--cyan);border:1px solid var(--border);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">Reboot</button><button type="button" onclick="promptPower('poweroff')" title="Power off this box (asks for your console password)" style="padding:4px 10px;background:rgba(239,68,68,0.1);color:var(--red);border:1px solid rgba(239,68,68,0.25);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;cursor:pointer">Power Off</button><a href="/firewall" id="exp-badge-console" title="Service exposure — click for detail" style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;text-decoration:none;border:1px solid var(--border);border-radius:6px;font-family:'JetBrains Mono',monospace;font-size:10px;color:#94a3b8"><span id="exp-badge-dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#94a3b8"></span><span id="exp-badge-text">exposure…</span></a></div>
 <script>
@@ -1231,7 +1240,7 @@ function _javaImageRender(ud){
     var j=ud&&ud.java_image;
     if(!(j&&j.stale)||_javaImageDismissed(j.sig)){b.style.display='none';return;}
     var body=document.getElementById('java-image-body'),how=document.getElementById('java-image-how');
-    if(body)body.textContent='TAK Server runs Java '+j.running+'. Java '+j.newest+' is available. TAK Server in Docker keeps its own Java inside its image, so system updates do not change it.';
+    if(body)body.textContent='TAK Server runs Java '+j.running+'. Java '+j.newest+(j.security?' is the first build with the security fixes.':' is available.')+' TAK Server in Docker keeps its own Java inside its image, so system updates do not change it.';
     if(how)how.textContent=j.how||'';
     b.setAttribute('data-java-image-sig',j.sig||'');
     b.style.display='block';
@@ -1240,6 +1249,29 @@ function dismissJavaImage(){
     var b=document.getElementById('java-image-banner');if(!b)return;
     var sig=b.getAttribute('data-java-image-sig')||'';
     if(sig){try{localStorage.setItem('java-image-dismissed',JSON.stringify({sig:sig,ts:Date.now()}));}catch(e){}}
+    b.style.display='none';
+}
+// ops #2981: TAK Server runs a Java older than the first fixed build for its major, and the installed Java
+// is older too, so a restart alone changes nothing. Shown from /api/os-updates `java_floor`
+// (action 'update'); "dismiss" is quiet for 24 h per gap. Text is set with textContent.
+function _javaFloorDismissed(sig){
+    try{var d=JSON.parse(localStorage.getItem('java-floor-dismissed')||'null');
+        return !!(d&&d.sig===sig&&d.ts>0&&(Date.now()-d.ts)<24*60*60*1000);}catch(e){return false;}
+}
+function _javaFloorRender(ud){
+    var b=document.getElementById('java-floor-banner');if(!b)return;
+    var j=ud&&ud.java_floor;
+    if(!(j&&j.applicable&&j.action==='update')||_javaFloorDismissed(j.sig)){b.style.display='none';return;}
+    var body=document.getElementById('java-floor-body'),how=document.getElementById('java-floor-how');
+    if(body)body.textContent='TAK Server runs Java '+j.running+'. Java '+j.floor+' is the first build with the security fixes.';
+    if(how)how.textContent='Update Java on this machine, then TAK Server page \u2192 Restart TAK Server. Clients reconnect on their own.';
+    b.setAttribute('data-java-floor-sig',j.sig||'');
+    b.style.display='block';
+}
+function dismissJavaFloor(){
+    var b=document.getElementById('java-floor-banner');if(!b)return;
+    var sig=b.getAttribute('data-java-floor-sig')||'';
+    if(sig){try{localStorage.setItem('java-floor-dismissed',JSON.stringify({sig:sig,ts:Date.now()}));}catch(e){}}
     b.style.display='none';
 }
 async function checkKernelPatch(){
@@ -1304,6 +1336,7 @@ async function checkKernelPatch(){
         var ud=await ur.json();
         try{_javaRestartRender(ud);}catch(e){}
         try{_javaImageRender(ud);}catch(e){}
+        try{_javaFloorRender(ud);}catch(e){}
         if(ud&&ud.error){
             // "Could not check" is NOT "nothing pending" — say so rather than
             // rendering an empty, reassuring screen.

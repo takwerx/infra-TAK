@@ -260,9 +260,32 @@ def test_hosts_are_this_boxs_address_then_loopback_and_only_literal_addresses():
                      ('', ['127.0.0.1']),
                      ('not-an-ip; rm -rf /', ['127.0.0.1']),
                      ('127.0.0.1', ['127.0.0.1'])):
-        ns = {'_cloudtak_caddy_bind_ip': lambda s, ip=ip: ip, 'load_settings': lambda: {}}
+        ns = {'_cloudtak_caddy_bind_ip': lambda s, ip=ip: ip, 'load_settings': lambda: {},
+              '_cloudtak_stream_host_pin': lambda s: ''}
         exec(_func('_cloudtak_media_allow_hosts'), ns)
         assert ns['_cloudtak_media_allow_hosts']({}) == want
+
+
+def test_hosts_include_this_boxs_stream_name_when_the_media_container_pins_it():
+    """media-infra v9.19.0's source guard compares the NAMED host with the list before it resolves it.
+    The media container pins stream.<fqdn> to this box's address (ops #560), so a feed
+    rtsp://stream.<fqdn>:8554/... needs the name on the list, not only the address (ops #1523)."""
+    for pin, want in (('stream.example.org:10.10.10.206', ['10.10.10.206', '127.0.0.1', 'stream.example.org']),
+                      ('Stream.Example.ORG:10.10.10.206', ['10.10.10.206', '127.0.0.1', 'stream.example.org']),
+                      ('', ['10.10.10.206', '127.0.0.1']),                      # no local MediaMTX / remote CloudTAK
+                      ('bad host;rm:10.10.10.206', ['10.10.10.206', '127.0.0.1']),   # not a host name: left out
+                      ('nodots:10.10.10.206', ['10.10.10.206', '127.0.0.1'])):
+        ns = {'_cloudtak_caddy_bind_ip': lambda s: '10.10.10.206', 'load_settings': lambda: {},
+              '_cloudtak_stream_host_pin': lambda s, pin=pin: pin}
+        exec(_func('_cloudtak_media_allow_hosts'), ns)
+        assert ns['_cloudtak_media_allow_hosts']({}) == want, pin
+
+    def boom(s):
+        raise RuntimeError('settings unreadable')
+    ns = {'_cloudtak_caddy_bind_ip': lambda s: '10.10.10.206', 'load_settings': lambda: {},
+          '_cloudtak_stream_host_pin': boom}
+    exec(_func('_cloudtak_media_allow_hosts'), ns)
+    assert ns['_cloudtak_media_allow_hosts']({}) == ['10.10.10.206', '127.0.0.1']
 
 
 def test_heal_holds_a_lock():
@@ -288,6 +311,22 @@ def test_runs_after_every_console_start():
     start = start[:start.index('_startup_heal_cloudtak_etl_layer()\n')]
     assert '_cloudtak_media_allow_heal()' in start
     assert '_cloudtak_stack_busy_procs()' in start
+
+
+def test_runs_after_the_stream_name_pin_is_made_by_the_mediamtx_link():
+    """ops #1523: a fresh install deploys CloudTAK before MediaMTX, so the allow list is first written
+    when there is no stream-name pin (no /usr/local/bin/mediamtx yet). The MediaMTX link converge
+    makes the pin (_cloudtak_refresh_override) and must then write the allow list again, or
+    media-infra v9.19.0 refuses rtsp://stream.<fqdn>:8554 (video check FAIL on all three platforms)."""
+    body = _func('_mediamtx_converge_cloudtak_read')
+    refresh = body.index('_cloudtak_refresh_override(_log)')
+    heal = body.index('_cloudtak_media_allow_heal(plog=_log, wait=_ov_changed)')
+    assert refresh < heal < body.index("cfg_path = '/usr/local/etc/mediamtx.yml'")
+    # local CloudTAK only, and never while the operator has hands off the module
+    guard = body.rindex('if not remote_mode', 0, refresh)
+    assert guard < refresh and '_hands_off_skip' in body[guard:refresh]
+    # a failure of the heal never stops the MediaMTX link
+    assert 'allow-list skipped (non-fatal)' in body
 
 
 def test_the_setting_is_written_through_the_config_api_with_only_this_key():
