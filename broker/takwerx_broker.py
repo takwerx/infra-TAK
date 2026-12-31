@@ -1522,7 +1522,7 @@ def _check_tak_cert_run(cmd, cwd):
     if not os.path.lexists(cmd):
         return                                  # nothing to run: runuser fails by itself
     for path in (cmd, folder + '/cert-metadata.sh', folder + '/config.cfg'):
-        _check_tak_script_trusted(path, who='runuser')
+        _check_tak_script_trusted(path, who='runuser', tak_group_ok=True)
 
 
 def _tak_native():
@@ -4374,7 +4374,7 @@ def _check_bash(argv):
     _check_tak_script_trusted(argv[1])
 
 
-def _check_tak_script_trusted(path, who='bash'):
+def _check_tak_script_trusted(path, who='bash', tak_group_ok=False):
     """ops #645 W0: `bash /opt/tak/apply-selinux.sh` runs as root, and /opt/tak was on
     the write allowlist (and may be a link into the console's own TAK bundle). Run it
     only when the file and every directory up to / are real (no symlink), owned by
@@ -4382,10 +4382,15 @@ def _check_tak_script_trusted(path, who='bash'):
     package installed it. Broker writes to the exact path are deny-listed too.
     This is a first filter only. The `tak` account owns these names and can change
     them after this check, so it is not what keeps `tak` from root: ops #2612 runs a
-    copy whose bytes match the package database (_tak_selinux_checked)."""
-    owners = {0}
+    copy whose bytes match the package database (_tak_selinux_checked).
+    tak_group_ok (a step that runs as `tak`): the TAK .deb/.rpm ships config.cfg and
+    cert-metadata.sh as 0674 tak:tak, so write for group `tak` or root is accepted."""
+    owners, groups = {0}, set()
     try:
-        owners.add(pwd.getpwnam('tak').pw_uid)
+        tak = pwd.getpwnam('tak')
+        owners.add(tak.pw_uid)
+        if tak_group_ok:
+            groups = {0, tak.pw_gid}
     except KeyError:
         pass
     cur = ''
@@ -4397,7 +4402,8 @@ def _check_tak_script_trusted(path, who='bash'):
             return                      # bash fails on a missing file by itself
         except PermissionError:
             return                      # only in tests: the broker runs as root
-        if stat.S_ISLNK(st.st_mode) or st.st_uid not in owners or st.st_mode & 0o022:
+        writable = st.st_mode & (0o002 if st.st_gid in groups else 0o022)
+        if stat.S_ISLNK(st.st_mode) or st.st_uid not in owners or writable:
             raise Denied(f'{who}: {cur} is not as the TAK package installed it '
                          '(symlink, foreign owner or group/other-writable)')
 

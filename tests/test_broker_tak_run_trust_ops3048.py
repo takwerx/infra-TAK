@@ -50,16 +50,17 @@ def _broker():
 B = _broker()
 
 
-def _st(kind, mode, uid=TAK_UID):
-    return types.SimpleNamespace(st_mode=kind | mode, st_uid=uid, st_gid=uid, st_nlink=1)
+def _st(kind, mode, uid=TAK_UID, gid=None):
+    return types.SimpleNamespace(st_mode=kind | mode, st_uid=uid,
+                                 st_gid=uid if gid is None else gid, st_nlink=1)
 
 
 def _d(mode=0o755, uid=TAK_UID):
     return _st(stat.S_IFDIR, mode, uid)
 
 
-def _f(mode, uid=TAK_UID):
-    return _st(stat.S_IFREG, mode, uid)
+def _f(mode, uid=TAK_UID, gid=None):
+    return _st(stat.S_IFREG, mode, uid, gid)
 
 
 def _layout():
@@ -69,8 +70,8 @@ def _layout():
         t[folder] = _d()
         t[folder + '/makeCert.sh'] = _f(0o500)
         t[folder + '/makeRootCa.sh'] = _f(0o500)
-        t[folder + '/cert-metadata.sh'] = _f(0o600)
-        t[folder + '/config.cfg'] = _f(0o654, uid=0)
+        t[folder + '/cert-metadata.sh'] = _f(0o674)     # as the .deb/.rpm ships it
+        t[folder + '/config.cfg'] = _f(0o674)
     return t
 
 
@@ -147,9 +148,11 @@ def test_package_layout_runs_the_cert_scripts(native, folder, script):
     ('makeCert.sh', _f(0o777)),
     ('makeCert.sh', _st(stat.S_IFLNK, 0o777)),
     ('cert-metadata.sh', _f(0o644, uid=CONSOLE_UID)),
-    ('cert-metadata.sh', _f(0o664)),
+    ('cert-metadata.sh', _f(0o666)),
+    ('cert-metadata.sh', _f(0o664, gid=CONSOLE_UID)),
+    ('config.cfg', _f(0o676)),
     ('config.cfg', _st(stat.S_IFLNK, 0o777, uid=0)),
-    ('', _d(0o775)),
+    ('', _d(0o777)),
     ('', _d(uid=CONSOLE_UID)),
 ])
 def test_a_planted_file_or_folder_stops_the_cert_script(native, folder, name, planted):
