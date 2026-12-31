@@ -471,7 +471,7 @@ def test_app_chown_call_sites_do_not_dereference():
                     "['chown', '-h', ':0', path]",
                     # (ops #2522: the Docker 8446 step has no host chown of the
                     # .jks/.p12 now; the TAK account in the container writes them)
-                    "['chown', '-h', 'tak:tak', CORECONFIG_PATH]",
+                    "['chown', '-h', owner, CORECONFIG_PATH]",
                     "['chown', '-h', 'tak:tak', _cm]"):
         assert snippet in APP, snippet
     assert "['tee', '/opt/tak/" not in APP
