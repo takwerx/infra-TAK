@@ -871,13 +871,11 @@ PATH_CLASS_PENDING = {
     '/var/lib/infratak-os-upgrade/': 'W2 part 3', '/etc/fstab': 'W2 part 3',
     '/etc/sysctl.conf': 'W2 part 3', '/etc/docker/daemon.json': 'W2 part 3',
     '/etc/default/takserver': 'W2 part 3', '/etc/wireguard/wg0.conf': 'W2 part 3',
-    # ops #3045: these names are still written by the console AND run or sourced by `tak`
-    # (plugin jars, the JVM env file, the cert variables makeCert.sh sources). No exact
-    # file list can close them: they need the W2 part 3 content check.
-    '/opt/tak/lib/': 'W2 part 3', '/opt/tak/setenv.sh': 'W2 part 3',
-    '/opt/tak/certs/cert-metadata.sh': 'W2 part 3',
-    '/opt/tak/certs/cert-metadata.sh.original': 'W2 part 3',
-    '/opt/tak/federation-hub/certs/cert-metadata.sh': 'W2 part 3',
+    # ops #3045: the plugin jars are still written by the console AND run by `tak`. No exact
+    # file list can close them: ops #3048 (a trust check before `runuser -u tak`).
+    # setenv.sh and the cert-metadata.sh files left this list in ops #3049: the broker now
+    # checks their text in `write` (_check_opt_tak_script_write).
+    '/opt/tak/lib/': 'W2 part 3',
     '/etc/debsig/': 'W2 part 2', '/usr/share/debsig/': 'W2 part 2',
     # every script comes from the repo (gd_render, _gd_path_locked; the last inline
     # ones moved in W2 part 2b); the state files are W2 part 3
@@ -1435,6 +1433,8 @@ def _check_validated_write(req):
     """ops #645 W2: the `write` op into a validated destination whose parser is
     built. Others pass for now (PATH_CLASS_PENDING says which part brings them)."""
     p = _abs(req.get('path'))
+    if p in _OPT_TAK_SCRIPTS:
+        _check_opt_tak_script_write(p, req)     # ops #3049
     if p == MONGOD_CONF_PATH:
         _check_mongod_conf_write(req)
     if p == MODPROBE_HARDEN_PATH:
@@ -1508,6 +1508,198 @@ def _check_postinst_stub_write(req):
     if os.path.lexists(p):
         raise Denied(f'path not in allow-list (the placeholder never replaces a file): {p}')
     return p
+
+
+# ---------------------------------------------------------------------------
+# ops #3049: the four shell scripts that `tak` sources or runs. They stay data (the console
+# needs them tak-owned, and `tak` reads CoreConfig.xml with the database and keystore
+# passwords), so a class rule would be wrong. Instead the `write` op checks the TEXT:
+#   - a line that is new or changed must have the shape the console writes: blank, a
+#     comment, or NAME=value (`export NAME=value` in setenv.sh) with NAME from a short list
+#     and a value that holds no command substitution;
+#   - a line that is already in the file stays as it is, in the same order (the stock file
+#     has `if [ -z ... ]` guards and operators add their own lines);
+#   - a small quote scanner reads the whole text, so a new line cannot start inside a quote
+#     or after a trailing backslash that an old line left open.
+# cp, mv, install, tee and ln cannot reach these files (_check_exec_into_root_run), so the
+# `write` op is the one door. chown, chmod, rm and touch stay as before.
+# The DENY reason names a line number and a kind, never the text: the audit log keeps it, and
+# the text can hold a password.
+# ---------------------------------------------------------------------------
+_OPT_TAK_SCRIPTS = {
+    '/opt/tak/setenv.sh': 'setenv',
+    '/opt/tak/certs/cert-metadata.sh': 'cert',
+    '/opt/tak/certs/cert-metadata.sh.original': 'cert',
+    '/opt/tak/federation-hub/certs/cert-metadata.sh': 'cert',
+}
+# .original is a copy of cert-metadata.sh made by the deploy, so that file is a second baseline
+_OPT_TAK_SCRIPT_SIBLING = {'/opt/tak/certs/cert-metadata.sh.original': '/opt/tak/certs/cert-metadata.sh'}
+_OPT_TAK_SCRIPT_MAX_BYTES = 256 * 1024
+_OPT_TAK_SCRIPT_MAX_LINE = 1024
+
+_SH_NAME = r'[A-Za-z_][A-Za-z0-9_]*'
+_SH_CTRL = r'\x00-\x08\x0a-\x1f\x7f'          # control characters except tab
+_SH_SQ = r"'[^'" + _SH_CTRL + r"]*'"
+_SH_DQ = (r'"(?:[^"\\$`' + _SH_CTRL + r']|\\["\\$]|\$' + _SH_NAME
+          + r'|\$\{' + _SH_NAME + r'(?::-[A-Za-z0-9_@%+=:,./~ -]*)?\})*"')
+_SH_BARE = r'[A-Za-z0-9_@%+=:,./~-]+'
+_SH_REF = r'\$' + _SH_NAME + r'|\$\{' + _SH_NAME + r'(?::-[A-Za-z0-9_@%+=:,./~ -]*)?\}'
+# one value: any run of quoted pieces, plain words and `$NAME` / `${NAME:-default}` (the
+# stock placeholders), and nothing else: no `$(`, backtick, `;|&<>()` or backslash outside quotes
+_SH_VALUE = r'(?:' + '|'.join((_SH_SQ, _SH_DQ, _SH_BARE, _SH_REF)) + r')*'
+_JVM_HOME = r'/usr/lib/jvm/[A-Za-z0-9][A-Za-z0-9._+-]*'
+_OPT_TAK_SCRIPT_ASSIGN = {
+    'setenv': re.compile(
+        r'[ \t]*(?:export[ \t]+)?(?:'
+        r'(?:CONFIG|API|MESSAGING|PLUGIN_MANAGER|RETENTION)_MAX_HEAP=[0-9]{1,6}'
+        r'|JAVA_HOME=' + _JVM_HOME +
+        r'|PATH=' + _JVM_HOME + r'/bin:\$PATH'
+        r')[ \t]*'),
+    'cert': re.compile(
+        r'[ \t]*(?:'
+        r'(?:COUNTRY|STATE|CITY|ORGANIZATION|ORGANIZATIONAL_UNIT|CAPASS|PASS)=' + _SH_VALUE +
+        r'''|(?:CA|INTERMEDIATE)_VALIDITY=(?:[0-9]{1,5}|"[0-9]{1,5}"|'[0-9]{1,5}')'''
+        r')[ \t]*'),
+}
+_OPT_TAK_SCRIPT_COMMENT = re.compile(r'[ \t]*#[^' + _SH_CTRL + r']*')
+_OPT_TAK_SCRIPT_BLANK = re.compile(r'[ \t]*')
+
+
+def _opt_tak_script_current(path):
+    """The text on disk now (str), or None when there is no file. Root reads it with no link
+    followed: a link at the name is refused."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise Denied(f'{os.path.basename(path)}: a link at this name; remove it by hand first')
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Denied(f'{os.path.basename(path)}: not a plain file')
+        with os.fdopen(fd, 'rb', closefd=False) as f:
+            raw = f.read(_OPT_TAK_SCRIPT_MAX_BYTES * 4)
+    finally:
+        os.close(fd)
+    return raw.decode('utf-8', 'replace')
+
+
+def _sh_scan(line, state):
+    """Quote state after one line. state: '' (none), "'" (in '...'), '"' (in "..."),
+    "$'" (in $'...'), or 'bs' (the last line ended with a backslash outside quotes). Not a
+    shell parser: it follows quotes, backslashes and comments, which is what decides whether
+    the NEXT line starts clean. Heredocs and `$( )` are not followed (see the caller)."""
+    i, n = 0, len(line)
+    word_start = state != 'bs'
+    if state == 'bs':
+        state = ''
+    while i < n:
+        c = line[i]
+        if state == "'":
+            j = line.find("'", i)
+            if j < 0:
+                return state
+            i, state = j + 1, ''
+            continue
+        if state == "$'":
+            if c == '\\':
+                i += 2
+            elif c == "'":
+                i, state = i + 1, ''
+            else:
+                i += 1
+            continue
+        if state == '"':
+            if c == '\\':
+                i += 2
+            elif c == '"':
+                i, state = i + 1, ''
+            else:
+                i += 1
+            continue
+        # clean state
+        if c == '\\':
+            if i + 1 >= n:
+                return 'bs'
+            i += 2
+            word_start = False
+        elif c == "'":
+            i, state, word_start = i + 1, "'", False
+        elif c == '"':
+            i, state, word_start = i + 1, '"', False
+        elif c == '$' and line[i + 1:i + 2] == "'":
+            i, state, word_start = i + 2, "$'", False
+        elif c == '#' and word_start:
+            return ''
+        else:
+            word_start = c in ' \t;|&()<>'
+            i += 1
+    # a backslash that ends the line inside "..." or $'...' joins the next line, still quoted
+    return state
+
+
+def _opt_tak_script_line_ok(kind, line):
+    """True when `line` has a shape the console writes. Needs no old file."""
+    if len(line) > _OPT_TAK_SCRIPT_MAX_LINE or '`' in line or '$(' in line:
+        return False
+    if _OPT_TAK_SCRIPT_BLANK.fullmatch(line) or _OPT_TAK_SCRIPT_COMMENT.fullmatch(line):
+        return True
+    return bool(_OPT_TAK_SCRIPT_ASSIGN[kind].fullmatch(line))
+
+
+def _check_opt_tak_script_write(p, req):
+    """ops #3049: the `write` op into setenv.sh / cert-metadata.sh. Raises Denied (reason:
+    line number and kind only) unless every new or changed line is safe."""
+    name = os.path.basename(p)
+    kind = _OPT_TAK_SCRIPTS[p]
+    if req.get('mode', 'w') not in ('w', 'wb'):
+        raise Denied(f'{name}: write (not append) only')
+    try:
+        raw = base64.b64decode(req.get('content_b64') or '', validate=True)
+    except (ValueError, TypeError):
+        raise Denied(f'{name}: content is not valid base64')
+    if len(raw) > _OPT_TAK_SCRIPT_MAX_BYTES:
+        raise Denied(f'{name}: longer than {_OPT_TAK_SCRIPT_MAX_BYTES} bytes')
+    if b'\x00' in raw:
+        raise Denied(f'{name}: NUL byte')
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        raise Denied(f'{name}: not UTF-8 text')
+    # lines already on disk (and the file a .original is copied from), in order
+    baselines = []
+    for src in (p, _OPT_TAK_SCRIPT_SIBLING.get(p)):
+        if src:
+            cur = _opt_tak_script_current(src)
+            if cur:
+                baselines.append(cur.split('\n'))
+    pos = [0] * len(baselines)
+    state = ''
+    for no, line in enumerate(text.split('\n'), 1):
+        start = state
+        state = _sh_scan(line, state)
+        if not start and not state and _opt_tak_script_line_ok(kind, line):
+            continue
+        # not a new safe line: it may only be a line that is already in the file, in the same order
+        found = False
+        for k, old in enumerate(baselines):
+            try:
+                at = old.index(line, pos[k])
+            except ValueError:
+                continue
+            pos[k] = at + 1
+            found = True
+        if found:
+            continue
+        if start:
+            raise Denied(f'{name}: line {no} starts inside an open quote or after a backslash')
+        if state:
+            raise Denied(f'{name}: line {no} leaves a quote open')
+        if '`' in line or '$(' in line:
+            raise Denied(f'{name}: line {no} has command substitution')
+        raise Denied(f'{name}: line {no} is not a setting the console writes')
 
 
 # ---------------------------------------------------------------------------
@@ -1893,6 +2085,12 @@ def _check_exec_into_root_run(base, paths, link_args=None):
             raise Denied(f'{base}: name the file, not the Guard Dog folder: {p}')
         if base == 'ln' and _root_runs(p):
             raise Denied(f'ln: no links into or out of root-run paths: {p}')
+        # ops #3049: `tak` sources these four scripts, and the `write` op checks their text.
+        # A copy, move, tee or link would put console-chosen bytes there without that check.
+        # chown, chmod, rm and touch stay as before.
+        if base in ('cp', 'mv', 'install', 'tee', 'ln') and os.path.normpath(p) in _OPT_TAK_SCRIPTS:
+            raise Denied(f'{base}: {os.path.basename(p)} is written by the write op only '
+                         f'(its text is checked): {p}')
     if base == 'ln':
         for t in link_args or ():
             if not t.startswith('/') and '..' in t.split('/'):
@@ -2635,6 +2833,9 @@ def _docker_cp_host_direct(path, readonly):
     # Dog lock only see `write` and the coreutils, so the copy goes through the
     # console user instead, who cannot write those root-owned places.
     if not readonly and _root_runs(p):
+        return False
+    # ops #3049: the same for the four scripts `tak` sources: their text is checked in `write`
+    if not readonly and p in _OPT_TAK_SCRIPTS:
         return False
     return True
 
