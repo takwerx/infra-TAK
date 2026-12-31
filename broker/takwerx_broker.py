@@ -4894,7 +4894,7 @@ def _check_path_args(base, argv, cwd=None):
     # ops #645 W2: no exec route around the content checks of root-run paths
     _check_exec_into_root_run(base, checked, link_args=raw if base == 'ln' else None)
     _check_tak_loaded_args(base, argv, checked, owner_spec)      # ops #3048
-    rr =[t for t in checked if _root_runs(t)]
+    rr = [t for t in checked if _root_runs(t)]
     if rr and base == 'chown' and owner_spec is not None and not _owner_is_root(owner_spec):
         raise Denied(f'chown: root-run paths stay root-owned: {rr[0]}')
     if rr and base == 'chmod' and owner_spec is not None and _mode_lets_go_write(owner_spec):
