@@ -50,6 +50,17 @@ infra-TAK rewrites `/etc/caddy/Caddyfile` on every deploy, domain change and Upd
 
 Only files ending in `.caddy` are read, so a `.bak` copy is ignored. Files must be readable by caddy (`0644`). Press **Reload** on the Caddy page to apply them; the page lists the files in use. If an include makes the Caddyfile invalid, infra-TAK writes it without any includes so every site keeps working, and the Caddy page names the files and Caddy's error. Fix the file and press **Reload** again.
 
+## TAK Server: Rotate Intermediate CA
+
+**Rotate Intermediate CA** makes a new intermediate CA signed by your root CA. New client certificates come from the new CA. Devices that hold a certificate from the old CA keep connecting while the rotation is open, and users have 30 days to scan a new QR code (CloudTAK users have nothing to do). The signer row on the TAK Server page shows which of the two ways your server uses:
+
+- **Root-signed** (the server certificate on 8089 is signed by the root CA). Rotate leaves the server certificate as it is. Every device trusts the root, so nothing drops. When the devices you need have moved, press **Finish rotation** to revoke the old CA.
+- **Intermediate-signed** (the server certificate is signed by the current intermediate CA). Rotate also writes a bridge certificate: the new CA key signed by the old CA. It is kept only in `<new CA>-bridge.crt` and the signing keystore, never in a `.pem` file. Port 8089 keeps the certificate from the old CA, so devices keep connecting, and new enrollments get the new CA. When the devices you need have moved, press **Finish rotation**. It reissues the 8089 certificate from the new CA, removes the bridge, and revokes the old CA. The Finish dialog counts the accounts that have not moved; their devices disconnect at Finish.
+
+You can switch a server from intermediate-signed back to root-signed (and back again) with no device drop when no rotation is open. **Finish the rotation before you roll infra-TAK back** to a version older than 10.5.2. Rotation adds no new ports and no relay change.
+
+**Root key offline.** The root CA key (`root-ca-do-not-share.key`) is only needed to make a new intermediate CA or to sign the server certificate with the root. On an intermediate-signed server, **Take the root key off this box** downloads the key, encrypted with a passphrase you choose (12 characters or more), and then removes it from `/opt/tak/certs/files` and from the snapshots in `/opt/tak/snapshots`. Keep the file and the passphrase safe and off the server. **Rotate Intermediate CA** and **Switch to root-signed** then ask for the file and the passphrase; the key goes back on the box only for that job (Switch to root-signed keeps it, because a root-signed server needs it for each renewal). Backups you downloaded before you took the key off still hold it: delete them or keep them as safe as the key.
+
 ## General Rules
 
 - **Deploy order matters:** Caddy → Authentik → Email Relay → TAK Server → TAK Portal → everything else
@@ -57,4 +68,4 @@ Only files ending in `.caddy` are read, so a `.bak` copy is ignored. Files must 
 - **If TAK Portal can't reach TAK Server:** Hit "Sync TAK Server to TAK Portal" on the TAK Portal page
 - **If LDAP auth breaks:** Hit "Connect TAK Server to LDAP" on the TAK Server page
 - **If forward auth breaks (502/blank on FQDN URLs):** Hit "Update Config" on the Authentik page
-- **After CA rotation:** Hit "Sync TAK Server CA" on the TAK Portal page, then have users re-enroll
+- **After CA rotation:** Hit "Sync TAK Server CA" on the TAK Portal page, then have users scan a new QR code before you press Finish rotation

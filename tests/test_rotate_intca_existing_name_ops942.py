@@ -175,6 +175,12 @@ class Box:
             '_rotate_client_cert_names': lambda *a, **k: [],
             '_rotate_reissue_cert': lambda *a, **k: True,
             '_rotate_tak_live_certs_by_issuer': lambda: {},
+            # v10.5.2 (ops #2460): these boxes take today's path (no bridge), root key on the box
+            '_rotate_bridge_plan': lambda *a, **k: ('keep', ''),
+            '_root_key_present': lambda d: True,
+            '_root_key_from_upload': lambda *a, **k: (None, 'not used'),
+            '_root_key_put': lambda *a, **k: True,
+            '_root_key_drop': lambda *a, **k: ([], []),
             '_rotate_carry_forward_truststore': lambda *a, **k: None,
             '_rotate_sh': lambda *a, **k: None,
             '_tak_root_signed_dependents': lambda *a, **k: ([], 0),

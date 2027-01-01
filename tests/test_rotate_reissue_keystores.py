@@ -164,7 +164,8 @@ def test_the_server_cert_writer_reissues_through_the_helper(signer):
 
     ns = {'os': os, 'shlex': shlex, '_exists_priv': lambda _p: True, '_rotate_reissue_cert': spy,
           '_tak_server_cert_prepare': lambda *_a: None, 'TAK_SERVER_CERT_SIGNERS': ('root', 'intermediate'),
-          '_TAK_WORKING_CA_FILES': (('ca.pem', 'root-ca.pem'),)}
+          '_TAK_WORKING_CA_FILES': (('ca.pem', 'root-ca.pem'),),
+          '_ca_rotation_bridge': lambda: {}}   # v10.5.2 (ops #2460): no bridge window open
     exec(compile(body, 'app.py', 'exec'), ns)
     assert ns['_tak_server_cert_issue']({}, signer, None, run, '/certs') is True
     assert calls == [('server', 'takserver', run, '/certs')]
@@ -174,7 +175,8 @@ def test_the_server_cert_writer_reissues_through_the_helper(signer):
 def test_the_server_cert_writer_gives_up_when_the_helper_fails():
     ns = {'os': os, 'shlex': shlex, '_exists_priv': lambda _p: True,
           '_rotate_reissue_cert': lambda *_a: False, '_tak_server_cert_prepare': lambda *_a: None,
-          'TAK_SERVER_CERT_SIGNERS': ('root', 'intermediate'), '_TAK_WORKING_CA_FILES': ()}
+          'TAK_SERVER_CERT_SIGNERS': ('root', 'intermediate'), '_TAK_WORKING_CA_FILES': (),
+          '_ca_rotation_bridge': lambda: {}}
     exec(compile(_func('_tak_server_cert_issue'), 'app.py', 'exec'), ns)
     assert ns['_tak_server_cert_issue']({}, 'intermediate', None, lambda _c: True, '/certs') is False
 

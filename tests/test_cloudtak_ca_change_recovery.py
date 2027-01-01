@@ -140,7 +140,7 @@ def test_user_cert_reset_judges_by_the_live_truststore_with_the_disk_as_fallback
 # ── W8: Revoke Old CA repairs CloudTAK ───────────────────────────────────────────────
 
 def test_revoke_starts_the_cloudtak_repair_after_tak_and_portal_are_back():
-    src = _func('takserver_revoke_old_ca')
+    src = _func('_revoke_old_ca_start')   # v10.5.2 (ops #2460): Revoke and Finish rotation share this job
     # v10.3.5 W13: the heal runs in the job's own thread (_ct_heal), which calls the shared repair.
     i_portal = src.index('_takportal_sync_certs(plog=log, restart=True)')
     i_gate = src.index('if _cloudtak_local_with_local_tak():')
