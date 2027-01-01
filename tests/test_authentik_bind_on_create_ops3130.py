@@ -126,7 +126,6 @@ def _top_level(kind, name):
 def ak(monkeypatch):
     fake = FakeAuthentik()
     monkeypatch.setattr(urllib.request, 'urlopen', fake.urlopen)
-    monkeypatch.setattr(time, 'sleep', lambda s: None)
     return fake
 
 
@@ -140,7 +139,8 @@ def _load(ak, name):
         'os': types.SimpleNamespace(environ=os.environ, path=types.SimpleNamespace(
             expanduser=lambda p: p, exists=lambda p: True, join=os.path.join)),
         'detect_modules': lambda **k: {},
-        'urllib': urllib, 'time': time,
+        'urllib': urllib,
+        'time': types.SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=lambda s: None),
         'load_settings': lambda: settings,
         '_get_authentik_api_url': lambda *a, **k: 'http://ak.test',
         '_get_authentik_env_value': lambda *a, **k: 'tok',
