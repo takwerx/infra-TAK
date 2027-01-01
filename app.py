@@ -11450,6 +11450,8 @@ def _offbox_to_cef(rec):
     ext = 'rt=%s suser=%s src=%s msg=%s' % (
         rec.get('ts', ''), rec.get('user', ''), rec.get('ip', ''),
         str(rec.get('detail', '')).replace('\n', ' ').replace('=', '\\='))
+    if rec.get('source'):   # log-feed records (ops #2979 part 2) name their source
+        ext += ' cs1Label=source cs1=%s' % str(rec['source']).replace('=', '\\=')
     return hdr + ext
 
 def _offbox_ship_syslog(lines, cfg):
@@ -11488,7 +11490,7 @@ def _offbox_ship_syslog(lines, cfg):
             pass
     return (n, None)
 
-def _offbox_ship_s3(lines, cfg):
+def _offbox_ship_s3(lines, cfg, stream='audit'):
     """Ship the spooled audit lines as ONE immutable S3 Object-Lock (WORM) segment via a
     SigV4-signed PUT — no boto3 dependency. Object-Lock mode=COMPLIANCE with
     retain-until = now + retention_days makes the object un-deletable / un-overwritable
@@ -11519,8 +11521,8 @@ def _offbox_ship_s3(lines, cfg):
     retain_until = (now + timedelta(days=retention_days)).strftime('%Y-%m-%dT%H:%M:%SZ')
 
     fqdn = (load_settings().get('fqdn') or 'console').split(':')[0]
-    key = '%s/%s/%s/audit-%s-%s.jsonl' % (prefix, fqdn, now.strftime('%Y/%m/%d'),
-                                          amzdate, payload_hash[:12])
+    key = '%s/%s/%s/%s-%s-%s.jsonl' % (prefix, fqdn, now.strftime('%Y/%m/%d'),
+                                       stream, amzdate, payload_hash[:12])
 
     if endpoint:  # path-style: <endpoint>/<bucket>/<key>  (MinIO / S3-compatible)
         host = endpoint.split('://', 1)[-1].split('/', 1)[0]
@@ -11617,10 +11619,74 @@ def _offbox_flush_once():
         if not err:
             _offbox_status['last_ship_ts'] = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
 
+# --- Log feed (ops #2979 part 2): TAK Server, sign-in and system logs to the same sink ---
+# Off until the operator ticks the box (offbox_config['logs']). Same gate as the audit feed:
+# hardened posture + W7 applied + a sink. The collector is in offbox_logs.py.
+OFFBOX_LOGS_SPOOL_NAME = 'offbox-logs-spool.jsonl'
+OFFBOX_LOGS_STATE_NAME = 'offbox-logs-state.json'
+OFFBOX_LOGS_S3_EVERY = 60               # seconds between S3 objects (each one is locked for 365 days)
+_offbox_logs_status = {'last_ship_ts': None, 'last_error': None, 'shipped_total': 0, 'last_s3_mono': 0.0}
+_offbox_logs_collector = None
+
+def _offbox_logs_enabled():
+    return bool(_offbox_enabled() and _offbox_config().get('logs'))
+
+def _offbox_logs_run_cmd(argv):
+    return _diag_cmd(argv, timeout=20)
+
+def _offbox_logs_get():
+    global _offbox_logs_collector
+    if _offbox_logs_collector is None:
+        import offbox_logs
+        d = os.path.join(CONFIG_DIR, AUDIT_DIR_NAME)
+        _offbox_logs_collector = offbox_logs.Collector(
+            os.path.join(d, OFFBOX_LOGS_SPOOL_NAME), os.path.join(d, OFFBOX_LOGS_STATE_NAME),
+            run_cmd=_offbox_logs_run_cmd)
+    return _offbox_logs_collector
+
+def _offbox_logs_flush_once():
+    """Collect new log lines, then send one batch. Never raises."""
+    if not _offbox_logs_enabled():
+        return
+    col = _offbox_logs_get()
+    col.collect_once()
+    cfg = _offbox_config()
+    mode = cfg.get('mode')
+    if mode == 's3objlock' and time.monotonic() - _offbox_logs_status['last_s3_mono'] < OFFBOX_LOGS_S3_EVERY:
+        return
+    lines = col.take_batch()
+    if not lines:
+        return
+    if mode == 'syslog':
+        n, err = _offbox_ship_syslog(lines, cfg)
+    elif mode == 's3objlock':
+        _offbox_logs_status['last_s3_mono'] = time.monotonic()
+        n, err = _offbox_ship_s3(lines, cfg, stream='logs')
+    else:
+        return
+    col.mark_shipped(lines, n)
+    _offbox_logs_status['shipped_total'] += n
+    _offbox_logs_status['last_error'] = err
+    if not err:
+        _offbox_logs_status['last_ship_ts'] = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+
+def _offbox_logs_snapshot():
+    snap = {'enabled': _offbox_logs_enabled(), 'wanted': bool(_offbox_config().get('logs')),
+            'last_ship_ts': _offbox_logs_status['last_ship_ts'],
+            'last_error': _offbox_logs_status['last_error'],
+            'shipped_total': _offbox_logs_status['shipped_total']}
+    if _offbox_logs_collector is not None:
+        snap.update(_offbox_logs_collector.snapshot())
+    return snap
+
 def _offbox_shipper_loop():
     while True:
         try:
             _offbox_flush_once()
+        except Exception:
+            pass
+        try:
+            _offbox_logs_flush_once()
         except Exception:
             pass
         time.sleep(15)
@@ -11637,6 +11703,16 @@ def _offbox_status_snapshot():
         'shipped_total': _offbox_status['shipped_total'],
         'syslog_host': (cfg.get('syslog') or {}).get('host'),
         's3_bucket': (cfg.get('s3') or {}).get('bucket'),
+        'logs': _offbox_logs_snapshot(),
+        # Non-secret sink fields, so the Hardening page can show and keep them (keys never leave).
+        'syslog': {'host': (cfg.get('syslog') or {}).get('host') or '',
+                   'port': (cfg.get('syslog') or {}).get('port') or 6514,
+                   'tls': (cfg.get('syslog') or {}).get('tls', True)},
+        's3': {'endpoint': (cfg.get('s3') or {}).get('endpoint') or '',
+               'region': (cfg.get('s3') or {}).get('region') or '',
+               'bucket': (cfg.get('s3') or {}).get('bucket') or '',
+               'prefix': (cfg.get('s3') or {}).get('prefix') or '',
+               'has_keys': bool((cfg.get('s3') or {}).get('access_key') and (cfg.get('s3') or {}).get('secret_key'))},
     }
 
 # Start the background shipper once (daemon; idle-cheap when W7 is off).
@@ -11670,6 +11746,8 @@ def _hardening_control_w7():
         bl = _offbox_backlog()
         if err and bl:
             return (False, 'sink error (%s); %d lines backlogged' % (str(err)[:60], bl))
+        if cfg.get('logs') and _offbox_logs_collector is not None and _offbox_logs_collector.paused:
+            return (False, 'log feed paused: the log spool is full (sink not taking lines)')
         return (True, 'shipping via %s; backlog=%d, retention>=%dd'
                 % (mode, bl, int(cfg.get('retention_days') or OFFBOX_RETENTION_FLOOR)))
     def revert(h, log):
@@ -13871,16 +13949,22 @@ def hardening_offbox_config():
     cfg = h.get('offbox_config') or {}
     cfg['mode'] = mode
     cfg['retention_days'] = max(OFFBOX_RETENTION_FLOOR, int(body.get('retention_days') or OFFBOX_RETENTION_FLOOR))
-    if isinstance(body.get('syslog'), dict):
-        cfg['syslog'] = body['syslog']
-    if isinstance(body.get('s3'), dict):
-        cfg['s3'] = body['s3']
+    # A blank secret or key in the body keeps the stored one (the Hardening page never sees them).
+    for _k, _keep in (('syslog', ()), ('s3', ('access_key', 'secret_key'))):
+        if isinstance(body.get(_k), dict):
+            _new = dict(body[_k])
+            for _f in _keep:
+                if not _new.get(_f) and (cfg.get(_k) or {}).get(_f):
+                    _new[_f] = cfg[_k][_f]
+            cfg[_k] = _new
+    if 'logs' in body:
+        cfg['logs'] = bool(body['logs'])
     # If W7 is already applied, keep its recorded mode in step with the new config.
     if (h.get('applied') or {}).get('W7_offbox'):
         h['applied']['W7_offbox']['mode'] = mode
     h['offbox_config'] = cfg
     save_hardening(h)
-    audit('hardening:offbox-config', 'mode=%s retention=%dd' % (mode, cfg['retention_days']))
+    audit('hardening:offbox-config', 'mode=%s retention=%dd logs=%s' % (mode, cfg['retention_days'], bool(cfg.get('logs'))))
     return jsonify({'success': True, 'status': _offbox_status_snapshot()})
 
 @app.route('/api/hardening/offbox/test', methods=['POST'])
