@@ -7470,7 +7470,15 @@ def revocation_tick(ctx, log):
     projects = compose_projects_present(ctx)
     for inst in wanted:
         if instance_is_built(ctx, inst, projects):
-            atlas_renewal.refresh_revocations(ctx, inst, instance_paths(ctx, inst)['dir'], log)
+            dirpath = instance_paths(ctx, inst)['dir']
+            # First, so a box that moved off root heals at console start (the
+            # first tick is 30 seconds in). Not during an update, which does
+            # the same work and owns the containers while it runs.
+            if not (_update_slot(inst)['running'] or _update_all_status['running']):
+                atlas_renewal.converge(
+                    ctx, inst, dirpath, write_env_value,
+                    lambda action, inst=inst: _compose(ctx, action, timeout=300, inst=inst), log)
+            atlas_renewal.refresh_revocations(ctx, inst, dirpath, log)
 
 
 _revocation_loop_started = False
