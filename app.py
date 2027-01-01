@@ -80817,6 +80817,9 @@ _CT_PLUGIN_MARKETPLACE_NAMES = {
     'sidebar-config': 'Sidebar Configurator', 'cam-depot': 'Cam Depot',
     'terrain-data-downloader': 'Terrain Data Downloader', 'crosstak': 'CrossTAK',
 }
+# ops #3139 (infra-TAK #1407): qpd is "Quick Point Dropper" in the Marketplace, but a copy put in by hand must
+# still get the "did not come from the Marketplace" line, so this only changes the words, not the path.
+_CT_PLUGIN_DISPLAY_NAMES = {'qpd': 'Quick Point Dropper (qpd)'}
 
 
 def _cloudtak_plugin_in_marketplace_copy(name, ct_dir):
@@ -80849,9 +80852,9 @@ def _cloudtak_plugin_blocker_lines(names, target, ct_dir=None):
                 market.append(label)
         elif ct_dir and not _cloudtak_plugin_in_marketplace_copy(n, ct_dir):
             if n not in other:
-                other.append(n)
+                other.append(_CT_PLUGIN_DISPLAY_NAMES.get(n, n))
         elif n not in market:
-            market.append(n)
+            market.append(_CT_PLUGIN_DISPLAY_NAMES.get(n, n))
     lines = [f"These CloudTAK plugins are old copies with a route that has no login rule: {', '.join(market + other)}. "
              f"CloudTAK 14.21.1 and newer refuse to start with such a route, so the update to CloudTAK {target} "
              "stops here and changes nothing. A newer version of the plugin usually fixes this."]
