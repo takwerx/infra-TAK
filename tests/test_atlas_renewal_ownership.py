@@ -213,8 +213,8 @@ def test_a_link_is_never_followed(deployment, box, tmp_path):  # noqa: F811
     assert box.ran == []
 
 
-@pytest.mark.parametrize('busy', [None, 'one', 'all'])
-def test_the_tick_repairs_before_it_copies_but_not_during_an_update(tmp_path, monkeypatch, busy):
+@pytest.mark.parametrize('busy', [None, 'one', 'all', 'removal', 'deploy', 'rehome'])
+def test_the_tick_repairs_before_it_copies_but_not_during_another_job(tmp_path, monkeypatch, busy):
     order = []
     monkeypatch.setattr(atlas, 'load_instances', lambda c: [PLAIN])
     monkeypatch.setattr(atlas, 'compose_projects_present', lambda c: set())
@@ -222,10 +222,30 @@ def test_the_tick_repairs_before_it_copies_but_not_during_an_update(tmp_path, mo
     monkeypatch.setattr(atlas, 'instance_paths', lambda c, i: {'dir': str(tmp_path)})
     monkeypatch.setattr(atlas, '_update_slot', lambda i=None: {'running': busy == 'one'})
     monkeypatch.setitem(atlas._update_all_status, 'running', busy == 'all')
+    monkeypatch.setattr(atlas, '_removal_slot', lambda i=None: {'running': busy == 'removal'})
+    monkeypatch.setattr(atlas, 'job_state', lambda key: {'running': busy == 'deploy'})
+    monkeypatch.setattr(atlas, '_rehome_running', busy == 'rehome', raising=False)
     monkeypatch.setattr(ar, 'converge', lambda *a: order.append('repair'))
     monkeypatch.setattr(ar, 'refresh_revocations', lambda *a: order.append('copy'))
     atlas.revocation_tick({}, print)
     assert order == (['copy'] if busy else ['repair', 'copy'])
+
+
+@pytest.mark.parametrize('fails', [False, True])
+def test_the_root_era_move_says_it_is_running(tmp_path, monkeypatch, fails):
+    seen = []
+
+    def unit(*a, **k):
+        seen.append(getattr(atlas, '_rehome_running', False))
+        if fails:
+            raise OSError('disk full')
+        return 'skipped'
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(atlas.os, 'getuid', lambda: ME)
+    monkeypatch.setattr(atlas, 'root_era_units', lambda: [('takmdm', '/root/atlas/default')])
+    monkeypatch.setattr(atlas, '_rehome_unit', unit)
+    atlas.rehome_root_era({})
+    assert seen == [True] and atlas._rehome_running is False
 
 
 # ------------------------------------------------------------------ the broker
