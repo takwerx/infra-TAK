@@ -72369,6 +72369,23 @@ def _cloudtak_build_override_yml(settings):
         )
         cert_vol_block = ""
 
+    # ops #3103 (infra-TAK #1391): the MeshRelay page's "Show MeshRelay inside CloudTAK" box. When it is
+    # on, CloudTAK may open a socket to MeshRelay's wss:// address: one source in the api's CSP
+    # connect-src list (CloudTAK adds it to its own). The module decides; never raises, because this
+    # file is built on every console start. A remote CloudTAK is not changed.
+    _mr_csp_block = ''
+    if not _ct_is_remote:
+        try:
+            _mr_src = mod_registry.meshrelay.cloudtak_csp_source(
+                settings, _pub_hostport(_get_service_domain(settings, 'meshrelay') or '', settings))
+        except Exception:
+            _mr_src = ''
+        if _mr_src:
+            _mr_csp_block = (
+                '      # ops #3103: MeshRelay page, "Show MeshRelay inside CloudTAK". One wss:// source,\n'
+                '      # added to CloudTAK\'s own connect-src list. Switch it off on that page.\n'
+                f'      NGINX_CSP_CONNECT_SRC: "{_mr_src}"\n')
+
     return f"""# TAKWERX: CloudTAK container overrides — v0.9.11+v0.9.12 security hardening
 # Port hardening applied directly to compose.yaml by _patch_cloudtak_compose_ports().
 services:
@@ -72376,7 +72393,7 @@ services:
     extra_hosts:
 {api_hosts_block}
     environment:
-{tls_env_block}{_sim_env_block}{cert_vol_block}{_sim_net_block}
+{tls_env_block}{_sim_env_block}{_mr_csp_block}{cert_vol_block}{_sim_net_block}
   tiles:
     # ops #392: CloudTAK 13.117.0's tile server loads each basemap from the API and defaults
     # to localhost:5001, which does not exist in Docker, so every basemap tile came back 500.
@@ -151525,6 +151542,92 @@ def _cloudtak_recreate_and_heal(ct_dir, log, pull=False, wait_s=0, db_heal=False
     return 'ok'
 
 
+# ── ops #3103 (infra-TAK #1391): seams for the MeshRelay page's "Show MeshRelay inside CloudTAK" box ──
+# The module decides and asks; these four answer and act. None of them raises.
+
+def _mr_cloudtak_info(slow=False):
+    """What the MeshRelay module needs to know about CloudTAK: installed, remote, version, the public
+    host name (with its port when it is not 443) and why the console is busy. `slow` asks the running
+    container for the version (an action); the page reads the checkout's api/package.json instead."""
+    info = {'installed': False, 'remote': False, 'version': '', 'host': '', 'hostport': '', 'busy': ''}
+    try:
+        settings = load_settings()
+        ct_dir = os.path.expanduser('~/CloudTAK')
+        try:
+            info['remote'] = _get_cloudtak_deployment_config(settings).get('target_mode') == 'remote'
+        except Exception:
+            info['remote'] = False
+        tv = _cloudtak_tree_version(ct_dir)
+        info['installed'] = bool(os.path.isdir(os.path.join(ct_dir, 'api')) or info['remote'])
+        if slow:
+            info['version'] = _cloudtak_running_version(ct_dir, container_only=True) or (
+                '.'.join(str(x) for x in tv) if tv else '')
+        elif tv:
+            info['version'] = '.'.join(str(x) for x in tv)
+        host = (_get_service_domain(settings, 'cloudtak') or '').strip()
+        info['host'] = host
+        info['hostport'] = _pub_hostport(host, settings) if host else ''
+        info['busy'] = _console_busy_reason() or ''
+    except Exception:
+        pass
+    return info
+
+
+def _mr_cloudtak_csp_value():
+    """The api's NGINX_CSP_CONNECT_SRC as Compose resolves it over every file (base, our override,
+    Portal's marketplace file, the operator's docker-compose.custom.yml). '' when none sets it, None
+    when it cannot be read."""
+    try:
+        rc, out = _cloudtak_compose_at(os.path.expanduser('~/CloudTAK'), ['config', '--format', 'json'], timeout=60)
+        if rc != 0:
+            return None
+        env = (((json.loads(out or '{}').get('services') or {}).get('api') or {}).get('environment')) or {}
+        if isinstance(env, list):
+            env = dict(e.split('=', 1) for e in env if isinstance(e, str) and '=' in e)
+        return str(env.get('NGINX_CSP_CONNECT_SRC') or '').strip()
+    except Exception:
+        return None
+
+
+def _mr_cloudtak_served_connect_src(tries=18):
+    """The connect-src directive CloudTAK's api serves now. '' when it serves a page with no CSP header
+    (nothing is blocked), None when it does not answer. It waits for the api after a recreate."""
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen('http://127.0.0.1:5000/', timeout=8) as r:
+                hdr, code = r.headers.get('Content-Security-Policy') or '', r.status
+        except urllib.error.HTTPError as e:
+            hdr, code = e.headers.get('Content-Security-Policy') or '', e.code
+        except Exception:
+            hdr, code = None, 0
+        if hdr is not None and 0 < code < 500:
+            for part in hdr.split(';'):
+                part = part.strip()
+                if part.startswith('connect-src '):
+                    return part
+            return ''
+        time.sleep(5)
+    return None
+
+
+def _mr_cloudtak_csp_apply(log):
+    """Write CloudTAK's override from the current settings and recreate the stack so the api takes
+    it (the whole stack, with the heals, through the same path Guard Dog uses). Returns
+    (ok, served connect-src directive or None)."""
+    try:
+        ct_dir = os.path.expanduser('~/CloudTAK')
+        _cloudtak_write_override_file(ct_dir)
+        _cloudtak_ensure_custom_compose(ct_dir, plog=log)
+        res = _cloudtak_recreate_and_heal(ct_dir, log, wait_s=600)
+        if res != 'ok':
+            log(f"  \u26a0 CloudTAK did not come back cleanly ({res})")
+            return False, None
+        return True, _mr_cloudtak_served_connect_src()
+    except Exception as e:
+        log(f"  \u26a0 CloudTAK could not be restarted: {str(e)[:120]}")
+        return False, None
+
+
 def _startup_harden_cloudtak_ports():
     if _cloudtak_standdown('the CloudTAK port hardening'):
         return
@@ -162439,6 +162542,10 @@ _MODULE_CTX = {
     # meshrelay seams (ops #973): the `ptt` account (broker op), its Authentik proxy app, and
     # the firewall "closed to the outside" call (ufw deny / firewalld remove)
     '_ensure_meshrelay_account': _ensure_meshrelay_account,
+    # ops #3103: the "Show MeshRelay inside CloudTAK" box (see _mr_cloudtak_info)
+    'cloudtak_info': _mr_cloudtak_info,
+    'cloudtak_csp_value': _mr_cloudtak_csp_value,
+    'cloudtak_csp_apply': _mr_cloudtak_csp_apply,
     '_wazuh_agent_op': _wazuh_agent_op,     # ops #1421
     '_wazuh_server_op': _wazuh_server_op,   # ops #1421 phase 2a
     '_ensure_authentik_meshrelay_app': _ensure_authentik_meshrelay_app,
@@ -162849,6 +162956,7 @@ def meshrelay_page():
                            mr_ptt_port=mr.PTT_PORT, mr_first_password=settings.get(mr.FIRST_PW_KEY, ''),
                            mr_directory=mr.directory_status(settings, _mr_installed),
                            mr_guest=mr.guest_page_state(settings, _mr_installed),
+                           mr_cloudtak=mr.cloudtak_state(mod_registry.get_ctx(), settings, _mr_installed),
                            mr_notice=mr.NOTICE, mr_source=mr.NOTICE_SOURCE,
                            deploying=_job.get('running', False), version=VERSION)
 
