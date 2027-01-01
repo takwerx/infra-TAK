@@ -159,6 +159,30 @@ def test_missing_and_unreadable_are_reported(tmp_path):
             os.chmod(p, 0o600)
 
 
+def test_a_symbolic_link_at_a_log_path_is_never_read(tmp_path):
+    """Security (ops #3127): the TAK log folder belongs to the tak account. A link planted there
+    must not be followed by a console that runs as root. Red before the fix: open() followed it."""
+    target = tmp_path / 'secret.txt'
+    target.write_text('ERROR login password=hunter2\n' * 3)
+    link = tmp_path / 'takserver-messaging.log'
+    link.symlink_to(target)
+    lines, st, status = offbox_logs.read_new(str(link), None)
+    assert (lines, status) == ([], 'unreadable')
+    # also with a saved position: still nothing, and the position is not moved
+    saved = {'inode': target.stat().st_ino, 'offset': 0}
+    lines, st2, status = offbox_logs.read_new(str(link), saved)
+    assert (lines, st2, status) == ([], saved, 'unreadable')
+
+
+def test_a_folder_or_pipe_at_a_log_path_is_unreadable(tmp_path):
+    d = tmp_path / 'dir.log'
+    d.mkdir()
+    assert offbox_logs.read_new(str(d), None)[2] == 'unreadable'
+    fifo = tmp_path / 'pipe.log'
+    os.mkfifo(fifo)
+    assert offbox_logs.read_new(str(fifo), None)[2] == 'unreadable'
+
+
 # ---------------------------------------------------------------- collector
 def _collector(tmp_path, files, run_cmd=None, cap=offbox_logs.SPOOL_CAP_BYTES):
     srcs = [offbox_logs.Source(k, k, [v[0]], v[1], journal_fallback=v[2] if len(v) > 2 else False)

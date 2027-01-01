@@ -20,6 +20,7 @@ import json
 import os
 import ipaddress
 import re
+import stat
 import threading
 import time
 from datetime import datetime, timezone
@@ -174,14 +175,25 @@ def read_new(path, st, max_bytes=READ_BYTES, max_lines=READ_LINES):
     Returns (lines, new_state, status); status is 'ok', 'missing' or 'unreadable'.
     A source seen for the first time starts at its end (no history)."""
     try:
-        f = open(path, 'rb')
+        # O_NOFOLLOW: a log path that is a symbolic link is refused (ELOOP). The TAK log folder is
+        # owned by the tak account; a root console must not read a link that account planted (ops #3127).
+        # O_NONBLOCK: opening a planted named pipe must not hang the collector thread (no effect on files).
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return [], st, 'missing'
+    except OSError:                         # includes ELOOP (a link) and permission errors
+        return [], st, 'unreadable'
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):   # a pipe, device or folder is not a log file
+            os.close(fd)
+            return [], st, 'unreadable'
+        f = os.fdopen(fd, 'rb')
     except OSError:
+        os.close(fd)
         return [], st, 'unreadable'
     with f:
         try:
-            fst = os.fstat(f.fileno())
             ino, size = fst.st_ino, fst.st_size
             if not st or 'offset' not in st:
                 return [], {'inode': ino, 'offset': size}, 'ok'
