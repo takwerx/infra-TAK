@@ -136550,11 +136550,9 @@ def _deploy_takserver_container(config):
                     stripped = line.lstrip()
                     if stripped.startswith(var + '='):
                         indent = line[:len(line) - len(stripped)]
-                        safe = str(val).replace('"', '\\"')
-                        if var in ('CAPASS', 'PASS'):   # ops #1528: the password is written as plain text
-                            lines[i] = f'{indent}{var}={_sh_single_quote(val)}\n'
-                        else:
-                            lines[i] = f'{indent}{var}="{safe}"\n'
+                        # ops #1528: the password is written as plain text. ops #3049: so is every
+                        # other value (a DN with $( or a backtick is data, not a command)
+                        lines[i] = f'{indent}{var}={_sh_single_quote(val)}\n'
                         break
             _write_priv(cm_path, ''.join(lines))
             # The hardened 5.8 image runs as tak:0 (uid 1001), not root, so a 0600
@@ -137606,11 +137604,9 @@ def run_takserver_deploy(config):
                     stripped = line.lstrip()
                     if stripped.startswith(var + '='):
                         indent = line[:len(line) - len(stripped)]
-                        safe = str(val).replace('"', '\\"')
-                        if var in ('CAPASS', 'PASS'):   # ops #1528: the password is written as plain text
-                            lines[i] = f'{indent}{var}={_sh_single_quote(val)}\n'
-                        else:
-                            lines[i] = f'{indent}{var}="{safe}"\n'
+                        # ops #1528: the password is written as plain text. ops #3049: so is every
+                        # other value (a DN with $( or a backtick is data, not a command)
+                        lines[i] = f'{indent}{var}={_sh_single_quote(val)}\n'
                         break
             _write_priv(cm_path, ''.join(lines), perm=0o600)
             run_cmd('chown -h tak:tak /opt/tak/certs/cert-metadata.sh /opt/tak/certs/cert-metadata.sh.original', check=False)
