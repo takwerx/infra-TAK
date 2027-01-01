@@ -22492,7 +22492,7 @@ def _s1_db_check_reason(msg):
     """A fixed sentence for why _verify_server_one_db_password said no. Its message can carry text
     from a command that was given the password, so the deploy log never gets the message itself."""
     low = str(msg).lower()
-    if 'password authentication failed' in low or 'rejected' in low:
+    if 'password authentication failed' in low or 'rejected by postgresql' in low:
         return 'PostgreSQL rejected the password'
     if 'pg_hba' in low:
         return 'pg_hba.conf has no entry for the 127.0.0.1/martiuser path'

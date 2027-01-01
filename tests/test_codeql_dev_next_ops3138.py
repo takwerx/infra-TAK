@@ -105,6 +105,8 @@ def test_a_bad_ca_paste_gets_a_fixed_sentence():
     ('the DB password did not reach the check on Server One', 'the password did not reach the check on Server One'),
     ('DB password has a line break in it', 'the password has a line break in it'),
     ('anything else', 'the check could not confirm it'),
+    ('DB password rejected by PostgreSQL on Server One', 'PostgreSQL rejected the password'),
+    ('ssh: connection rejected by peer', 'the check could not confirm it'),
 ])
 def test_a_failed_password_check_gets_a_fixed_reason(msg, said):
     reason = app_ns.load('_s1_db_check_reason')['_s1_db_check_reason']
