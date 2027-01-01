@@ -151564,7 +151564,7 @@ def _mr_cloudtak_info(slow=False):
                 '.'.join(str(x) for x in tv) if tv else '')
         elif tv:
             info['version'] = '.'.join(str(x) for x in tv)
-        host = (_get_service_domain(settings, 'cloudtak') or '').strip()
+        host = (_get_service_domain(settings, 'cloudtak_map') or '').strip()   # the map host (map.<domain>), the page's own origin
         info['host'] = host
         info['hostport'] = _pub_hostport(host, settings) if host else ''
         info['busy'] = _console_busy_reason() or ''

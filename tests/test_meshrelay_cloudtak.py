@@ -863,6 +863,19 @@ def test_compose_output_that_is_not_an_answer_is_unreadable(bad):
     assert M.csp_from_compose_output(bad) is None
 
 
+def test_the_seams_ask_for_service_domains_the_console_knows():
+    """Found on test12: 'cloudtak' is no service key ('cloudtak_map' is), so the console made up
+    cloudtak.<domain> for CloudTAK's origin instead of map.<domain>."""
+    import re
+    i = S.APP.index('SERVICE_DOMAIN_DEFAULTS = {')
+    keys = set(re.findall(r"'(\w+)':", S.APP[i:S.APP.index('}', i)]))
+    assert {'cloudtak_map', 'meshrelay'} <= keys and 'cloudtak' not in keys
+    j = S.APP.index('def _mr_cloudtak_info(')
+    body = S.APP[j:S.APP.index('\n\n\n', j)]
+    asked = set(re.findall(r"_get_service_domain\(settings, '(\w+)'\)", body))
+    assert asked == {'cloudtak_map'} and asked <= keys
+
+
 def test_the_apply_goes_through_the_same_recreate_the_console_uses_elsewhere():
     i = S.APP.index('def _mr_cloudtak_csp_apply(')
     body = S.APP[i:S.APP.index('\n\n\n', i)]
