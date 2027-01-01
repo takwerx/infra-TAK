@@ -95,6 +95,33 @@
     <p style="font-size:12px;color:var(--text-dim);margin-bottom:10px">Newest first. Off-box immutable shipping with &ge;365-day retention lands in .56; this is the local record.</p>
     <div id="audit-log" class="log-box" style="background:#070a12;border:1px solid var(--border);border-radius:8px;padding:14px 16px;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);max-height:300px;overflow:auto;white-space:pre-wrap">Loading…</div>
   </div>
+
+  <div class="card" id="offbox-card">
+    <div class="card-title">Off-box audit and logs (W7)</div>
+    <p style="font-size:12px;color:var(--text-dim);margin-bottom:10px">Send the audit trail to a place the box admin cannot change: a syslog server (CEF, TLS by default) or an S3 Object-Lock bucket (kept at least 365 days). Tick the box below to send TAK Server, sign-in, sshd/sudo and fail2ban log lines there too. New lines only: no old history is sent. Passwords and tokens are removed first. Nothing ships in Standard posture.</p>
+    <div style="display:grid;grid-template-columns:150px 1fr;gap:8px 12px;align-items:center;max-width:620px;font-size:12px">
+      <label for="ob-mode">Destination</label>
+      <select id="ob-mode" onchange="obShowMode()"><option value="off">Off (local audit only)</option><option value="syslog">Syslog server (CEF)</option><option value="s3objlock">S3 Object-Lock bucket</option></select>
+      <label class="ob-sys" for="ob-host">Syslog host</label><input class="ob-sys" id="ob-host" type="text" autocomplete="off">
+      <label class="ob-sys" for="ob-port">Syslog port</label><input class="ob-sys" id="ob-port" type="number" min="1" max="65535" value="6514">
+      <label class="ob-sys" for="ob-tls">Use TLS</label><input class="ob-sys" id="ob-tls" type="checkbox" checked style="justify-self:start">
+      <label class="ob-s3" for="ob-endpoint">S3 endpoint (blank = AWS)</label><input class="ob-s3" id="ob-endpoint" type="text" autocomplete="off">
+      <label class="ob-s3" for="ob-region">Region</label><input class="ob-s3" id="ob-region" type="text" placeholder="us-east-1" autocomplete="off">
+      <label class="ob-s3" for="ob-bucket">Bucket</label><input class="ob-s3" id="ob-bucket" type="text" autocomplete="off">
+      <label class="ob-s3" for="ob-prefix">Key prefix</label><input class="ob-s3" id="ob-prefix" type="text" placeholder="infratak-audit" autocomplete="off">
+      <label class="ob-s3" for="ob-ak">Access key</label><input class="ob-s3" id="ob-ak" type="text" autocomplete="off" placeholder="(leave blank to keep saved)">
+      <label class="ob-s3" for="ob-sk">Secret key</label><input class="ob-s3" id="ob-sk" type="password" autocomplete="new-password" placeholder="(leave blank to keep saved)">
+      <label for="ob-ret">Retention (days)</label><input id="ob-ret" type="number" min="365" value="365">
+      <label for="ob-logs">Also send logs</label><span><input id="ob-logs" type="checkbox"> TAK Server, sign-in, sshd/sudo, fail2ban</span>
+    </div>
+    <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn btn-primary" onclick="obSave()">Save</button>
+      <button class="btn" onclick="obTest()">Send test line</button>
+      <button class="btn" onclick="obShipNow()">Ship now</button>
+    </div>
+    <div id="ob-msg" style="margin-top:8px;font-size:12px;color:var(--text-dim)"></div>
+    <div id="ob-status" style="margin-top:10px;font-size:12px;font-family:'JetBrains Mono',monospace;white-space:pre-wrap"></div>
+  </div>
 </div>
 <script>
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
@@ -341,6 +368,58 @@ function pollMigrate(n){
     setTimeout(function(){pollMigrate(n+1);},4000);
   });
 }
-loadStatus();loadOptions();loadAssertions();loadAudit();loadBroker();
+function obShowMode(){
+  var m=document.getElementById('ob-mode').value;
+  Array.prototype.forEach.call(document.querySelectorAll('.ob-sys'),function(e){e.style.display=(m==='syslog')?'':'none';});
+  Array.prototype.forEach.call(document.querySelectorAll('.ob-s3'),function(e){e.style.display=(m==='s3objlock')?'':'none';});
+}
+function obMsg(t,bad){var e=document.getElementById('ob-msg');e.textContent=t;e.style.color=bad?'var(--red)':'var(--text-dim)';}
+function obRender(s){
+  var lg=s.logs||{};var out=[];
+  out.push('Audit: '+(s.enabled?'shipping':'not shipping')+' | mode '+s.mode+' | backlog '+s.backlog+' | sent '+s.shipped_total+(s.last_ship_ts?' | last '+s.last_ship_ts:'')+(s.last_error?' | ERROR '+s.last_error:''));
+  if(lg.wanted){
+    out.push('Logs: '+(lg.enabled?'shipping':'waiting (needs Hardened posture, W7 applied and a destination)')+' | sent '+(lg.shipped_total||0)+(lg.last_ship_ts?' | last '+lg.last_ship_ts:'')+(lg.last_error?' | ERROR '+lg.last_error:'')+(lg.paused_full?' | PAUSED: spool full':''));
+    var src=lg.sources||{};
+    Object.keys(src).forEach(function(k){var v=src[k];out.push('  '+k+': '+v.state+(v.state==='ok'?(' ('+v.lines_total+' lines)'):(' - '+(v.note||'')))); });
+  }
+  document.getElementById('ob-status').textContent=out.join('\n');
+}
+function loadOffbox(){
+  fetch('/api/hardening/offbox/status').then(function(r){return r.json();}).then(function(s){
+    document.getElementById('ob-mode').value=s.mode||'off';
+    var sy=s.syslog||{},s3=s.s3||{};
+    document.getElementById('ob-host').value=sy.host||'';document.getElementById('ob-port').value=sy.port||6514;document.getElementById('ob-tls').checked=(sy.tls!==false);
+    document.getElementById('ob-endpoint').value=s3.endpoint||'';document.getElementById('ob-region').value=s3.region||'';
+    document.getElementById('ob-bucket').value=s3.bucket||'';document.getElementById('ob-prefix').value=s3.prefix||'';
+    document.getElementById('ob-ret').value=s.retention_days||365;
+    document.getElementById('ob-logs').checked=!!(s.logs&&s.logs.wanted);
+    obShowMode();obRender(s);
+  }).catch(function(){document.getElementById('ob-status').textContent='Failed to load off-box status.';});
+}
+function obSave(){
+  var m=document.getElementById('ob-mode').value;
+  var body={mode:m,retention_days:parseInt(document.getElementById('ob-ret').value,10)||365,logs:document.getElementById('ob-logs').checked,
+    syslog:{host:document.getElementById('ob-host').value.trim(),port:parseInt(document.getElementById('ob-port').value,10)||6514,tls:document.getElementById('ob-tls').checked},
+    s3:{endpoint:document.getElementById('ob-endpoint').value.trim(),region:document.getElementById('ob-region').value.trim(),bucket:document.getElementById('ob-bucket').value.trim(),
+        prefix:document.getElementById('ob-prefix').value.trim(),access_key:document.getElementById('ob-ak').value.trim(),secret_key:document.getElementById('ob-sk').value}};
+  if(m!=='syslog')delete body.syslog;
+  if(m!=='s3objlock')delete body.s3;
+  if(m==='syslog'&&!body.syslog.host){obMsg('Enter the syslog host.',true);return;}
+  if(m==='s3objlock'&&!body.s3.bucket){obMsg('Enter the bucket.',true);return;}
+  fetch('/api/hardening/offbox/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(function(r){return r.json();}).then(function(d){
+    if(d.error){obMsg(d.error,true);return;}
+    document.getElementById('ob-ak').value='';document.getElementById('ob-sk').value='';
+    obMsg('Saved.');obRender(d.status||{});loadStatus();
+  }).catch(function(){obMsg('Save failed.',true);});
+}
+function obTest(){
+  fetch('/api/hardening/offbox/test',{method:'POST'}).then(function(r){return r.json();}).then(function(d){
+    obMsg(d.success?'Test line sent.':('Test failed: '+(d.error||'unknown')),!d.success);
+  }).catch(function(){obMsg('Test failed.',true);});
+}
+function obShipNow(){
+  fetch('/api/hardening/offbox/ship-now',{method:'POST'}).then(function(r){return r.json();}).then(function(d){obMsg('Flushed.');obRender(d.status||{});}).catch(function(){obMsg('Ship failed.',true);});
+}
+loadStatus();loadOptions();loadAssertions();loadAudit();loadBroker();loadOffbox();
 </script>
 {% endblock %}
