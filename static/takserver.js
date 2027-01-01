@@ -1780,7 +1780,8 @@ function validateUploadsForMode(){
   }
   // single_server and external_db both require the full combined package
   if(hasOnlySplitPackages()||pkg.some(function(p){return packageHasCore(p.filename)||packageHasDatabase(p.filename);})){
-    var modeLabel=(mode==='external_db')?'External DB':'One Server';
+    var modeLabel=(mode==='external_db')?'External DB':'One Server',archEl=document.getElementById('upload-area');
+    if(archEl&&archEl.getAttribute('data-arch')==='arm64')return{ok:false,message:'Upload the takserver-docker .zip from tak.gov. Core and database packages do not work on ARM64.'};
     return{ok:false,message:'You chose '+modeLabel+' but uploaded split packages (core and/or database). Upload the single combined takserver .deb/.rpm instead. Or switch to Split Server.'};
   }
   return{ok:true};
@@ -1800,7 +1801,7 @@ function updateUploadHint(){
     var html;
     if(isArm){
       // arm64 has no native TAK package — always the official Docker bundle.
-      html='<strong style="color:var(--text-secondary)">arm64 — container deploy:</strong><br>Required: <span style="color:var(--cyan)">takserver-docker-X.X-RELEASE-XX.zip</span> (official Docker bundle from tak.gov)<br><span style="color:var(--text-dim);font-size:11px">arm64 runs TAK Server in a container — .deb/.rpm are amd64-only. One Server only.</span>'+line2;
+      html='<strong style="color:var(--text-secondary)">Single server. Upload the takserver-docker .zip from tak.gov.</strong><br>Required: <span style="color:var(--cyan)">takserver-docker-X.X-RELEASE-XX.zip</span><br><span style="color:var(--text-dim);font-size:11px">Optional: .key</span>'+line2;
     }else if(mode==='two_server'){
       if(ubuntu)html='<strong style="color:var(--text-secondary)">Split server (Ubuntu) — from tak.gov:</strong><br>Required: <span style="color:var(--cyan)">takserver-database_X.X_all.deb</span> and <span style="color:var(--cyan)">takserver-core_X.X_all.deb</span><br>Optional: <span style="color:var(--text-secondary)">deb_policy.pol</span> + <span style="color:var(--text-secondary)">takserver-public-gpg.key</span>'+line2;
       else if(rocky)html='<strong style="color:var(--text-secondary)">Split server (Rocky/RHEL) — from tak.gov:</strong><br>Required: <span style="color:var(--cyan)">takserver-database</span> and <span style="color:var(--cyan)">takserver-core</span> .rpm<br>Optional: <span style="color:var(--text-secondary)">takserver-public-gpg.key</span>'+line2;
