@@ -55,7 +55,7 @@ class Box:
 def _run(box):
     log = []
 
-    def pkg_install(name, log_fn=None):
+    def pkg_install(name, log_fn=None, epel=False):
         box.pkg_calls += 1
         box.package = True
         return True, ''

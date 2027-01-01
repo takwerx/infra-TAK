@@ -463,10 +463,13 @@ def test_bootstrap_ensure_reissues_a_cert_the_current_ca_did_not_sign():
         '_tak_exec': lambda c: c,
         '_chmod_priv': lambda p, m: ran.append(f'chmod {oct(m)} {p}'),
         'subprocess': types.SimpleNamespace(run=lambda cmd, **k: ran.append(cmd) or types.SimpleNamespace(
-            returncode=0, stdout='', stderr='')),
+            returncode=0, stdout='', stderr=''), PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT),
     }
-    _load(['_local_bootstrap_cert_ensure'], ns)
-    ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True, join=os.path.join))
+    ns['TAK_CONTAINER'] = 'takserver'
+    _load(['_tak_jar_argv', '_local_bootstrap_cert_ensure'], ns)
+    # getuid: a non-root console (ops #2612 P1: _tak_jar_argv adds runuser only for root).
+    ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(exists=lambda p: True, join=os.path.join),
+                                     getuid=lambda: 1000)
     res = ns['_local_bootstrap_cert_ensure']({})
     assert res['success'] and res['regenerated'] and res['created'] and res['admin_flip_ok']
     assert any('makeCert.sh client cloudtak-svc-bootstrap' in c for c in ran)

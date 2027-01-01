@@ -216,7 +216,11 @@ _BLOCK_KEYS = frozenset((
 # with the same key and another value, even directly under our block, is theirs and stays.
 HARDEN_BANNER = 'smtpd_banner = $myhostname ESMTP'
 HARDEN_VRFY = 'disable_vrfy_command = yes'
-_HARDEN_EXACT = {'smtpd_banner': HARDEN_BANNER, 'disable_vrfy_command': HARDEN_VRFY}
+# ops #1103 (STIG postfix_prevent_unrestricted_relay): only this box and its Docker networks
+# (mynetworks) may hand mail to Postfix. The relay is send-only, so nobody else needs to.
+HARDEN_CLIENT = 'smtpd_client_restrictions = permit_mynetworks,reject'
+_HARDEN_EXACT = {'smtpd_banner': HARDEN_BANNER, 'disable_vrfy_command': HARDEN_VRFY,
+                 'smtpd_client_restrictions': HARDEN_CLIENT}
 # The banner the Postfix package writes into a stock main.cf ("... ESMTP $mail_name (Ubuntu)").
 _STOCK_BANNER_RE = re.compile(
     r'[ \t]*smtpd_banner[ \t]*=[ \t]*\$myhostname ESMTP \$mail_name(?: \([^)]*\))?[ \t]*')
@@ -275,6 +279,9 @@ def harden_lines(cf):
         out.append(HARDEN_BANNER)
     if not re.search(r'(?m)^[ \t]*disable_vrfy_command[ \t]*=', cf):
         out.append(HARDEN_VRFY)
+    # A client rule the operator wrote (even a different one) is theirs and stays.
+    if not re.search(r'(?m)^[ \t]*smtpd_client_restrictions[ \t]*=', cf):
+        out.append(HARDEN_CLIENT)
     return out
 
 
@@ -317,7 +324,7 @@ def ensure_hardening(ctx, plog=None):
             return False
         subprocess.run(ctx['_sudo_wrap'](['systemctl', 'reload', 'postfix']),
                        capture_output=True, text=True, timeout=60)
-        plog('✓ Postfix banner no longer names the software, VRFY off (ops #1103)')
+        plog('✓ Postfix banner no longer names the software, VRFY off, only this box and its Docker networks may send (ops #1103)')
         return True
     except Exception as e:
         plog(f'⚠ Postfix banner and VRFY skipped: {str(e)[:160]}')

@@ -92,10 +92,11 @@ def _facts_ns(java_text='', *, container=True, running=True, rc=0, fixed_tag=FIX
          '_sudo_wrap': lambda argv: list(argv),
          'TAK_CONTAINER': 'takserver',
          '_TEMURIN17_FIXED_TAG': fixed_tag,
+         '_TEMURIN25_FIXED_TAG': '25.0.5.1_2-jdk-ubi10-minimal',   # ops #2981
          '_host_arch': lambda: arch,
          '_JAVA_RUNTIME_RE': None, '_TEMURIN_JDK_TAG_RE': None, '_tak_java_img_cache': {'at': 0.0, 'data': None}}
     src = '\n'.join([_const('_TEMURIN_JDK_TAG_RE'), _const('_JAVA_RUNTIME_RE'),
-                     _cut('_temurin_tag_key'), _cut('_temurin17_fixed_tag'), _cut('_temurin_runtime_build'), _cut('_temurin_tag_build'),
+                     _cut('_temurin_tag_key'), _cut('_temurin17_fixed_tag'), _cut('_temurin_fixed_tag'), _cut('_temurin_runtime_build'), _cut('_temurin_tag_build'),
                      _cut('_tak_container_java_facts'), _cut('_tak_container_java_facts_cached'),
                      _const('_JAVA_IMAGE_HOW'), _cut('_java_image_items')])
     exec(compile(src, 'app.py', 'exec'), n)
@@ -162,7 +163,9 @@ def test_an_arm64_box_is_compared_with_the_same_pin_as_every_other_box():
 
 def test_another_java_line_or_vendor_claims_nothing():
     f = _facts_ns(JAVA_21)['_tak_container_java_facts']()
-    assert f['applicable'] and not f['stale']                       # a 21 is never "older" than 17
+    # a 21 is never "older" than 17; since ops #2981 the pin is chosen per major (17, 25) and a
+    # major we pin nothing for claims nothing
+    assert not f['applicable'] and not f['stale'] and f['readable']
     f = _facts_ns(JAVA_DEBIAN)['_tak_container_java_facts']()
     assert not f['applicable'] and not f['stale'] and f['readable']
 
@@ -286,11 +289,12 @@ def test_os_updates_answer_carries_the_docker_java_state():
          '_kernel_cve_banner': lambda r: None,
          '_java_restart_state': lambda: {'stale': [], 'sig': ''},
          '_tak_container_java_facts_cached': lambda: facts,
+         '_java_floor_state': lambda: {'applicable': False, 'action': ''},   # ops #2981
          '_JAVA_IMAGE_HOW': 'how'}
     exec(compile(_cut('os_updates_api'), 'app.py', 'exec'), n)
     ji = n['os_updates_api']()['java_image']
     assert ji == {'stale': True, 'running': '17.0.19+10', 'newest': '17.0.21+9',
-                  'sig': 'java-image@17.0.19+10>17.0.21+9', 'how': 'how'}
+                  'sig': 'java-image@17.0.19+10>17.0.21+9', 'how': 'how', 'security': False}
     facts.update(applicable=False, stale=True)        # not a Docker install: never shown
     assert n['os_updates_api']()['java_image']['stale'] is False
 

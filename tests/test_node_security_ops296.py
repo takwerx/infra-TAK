@@ -386,6 +386,7 @@ def _sweep(node_by_container, state, ps_rc=0, settings=None):
         '_postgres_security_items': lambda unknown: [],   # ops #754
         '_java_restart_items': lambda unknown: [],   # ops #963
         '_java_image_items': lambda unknown: [],   # ops #968
+        '_java_floor_items': lambda unknown: [],   # ops #2981
         '_postgres_remote_security_items': lambda unknown: [],   # ops #760
         '_detect_cloudtak_plugins': lambda: [],
         '_apply_security_identity': lambda i: i,
