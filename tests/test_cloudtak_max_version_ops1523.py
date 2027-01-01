@@ -51,7 +51,8 @@ APP = (REPO / 'app.py').read_text(encoding='utf-8')
 _FUNCS = {'_get_cloudtak_latest_release_tag', '_cloudtak_latest_tag_from_git',
           '_get_cloudtak_target_release_tag', '_cloudtak_newest_allowed_tag',
           '_get_cloudtak_version_info', '_cloudtak_tag_for_minio_store', '_cloudtak_needs_minio_hop',
-          '_cloudtak_tag_major', '_cloudtak_minio_hop_tag', '_cloudtak_version_is_newer'}
+          '_cloudtak_tag_major', '_cloudtak_minio_hop_tag', '_cloudtak_version_is_newer',
+          '_tak_build_is_5_8_105', '_cloudtak_max_version', '_cloudtak_guard_note'}
 
 
 def _top_level(name):
@@ -61,8 +62,9 @@ def _top_level(name):
     raise AssertionError(f'{name} not found in app.py')
 
 
-def _ns(installed=None):
-    """The lookup functions. `installed` is the CloudTAK version the box runs (None: no CloudTAK)."""
+def _ns(installed=None, tak=''):
+    """The lookup functions. `installed` is the CloudTAK version the box runs (None: no CloudTAK).
+    `tak` is the TAK Server package version on this host ('' = none; ops #1523 guard for 5.8-RELEASE105)."""
     tree = ast.parse(APP)
     body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in _FUNCS]
     assert {n.name for n in body} == _FUNCS
@@ -85,6 +87,8 @@ def _ns(installed=None):
           # then fail on the behaviour (14.6.0 offered), not on a missing name.
           'CLOUDTAK_MAX_VERSION': _top_level('CLOUDTAK_MAX_VERSION') if 'CLOUDTAK_MAX_VERSION' in APP else '99.0.0',
           'CLOUDTAK_MINIO_HOP_MAJOR': 13,
+          'CLOUDTAK_MAX_VERSION_TAK105': _top_level('CLOUDTAK_MAX_VERSION_TAK105'),
+          '_get_takserver_version_info': lambda: {'version': tak},
           'load_settings': lambda: {'update_channel': 'main'},
           '_sudo_wrap': lambda argv: argv,
           '_cloudtak_release_cache': {'tag': None, 'ts': 0}}
