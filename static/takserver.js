@@ -1707,6 +1707,9 @@ function initTakDeployModeUI(rootEl){
       '</div>',
       '</details>',
       '<div class="form-field" style="margin-bottom:12px"><label>App User Password</label><div style="position:relative"><input type="password" id="edb_password" placeholder="DB user password (leave blank to auto-generate)" autocomplete="off" style="width:100%;padding:8px 48px 8px 12px;background:#0a0e1a;border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-family:\'JetBrains Mono\',monospace;font-size:12px"><button type="button" id="edb-password-toggle" onclick="toggleSinglePassword(\'edb_password\',\'edb-password-toggle\')" style="position:absolute;right:10px;top:50%;transform:translateY(-50%);background:none;border:none;color:var(--text-dim);cursor:pointer;font-size:12px;font-family:JetBrains Mono,monospace">show</button></div></div>',
+      '<div class="form-field" style="margin-bottom:12px"><label>Database TLS</label><select id="edb_sslmode" onchange="var b=document.getElementById(\'edb_ca_box\');if(b)b.style.display=this.value===\'verify-full\'?\'block\':\'none\'" style="width:100%;padding:8px 12px;background:#0a0e1a;border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-size:12px"><option value="">Provider default (encrypted if the server offers it)</option><option value="verify-full">Check certificate and name (verify-full)</option></select></div>',
+      '<div id="edb_ca_box" style="display:none;margin-bottom:12px"><div class="form-field"><label>Provider CA certificate (PEM)</label><textarea id="edb_ssl_root_cert_pem" rows="5" placeholder="-----BEGIN CERTIFICATE-----" spellcheck="false" autocomplete="off" style="width:100%;padding:8px 12px;background:#0a0e1a;border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-family:\'JetBrains Mono\',monospace;font-size:11px"></textarea></div>',
+      '<p style="margin:4px 0 0;font-size:11px;color:var(--text-dim)">Paste the CA bundle of your provider. AWS RDS: the global bundle (truststore.pki.rds.amazonaws.com/global/global-bundle.pem). Azure: the DigiCert and Microsoft root CAs listed in the Azure Database TLS guide. Certificates only, never a private key. The endpoint must be the name on the server certificate: an IP address works only if the certificate has that IP. Test Connection checks this before Deploy. The setting applies at the next Deploy or TAK Server update.</p></div>',
       '<div style="margin:14px 0 10px;padding:12px;background:rgba(99,102,241,0.06);border:1px solid rgba(99,102,241,0.2);border-radius:8px">',
       '<div style="font-size:11px;color:var(--text-dim);margin-bottom:8px;text-transform:uppercase;letter-spacing:0.5px;font-weight:600">Provision Database — Admin Credentials</div>',
       '<div style="font-size:11px;color:var(--text-dim);margin-bottom:10px">Used once to create the app user and grant permissions. Not stored.</div>',
@@ -1887,7 +1890,9 @@ function collectTakDeploymentConfigFromForm(){
         port:parseInt((document.getElementById('edb_port')||{}).value||'5432',10),
         name:(document.getElementById('edb_name')||{}).value||'cot',
         user:(document.getElementById('edb_user')||{}).value||'martiuser',
-        password:(document.getElementById('edb_password')||{}).value||''
+        password:(document.getElementById('edb_password')||{}).value||'',
+        sslmode:(document.getElementById('edb_sslmode')||{}).value||'',
+        ssl_root_cert_pem:(document.getElementById('edb_ssl_root_cert_pem')||{}).value||''
       }
     };
 }
@@ -1931,6 +1936,10 @@ function populateTakDeploymentConfigForm(cfg){
     set('edb_name',edb.name||'cot');
     set('edb_user',edb.user||'martiuser');
     set('edb_password',edb.password);
+    set('edb_sslmode',edb.sslmode||'');
+    set('edb_ssl_root_cert_pem',edb.ssl_root_cert_pem||'');
+    var caBox=document.getElementById('edb_ca_box');
+    if(caBox){caBox.style.display=(edb.sslmode==='verify-full')?'block':'none';}
     toggleTwoServerAuthInputs('one');
     toggleTwoServerAuthInputs('two');
     toggleServerTwoLocal();
@@ -2042,6 +2051,7 @@ async function openTakDbFirewall(){
       var cfg=collectTakDeploymentConfigFromForm();
       var r=await fetch('/api/takserver/two-server/open-db-firewall',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config:cfg})});
       var d=await r.json();
+      if(window.linksReload)window.linksReload();
       if(!d.success)throw new Error(d.error||'Failed');
       if(msg){msg.textContent='✓ '+(d.message||'Server One ready');msg.style.color='var(--green)';}
       return d;
@@ -2135,6 +2145,7 @@ async function deployTakServerOne(){
       var cfg=collectTakDeploymentConfigFromForm();
       var r=await fetch('/api/takserver/two-server/deploy-server-one',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config:cfg})});
       var d=await r.json();
+      if(window.linksReload)window.linksReload();
       if(!d.success)throw new Error(d.error||'Deploy failed');
       if(d.db_password_captured){
         if(msg){msg.textContent='✓ Server One ready. DB password captured automatically. Move to step 5 (Deploy Server Two).';msg.style.color='var(--green)';}

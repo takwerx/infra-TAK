@@ -35,6 +35,15 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-10-30 on test12 (Authentik 2026.8.5): a user created in Authentik can bind straight away, but the outpost's search returns no entry or no groups for it, with the log line `User with pk is not in local cache`. In two clean runs the user and groups showed up on their own after about 2 minutes and about 4 minutes 20 seconds. No restart was needed.
 - A restart of `authentik-ldap-1` forces the refresh but drops LDAP for 10-30 seconds, so infra-TAK does not do it for this.
 
+## Authentik: SCIM source group members
+
+- ✅ verified 2026-12-31 on test12: a SCIM `PATCH` on `/source/scim/<slug>/v2/Groups/<id>` with `op: replace`, `path: members` answers 200, but the group membership does not change. `op: add` and `op: remove` on `members` do change it. The official docs and the Authentik source were not checked.
+
+## Authentik: the name of a SCIM source user
+
+- ✅ verified 2026-12-31 on test12 (Authentik 2026.8.7): the user's name is `name.formatted`. A source property mapping that returns `name` replaces it, at once on the next `PUT` or `PATCH` of that user. A mapping that returns no `name` leaves the next send to set `name.formatted` again.
+- ✅ verified 2026-12-31 on test12 (Authentik 2026.8.7): a `PATCH` with only `name.familyName` answers 200, but saves nothing (stored SCIM data and user name do not change). A `PUT`, a `PATCH` of the whole `name` object, or `name.familyName` together with `displayName` in one `PATCH` is saved.
+
 ## Authentik: updates across release families (the upgrade step)
 
 **Source (official):** upstream `lifecycle/migrate.py` (`ensure_allowed_version`, `VERSION_FAMILY_PREVIOUS`): 2026.8 starts only on a database from 2026.8 or 2026.5. Release notes per patch: https://docs.goauthentik.io/releases/2026.5#fixed-in-202659 (the 2026.5.9 release is a same-minor patch). A box on 2026.2.x or older therefore stops at `AUTHENTIK_UPGRADE_STEPS` first and takes the pin on its second Update press.
@@ -72,6 +81,27 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-03 on ubuntu-22.04 (fail2ban-regex with the filter the console wrote): v4.15.0 writes only the secure forms of the failed sign-in lines, `Auth failed: unknown user "NAME" from ADDR (secure)` and `... wrong password for user ...`. The plain forms and `JOIN rejected ... (not authenticated)` are gone (source, not seen from a phone). A filter that ends at `from <HOST>:\d+` sees none of them. `Auth lockout:` lines are written too and are not counted by the filter. Past a per-address and a whole-server budget the lines are only counted, with one summary a minute.
 - ✅ verified 2026-12-03 on all three boxes: the release asset digests GitHub shows equal `SHA256SUMS` and equal the SHA-256 of the downloaded files; `mrtranscribe-linux-*` are byte-identical in v4.9.1 and v4.15.0; the tag is a lightweight, unsigned tag and the updater's signing key is empty (`updater.go`), so our pin of tag plus SHA-256 is the only integrity check.
 - Not verified: old phone apps. The v4.15.0 notes list the minimum versions that still sign in (Android 3.16.4, ATAK plugin 1.2, iOS 1.0.1, Gateway app 1.5); older apps cannot sign in after the update.
+
+## MeshRelay v4.25.0: body cam uploads from a handset through Caddy
+
+**Source (official):** the project's docs/HANDSET_VIDEO.md, sections 2 and 6, at tag v4.25.0; https://caddyserver.com/docs/caddyfile/options#timeouts.
+
+- A handset sends a recording (up to 2 GB) with `PUT /handset-upload` to the dashboard host, with a one-time token and no session. The app may pause for radio traffic, 55 seconds at most; the server gives up after 90 seconds without a byte.
+- ✅ verified 2026-12-30 with the official builds on a workstation (macOS arm64; the MeshRelay site block this module writes; a test program as client and as server behind Caddy; HTTP/1.1 and HTTP/2): Caddy 2.11.9 hands the body on as it arrives. 2 GB passes. A pause of 55 and of 58 seconds passes; one of 62 and of 75 seconds is cut at 60 seconds (504 on HTTP/1.1, 502 on HTTP/2). Caddy 2.11.4 cuts none of them. With `servers { timeouts { read_body_idle 120s } }` 2.11.9 cuts none of them either.
+- ✅ verified 2026-12-30, same setup with the v4.25.0 server built from its tag behind Caddy 2.11.9 and a stand-in for Authentik: PUT without a good token is answered by MeshRelay (401, JSON) at once, also when the client announces 2 GB. GET and POST on that path, `/handset-upload/`, `/handset-uploadx`, `/handset-upload/../api/users` and the video routes under `/api/` go to the sign-in.
+- The recordings wait in `/var/lib/meshrelay/handset_video`: 8 GB at most (`handset_video_spool_max_mb`), and no upload starts that would leave less than 1 GB free. They are removed 10 minutes after the download, after 24 hours, and at a restart, so an Update or a Rollback drops the ones that are waiting (the handset keeps its own).
+- A Caddy reload ends uploads that are running after `grace_period` (10 s). The admin chooses the recording again. Read in the source and docs, not run.
+- Not verified: a real handset.
+
+## MeshRelay web guests through Caddy
+
+**Source (official):** the project's docs/WEB_GUESTS.md and `web_guest.go` at tag v4.25.0.
+
+- Off by default. An administrator opens it on the console's MeshRelay page (`meshrelay_guest_page` in `settings.json`; only `true` is on). While it is off, or MeshRelay is older than v4.17.0, the site has no guest block and the paths stay behind the sign-on.
+- The guest page (v4.17.0 and later) uses GET `/guest`, `/guest/guest.js`, `/guest/guest-worklet.js`, `/guest/guest.css`, `/guest/logo.png` and one WebSocket, `/ws/guest`. Sign-in with the event's code, audio, push-to-talk and position all go over the socket. It uses no `/api/` route.
+- ✅ verified 2026-12-30 on a workstation (macOS arm64; Caddy 2.11.9, the site block this module writes, the v4.25.0 server built from its tag, a stand-in for Authentik; a test program, not a browser): two guests join an event with its code through `/ws/guest`, and what one says arrives at the other. A wrong code is refused by MeshRelay inside the socket. A plain GET on `/ws/guest` gets MeshRelay's 400. POST on both paths, `/guestx`, `/guest/../api/users`, `/ws/dispatch` and `/api/guest-events` go to the sign-in.
+- ✅ verified 2026-12-30, same setup: Caddy 2.11.9 does not announce WebSockets over HTTP/2 (no SETTINGS_ENABLE_CONNECT_PROTOCOL), so a browser starts this socket with a GET over HTTP/1.1, which is what the matcher names.
+- Not verified: a phone's browser with microphone and location.
 
 ## Redis (Authentik's legacy `redis` service): no downgrade over a newer dump
 
@@ -356,6 +386,11 @@ Official: none found. This comes from one box (Rocky-9-EC2-Base-9.9-20261112.0, 
 - ✅ verified Wed Dec 23, 2026 on the x86 box: an older Node-RED image (`nodered/node-red:4.0`, Node-RED 4.0.9, Node 20.19.0, ws 7.5.10) with no `nodeWs` in `settings.js`: `nodered/deploy.sh --no-pull` adds `nodeWs`, the container stays healthy, answers HTTP 200 on 1880 and logs no error.
 - **Assumed, not seen (no Skydio drone or real token was available):** that a live stream plays through MediaMTX with the on-demand regex path; the websocket authentication header name; the shape of `media_files` and `marker_details`; the trajectory and battery formats; how ATAK draws the `<sensor>` element. Replace each line here with a `verified` line after a test with a real token.
 - Not verified: a drone on a relay-only network with the real Skydio cloud; the websocket connection cap per token.
+
+## TAK Server package: owner and mode of the cert files (ops #3048)
+
+- ✅ verified Wed Dec 30, 2026 (read from `takserver_5.8-RELEASE116_all.deb`): `certs/config.cfg`, `cert-metadata.sh` and the cert scripts are in the archive as `0674 tak:tak`. The install script then sets `certs/*.sh` to `500` and `cert-metadata.sh` to `600`. `config.cfg` stays group-writable.
+- A check on these files must accept write access for group `tak`. A check that refuses every group-writable file stops certificate creation on a new install.
 
 ## Customer states: what Update does to a box that is not "the last release, built by us"
 

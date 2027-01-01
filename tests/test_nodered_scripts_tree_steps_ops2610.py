@@ -130,6 +130,7 @@ def _gate_script(box, live):
     return '\n'.join([
         'REPO_DIR=%s' % ROOT,
         head,
+        'NR_WORK=%s' % box.top,                  # ops #3018: the scratch folder of the run
         'NR_CTX_GLOBAL=%s' % live_f,
         'NR_CTX_FLOW_CFG=%s' % (box.top / 'nr_ctx_flow_cfg.json'),
         _func(DEPLOY, '_ctx_lock'),
