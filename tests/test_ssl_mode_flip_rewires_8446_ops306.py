@@ -97,7 +97,8 @@ def test_a_failing_install_does_not_raise_into_the_request():
 def test_the_ssl_mode_route_calls_the_helper_after_reloading_caddy():
     route = _segment('caddy_set_ssl_mode')
     assert '_rewire_8446_after_acme_flip()' in route
-    assert route.index('_caddy_reload_checked') < route.index('_rewire_8446_after_acme_flip()')
+    # The reload is in _caddy_apply_ssl_mode(), which returns only once Caddy took the change.
+    assert route.index('_caddy_apply_ssl_mode') < route.index('_rewire_8446_after_acme_flip()')
 
 
 # --- the diagnostics report says when 8446 presents a certificate nothing public trusts ------

@@ -22,6 +22,7 @@ import os
 import pathlib
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -214,11 +215,28 @@ def _agent_ns(h, scp_ok=True, probe=None):
         load_settings=lambda: {}, _fedhub_caddy_source_ip=lambda s: '203.0.113.5',
         _remotedb_host_port_from_tak_settings=lambda: ('db', 5432),
         _remote_healthagent_fw_step=lambda port, ip: 'true && ',
-        hashlib=__import__('hashlib'))
-    for fn in ('_fw_warn_text', '_s1_stage_health_agent', '_deploy_health_agent_to_server_one',
-               '_refresh_health_agent_on_server_one'):
+        hashlib=__import__('hashlib'),
+        # The agent's sign-in: the deploy and the Update also make and install its token file.
+        json=__import__('json'), secrets=__import__('secrets'), threading=__import__('threading'),
+        ipaddress=__import__('ipaddress'), CONFIG_DIR=tempfile.mkdtemp(prefix='ops1882-config-'))
+    _made_config_dirs.append(ns['CONFIG_DIR'])
+    for name in ('_GD_AGENT_TOKEN_RE', '_gd_agent_token_lock', '_gd_agent_install_lock'):
+        exec(_assign_src(name), ns)
+    for fn in ('_fw_warn_text', '_s1_stage_health_agent', '_gd_agent_token', '_gd_agent_conf_text',
+               '_gd_agent_conf_install_sh', '_s1_health_agent_state', '_gd_agent_conf_for',
+               '_deploy_health_agent_to_server_one', '_refresh_health_agent_on_server_one'):
         exec(compile(_src(fn), 'app.py', 'exec'), ns)
     return ns, scp, probes
+
+
+_made_config_dirs = []
+
+
+@pytest.fixture(autouse=True, scope='module')
+def _remove_the_config_dirs():
+    yield
+    for d in _made_config_dirs:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 S1 = {'host': '203.0.113.9', 'ssh_user': 'rocky'}
@@ -350,11 +368,19 @@ def _has_release_in_finally(fn_node):
     'mediamtx_recovery',              # Patch web editor
     '_deploy_health_agent_to_server_one',
     '_refresh_health_agent_on_server_one',
-    'run_guarddog_deploy',
     'run_cloudtak_deploy',
 ))
 def test_the_folder_is_removed_in_a_finally(fname):
     assert _has_release_in_finally(_func(fname)), f'{fname} must remove the staging folder in a finally'
+
+
+def test_the_guard_dog_deploy_stages_the_health_agent_through_the_one_helper():
+    """run_guarddog_deploy had its own copy of the health agent install, with its own staging
+    folder. It calls _deploy_health_agent_to_server_one now (checked above), so it makes no
+    staging folder of its own that it could leave behind."""
+    src = _src('run_guarddog_deploy')
+    assert '_deploy_health_agent_to_server_one(' in src
+    assert '_s1_stage_health_agent(' not in src and '_module_stage_dir(' not in src
 
 
 def test_the_authentik_deploy_caller_removes_the_folder_in_a_finally():

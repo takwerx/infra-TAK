@@ -616,7 +616,12 @@ def deploy(ctx, job, params):
                     ctx['_get_authentik_env_value'](s, 'AUTHENTIK_BOOTSTRAP_TOKEN'))
         if fqdn and ak_token:
             plog('  Configuring Authentik for TAK Video Restreamer...')
-            ctx['_ensure_authentik_tvr_app'](fqdn, ak_token, plog=plog, settings=s)
+            if not ctx['_ensure_authentik_tvr_app'](fqdn, ak_token, plog=plog, settings=s):
+                # ops #2925: a provider with no application makes the stream.<domain> site answer 404.
+                plog("✗ TAK Video Restreamer runs, but the Authentik application 'TAK Video Restreamer' was not made.")
+                plog('  The site answers 404 until it exists. Run Deploy again when Authentik is healthy.')
+                job.update({'running': False, 'complete': False, 'error': True})
+                return
         else:
             plog('  Authentik not configured — skipping proxy provider setup.')
 

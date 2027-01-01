@@ -27,7 +27,7 @@ import re
 
 from test_dns_precheck_ops125 import BOX, TEMPLATE, TYPO, _gate, _load, _resolver, _row, _settings
 
-GATEWAY = '20.51.7.9'     # the cloud gateway the names point at
+GATEWAY = '203.0.113.9'     # the cloud gateway the names point at
 NAME = 'infratak.cmd.takserver.us'
 NAMES = {NAME: [GATEWAY], 'takserver.cmd.takserver.us': [GATEWAY]}
 

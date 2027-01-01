@@ -60,7 +60,7 @@ def test_pin_is_the_address_caddy_binds_for_9997():
 
 def test_pin_falls_back_to_the_primary_address_when_server_ip_is_not_on_a_nic():
     # NAT / cloud box: settings.server_ip is the public address, which Caddy cannot bind
-    pin = _ns()['_cloudtak_video_host_pin']({'fqdn': 'nuc.example.com', 'server_ip': '47.153.3.83'})
+    pin = _ns()['_cloudtak_video_host_pin']({'fqdn': 'nuc.example.com', 'server_ip': '203.0.113.83'})
     assert pin == f'video.nuc.example.com:{LOCAL_NIC}'
 
 
@@ -109,18 +109,18 @@ def _override(pin):
 
 def test_override_pins_video_name_in_api_only(monkeypatch):
     import socket
-    monkeypatch.setattr(socket, 'gethostbyname', lambda h: '129.146.3.144')   # the relay
+    monkeypatch.setattr(socket, 'gethostbyname', lambda h: '203.0.113.144')   # the relay
     doc = yaml.safe_load(_override(f'video.nuc.example.com:{LOCAL_NIC}'))
     api = doc['services']['api']['extra_hosts']
     assert f'video.nuc.example.com:{LOCAL_NIC}' in api
     # the TAK Server name keeps resolving the way it did
-    assert 'takserver.nuc.example.com:129.146.3.144' in api
+    assert 'takserver.nuc.example.com:203.0.113.144' in api
     for svc in ('events', 'media'):
         assert not any(h.startswith('video.') for h in doc['services'][svc]['extra_hosts'])
 
 
 def test_override_without_a_pin_is_unchanged(monkeypatch):
     import socket
-    monkeypatch.setattr(socket, 'gethostbyname', lambda h: '129.146.3.144')
+    monkeypatch.setattr(socket, 'gethostbyname', lambda h: '203.0.113.144')
     doc = yaml.safe_load(_override(''))
     assert not any(h.startswith('video.') for h in doc['services']['api']['extra_hosts'])

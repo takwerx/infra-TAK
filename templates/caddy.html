@@ -54,9 +54,9 @@
 {% block content %}<div class="main">
 <div class="status-banner">
 {% if caddy.installed and caddy.running %}
-<div class="status-info"><div class="status-logo-wrap"><img src="{{ caddy_logo_url }}" alt="" class="status-logo"></div><div><div class="status-text" style="color:var(--green)">Running</div><div class="status-detail">Caddy is active{% if settings.get('fqdn') %} · {{ settings.get('fqdn') }}{% endif %}{% if caddy_version %} · {{ caddy_version }}{% endif %}{% if caddy_update_available %} · <span style="color:var(--cyan)">update available</span>{% elif caddy_update_check_failed %} · <span style="color:var(--yellow)" title="The package manager could not say whether a Caddy update is available">update check failed</span>{% endif %}</div><div style="font-family:'JetBrains Mono',monospace;font-size:10px;margin-top:4px;color:{% if cert_days_fmt %}{% if cert_days_color == 'green' %}var(--green){% elif cert_days_color == 'yellow' %}var(--yellow){% elif cert_days_color == 'red' %}var(--red){% else %}var(--text-dim){% endif %}{% else %}var(--text-dim){% endif %}">Cert: {% if cert_days_fmt %}{{ cert_days_fmt }}{% else %}—{% endif %}</div></div></div>
+<div class="status-info"><div class="status-logo-wrap"><img src="{{ caddy_logo_url }}" alt="" class="status-logo"></div><div><div class="status-text" style="color:var(--green)">Running</div><div class="status-detail">Caddy is active{% if settings.get('fqdn') %} · {{ settings.get('fqdn') }}{% endif %}{% if caddy_version %} · {{ caddy_version }}{% endif %}{% if caddy_update_available %} · <span style="color:var(--cyan)">update available</span>{% elif caddy_update_check_failed %} · <span style="color:var(--yellow)" title="The package manager could not say whether a Caddy update is available">update check failed</span>{% endif %}</div><div style="font-family:'JetBrains Mono',monospace;font-size:10px;margin-top:4px;color:{% if cert_days_fmt %}{% if cert_days_color == 'green' %}var(--green){% elif cert_days_color == 'yellow' %}var(--yellow){% elif cert_days_color == 'red' %}var(--red){% else %}var(--text-dim){% endif %}{% else %}var(--text-dim){% endif %}">Cert: {% if settings.get('ssl_mode') == 'internal' %}this server's own CA (Caddy renews){% elif cert_days_fmt %}{{ cert_days_fmt }}{% else %}—{% endif %}</div></div></div>
 {% elif caddy.installed %}
-<div class="status-info"><div class="status-logo-wrap"><img src="{{ caddy_logo_url }}" alt="" class="status-logo"></div><div><div class="status-text" style="color:var(--red)">{% if caddy_last_action and not caddy_last_action.ok %}{{ caddy_last_action.action|capitalize }} failed{% else %}Stopped{% endif %}</div><div class="status-detail">Caddy is installed but not running{% if caddy_version %} · {{ caddy_version }}{% endif %}{% if caddy_update_available %} · <span style="color:var(--cyan)">update available</span>{% elif caddy_update_check_failed %} · <span style="color:var(--yellow)" title="The package manager could not say whether a Caddy update is available">update check failed</span>{% endif %}</div>{% if caddy_last_action and not caddy_last_action.ok %}<div id="caddy-last-action" style="font-family:'JetBrains Mono',monospace;font-size:11px;margin-top:6px;color:var(--red);white-space:pre-wrap;word-break:break-word">{{ caddy_last_action.detail }}</div><details style="margin-top:4px"><summary style="cursor:pointer;font-family:'JetBrains Mono',monospace;font-size:10px;color:var(--text-dim)">full output · journalctl -u caddy -n 50</summary><pre style="font-family:'JetBrains Mono',monospace;font-size:10px;color:var(--text-secondary);white-space:pre-wrap;word-break:break-word;margin:6px 0 0;max-height:220px;overflow:auto">{{ caddy_last_action.output }}</pre></details>{% endif %}<div style="font-family:'JetBrains Mono',monospace;font-size:10px;margin-top:4px;color:var(--text-dim)">Cert: {% if cert_days_fmt %}{{ cert_days_fmt }}{% else %}—{% endif %}</div></div></div>
+<div class="status-info"><div class="status-logo-wrap"><img src="{{ caddy_logo_url }}" alt="" class="status-logo"></div><div><div class="status-text" style="color:var(--red)">{% if caddy_last_action and not caddy_last_action.ok %}{{ caddy_last_action.action|capitalize }} failed{% else %}Stopped{% endif %}</div><div class="status-detail">Caddy is installed but not running{% if caddy_version %} · {{ caddy_version }}{% endif %}{% if caddy_update_available %} · <span style="color:var(--cyan)">update available</span>{% elif caddy_update_check_failed %} · <span style="color:var(--yellow)" title="The package manager could not say whether a Caddy update is available">update check failed</span>{% endif %}</div>{% if caddy_last_action and not caddy_last_action.ok %}<div id="caddy-last-action" style="font-family:'JetBrains Mono',monospace;font-size:11px;margin-top:6px;color:var(--red);white-space:pre-wrap;word-break:break-word">{{ caddy_last_action.detail }}</div><details style="margin-top:4px"><summary style="cursor:pointer;font-family:'JetBrains Mono',monospace;font-size:10px;color:var(--text-dim)">full output · journalctl -u caddy -n 50</summary><pre style="font-family:'JetBrains Mono',monospace;font-size:10px;color:var(--text-secondary);white-space:pre-wrap;word-break:break-word;margin:6px 0 0;max-height:220px;overflow:auto">{{ caddy_last_action.output }}</pre></details>{% endif %}<div style="font-family:'JetBrains Mono',monospace;font-size:10px;margin-top:4px;color:var(--text-dim)">Cert: {% if settings.get('ssl_mode') == 'internal' %}this server's own CA (Caddy renews){% elif cert_days_fmt %}{{ cert_days_fmt }}{% else %}—{% endif %}</div></div></div>
 {% else %}
 <div class="status-info"><div class="status-logo-wrap"><img src="{{ caddy_logo_url }}" alt="" class="status-logo"></div><div><div class="status-text" style="color:var(--text-dim)">Not Installed</div><div class="status-detail">Set up a domain for full functionality</div></div></div>
 {% endif %}
@@ -88,7 +88,7 @@
 </div>
 <div class="section-title">DNS Check</div>
 <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:24px">
-<div style="font-size:12px;color:var(--text-dim);margin-bottom:12px;line-height:1.5">Each name's A record, as this server resolves it, compared with this server's address. {% if settings.get('ssl_mode') == 'custom' %}With a custom certificate your names can point to a gateway or proxy instead of this server.{% else %}Let's Encrypt can only issue a certificate for a name that points here.{% endif %}</div>
+<div style="font-size:12px;color:var(--text-dim);margin-bottom:12px;line-height:1.5">Each name's A record, as this server resolves it, compared with this server's address. {% if settings.get('ssl_mode') == 'custom' %}With a custom certificate your names can point to a gateway or proxy instead of this server.{% elif settings.get('ssl_mode') == 'internal' %}With this server's own CA nothing is asked of the internet: a name only has to resolve here on the devices that open it (your network's DNS server, or each device's hosts file). A name this server cannot resolve still gets its certificate.{% else %}Let's Encrypt can only issue a certificate for a name that points here.{% endif %}</div>
 <div id="dns-check-box">Checking…</div>
 <div style="margin-top:14px"><button id="dns-recheck-btn" class="control-btn">↻ Recheck</button></div>
 </div>
@@ -146,7 +146,7 @@ Rotating backs up the current value and Caddyfile, writes the new Caddyfile, che
 <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:24px">
 {% set _sslmode = settings.get('ssl_mode','') %}
 <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;padding:10px 0">
-<input type="radio" name="ssl-mode" value="fqdn" {% if _sslmode != 'custom' %}checked{% endif %} onchange="toggleSslMode()" style="margin-top:3px">
+<input type="radio" name="ssl-mode" value="fqdn" {% if _sslmode not in ('custom', 'internal') %}checked{% endif %} onchange="toggleSslMode()" style="margin-top:3px">
 <div><div style="font-weight:600;color:var(--text-primary)">Automatic (Let's Encrypt)</div>
 <div style="font-size:12px;color:var(--text-dim);margin-top:2px">Caddy obtains and renews a free trusted certificate over ACME. Requires the box to be reachable from the internet on port 80/443.</div></div>
 </label>
@@ -155,6 +155,20 @@ Rotating backs up the current value and Caddyfile, writes the new Caddyfile, che
 <div><div style="font-weight:600;color:var(--text-primary)">Custom Certificate <span style="font-size:11px;color:var(--text-dim);font-weight:400">— bring your own (commercial / enterprise PKI)</span></div>
 <div style="font-size:12px;color:var(--text-dim);margin-top:2px">Upload your own full-chain certificate + private key (PEM). Applied to all subdomains — use a wildcard (e.g. <code style="background:rgba(255,255,255,.05);padding:1px 5px;border-radius:3px">*.{{ settings.get('fqdn','') }}</code>). For domains behind a corporate WAF/gateway where ACME can't reach.</div></div>
 </label>
+<label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;padding:10px 0;border-top:1px solid var(--border)">
+<input type="radio" name="ssl-mode" value="internal" {% if _sslmode == 'internal' %}checked{% endif %} onchange="toggleSslMode()" style="margin-top:3px">
+<div><div style="font-weight:600;color:var(--text-primary)">This Server's Own CA <span style="font-size:11px;color:var(--text-dim);font-weight:400">— lab / closed network, no public name</span></div>
+<div style="font-size:12px;color:var(--text-dim);margin-top:2px">Caddy makes its own certificate authority and issues and renews every subdomain's certificate itself. Nothing is asked of the internet. Each device that opens these sites trusts them once its root certificate is installed. TAK Server's 8446 keeps its own certificate, so enrolling phones by QR needs Let's Encrypt or a custom certificate instead.</div></div>
+</label>
+<div id="local-ca-panel" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border);{% if _sslmode != 'internal' %}display:none{% endif %}">
+<div id="local-ca-status" style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);margin-bottom:16px;line-height:1.6">{% if _sslmode == 'internal' %}Reading the root certificate…{% else %}Not in use on this box.{% endif %}</div>
+<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+<a id="local-ca-download" href="/api/caddy/local-ca/root.crt" class="control-btn" style="text-decoration:none;{% if _sslmode != 'internal' %}display:none{% endif %}">Download root certificate</a>
+<button onclick="applyLocalCa()" id="apply-local-ca-btn" style="padding:10px 24px;background:linear-gradient(135deg,#1e40af,#0e7490);color:#fff;border:none;border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;cursor:pointer;{% if _sslmode == 'internal' %}display:none{% endif %}">Switch to this server's own CA</button>
+<span id="apply-local-ca-status" style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);line-height:1.5"></span>
+</div>
+<div style="font-size:11px;color:var(--text-dim);margin-top:12px;line-height:1.6">Install the root once on each device: Windows — double-click it, Install Certificate, Local Machine, "Trusted Root Certification Authorities"; macOS — open it in Keychain Access and set it to Always Trust; Ubuntu and Debian — copy it to /usr/local/share/ca-certificates/ (ending in .crt) and run <code>sudo update-ca-certificates</code>; Rocky and RHEL — copy it to /etc/pki/ca-trust/source/anchors/ and run <code>sudo update-ca-trust</code>; iOS — open the file, install the profile under Settings › General › VPN &amp; Device Management, then turn on full trust under Settings › General › About › Certificate Trust Settings; Android — Settings › Security › Encryption &amp; credentials › Install a certificate › CA certificate. On Android, browsers use a CA installed this way but most apps ignore it, ATAK among them: ATAK trusts TAK Server through its own enrollment, not through this root. Firefox on Linux keeps its own list: import the root there under Settings › Privacy &amp; Security › Certificates. Compare its SHA-256 fingerprint with the one above.</div>
+</div>
 <div id="custom-cert-panel" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border);{% if _sslmode != 'custom' %}display:none{% endif %}">
 <div id="custom-cert-status" style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);margin-bottom:16px">Checking current certificate…</div>
 <div id="custom-cert-atak" role="alert" style="display:none;margin:-4px 0 16px;padding:12px 14px;background:rgba(239,68,68,0.10);border:1px solid rgba(239,68,68,0.45);border-radius:8px;color:var(--red);font-size:12px;line-height:1.5"></div>
@@ -175,9 +189,9 @@ Rotating backs up the current value and Caddyfile, writes the new Caddyfile, che
 <button onclick="applyAutoMode()" id="apply-auto-btn" style="padding:10px 24px;background:linear-gradient(135deg,#1e40af,#0e7490);color:#fff;border:none;border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;cursor:pointer">Switch to automatic HTTPS</button>
 <span id="apply-auto-status" style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);line-height:1.5"></span>
 </div>
-<div style="font-size:11px;color:var(--text-dim);margin-top:12px;line-height:1.5">Stops serving your uploaded certificate and lets Caddy obtain &amp; renew Let's Encrypt certs again. Requires DNS pointing here and ports 80/443 reachable from the internet.</div>
+<div style="font-size:11px;color:var(--text-dim);margin-top:12px;line-height:1.5">Stops serving the current certificate and lets Caddy obtain &amp; renew Let's Encrypt certs again. Requires DNS pointing here and ports 80/443 reachable from the internet.</div>
 </div>
-<div id="acme-ca-panel" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border);{% if _sslmode == 'custom' %}display:none{% endif %}">
+<div id="acme-ca-panel" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border);{% if _sslmode in ('custom', 'internal') %}display:none{% endif %}">
 <div style="display:flex;align-items:center;justify-content:space-between;cursor:pointer" onclick="toggleAcmeCa()">
 <div><div style="font-weight:600;color:var(--text-primary);font-size:13px">Certificate Authority <span style="font-size:11px;color:var(--text-dim);font-weight:400">— advanced</span></div>
 <div id="acme-ca-summary" style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);margin-top:4px">Checking…</div></div>
@@ -243,7 +257,7 @@ Rotating backs up the current value and Caddyfile, writes the new Caddyfile, che
 <div style="text-align:center;margin-bottom:24px">
 <div style="font-size:36px;margin-bottom:12px">🌐</div>
 <div style="font-family:'JetBrains Mono',monospace;font-size:16px;font-weight:600;color:var(--text-secondary)">Configure a Domain Name</div>
-<div style="font-size:13px;color:var(--text-dim);margin-top:8px;max-width:500px;margin-left:auto;margin-right:auto;line-height:1.5">Enter your domain, then choose how TLS certificates are issued. Automatic uses Let's Encrypt; Custom serves your own certificate (for domains behind a corporate WAF/gateway where ACME can't reach).</div>
+<div style="font-size:13px;color:var(--text-dim);margin-top:8px;max-width:500px;margin-left:auto;margin-right:auto;line-height:1.5">Enter your domain, then choose how TLS certificates are issued. Automatic uses Let's Encrypt; Custom serves your own certificate (for domains behind a corporate WAF/gateway where ACME can't reach); This Server's Own CA issues them on this box, for a lab or a closed network.</div>
 </div>
 <div style="max-width:680px;margin:0 auto">
 <label class="input-label">Base Domain</label>
@@ -259,6 +273,11 @@ Rotating backs up the current value and Caddyfile, writes the new Caddyfile, che
 <input type="radio" name="setup-ssl-mode" value="custom" onchange="toggleSetupSslMode()" style="margin-top:3px">
 <div><div style="font-weight:600;color:var(--text-primary);font-size:14px">Custom Certificate <span style="font-size:11px;color:var(--text-dim);font-weight:400">— bring your own (no ACME)</span></div>
 <div style="font-size:12px;color:var(--text-dim)">Upload a full-chain PEM + key, applied to all subdomains. Use a wildcard (e.g. *.yourdomain.com). Caddy never attempts Let's Encrypt.</div></div>
+</label>
+<label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;padding:8px 0;border-top:1px solid var(--border)">
+<input type="radio" name="setup-ssl-mode" value="internal" onchange="toggleSetupSslMode()" style="margin-top:3px">
+<div><div style="font-weight:600;color:var(--text-primary);font-size:14px">This Server's Own CA <span style="font-size:11px;color:var(--text-dim);font-weight:400">— lab / closed network</span></div>
+<div style="font-size:12px;color:var(--text-dim)">Caddy makes its own certificate authority and issues every subdomain's certificate. Nothing is asked of the internet; the names only need to resolve here on your network. Install its root (downloadable after the deploy) on each device.</div></div>
 </label>
 <div id="setup-custom-cert" style="display:none;margin:12px 0 4px;padding:16px;background:rgba(59,130,246,0.05);border:1px solid rgba(59,130,246,0.15);border-radius:8px">
 <div style="display:grid;grid-template-columns:1fr;gap:14px">
@@ -338,6 +357,9 @@ async function deployCaddy(opts){
         var fd=new FormData();fd.append('domain',domain);fd.append('ssl_mode','custom');fd.append('cert_file',cf.files[0]);fd.append('key_file',kf.files[0]);
         fd.append('https_port',ports.https_port);fd.append('http_port',ports.http_port);
         req={method:'POST',body:fd};
+    }else if(mode==='internal'){
+        if(!confirm('Deploy Caddy for '+domain+' with this server\'s own CA?\n\nCaddy will issue every subdomain\'s certificate itself. Devices trust them once its root is installed.')){return}
+        req={method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({domain:domain,ssl_mode:'internal',https_port:ports.https_port,http_port:ports.http_port})};
     }else{
         if(!opts.retry&&!confirm('Deploy Caddy with domain: '+domain+'?\n\nMake sure DNS is pointing to this server.')){return}
         req={method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({domain:domain,ssl_mode:'fqdn',skip_dns_check:!!opts.skipDns,https_port:ports.https_port,http_port:ports.http_port})};
@@ -375,6 +397,7 @@ function renderDnsCheck(box,res,button){
     top.style.cssText='font-size:13px;line-height:1.6;margin-bottom:12px;white-space:pre-wrap';
     if(res.message){top.style.color='var(--red)';top.textContent=button?res.message.replace(/press Retry\.$/,'press '+button+'.'):res.message}
     else if(res.custom_cert){top.style.color='var(--text-dim)';top.textContent='Custom certificate: Caddy does not ask Let\u2019s Encrypt, so your names do not have to point at this server. Names that point to another address (a gateway, WAF or proxy) are fine.'}
+    else if(res.local_ca){top.style.color='var(--text-dim)';top.textContent='This server\u2019s own CA: Caddy asks nobody for its certificates, so a name only has to resolve to this server on the devices that open it. What this server itself resolves is shown for reference.'}
     else{top.style.color='var(--green)';top.textContent=res.relay_ip?'✓ Every name Caddy serves points to this server or its relay ('+res.relay_ip+').':'✓ Every name Caddy serves points to this server ('+(res.server_ip||'IP unknown')+').'}
     box.appendChild(top);
     var grid=document.createElement('div');
@@ -387,6 +410,7 @@ function renderDnsCheck(box,res,button){
             color=h.status==='mismatch'?'var(--yellow)':'var(--text-dim)';
             label=(h.status==='missing'?'— no record':st[0])+' (not used yet)';
         }
+        else if(res.local_ca&&h.status!=='ok'&&h.status!=='local'){color='var(--text-dim)';if(h.status==='missing')label='— no record here';}
         grid.appendChild(_dnsCell(h.host,h.needed?'var(--text-primary)':'var(--text-dim)'));
         grid.appendChild(_dnsCell((h.ips||[]).join(', ')||'—',''));
         var s=_dnsCell(label,color);if(h.error)s.title=h.error;grid.appendChild(s);
@@ -521,10 +545,42 @@ function toggleSslMode(){
     var cp=document.getElementById('custom-cert-panel');
     var ap=document.getElementById('auto-mode-panel');
     if(cp)cp.style.display=(v==='custom')?'block':'none';
-    // The "switch to automatic" button only matters when we're currently on a custom cert.
-    if(ap)ap.style.display=(v==='fqdn'&&_currentSslMode==='custom')?'block':'none';
+    var lp=document.getElementById('local-ca-panel');
+    if(lp)lp.style.display=(v==='internal')?'block':'none';
+    // The "switch to automatic" button only matters when we're currently on another mode.
+    if(ap)ap.style.display=(v==='fqdn'&&(_currentSslMode==='custom'||_currentSslMode==='internal'))?'block':'none';
     var cap=document.getElementById('acme-ca-panel');
-    if(cap)cap.style.display=(v==='custom')?'none':'block';
+    if(cap)cap.style.display=(v==='custom'||v==='internal')?'none':'block';
+}
+async function loadLocalCaInfo(){
+    var el=document.getElementById('local-ca-status');if(!el||_currentSslMode!=='internal')return;
+    try{
+        var d=await(await fetch('/api/caddy/local-ca')).json();
+        if(!d.present){el.textContent='Caddy makes its CA when it first serves a site. Reload this page in a minute.';return}
+        el.textContent='';
+        [['Root',d.subject],['Valid until',d.not_after],['SHA-256',d.sha256]].forEach(function(row){
+            var line=document.createElement('div');line.textContent=row[0]+': '+(row[1]||'?');el.appendChild(line);
+        });
+    }catch(e){el.textContent='The root certificate could not be read: '+e.message}
+}
+async function applyLocalCa(){
+    var status=document.getElementById('apply-local-ca-status');
+    var btn=document.getElementById('apply-local-ca-btn');
+    if(!confirm('Switch to this server\'s own CA?\n\nCaddy will issue every subdomain\'s certificate itself. Browsers and devices warn until its root is installed on them, and a browser that has opened these names before refuses them outright (HSTS) with no way past the warning. Until the root is installed there, this console stays reachable at '+ACME_IP_URL+' (HSTS does not apply to a bare IP).'))return;
+    btn.disabled=true;btn.textContent='Switching…';status.style.color='var(--text-secondary)';status.textContent='Regenerating config and reloading Caddy…';
+    try{
+        var r=await fetch('/api/caddy/ssl-mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:'internal'})});
+        var d=await r.json();
+        if(d.success){status.style.color='var(--green)';status.textContent='✓ '+(d.message||'Switched.');
+            // On a name, a reload would meet the new certificate and, with HSTS, a refusal: offer the
+            // root and the IP address instead. On a bare IP the reload is safe.
+            if(/^[0-9.]+$|^\[?[0-9a-f:]+\]?$/i.test(location.hostname)){setTimeout(()=>location.reload(),2500);}
+            else{var p=document.createElement('div');p.style.marginTop='6px';
+                var a=document.createElement('a');a.href='/api/caddy/local-ca/root.crt';a.textContent='Download the root now';
+                var b=document.createElement('a');b.href=ACME_IP_URL+'/caddy';b.textContent=ACME_IP_URL;
+                p.append(a,' and install it before reloading this page; until then continue at ',b,'.');status.appendChild(p);}}
+        else{status.style.color='var(--red)';status.textContent='✗ '+(d.error||'Failed.');btn.disabled=false;btn.textContent='Switch to this server\'s own CA';}
+    }catch(e){status.style.color='var(--red)';status.textContent='Error: '+e.message;btn.disabled=false;btn.textContent='Switch to this server\'s own CA';}
 }
 // ── Certificate authority (v10.1.41) ─────────────────────────────────────────
 function toggleAcmeCa(){
@@ -603,7 +659,7 @@ function clearAcmeCa(){
 async function applyAutoMode(){
     var status=document.getElementById('apply-auto-status');
     var btn=document.getElementById('apply-auto-btn');
-    if(!confirm('Switch back to automatic HTTPS?\n\nCaddy will stop serving your uploaded certificate and obtain Let\'s Encrypt certs for each subdomain. DNS must point to this box and ports 80/443 must be reachable.'))return;
+    if(!confirm('Switch back to automatic HTTPS?\n\nCaddy will stop serving the current certificate and obtain Let\'s Encrypt certs for each subdomain. DNS must point to this box and ports 80/443 must be reachable.'))return;
     btn.disabled=true;btn.textContent='Switching…';status.style.color='var(--text-secondary)';status.textContent='Regenerating config and reloading Caddy…';
     try{
         var r=await fetch('/api/caddy/ssl-mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:'fqdn'})});
@@ -658,7 +714,7 @@ async function applyCustomCert(){
         }
     }catch(e){status.style.color='var(--red)';status.textContent='Error: '+e.message;btn.disabled=false;btn.textContent='Validate & Apply';}
 }
-document.addEventListener('DOMContentLoaded',function(){if(document.getElementById('custom-cert-panel'))loadCustomCertInfo();if(document.getElementById('acme-ca-panel'))loadAcmeCa();});
+document.addEventListener('DOMContentLoaded',function(){if(document.getElementById('custom-cert-panel'))loadCustomCertInfo();if(document.getElementById('acme-ca-panel'))loadAcmeCa();loadLocalCaInfo();});
 async function caddyUpdate(){
     var btn=document.getElementById('caddy-update-btn');
     var status=document.getElementById('caddy-update-status');

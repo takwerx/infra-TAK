@@ -80,6 +80,7 @@ def _heal(files, settings, keystore_fp=None, caddy_has_cert=True, install_result
 
     ns = {'os': fake_os, 'subprocess': types.SimpleNamespace(run=run), 'shlex': __import__('shlex'),
           'load_settings': lambda: dict(settings),
+          '_caddy_local_ca': lambda s: False,
           '_get_service_domain': lambda s, svc: f"takserver.{s['fqdn']}" if s.get('fqdn') else '',
           '_caddy_acme_cert_base': lambda h: '/var/lib/caddy/certs',
           '_custom_cert_paths': lambda: ('/custom.crt', '/custom.key'),

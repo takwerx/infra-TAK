@@ -16,8 +16,8 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """DNS pre-check before Caddy asks Let's Encrypt for certificates.
 
-A fresh install whose A records all pointed at 168.163.75.58 — the box is
-198.163.75.58 — went straight into Let's Encrypt: Caddy got no certificate and
+A fresh install whose A records all pointed at 198.51.100.58 — the box is
+203.0.113.58 — went straight into Let's Encrypt: Caddy got no certificate and
 every FQDN URL failed, with nothing in setup saying why. The deploy and the
 domain saves now resolve each name first, stop with a plain message when a name
 Caddy is about to serve does not point here, and let an operator behind NAT or
@@ -44,8 +44,8 @@ APP = (ROOT / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
 TEMPLATE = (ROOT / 'templates' / 'caddy.html').read_text(encoding='utf-8')
 
-BOX = '198.163.75.58'
-TYPO = '168.163.75.58'
+BOX = '203.0.113.58'
+TYPO = '198.51.100.58'
 
 
 def _node(name):
@@ -76,7 +76,7 @@ def _load(installed=()):
     }
     for name in ('SERVICE_DOMAIN_DEFAULTS', '_get_service_domain', 'DNS_PRECHECK_TIMEOUT',
                  '_relay_public_ip', '_dns_resolve_ipv4','_dns_precheck_hosts', '_dns_precheck_message',
-                 '_dns_precheck', '_dns_precheck_gate'):
+                 '_caddy_local_ca', '_dns_precheck', '_dns_precheck_gate'):
         exec(compile(_segment(name), 'app.py', 'exec'), ns)
     return ns
 

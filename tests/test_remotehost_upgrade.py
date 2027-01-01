@@ -85,7 +85,8 @@ def _ns(settings=None, records=None, other_core_jobs=None, dbserver_rec=None):
           '_os_upgrade_running_jobs': lambda: list(other_core_jobs or []),
           '_dbserver_record_read': lambda: dict(dbserver_rec or {}),
           '_dbserver_in_flight': lambda r: (r or {}).get('phase') in ('running', 'rebooting', 'verifying'),
-          '_ssh_probe': _no_ssh, '_rhost_probe': _no_ssh}
+          '_ssh_probe': _no_ssh, '_rhost_probe': _no_ssh,
+          '_TAK_CHECKED_RUN': str(REPO / 'broker' / 'tak_checked_run.py')}   # ops #2612 part 3
     from _vendor_ns import load_vendor_helpers  # ops #1872
     load_vendor_helpers(ns)
     exec(compile(OS_CONSTS, 'app.py:W4-consts', 'exec'), ns)
