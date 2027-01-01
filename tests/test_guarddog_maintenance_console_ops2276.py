@@ -428,12 +428,18 @@ def test_only_a_failed_result_holds_the_next_repair():
 
 
 def test_nothing_else_in_app_py_writes_the_maintenance_file():
-    """One writer: the two routes. The file name appears nowhere else as a write target."""
+    """Writers: the two routes, plus the one helper of the pg_dump file restore job (ops #2961).
+    The file name appears nowhere else as a write target."""
     users = [m.start() for m in re.finditer(r'_gdm\.GUARDDOG_FILE', APP)]
     inside = [ln for ln in APP.splitlines() if '_gdm.GUARDDOG_FILE' in ln]
     writers = [ln for ln in inside if '_write_priv' in ln]
-    assert len(writers) == 2, writers
+    assert len(writers) == 3, writers
     assert users
+    # the restore job reaches the file only through its one helper
+    helper = re.search(r'def _dbf_guarddog_write\(text\):\n(?:    .*\n)+', APP)
+    assert helper and '_write_priv(_gdm.GUARDDOG_FILE, text' in helper.group(0)
+    job = re.search(r'def _dbfile_restore_steps\(.*?\n(?=\S)', APP, re.S)
+    assert job and 'GUARDDOG_FILE' not in job.group(0) and '_write_priv' not in job.group(0)
 
 
 # ── the page ─────────────────────────────────────────────────────────────────

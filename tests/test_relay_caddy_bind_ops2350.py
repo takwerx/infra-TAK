@@ -96,8 +96,8 @@ def _load(settings, caddy=True, caddyfile_exists=True, reload_result=(True, ''))
     return ns, state
 
 
-RELAY1 = {'anchor_ip': '129.146.64.164', 'wg_port': 51820}
-RELAY3 = {'anchor_ip': '129.146.64.164', 'wg_port': 51820, 'slot': 3, 'box_wg_ip': '172.31.99.4'}
+RELAY1 = {'anchor_ip': '203.0.113.164', 'wg_port': 51820}
+RELAY3 = {'anchor_ip': '203.0.113.164', 'wg_port': 51820, 'slot': 3, 'box_wg_ip': '172.31.99.4'}
 
 
 def test_relay_added_after_caddy_binds_the_tunnel_address():

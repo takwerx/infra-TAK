@@ -248,6 +248,7 @@ def _update(s1):
     n = _load(
         ['_tak_release_key', '_tak_fmt_release', '_tak_remote_db_pkg_matches', '_tak_rpm_installed_matches',
          '_split_db_confirm_tak_connected', '_s1_db_apt_install_cmd', '_tak_stop_and_wait', '_tak_start_for_update',
+         '_tak_s1_db_install', '_tak_s1_schema_step',
          'run_takserver_upgrade_two_server'],
         consts=('_TAK_RELEASE_RE',),
         extra={
@@ -265,6 +266,7 @@ def _update(s1):
             '_tak_log_if_downgrade': lambda *a, **k: False,
             '_tak_upgrade_apt_install': lambda *a, **k: 0,
             '_tak_snapshot': lambda label, ulog: (True, {'db_dump': True}),
+            '_tak_precheck_coreconfig': lambda *a, **k: True,     # ops #2776: the CoreConfig check has its own tests
             'load_settings': lambda: {}, 'save_settings': lambda s: None,
             '_read_priv': lambda p: '', '_read_coreconfig': lambda: '', '_write_priv': lambda *a, **k: None,
             '_coreconfig_db_tls_converge': lambda cc, *a: cc,
