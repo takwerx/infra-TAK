@@ -94155,8 +94155,9 @@ def _idp_ensure_property_mapping(ak_url, ak_headers, source_slug, agency, bridge
         ours, authentik stops running the stock mappings and the roster loses
         email/display name. We read the current list and add ours to it.
       * **Regenerate every time.** The expression has the agency's token and
-        placement baked in, so re-writing it on every create/save keeps the box
+        placement baked in, so comparing a fresh copy on every run keeps the box
         fleet-uniform and self-correcting rather than trusting stored state.
+        Write only when it differs: each write is an Authentik audit event.
     """
     name = IDP_MAPPING_NAME_FMT.format(slug=source_slug)
     expr = _idp_property_mapping_expression(agency, bridge)
@@ -94168,7 +94169,8 @@ def _idp_ensure_property_mapping(ak_url, ak_headers, source_slug, agency, bridge
                 existing = m
                 break
         if existing:
-            if (existing.get('expression') or '') != expr:
+            # Authentik's API strips both ends of the text when it saves it.
+            if (existing.get('expression') or '').strip() != expr.strip():
                 _idp_ak_json(ak_url, ak_headers,
                              f"propertymappings/source/scim/{existing['pk']}/",
                              {'name': name, 'expression': expr}, 'PATCH')
