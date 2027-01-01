@@ -3112,7 +3112,7 @@ CLOUDTAK_MAX_MAJOR = 14
 # all 17 Marketplace plugins, Go Live, video, console rollback). 14.10.0 adds database migrations 0234 and 0235.
 # ops #1523, Dec 24-25, 2026 (SECURITY): 14.10.0 -> 14.21.12. NEVER 14.21.3 to 14.21.8: GHSA-h89j-98gw-5vh3 (high, 8.9) is a
 # stored XSS through a Basemap attribution plus a blob route that serves an uploaded file as a same-origin script (it
-# defeats the CSP). It affects v14.18.0 to v14.21.8 and is fixed in 14.21.9 (14.21.12 is the newest tag). 14.10.0 has the
+# defeats the CSP). It affects v14.18.0 to v14.21.8 and is fixed in 14.21.9 (14.21.12 was the pin until Dec 28). 14.10.0 has the
 # innerHTML sink only, so 14.21.3 would be worse than the old pin. Fallback: 14.21.2 only if 14.21.9 or later breaks
 # something we can show. 14.21.3 also closes the Docker Compose
 # hole where a signed-in user could make the server fetch internal addresses (SSRF; StackName=test turned the
@@ -3127,7 +3127,27 @@ CLOUDTAK_MAX_MAJOR = 14
 # 14.21.13 (Dec 25, 2026) is NOT usable: its own lint step fails (oxlint no-base-to-string in
 # api/stateless/routes/marti-mission-logs.ts:15), so the CloudTAK image never builds. Seen on Ubuntu and
 # ARM64 (fresh-install run fi-20261225-221533). Move past 14.21.12 only to a release that builds.
-CLOUDTAK_MAX_VERSION = "14.21.12"
+# ops #1523, Dec 28, 2026 (SECURITY): 14.21.12 -> 14.22.2, a security hardening release (the reason is in the private
+# ops issue). 14.22.0 and later refuse to start without a SigningSecret: infra-TAK writes one into every CloudTAK .env and
+# keeps an existing one. 14.22.1 moves the gdal user to uid 20000 and makes CHILD_RUN_AS a name or uid; we set none.
+# 14.21.13 does not build (see above); the 14.22.x source types that csvCell argument as string | number | null, which
+# is what oxlint wanted. Whether 14.22.2 builds is shown by the box runs on ops #1523, not by the changelog.
+# ops #1523, Dec 29, 2026 (SECURITY): 14.22.2 -> 14.22.3. 14.22.3 swaps `handlebars` for the hardened
+# `@tak-ps/handlebars` 4.8.0 (a Basemap title template could run code on the server). The ceiling is the whole fix.
+# Whether 14.22.3 builds is shown by the box runs on ops #1523, not by the changelog.
+# ops #1523, Dec 30, 2026 (SECURITY): 14.22.3 -> 14.22.4. A Layer token holding only `mission:read` could read a Mission's
+# features, logs and archive. An Outgoing Layer filter whose query fails on a feature now withholds that feature (it was sent
+# before). The P12 password no longer goes on the `openssl` command line. The ceiling is the whole fix.
+# Whether 14.22.4 builds is shown by the box runs on ops #1523, not by the changelog.
+CLOUDTAK_MAX_VERSION = "14.22.4"
+# ops #1523, Dec 31, 2026: TAK Server 5.8 build 105 keeps CloudTAK at 14.21.12. CloudTAK 14.22.x ships node-tak 12.54.0. Its
+# Files.config() asks /Marti/api/files/config first and falls back to /files/api/config ONLY on a 404. TAK 105 answers 400
+# ("Byte array must not be null"; "config" is read as a file hash), so the first-run PATCH /api/server fails with HTTP 400 on a fresh
+# Deploy. 14.21.12 locks node-tak 12.48.0 (old path only). TAK 116 answers the new path, so every other build keeps the ceiling above.
+# Lift this guard only after a CloudTAK release fixes it and a fresh Deploy on TAK 105 passes (upstream report linked on ops #1523).
+# 14.21.13 was tried first and does NOT build on TAK 105 either: its own lint step fails (fresh-install run fi-20270101-063316,
+# Dec 31, 2026 PT; same error as Dec 25). So the guard uses 14.21.12, which passed on Ubuntu, Rocky and ARM64 on Dec 24.
+CLOUDTAK_MAX_VERSION_TAK105 = "14.21.12"
 CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
 # _caddy_save_first_copy). Never read by Caddy or by us; it is there for a person to restore from.
@@ -44634,6 +44654,7 @@ def cloudtak_page():
         cloudtak_update_available=ct_update_available,
         cloudtak_latest=ct_latest,
         cloudtak_version_info=ct_vinfo,
+        cloudtak_guard_note=_cloudtak_guard_note(),   # ops #1523: TAK Server 5.8 build 105 holds CloudTAK at 14.21.12
         cloudtak_icon=CLOUDTAK_ICON,
         cloudtak_cfg=cloudtak_cfg,
         cloudtak_tak_suggest=cloudtak_tak_suggest,
@@ -60910,13 +60931,42 @@ def _get_nodered_version_info():
 
 _cloudtak_release_cache = {'tag': None, 'ts': 0}
 
-def _cloudtak_newest_allowed_tag(tags, max_major=None):
+
+def _tak_build_is_5_8_105(version):
+    """True only for TAK Server 5.8 build 105 ('5.8-RELEASE105', 'takserver_5.8-RELEASE-105_all.deb').
+    Builds 104, 106 and 116, 5.9, an empty string and a string we cannot read are False (ops #1523)."""
+    m = re.search(r'(?<!\d)(\d+)\.(\d+)-RELEASE-?(\d+)(?!\d)', str(version or ''))
+    return bool(m) and (int(m.group(1)), int(m.group(2)), int(m.group(3))) == (5, 8, 105)
+
+
+def _cloudtak_max_version():
+    """The CloudTAK ceiling for THIS box: CLOUDTAK_MAX_VERSION_TAK105 on TAK Server 5.8 build 105,
+    else CLOUDTAK_MAX_VERSION (ops #1523). Never raises: a TAK Server we cannot read gets the normal ceiling."""
+    try:
+        _ver = (_get_takserver_version_info() or {}).get('version') or ''
+    except Exception:
+        _ver = ''
+    return CLOUDTAK_MAX_VERSION_TAK105 if _tak_build_is_5_8_105(_ver) else CLOUDTAK_MAX_VERSION
+
+
+def _cloudtak_guard_note():
+    """Plain-words note for the CloudTAK page while the TAK 105 guard holds the ceiling down, else ''."""
+    if _cloudtak_max_version() == CLOUDTAK_MAX_VERSION:
+        return ''
+    return ('CloudTAK stays on ' + CLOUDTAK_MAX_VERSION_TAK105 + ' on TAK Server 5.8 build 105. '
+            'Newer CloudTAK (' + CLOUDTAK_MAX_VERSION + ') fails its first setup on that build with error 400, '
+            'because it asks TAK Server for a file path that build does not know. '
+            'We reported it to the CloudTAK project. We lift this limit when a CloudTAK release fixes it. '
+            'A CloudTAK that runs on a different host than TAK Server is not covered by this limit.')
+
+
+def _cloudtak_newest_allowed_tag(tags, max_major=None, ceiling=None):
     """Newest plain-version CloudTAK tag ('v13.128.0') whose major is at or under
     CLOUDTAK_MAX_MAJOR (or the lower `max_major` when given), or None. Pre-releases
-    ('v14.0.0-rc.1') and other names never match (ops #1074). Never above CLOUDTAK_MAX_VERSION
-    either (ops #1523)."""
+    ('v14.0.0-rc.1') and other names never match (ops #1074). Never above the ceiling either
+    (ops #1523): `ceiling` when given, else _cloudtak_max_version() (lower on TAK Server 5.8 build 105)."""
     _cap = CLOUDTAK_MAX_MAJOR if max_major is None else min(max_major, CLOUDTAK_MAX_MAJOR)
-    _ceiling = tuple(int(x) for x in CLOUDTAK_MAX_VERSION.split('.'))
+    _ceiling = tuple(int(x) for x in (ceiling or _cloudtak_max_version()).split('.'))
     best = None
     for t in tags or []:
         m = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)', (t or '').strip())
@@ -60942,7 +60992,11 @@ def _get_cloudtak_latest_release_tag(use_cache=True, max_major=None):
     import time as _time
     if max_major is not None:
         use_cache = False
-    if use_cache and _cloudtak_release_cache['tag'] and (_time.time() - _cloudtak_release_cache['ts'] < 14400):
+    # ops #1523: the cache holds the ceiling it was made under, so a TAK Server installed or changed
+    # after the lookup cannot leave a tag above the new ceiling in it.
+    _max_now = _cloudtak_max_version()
+    _cache_ok = _cloudtak_release_cache.get('max') == _max_now
+    if use_cache and _cache_ok and _cloudtak_release_cache['tag'] and (_time.time() - _cloudtak_release_cache['ts'] < 14400):
         return _cloudtak_release_cache['tag']
     try:
         import urllib.request as _ur
@@ -60962,6 +61016,7 @@ def _get_cloudtak_latest_release_tag(use_cache=True, max_major=None):
         if max_major is None:
             _cloudtak_release_cache['tag'] = tag
             _cloudtak_release_cache['ts'] = _time.time()
+            _cloudtak_release_cache['max'] = _max_now
         return tag
     except Exception:
         # gh #365: the API answers 403 "rate limit exceeded" to shared home/CGNAT addresses.
@@ -60971,12 +61026,14 @@ def _get_cloudtak_latest_release_tag(use_cache=True, max_major=None):
             if max_major is None:
                 _cloudtak_release_cache['tag'] = tag
                 _cloudtak_release_cache['ts'] = _time.time()
+                _cloudtak_release_cache['max'] = _max_now
             return tag
         if max_major is not None:
             return None
         # Stale cache is better than nothing — return it regardless of use_cache so that
         # a GitHub rate-limit or cold-start doesn't hard-block the update flow.
-        return _cloudtak_release_cache.get('tag') or None
+        # ops #1523: but never one made under a higher ceiling than this box has now.
+        return (_cloudtak_release_cache.get('tag') or None) if _cache_ok else None
 
 
 def _cloudtak_latest_tag_from_git(max_major=None):
@@ -73999,6 +74056,30 @@ const older = (a, b) => { for (let i = 0; i < 3; i++) { if ((a[i] || 0) !== b[i]
 _cloudtak_media_allow_lock = threading.Lock()
 
 
+def _cloudtak_stream_allow_name(settings):
+    """The console's own stream name (stream.<fqdn>) for a REMOTE CloudTAK's `media::proxy::allow`.
+
+    ops #1523 (run fi-20261228-201510, `--extra remote --remote-cloudtak`, media-infra v9.19.0):
+    the remote media container pulls rtsp://stream.<fqdn>:8554/... from the console's MediaMTX.
+    When that name resolves to an internal address (a home or office network, split DNS, the
+    test lab), the media server's source guard refused it ("source address ... resolves to a
+    private address") because the list held only the console's address and loopback: the guard
+    compares the host a source NAMES with the list before it resolves it. A local CloudTAK has
+    the pin (_cloudtak_stream_host_pin) and gets the name from it; a remote one has no pin, so
+    the name comes from here. '' on a local CloudTAK, with no local MediaMTX, or with no domain."""
+    try:
+        if _get_cloudtak_deployment_config(settings).get('target_mode') != 'remote':
+            return ''
+    except Exception:
+        return ''
+    if not os.path.exists('/usr/local/bin/mediamtx'):
+        return ''
+    stream = (_get_service_domain(settings, 'mediamtx') or '').strip()
+    if not stream or not (settings.get('fqdn') or '').strip():
+        return ''
+    return stream.split()[0].strip().lower()
+
+
 def _cloudtak_media_allow_hosts(settings=None):
     """The hosts a private-address video source can name: this box's own address (the one Caddy's
     :9997 listener and MediaMTX use), the loopback address, and this box's own stream name
@@ -74028,6 +74109,13 @@ def _cloudtak_media_allow_hosts(settings=None):
     except Exception:
         pin = ''
     name = pin.rsplit(':', 1)[0].strip().lower() if pin else ''
+    if not name:
+        # ops #1523: a remote CloudTAK has no pin, but its media container still names the console's
+        # stream host. A caller without the helper counts as no name.
+        try:
+            name = _cloudtak_stream_allow_name(s)
+        except Exception:
+            name = ''
     if name and name not in hosts and re.fullmatch(
             r'[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+', name):
         hosts.append(name)
@@ -148580,6 +148668,17 @@ def _mediamtx_converge_cloudtak_read(log=None, cfg=None, probe=True):
             _cloudtak_media_allow_heal(plog=_log, wait=_ov_changed)
         except Exception as e:
             _log(f"  ⚠ CloudTAK video allow-list skipped (non-fatal): {e}")
+    elif (remote_mode and probe and cfg.get('deployed') and cfg.get('remote')
+          and os.path.exists('/usr/local/bin/mediamtx')
+          and not _hands_off_skip('cloudtak', 'the remote CloudTAK video allow-list')):
+        # ops #1523: a remote CloudTAK has no pin, but its media container still pulls
+        # rtsp://stream.<fqdn>:8554 from this MediaMTX, and the allow list needs that name
+        # (_cloudtak_stream_allow_name). A fresh install deploys the remote CloudTAK before
+        # MediaMTX, so the list is written again here. One ssh; nothing changes when current.
+        try:
+            _cloudtak_media_allow_heal(plog=_log, remote_cfg=cfg.get('remote'), wait=False)
+        except Exception as e:
+            _log(f"  ⚠ Remote CloudTAK video allow-list skipped (non-fatal): {e}")
     cfg_path = '/usr/local/etc/mediamtx.yml'
     if not os.path.exists('/usr/local/bin/mediamtx') or not os.path.exists(cfg_path):
         return False
