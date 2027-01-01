@@ -101,6 +101,7 @@ from modules import uaslog_access as _uaslog_access
 from modules import cloudtak_source as _cts   # ops #1273: CloudTAK fork + branch
 from modules import cloudtak_username_files as _ctuf   # ops #2569: uploads of users with capital letters in the name
 from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
+from modules import console_access as _console_access   # ops #2975: admin networks for the console
 from modules import ddns as _ddns   # ops #2555: Dynamic DNS (hidden until every phase is done)
 from modules import guarddog_maintenance as _gdm   # ops #2276: Guard Dog maintenance switch with an end time
 from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
@@ -2769,7 +2770,10 @@ def ensure_session_valid():
     # refuses anything but a loopback caller itself).
     if request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and request.path.startswith('/api/'):
         if request.path not in ('/api/guarddog/send-sms', '/api/guarddog/send-alert-email',
-                                '/api/guarddog/cloudtak-repair'):   # ops #197
+                                '/api/guarddog/cloudtak-repair',   # ops #197
+                                # ops #2975: the shell way back (curl, no browser). The route itself
+                                # needs a loopback caller, no X-Forwarded-For and the local token.
+                                '/api/console/admin-networks/local-reload'):
             if not _same_origin_ok():
                 return jsonify({'error': 'CSRF validation failed (same-origin required).'}), 403
 
@@ -11596,6 +11600,206 @@ def _w1_console_port_public(port):
                 return True
     return False
 
+# ---------------------------------------------------------------------------
+# ops #2975: console_admin_networks. Only the listed networks (plus loopback) may reach
+# the console, on the Caddy console site (443) and on the console port (5001). User
+# sites are not changed. Pure checks live in modules/console_access.py.
+# ---------------------------------------------------------------------------
+_console_admin_lock = threading.RLock()
+_console_admin_timer = {'t': None}
+
+
+def _console_admin_networks(settings=None):
+    """The saved list, valid entries only. [] means the setting is off."""
+    try:
+        s = settings if settings is not None else load_settings()
+        return _console_access.valid_networks(s.get('console_admin_networks'))
+    except Exception:
+        return []
+
+
+def _console_admin_port(settings=None):
+    try:
+        s = settings if settings is not None else load_settings()
+        return int(s.get('console_port') or 5001)
+    except Exception:
+        return 5001
+
+
+def _console_admin_fw_apply(log=None, hardened=None):
+    """Make the console port (5001) match the saved list. Returns (ok, message).
+
+    List set, Standard: the public allow goes away and each network (plus the local
+    container bridges, which CloudTAK needs) gets its own allow. List set, Hardened: 5001
+    stays closed (Hardened owns it). List empty: the rules this feature added go away and
+    the public allow comes back only when it was there before. Every firewall call goes
+    through _fw_allow_from / _fw_remove_from / _fw_allow / _fw_remove (argument lists)."""
+    log = log or (lambda m: None)
+    with _console_admin_lock:
+        settings = load_settings()
+        nets = _console_admin_networks(settings)
+        port = _console_admin_port(settings)
+        st = dict(settings.get('console_admin_fw') or {})
+        applied = [a for a in (st.get('applied') or []) if isinstance(a, str)]
+        if hardened is None:
+            hardened = _w1_console_locked()
+        failed = []
+        if not nets:
+            for src in applied:
+                _fw_remove_from(src, port, 'tcp')
+            if applied and st.get('prev_public') is not False and not hardened:
+                _fw_allow(port, 'tcp')
+                log('console admin networks: public :%s allow restored' % port)
+            settings.pop('console_admin_fw', None)
+            save_settings(settings)
+            return True, 'off'
+        if 'prev_public' not in st:
+            st['prev_public'] = _w1_console_port_public(str(port))
+        if hardened:
+            wanted = []              # Hardened keeps :5001 closed for everyone but loopback
+        else:
+            try:
+                bridges = _f2b_container_subnets()
+            except Exception:
+                bridges = []
+            wanted = _console_access.firewall_sources(nets, bridges)
+        for src in wanted:
+            if src in applied:
+                continue
+            ok, msg = _fw_allow_from(src, port, 'tcp')
+            if ok:
+                applied.append(src)
+            else:
+                failed.append('%s: %s' % (src, (msg or '')[:80]))
+        if failed:
+            # Keep the public allow: a half-built list must not close the door.
+            st['applied'] = applied
+            settings['console_admin_fw'] = st
+            save_settings(settings)
+            return False, 'firewall rule failed: ' + '; '.join(failed)
+        for src in [a for a in applied if a not in wanted]:
+            _fw_remove_from(src, port, 'tcp')
+            applied.remove(src)
+        if not hardened:
+            _fw_remove(port, 'tcp')           # the public allow, after the scoped ones exist
+        st['applied'] = applied
+        settings['console_admin_fw'] = st
+        save_settings(settings)
+        log('console admin networks: :%s limited to %d source(s)' % (port, len(applied)))
+        return True, 'applied'
+
+
+def _console_admin_apply_all(log=None):
+    """Caddy (443) and firewall (5001) from the saved list. Returns (ok, message)."""
+    log = log or (lambda m: None)
+    caddy_ok = True
+    try:
+        caddy_ok = bool(_w1_caddy_regen(log))
+    except Exception as e:
+        log('console admin networks: caddy error %s' % str(e)[:120])
+        caddy_ok = False
+    fw_ok, fw_msg = _console_admin_fw_apply(log)
+    if not caddy_ok:
+        return False, 'Caddy did not take the new list'
+    return fw_ok, fw_msg
+
+
+def _console_admin_cancel_timer():
+    t = _console_admin_timer.get('t')
+    _console_admin_timer['t'] = None
+    if t is not None:
+        try:
+            t.cancel()
+        except Exception:
+            pass
+
+
+def _console_admin_arm_timer(seconds):
+    """In-process timer: when it fires an unconfirmed save is reverted. Not systemd-run:
+    the broker only runs three fixed units, a fourth would widen a root-exec path.
+    start.sh runs one gunicorn worker, and the check at console start covers a restart."""
+    _console_admin_cancel_timer()
+    t = threading.Timer(max(1.0, float(seconds)) + 1.0, _console_admin_revert_if_expired)
+    t.daemon = True
+    _console_admin_timer['t'] = t
+    t.start()
+
+
+def _console_admin_revert_if_expired():
+    """Go back to the list that worked before an unconfirmed save. Idempotent."""
+    try:
+        with _console_admin_lock:
+            settings = load_settings()
+            state, left = _console_access.pending_state(settings.get('console_admin_pending'), time.time())
+            if state == 'none':
+                return False
+            if state == 'wait':
+                _console_admin_arm_timer(left)
+                return False
+            prev = _console_access.valid_networks((settings.get('console_admin_pending') or {}).get('previous'))
+            if prev:
+                settings['console_admin_networks'] = prev
+            else:
+                settings.pop('console_admin_networks', None)
+            settings.pop('console_admin_pending', None)
+            save_settings(settings)
+            _console_admin_timer['t'] = None
+            ok, msg = _console_admin_apply_all(lambda m: print('[console-admin] ' + m, flush=True))
+            audit('console_admin_networks_reverted',
+                  'not confirmed in time; back to %s (%s)' % (', '.join(prev) or 'off', 'ok' if ok else msg),
+                  force=True)
+            return True
+    except Exception as e:
+        print('[console-admin] revert error: %s' % str(e)[:160], flush=True)
+        return False
+
+
+def _startup_ensure_console_admin_networks():
+    """On every console start: finish a lapsed unconfirmed save, re-arm the timer for a
+    running one, put the firewall rules back (firewalld loses runtime rules on reboot),
+    and make Caddy match the list. No-op on a box that never used the setting."""
+    try:
+        settings = load_settings()
+        nets = _console_admin_networks(settings)
+        pending = settings.get('console_admin_pending')
+        if not nets and not pending and not settings.get('console_admin_fw'):
+            try:
+                txt = _read_priv(CADDYFILE_PATH) if os.path.exists(CADDYFILE_PATH) else ''
+            except Exception:
+                txt = ''
+            if '@outside_admin' not in (txt or ''):
+                return
+        if os.getuid() != 0 and _broker_should_route():
+            for _ in range(20):
+                if _broker_available():
+                    break
+                time.sleep(0.25)
+        if nets:
+            try:
+                _console_admin_local_token()     # the shell way back reads this file
+            except Exception:
+                pass
+        state, left = _console_access.pending_state(pending, time.time())
+        if state == 'expired':
+            _console_admin_revert_if_expired()
+            return
+        if state == 'wait':
+            _console_admin_arm_timer(left)
+        _console_admin_fw_apply(lambda m: print('[console-admin] ' + m, flush=True))
+        try:
+            txt = _read_priv(CADDYFILE_PATH) if os.path.exists(CADDYFILE_PATH) else ''
+        except Exception:
+            txt = ''
+        has_gate = '@outside_admin' in (txt or '')
+        want_gate = bool(_console_admin_networks())
+        if has_gate != want_gate or (want_gate and ' '.join(_console_admin_networks()) not in txt):
+            if not _caddy_defer_until_registry('console admin networks'):
+                generate_caddyfile()
+                _caddy_reload_if_changed()
+    except Exception as e:
+        print('[console-admin] startup skipped (non-fatal): %s' % str(e)[:160], flush=True)
+
+
 def _w1_ak_ctx():
     """(ak_url, ak_headers, settings) for Authentik API; ak_url None if no token."""
     settings = load_settings()
@@ -12434,6 +12638,12 @@ def _w1_ufw_lock_console(log):
     # world-open while recording console_localhost_only=true. _fw_remove is broker-routed and
     # backend-aware, so this closes on UFW and firewalld alike, root or non-root.
     _fw_remove(port, 'tcp')
+    # ops #2975: the admin-network allows are per-network, not public. Hardened keeps :5001
+    # closed, so they go too (the list stays in force on Caddy 443).
+    try:
+        _console_admin_fw_apply(log)
+    except Exception as _e:
+        log('W1: admin-network firewall step skipped: %s' % str(_e)[:100])
     fw_name = 'firewalld' if be == 'firewalld' else 'UFW'
     if _w1_console_port_public(str(port)):
         log('W1: WARNING — :%s still shows a public allow after removal' % port); return False
@@ -12444,6 +12654,12 @@ def _w1_ufw_unlock_console(log):
     be = _fw_backend()
     # v10.0.5: broker-routed _fw_allow on both backends (the old literal `sudo ufw allow`
     # no-op'd under the non-root console — same class of bug as the lock above).
+    if _console_admin_networks():
+        # ops #2975: the list is set. Standard means "the listed networks", not Anywhere.
+        # The caller clears the lock flag after this step, so say Standard here.
+        _console_admin_fw_apply(log, hardened=False)
+        log('W1: :%s limited to the admin networks (Standard)' % port)
+        return
     _fw_allow(port, 'tcp')
     log('W1: %s public allow for :%s restored (Standard)' % ('firewalld' if be == 'firewalld' else 'UFW', port))
 
@@ -17221,6 +17437,181 @@ def console_restart_safe():
     return jsonify({'safe': busy is None, 'reason': busy})
 
 
+# ---------------------------------------------------------------------------
+# ops #2975: console admin networks (routes). Save keeps the list only when the saving
+# browser is inside it, then asks "Keep this?" for 120 seconds; no answer = back to before.
+# ---------------------------------------------------------------------------
+def _console_admin_local_token():
+    """Secret for the loopback-only local-reload call (the shell way back). File mode 600."""
+    path = os.path.join(CONFIG_DIR, 'console_admin_local.token')
+    try:
+        with open(path) as f:
+            tok = f.read().strip()
+        if len(tok) >= 32:
+            return tok
+    except Exception:
+        pass
+    tok = secrets.token_hex(32)
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write(tok + '\n')
+    try:
+        os.chmod(path, 0o600)
+    except Exception:
+        pass
+    return tok
+
+
+def _console_admin_view():
+    settings = load_settings()
+    nets = _console_admin_networks(settings)
+    addr, direct = _console_access.browser_address(request.remote_addr, request.headers.get('X-Forwarded-For'))
+    state, left = _console_access.pending_state(settings.get('console_admin_pending'), time.time())
+    anchor = settings.get('connectivity_anchor') or {}
+    return {
+        'ok': True,
+        'networks': nets,
+        'your_address': '' if direct else addr,
+        'local_call': bool(direct),
+        'address_warning': '' if direct else _console_access.peer_warning(addr),
+        'pending': {'seconds_left': int(left)} if state == 'wait' else None,
+        'relay': {'configured': bool(anchor.get('anchor_ip')),
+                  'keep_source': (anchor.get('keep_source') or 'off')},
+        'hardened': bool(_w1_console_locked()),
+        'max': _console_access.MAX_NETWORKS,
+    }
+
+
+@app.route('/api/console/admin-networks', methods=['GET'])
+@login_required
+def console_admin_networks_get_api():
+    return jsonify(_console_admin_view())
+
+
+@app.route('/api/console/admin-networks', methods=['POST'])
+@login_required
+def console_admin_networks_set_api():
+    """Save the admin networks. Refuses a list that would lock the saving browser out."""
+    data = request.get_json(silent=True) or {}
+    nets, errors = _console_access.parse_networks(data.get('networks'))
+    if errors:
+        audit('console_admin_networks_refused', '; '.join(errors)[:300], force=True)
+        return jsonify({'ok': False, 'error': 'Check the list: ' + '; '.join(errors), 'errors': errors}), 400
+    with _console_admin_lock:
+        settings = load_settings()
+        previous = _console_admin_networks(settings)
+        if not nets:
+            # Turning it off only ever opens the door: no check, no timer.
+            _console_admin_cancel_timer()
+            settings.pop('console_admin_networks', None)
+            settings.pop('console_admin_pending', None)
+            save_settings(settings)
+            ok, msg = _console_admin_apply_all(lambda m: print('[console-admin] ' + m, flush=True))
+            audit('console_admin_networks_cleared', 'was: %s' % (', '.join(previous) or 'off'), force=True)
+            res = _console_admin_view()
+            res['applied'] = bool(ok)
+            if not ok:
+                res['warning'] = 'Saved, but: ' + msg
+            return jsonify(res)
+        addr, direct = _console_access.browser_address(request.remote_addr,
+                                                       request.headers.get('X-Forwarded-For'))
+        if not direct and not _console_access.ip_in_networks(addr, nets):
+            audit('console_admin_networks_refused', 'own address %s not in list' % addr, force=True)
+            return jsonify({'ok': False, 'your_address': addr,
+                            'error': 'Your address now (%s) is not in this list. Saving would lock you out. '
+                                     'Add it, or add a network that holds it.' % addr}), 400
+        anchor = settings.get('connectivity_anchor') or {}
+        if anchor.get('anchor_ip') and (anchor.get('keep_source') or 'off') != 'on':
+            audit('console_admin_networks_refused', 'relay does not keep the source address', force=True)
+            return jsonify({'ok': False,
+                            'error': 'This box is behind the connectivity relay and the relay does not keep '
+                                     'your address, so every visitor looks like the relay. Switch on '
+                                     '"Keep source address" on the relay first.'}), 400
+        now = time.time()
+        settings['console_admin_networks'] = nets
+        settings['console_admin_pending'] = {'previous': previous,
+                                             'deadline': now + _console_access.CONFIRM_SECONDS}
+        save_settings(settings)
+        try:
+            _console_admin_local_token()
+        except Exception:
+            pass
+        ok, msg = _console_admin_apply_all(lambda m: print('[console-admin] ' + m, flush=True))
+        if not ok:
+            # The box could not take it: go back now, do not wait for the timer.
+            settings = load_settings()
+            if previous:
+                settings['console_admin_networks'] = previous
+            else:
+                settings.pop('console_admin_networks', None)
+            settings.pop('console_admin_pending', None)
+            save_settings(settings)
+            _console_admin_apply_all(lambda m: print('[console-admin] ' + m, flush=True))
+            audit('console_admin_networks_refused', 'apply failed: %s' % msg[:200], force=True)
+            return jsonify({'ok': False, 'error': 'The box could not apply the list (%s). Nothing changed.' % msg}), 500
+        _console_admin_arm_timer(_console_access.CONFIRM_SECONDS)
+        audit('console_admin_networks_set', 'networks: %s (was: %s)' % (', '.join(nets), ', '.join(previous) or 'off'),
+              force=True)
+        res = _console_admin_view()
+        res['seconds'] = _console_access.CONFIRM_SECONDS
+        return jsonify(res)
+
+
+@app.route('/api/console/admin-networks/confirm', methods=['POST'])
+@login_required
+def console_admin_networks_confirm_api():
+    with _console_admin_lock:
+        settings = load_settings()
+        if settings.get('console_admin_pending'):
+            settings.pop('console_admin_pending', None)
+            save_settings(settings)
+            audit('console_admin_networks_confirmed', ', '.join(_console_admin_networks(settings)), force=True)
+        _console_admin_cancel_timer()
+    return jsonify(_console_admin_view())
+
+
+@app.route('/api/console/admin-networks/revert', methods=['POST'])
+@login_required
+def console_admin_networks_revert_api():
+    """Go back to the list from before the last unconfirmed save, now."""
+    with _console_admin_lock:
+        settings = load_settings()
+        pend = settings.get('console_admin_pending')
+        if pend:
+            pend['deadline'] = 0
+            settings['console_admin_pending'] = pend
+            save_settings(settings)
+            _console_admin_revert_if_expired()
+    return jsonify(_console_admin_view())
+
+
+@app.route('/api/console/admin-networks/local-reload', methods=['POST'])
+def console_admin_networks_local_reload_api():
+    """Shell way back (scripts/console-admin-networks.sh): rebuild Caddy and the firewall rules
+    from the saved list. Loopback only, no X-Forwarded-For, and a token only root and the console
+    user can read. Caddy answers 404 for this path (generate_caddyfile)."""
+    if ((request.remote_addr or '') not in ('127.0.0.1', '::1', 'localhost')
+            or request.headers.get('X-Forwarded-For')):
+        return jsonify({'error': 'forbidden'}), 403
+    sent = request.headers.get('X-Local-Token') or ''
+    try:
+        good = _console_admin_local_token()
+    except Exception:
+        return jsonify({'error': 'forbidden'}), 403
+    if not hmac.compare_digest(sent.encode('utf-8', 'ignore'), good.encode('utf-8')):
+        return jsonify({'error': 'forbidden'}), 403
+    with _console_admin_lock:
+        _console_admin_cancel_timer()
+        settings = load_settings()
+        if settings.pop('console_admin_pending', None):
+            save_settings(settings)
+        ok, msg = _console_admin_apply_all(lambda m: print('[console-admin] ' + m, flush=True))
+    audit('console_admin_networks_local_reload', 'networks: %s' % (', '.join(_console_admin_networks()) or 'off'),
+          force=True)
+    return jsonify({'ok': bool(ok), 'message': msg, 'networks': _console_admin_networks()})
+
+
 @app.route('/api/console/power', methods=['POST'])
 @login_required
 def console_power_api():
@@ -17876,6 +18267,14 @@ def _rollback_relay_slot_hazard_here(label):
         return ''
 
 
+def _rollback_admin_networks_hazard_here():
+    """ops #2975: warn when the admin networks setting is on. Never raises."""
+    try:
+        return _console_access.rollback_warning(_console_admin_networks())
+    except Exception:
+        return ''
+
+
 def _rollback_pin_message(label, changes, hazards=()):
     """Plain words for the operator: what the older release puts back by itself, and what it
     would break on this server."""
@@ -17909,6 +18308,7 @@ def console_rollback_preview_api():
         changes = []
     hazards = [h for h in (_rollback_redis_hazard_here(console_dir, ref, label),
                            _rollback_print_hazard_here(console_dir, ref, label),
+                           _rollback_admin_networks_hazard_here(),
                            _rollback_relay_slot_hazard_here(label)) if h]
     return jsonify({'ok': True, 'available': True, 'label': label,
                     'changes': [{'name': n, 'now': a, 'then': b} for n, a, b in changes],
@@ -54185,6 +54585,7 @@ def generate_caddyfile(settings=None):
     nodered = modules.get('nodered', {})
     infratak_host = sd['infratak']
     lines.append(f"{infratak_host} {{")
+    _gate_start = len(lines)   # ops #2975: everything below is the console site body
     # Public health endpoint for external monitors (Uptime Robot) on normal HTTPS/443.
     # This avoids requiring port 8080 to be open to the internet.
     lines.append(f"    route /health* {{")
@@ -54207,6 +54608,11 @@ def generate_caddyfile(settings=None):
     # Through Caddy it would pass the loopback gate and leak deploy-in-flight
     # state to unauthenticated clients. No legitimate edge caller exists → 404.
     lines.append(f"    route /api/console/restart-safe* {{")
+    lines.append(f"        respond 404")
+    lines.append(f"    }}")
+    # ops #2975: same class — the local-reload call (the shell way back for the admin
+    # networks) is loopback-only and token-checked; through Caddy it must not exist.
+    lines.append(f"    route /api/console/admin-networks/local-reload* {{")
     lines.append(f"        respond 404")
     lines.append(f"    }}")
     # SECURITY (v10.1.0, CVE-class): the console trusts X-Authentik-Username from any
@@ -54378,6 +54784,15 @@ def generate_caddyfile(settings=None):
         lines.append(f"            }}")
         lines.append(f"        }}")
         lines.append(f"    }}")
+    # ops #2975: console_admin_networks. Off (empty) leaves the body byte-identical.
+    # The gate and the whole body go into ONE route{} (see modules/console_access.py).
+    _cadm = _console_admin_networks(settings)
+    if _cadm:
+        _cadm_log = _caddy_version_tuple() >= (2, 7, 0)   # () (unknown) sorts below: no log
+        lines[_gate_start:] = _console_access.wrap_console_block(
+            lines[_gate_start:], _cadm,
+            feed_enabled=os.path.exists(os.path.join(CONFIG_DIR, 'clientfeed.json')),
+            log=_cadm_log)
     lines.append(f"}}")
     lines.append("")
     _emit_alias_redirect(_get_service_alias(settings, 'infratak'), infratak_host)
@@ -143581,6 +143996,7 @@ def _startup_ensure_console_ports():
 
 _startup_ensure_hardening_posture()
 _startup_ensure_console_ports()
+_startup_ensure_console_admin_networks()   # ops #2975
 
 
 def _startup_ensure_server_one_ssh_key():

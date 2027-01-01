@@ -1397,9 +1397,14 @@ else
         NEEDRESTART_MODE=a DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove ufw >/dev/null 2>&1 || true
     fi
     if command -v ufw >/dev/null 2>&1; then
+        # Admin networks (ops #2975): while Security > Console access holds a list, the
+        # console port is open to that list only. A blanket allow here would open it to
+        # everyone until the console starts and closes it again.
+        if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("console_admin_networks") else 1)' "${SETTINGS_FILE:-$INSTALL_DIR/.config/settings.json}" 2>/dev/null; then
+            echo "Console admin networks are set: leaving port 5001 to the console's own rules."
         # Same lock as the broker and fail2ban's infratak-ufw action: two ufw writers at
         # once can drop rules from /etc/ufw/user.rules (test6, 2026-11-21).
-        if command -v flock >/dev/null 2>&1; then
+        elif command -v flock >/dev/null 2>&1; then
             flock -w 90 /run/infratak-ufw.lock ufw allow 5001/tcp >/dev/null 2>&1 || true
         else
             ufw allow 5001/tcp >/dev/null 2>&1 || true

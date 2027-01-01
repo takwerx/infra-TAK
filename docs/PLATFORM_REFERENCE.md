@@ -339,6 +339,14 @@ Official: none found. This comes from one box (Rocky-9-EC2-Base-9.9-20261112.0, 
 - **Assumed, not seen (no Skydio drone or real token was available):** that a live stream plays through MediaMTX with the on-demand regex path; the websocket authentication header name; the shape of `media_files` and `marker_details`; the trajectory and battery formats; how ATAK draws the `<sensor>` element. Replace each line here with a `verified` line after a test with a real token.
 - Not verified: a drone on a relay-only network with the real Skydio cloud; the websocket connection cap per token.
 
+## Caddy: `remote_ip`, and the order of routes in one site (ops #2975)
+
+**Source (official):** Caddy docs, `remote_ip` request matcher and the `route` directive (directive order). The `remote_ip` text says it matches the IP of the connection's remote address, and that `X-Forwarded-For` counts only for listed `trusted_proxies`.
+- ✅ verified Wed Dec 30, 2026 on the Mac with Caddy 2.11.9 (`caddy adapt`, then a live Caddy with a test backend): `remote_ip` is the TCP peer of Caddy. A client-sent `X-Forwarded-For` does not change the answer while the Caddyfile has no `trusted_proxies`. Behind Caddy, the Flask peer is `127.0.0.1` and Caddy puts the TCP peer last in `X-Forwarded-For` (Caddy replaces a client value).
+- ✅ verified the same day, same Caddy: in one site block, `route /path* { }` blocks run before a `route { }` with no path matcher. A gate written as a sibling `route { }` therefore runs last, after `/health*` and the 404 routes. The gate and the old body must go inside ONE outer `route { }`: inside a `route`, Caddy keeps the written order.
+- Official docs, not tested on an older Caddy: `log_skip @matcher` needs Caddy 2.7 or later, so the gate writes `log` and `log_skip` only when the installed Caddy is 2.7+. The 2.11.9 adapt accepts them.
+- Not verified: ACME HTTP-01 challenges while the gate is on. They are answered above the site routes, so the console site's gate should not see them. This is reasoning from the docs, not a test.
+
 ## Customer states: what Update does to a box that is not "the last release, built by us"
 
 Written for the stack audit (ops #1311, after the 10.4.8 redis crash loop, infra-TAK #759). The rule (maintainer rule, Thu Nov 26, 2026): before a change ships, list the customer states it can meet and prove each on a box that really has that state, with data written by the NEWEST upstream version. This table is the list. The T&E and the update-path matrix (ops #1309, ops #1308) copy rows from it.

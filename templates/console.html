@@ -410,6 +410,98 @@ body{display:flex;flex-direction:row;min-height:100vh}
   attempt();
 })();
 </script>
+<div id="cadm-card" style="margin:10px 0 18px;padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--bg-card);font-family:'JetBrains Mono',monospace">
+  <div style="font-size:12px;font-weight:700;color:var(--text-primary)">Admin networks <span id="cadm-state" style="font-weight:400;font-size:10px;margin-left:6px;color:var(--text-dim)"></span></div>
+  <div style="font-size:10px;color:var(--text-dim);margin-top:4px;line-height:1.55">Only these networks (and this box itself) can open this console. One address or network per line, such as <code style="background:rgba(255,255,255,.05);padding:1px 5px;border-radius:3px">203.0.113.0/24</code>. Your user sites do not change. Leave the list empty to allow every address.</div>
+  <textarea id="cadm-list" rows="3" spellcheck="false" autocomplete="off" placeholder="203.0.113.0/24&#10;198.51.100.7" style="width:100%;margin-top:8px;background:#0a0e1a;border:1px solid var(--border);border-radius:8px;padding:8px 10px;color:var(--text-primary);font-size:12px;font-family:'JetBrains Mono',monospace;box-sizing:border-box;resize:vertical"></textarea>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
+    <span style="font-size:10px;color:var(--text-dim)">Your address now: <b id="cadm-me" style="color:var(--text-primary)">&hellip;</b></span>
+    <button type="button" id="cadm-add-me" onclick="cadmAddMe()" style="display:none;padding:4px 10px;background:rgba(59,130,246,0.15);color:var(--cyan);border:1px solid var(--border);border-radius:6px;font-family:inherit;font-size:10px;cursor:pointer">Add my address</button>
+    <button type="button" id="cadm-save" onclick="cadmSave()" style="padding:4px 12px;background:linear-gradient(135deg,#1e40af,#0e7490);color:#fff;border:none;border-radius:6px;font-family:inherit;font-size:10px;font-weight:600;cursor:pointer">Save</button>
+  </div>
+  <div id="cadm-note" style="display:none;font-size:10px;color:var(--yellow);margin-top:6px;line-height:1.5"></div>
+  <div id="cadm-keep" style="display:none;margin-top:8px;padding:9px 11px;border:1px solid rgba(234,179,8,.35);border-left:3px solid var(--yellow);border-radius:5px;background:rgba(234,179,8,.06)">
+    <div style="font-size:11px;color:var(--text-secondary);line-height:1.5">Keep this list? If you do not answer in <b id="cadm-left" style="color:var(--yellow)">120</b> seconds, the console goes back to the old list by itself.</div>
+    <div style="display:flex;gap:8px;margin-top:8px">
+      <button type="button" onclick="cadmConfirm()" style="padding:5px 14px;background:var(--yellow);color:#0f172a;border:none;border-radius:6px;font-family:inherit;font-size:11px;font-weight:700;cursor:pointer">Keep</button>
+      <button type="button" onclick="cadmRevert()" style="padding:5px 14px;background:rgba(255,255,255,.05);color:var(--text-secondary);border:1px solid var(--border);border-radius:6px;font-family:inherit;font-size:11px;cursor:pointer">Go back now</button>
+    </div>
+  </div>
+  <div id="cadm-msg" style="font-size:11px;margin-top:6px;min-height:14px"></div>
+  <div style="font-size:9px;color:var(--text-dim);margin-top:6px;line-height:1.5">Locked out? On the box run <code style="background:rgba(255,255,255,.05);padding:1px 5px;border-radius:3px">sudo bash scripts/console-admin-networks.sh off</code> in the infra-TAK folder.</div>
+</div>
+<script>
+(function(){
+  /* ops #2975: admin networks card. All text from the server goes in with textContent. */
+  var timer=null,last=null;
+  function $(id){return document.getElementById(id);}
+  function msg(t,bad){var m=$('cadm-msg');m.style.color=bad?'var(--red)':'var(--green)';m.textContent=t||'';}
+  function render(d){
+    last=d;
+    var me=d.local_call?'this box (local)':(d.your_address||'unknown');
+    $('cadm-me').textContent=me;
+    $('cadm-add-me').style.display=(!d.local_call&&d.your_address)?'inline-block':'none';
+    $('cadm-state').textContent=(d.networks&&d.networks.length)?('on: '+d.networks.length+' network'+(d.networks.length===1?'':'s')):'off: every address can open the console';
+    var ta=$('cadm-list');
+    if(document.activeElement!==ta&&!d.pending){ta.value=(d.networks||[]).join('\n');}
+    var notes=[];
+    if(d.address_warning){notes.push('Check: '+d.address_warning+'.');}
+    if(d.relay&&d.relay.configured&&d.relay.keep_source!=='on'){notes.push('This box is behind the connectivity relay. Switch on "Keep source address" on the relay before you save a list.');}
+    if(d.hardened){notes.push('Hardened mode: port 5001 stays closed. The list limits the console on 443.');}
+    var n=$('cadm-note');n.textContent=notes.join(' ');n.style.display=notes.length?'block':'none';
+    if(d.pending){showKeep(d.pending.seconds_left);}else{hideKeep();}
+  }
+  function showKeep(s){
+    $('cadm-keep').style.display='block';
+    var end=Date.now()+s*1000;
+    if(timer){clearInterval(timer);}
+    function tick(){
+      var left=Math.max(0,Math.round((end-Date.now())/1000));
+      $('cadm-left').textContent=String(left);
+      if(left<=0){clearInterval(timer);timer=null;setTimeout(load,3000);}
+    }
+    tick();timer=setInterval(tick,1000);
+  }
+  function hideKeep(){$('cadm-keep').style.display='none';if(timer){clearInterval(timer);timer=null;}}
+  async function call(method,url,body){
+    var opt={method:method,headers:{'Content-Type':'application/json'}};
+    if(body!==undefined){opt.body=JSON.stringify(body);}
+    var r=await fetch(url,opt);
+    return await r.json().catch(function(){return {ok:false,error:'The console did not answer.'};});
+  }
+  async function load(){
+    try{var d=await call('GET','/api/console/admin-networks');if(d.ok){render(d);}}catch(e){}
+  }
+  window.cadmAddMe=function(){
+    if(!last||!last.your_address){return;}
+    var ta=$('cadm-list'),have=ta.value.split(/[\s,;]+/).filter(Boolean);
+    if(have.indexOf(last.your_address)<0){have.push(last.your_address);}
+    ta.value=have.join('\n');
+  };
+  window.cadmSave=async function(){
+    msg('');
+    var list=$('cadm-list').value.split(/[\s,;]+/).filter(Boolean);
+    $('cadm-save').disabled=true;
+    try{
+      var d=await call('POST','/api/console/admin-networks',{networks:list});
+      if(!d.ok){msg(d.error||'Save failed.',true);return;}
+      render(d);
+      if(d.pending){msg('Saved. Open this page from an allowed address to check it, then press Keep.',false);}
+      else{msg(d.warning||'Saved. The list is off: every address can open the console.',!!d.warning);}
+    }catch(e){msg(e.message||'Save failed.',true);}
+    finally{$('cadm-save').disabled=false;}
+  };
+  window.cadmConfirm=async function(){
+    try{var d=await call('POST','/api/console/admin-networks/confirm');if(d.ok){render(d);msg('Kept.',false);}else{msg(d.error||'Failed.',true);}}
+    catch(e){msg(e.message||'Failed.',true);}
+  };
+  window.cadmRevert=async function(){
+    try{var d=await call('POST','/api/console/admin-networks/revert');if(d.ok){render(d);msg('Went back to the old list.',false);}else{msg(d.error||'Failed.',true);}}
+    catch(e){msg(e.message||'Failed.',true);}
+  };
+  load();
+})();
+</script>
 <div id="dev-pw-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:1000;align-items:center;justify-content:center">
   <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:14px;padding:28px;width:320px;max-width:90vw;font-family:'JetBrains Mono',monospace">
     <div style="font-size:13px;font-weight:700;color:var(--yellow);margin-bottom:6px">⚠ Switch to dev channel</div>
