@@ -981,20 +981,20 @@ def test_guard_is_green_on_the_shipped_broker(scan):
     assert _guard(scan, BROKER_PY.read_text()) == []
 
 
-def test_guard_fails_on_a_fourth_unit(scan):
+def test_guard_fails_on_a_fifth_unit(scan):
     src = BROKER_PY.read_text()
     src = src.replace("_OSUP_UNIT_NAME = 'infratak-os-upgrade'",
                       "_OSUP_UNIT_NAME = 'infratak-os-upgrade'\n_FOURTH_UNIT_NAME = 'infratak-anything'")
-    src = src.replace("(_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME, _OSUP_UNIT_NAME)",
-                      "(_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME, _OSUP_UNIT_NAME, _FOURTH_UNIT_NAME)")
+    src = src.replace("(_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME, _OSUP_UNIT_NAME, _NRCR_UNIT_NAME)",
+                      "(_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME, _OSUP_UNIT_NAME, _NRCR_UNIT_NAME, _FOURTH_UNIT_NAME)")
     assert _guard(scan, src)
     # a unit smuggled into the membership tuple as a bare literal is caught too
-    src2 = BROKER_PY.read_text().replace("(_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME, _OSUP_UNIT_NAME)",
-                                         "(_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME, _OSUP_UNIT_NAME, 'infratak-x')")
+    src2 = BROKER_PY.read_text().replace("(_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME, _OSUP_UNIT_NAME, _NRCR_UNIT_NAME)",
+                                         "(_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME, _OSUP_UNIT_NAME, _NRCR_UNIT_NAME, 'infratak-x')")
     assert _guard(scan, src2)
-    # and so is dropping one (the membership test must name exactly the three constants)
-    src3 = BROKER_PY.read_text().replace("(_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME, _OSUP_UNIT_NAME)",
-                                         "(_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME)")
+    # and so is dropping one (the membership test must name exactly the four constants; ops #2727 added _NRCR)
+    src3 = BROKER_PY.read_text().replace("(_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME, _OSUP_UNIT_NAME, _NRCR_UNIT_NAME)",
+                                         "(_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME, _OSUP_UNIT_NAME)")
     assert _guard(scan, src3)
 
 

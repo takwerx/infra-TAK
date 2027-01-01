@@ -160,7 +160,9 @@ LEGIT_WRITE = [
 
 @pytest.mark.parametrize('path', LEGIT_WRITE)
 def test_write_op_the_console_needs_is_allowed(path):
-    assert _verdict(_write_req(path, b'x')) == 'ALLOW', path
+    # the 4 shell scripts have their text checked (ops #3049): a comment line is a valid text
+    text = b'# x\n' if path in B._OPT_TAK_SCRIPTS else b'x'
+    assert _verdict(_write_req(path, text)) == 'ALLOW', path
 
 
 @pytest.mark.parametrize('path', LEGIT_WRITE + [p for p in RUN_PATHS if p != '/opt/tak/apply-selinux.sh']
@@ -256,6 +258,8 @@ def test_every_allowed_opt_tak_name_has_a_class():
     assert names
     for p in names:
         assert p in B.PATH_CLASS, p
-    # the names the console writes that TAK runs as `tak`: listed as pending, not hidden
-    for p in ('/opt/tak/setenv.sh', '/opt/tak/certs/cert-metadata.sh', '/opt/tak/lib/'):
-        assert p in B.PATH_CLASS_PENDING, p
+    # the name TAK loads code from stays listed as pending (ops #3048), not hidden
+    assert '/opt/tak/lib/' in B.PATH_CLASS_PENDING
+    # the shell scripts moved to the write-content check (ops #3049)
+    for p in ('/opt/tak/setenv.sh', '/opt/tak/certs/cert-metadata.sh'):
+        assert p in B._OPT_TAK_SCRIPTS and p not in B.PATH_CLASS_PENDING, p

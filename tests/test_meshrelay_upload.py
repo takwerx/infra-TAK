@@ -63,7 +63,7 @@ def _skips_sign_on(method, path, **kw):
 
 @pytest.mark.parametrize('tag,expected', [
     ('v4.16.0', False), ('v4.23.1', False), ('v4.24.0', False), ('v4.24.9', False),
-    ('v4.25.0', True), ('v4.25.1', True), ('v5.0.0', True),
+    ('v4.25.0', True), ('v4.25.1', True), ('v4.26.0', True), ('v5.0.0', True),
     (M.UNKNOWN_TAG, False), ('', False), (None, False), ('main', False),
 ])
 def test_only_a_version_that_takes_uploads_gets_the_block(tag, expected):
