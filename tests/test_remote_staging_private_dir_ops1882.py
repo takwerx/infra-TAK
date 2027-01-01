@@ -249,9 +249,11 @@ def test_health_agent_deploy_copies_into_the_folder_installs_from_it_and_removes
     assert ok, msg
     assert scp == [f'{STAGE}/tak-db-health-agent.py']
     cmd = probes[-1]
-    assert f'sudo mv {STAGE}/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py' in cmd
+    assert f'sudo install -o root -g root -m 644 {STAGE}/tak-db-health-agent.py ' \
+           '/opt/tak-guarddog/tak-db-health-agent.py.new' in cmd
     assert f"cat > {STAGE}/tak-db-health.service << 'UNIT'" in cmd
-    assert f'sudo mv {STAGE}/tak-db-health.service /etc/systemd/system/tak-db-health.service' in cmd
+    assert f'sudo install -o root -g root -m 644 {STAGE}/tak-db-health.service ' \
+           '/etc/systemd/system/tak-db-health.service.new' in cmd
     assert '/tmp/tak-db-health' not in cmd
     assert h.root_runs == [f'rm -rf {shlex.quote(STAGE)}']
 
@@ -287,7 +289,8 @@ def test_health_agent_refresh_installs_from_the_folder_and_removes_it():
     changed, msg = ns['_refresh_health_agent_on_server_one'](S1)
     assert changed, msg
     assert scp == [f'{STAGE}/tak-db-health-agent.py']
-    assert f'sudo mv {STAGE}/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py' in probes[-1]
+    assert f'sudo install -o root -g root -m 644 {STAGE}/tak-db-health-agent.py ' \
+           '/opt/tak-guarddog/tak-db-health-agent.py.new' in probes[-1]
     assert '/tmp/tak-db-health' not in probes[-1]
     assert h.root_runs == [f'rm -rf {shlex.quote(STAGE)}']
 

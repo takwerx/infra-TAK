@@ -92,6 +92,8 @@ In **two-server** mode, Guard Dog deploys a small **health agent** on Server One
 
 **Yellow dot.** The monitor is **yellow**, not red, when the database answers but the agent on Server One needs an update: an agent from an older infra-TAK version (no sign-in), or an agent with a different token (for example after a console restore). The console updates the agent by itself at its next start when it has an SSH key to Server One. To do it now, click **Deploy health agent to Server One**. If the agent does not accept the console's token and the console also cannot check over SSH, the monitor is red and a line below it says so; the same button repairs it.
 
+**File owner.** The agent and its systemd unit on Server One belong to root. The console checks this at each start and corrects it one time if needed, with one restart of the agent.
+
 **Why it might be red:**
 
 - **Agent not deployed** — The agent is installed automatically during **two-server step 4 (Deploy Server One)** when an SSH key to Server One is set, so a fresh two-server install gets the agent before Guard Dog is deployed. Guard Dog also deploys the agent when you deploy Guard Dog (if two-server + SSH are configured). If you set up two-server after installing Guard Dog, or SSH failed during step 4 or Guard Dog deploy, the agent may not be there. **Fix:** Use **Deploy health agent to Server One** on the Guard Dog page, or re-deploy Guard Dog.
