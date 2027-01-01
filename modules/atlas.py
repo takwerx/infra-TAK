@@ -4114,6 +4114,9 @@ def _volume_device(volume):
     return '' if dev in ('', '<no value>') else dev
 
 
+_rehome_running = False
+
+
 def rehome_root_era(ctx, log=None, wait_healthy=90, sleep=time.sleep):
     """Move every deployment left under /root into the console's home.
 
@@ -4150,7 +4153,9 @@ def rehome_root_era(ctx, log=None, wait_healthy=90, sleep=time.sleep):
         else:
             print('[rehome:atlas] %s' % msg, flush=True)
 
+    global _rehome_running
     try:
+        _rehome_running = True
         if os.getuid() == 0:
             return []
         units = root_era_units()
@@ -4178,6 +4183,8 @@ def rehome_root_era(ctx, log=None, wait_healthy=90, sleep=time.sleep):
         print('[rehome:atlas] skipped (non-fatal): %s' % str(exc)[:160],
               flush=True)
         return []
+    finally:
+        _rehome_running = False
 
 
 def _rehome_unit(ctx, project, src, dst, log, wait_healthy, sleep):
@@ -7470,7 +7477,16 @@ def revocation_tick(ctx, log):
     projects = compose_projects_present(ctx)
     for inst in wanted:
         if instance_is_built(ctx, inst, projects):
-            atlas_renewal.refresh_revocations(ctx, inst, instance_paths(ctx, inst)['dir'], log)
+            dirpath = instance_paths(ctx, inst)['dir']
+            # First, so a box that moved off root heals at console start (the
+            # first tick is 30 seconds in). Not while an update, deploy,
+            # removal or root-era move owns the containers.
+            if not (_rehome_running
+                    or removal_refusal(inst, job_state(KEY).get('running'))):
+                atlas_renewal.converge(
+                    ctx, inst, dirpath, write_env_value,
+                    lambda action, inst=inst: _compose(ctx, action, timeout=300, inst=inst), log)
+            atlas_renewal.refresh_revocations(ctx, inst, dirpath, log)
 
 
 _revocation_loop_started = False
