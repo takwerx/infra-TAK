@@ -30,7 +30,9 @@ import pathlib
 
 import pytest
 
-REPO = pathlib.Path(__file__).resolve().parent.parent
+import app_ns
+
+REPO =pathlib.Path(__file__).resolve().parent.parent
 
 
 def _load(name, path):
@@ -955,7 +957,7 @@ def _override_text(mod_registry, settings, remote=False):
     whatever the registry holds at that moment. `_mrct` is the module app.py imports at the top."""
     import os
     import re
-    ns = {
+    stubs = {
         'os': os, 're': re, 'mod_registry': mod_registry,
         '_mrct': importlib.import_module('modules.meshrelay_cloudtak'),
         '_pub_hostport': lambda host, s: host, '_get_service_domain': lambda s, k: MR,
@@ -971,7 +973,7 @@ def _override_text(mod_registry, settings, remote=False):
         'INFRATAK_DOCKER_NETWORK': 'infratak', '_ensure_infratak_docker_network': lambda: None,
         'CONFIG_DIR': '/nonexistent',
     }
-    exec(compile(_cut('_cloudtak_build_override_yml'), 'app.py', 'exec'), ns)
+    ns = app_ns.load('_cloudtak_build_override_yml', **stubs)
     return ns['_cloudtak_build_override_yml'](dict(settings, fqdn='example.net'))
 
 
@@ -1043,14 +1045,15 @@ def test_the_page_may_reuse_an_answer_but_a_click_always_asks_fresh(rig):
 def test_the_csp_lookup_is_cached_for_the_page_and_never_for_a_click(monkeypatch):
     calls = []
     out = json.dumps({'services': {'api': {'environment': {'NGINX_CSP_CONNECT_SRC': 'https://a.example.test'}}}})
-    ns = {'os': __import__('os'), 'time': D.types.SimpleNamespace(monotonic=lambda: ns['now']), 'now': 100.0,
-          '_cloudtak_compose_at': lambda d, a, timeout=0: (calls.append(timeout) or (0, out)),
-          '_mrct': importlib.import_module('modules.meshrelay_cloudtak'),
-          '_MR_CSP_CACHE': {'at': 0.0, 'val': None}}
-    exec(compile(_cut('_mr_cloudtak_csp_value'), 'app.py', 'exec'), ns)
+    clock = {'now': 100.0}
+    ns = app_ns.load('_mr_cloudtak_csp_value', os=__import__('os'),
+                     time=D.types.SimpleNamespace(monotonic=lambda: clock['now']),
+                     _cloudtak_compose_at=lambda d, a, timeout=0: (calls.append(timeout) or (0, out)),
+                     _mrct=importlib.import_module('modules.meshrelay_cloudtak'),
+                     _MR_CSP_CACHE={'at': 0.0, 'val': None})
     get = ns['_mr_cloudtak_csp_value']
     assert get(30) == 'https://a.example.test' and get(30) == 'https://a.example.test' and calls == [20]
-    ns['now'] = 131.0
+    clock['now'] = 131.0
     assert get(30) == 'https://a.example.test' and calls == [20, 20]       # older than 30 s: asked again
     assert get() == 'https://a.example.test' and calls == [20, 20, 60]     # a click: never the cached one
     assert get() == 'https://a.example.test' and calls == [20, 20, 60, 60]
@@ -1064,8 +1067,7 @@ def test_a_cached_answer_is_dropped_when_the_stack_is_recreated():
 def test_the_console_tells_the_module_whether_its_own_override_carries_the_line(tmp_path, monkeypatch):
     (tmp_path / 'CloudTAK').mkdir()
     monkeypatch.setenv('HOME', str(tmp_path))
-    ns = {'os': __import__('os')}
-    exec(compile(_cut('_mr_cloudtak_override_has_csp'), 'app.py', 'exec'), ns)
+    ns = app_ns.load('_mr_cloudtak_override_has_csp', os=__import__('os'))
     has = ns['_mr_cloudtak_override_has_csp']
     assert has() is False                                                   # no file: nothing of ours
     (tmp_path / 'CloudTAK' / 'docker-compose.override.yml').write_text('services:\n  api:\n    environment:\n')
