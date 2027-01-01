@@ -105,6 +105,7 @@ from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
 from modules import ddns as _ddns   # ops #2555: Dynamic DNS (hidden until every phase is done)
 from modules import guarddog_maintenance as _gdm   # ops #2276: Guard Dog maintenance switch with an end time
 from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
+from modules import meshrelay_cloudtak as _mrct   # ops #3103: pure helpers; the startup refresh runs before mod_registry loads
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
@@ -72373,12 +72374,16 @@ def _cloudtak_build_override_yml(settings):
     # on, CloudTAK may open a socket to MeshRelay's wss:// address: one source in the api's CSP
     # connect-src list (CloudTAK adds it to its own). The module decides; never raises, because this
     # file is built on every console start. A remote CloudTAK is not changed.
+    # Call the pure function directly, never through mod_registry: the startup refresh
+    # (_startup_migrations) builds this file BEFORE the registry loads, and a registry lookup there
+    # wrote an empty block and dropped the line on every console restart (Ryan, #1391).
     _mr_csp_block = ''
     if not _ct_is_remote:
         try:
-            _mr_src = mod_registry.meshrelay.cloudtak_csp_source(
+            _mr_src = _mrct.cloudtak_csp_source(
                 settings, _pub_hostport(_get_service_domain(settings, 'meshrelay') or '', settings))
-        except Exception:
+        except Exception as _mr_e:
+            print(f"[cloudtak] MeshRelay CSP source not built: {_mr_e}", flush=True)
             _mr_src = ''
         if _mr_src:
             _mr_csp_block = (
@@ -151573,18 +151578,39 @@ def _mr_cloudtak_info(slow=False):
     return info
 
 
-def _mr_cloudtak_csp_value():
+_MR_CSP_CACHE = {'at': 0.0, 'val': None}
+
+
+def _mr_cloudtak_csp_value(max_age=0):
     """The api's NGINX_CSP_CONNECT_SRC as Compose resolves it over every file (base, our override,
     Portal's marketplace file, the operator's docker-compose.custom.yml). '' when none sets it, None
-    when it cannot be read."""
+    when it cannot be read. `max_age` (seconds) lets the page reuse a recent answer: the page asks on
+    every load, a switch click always asks fresh (max_age 0)."""
     try:
-        rc, out = _cloudtak_compose_at(os.path.expanduser('~/CloudTAK'), ['config', '--format', 'json'], timeout=60)
+        now = time.monotonic()
+        if max_age and _MR_CSP_CACHE['val'] is not None and now - _MR_CSP_CACHE['at'] < max_age:
+            return _MR_CSP_CACHE['val']
+        rc, out = _cloudtak_compose_at(os.path.expanduser('~/CloudTAK'), ['config', '--format', 'json'],
+                                       timeout=20 if max_age else 60)
         if rc != 0:
             return None
         # `out` is stdout and stderr joined: Compose warnings follow the JSON, so the module reads the first object only.
-        return mod_registry.meshrelay.csp_from_compose_output(out)
+        val = _mrct.csp_from_compose_output(out)
+        if val is not None:
+            _MR_CSP_CACHE.update(at=now, val=val)
+        return val
     except Exception:
         return None
+
+
+def _mr_cloudtak_override_has_csp():
+    """True when OUR docker-compose.override.yml carries an NGINX_CSP_CONNECT_SRC line. The module uses it
+    to tell a value infra-TAK wrote from one the operator's own file sets (ops #3103, Ryan, #1391)."""
+    try:
+        with open(os.path.join(os.path.expanduser('~/CloudTAK'), 'docker-compose.override.yml')) as f:
+            return 'NGINX_CSP_CONNECT_SRC' in f.read()
+    except Exception:
+        return False
 
 
 def _mr_cloudtak_served_connect_src(tries=18):
@@ -151612,6 +151638,7 @@ def _mr_cloudtak_csp_apply(log):
     """Write CloudTAK's override from the current settings and recreate the stack so the api takes
     it (the whole stack, with the heals, through the same path Guard Dog uses). Returns
     (ok, served connect-src directive or None)."""
+    _MR_CSP_CACHE['val'] = None                 # the answer the page cached is old after this
     try:
         ct_dir = os.path.expanduser('~/CloudTAK')
         _cloudtak_write_override_file(ct_dir)
@@ -162543,6 +162570,7 @@ _MODULE_CTX = {
     # ops #3103: the "Show MeshRelay inside CloudTAK" box (see _mr_cloudtak_info)
     'cloudtak_info': _mr_cloudtak_info,
     'cloudtak_csp_value': _mr_cloudtak_csp_value,
+    'cloudtak_override_has_csp': _mr_cloudtak_override_has_csp,
     'cloudtak_csp_apply': _mr_cloudtak_csp_apply,
     '_wazuh_agent_op': _wazuh_agent_op,     # ops #1421
     '_wazuh_server_op': _wazuh_server_op,   # ops #1421 phase 2a

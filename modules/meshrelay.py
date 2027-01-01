@@ -53,7 +53,9 @@ from .meshrelay_cloudtak import (     # the pure checks and edits live there (me
     CLOUDTAK_KEY, ORIGINS_ENV, ORIGINS_MARK, MAX_ORIGINS, _HOSTPORT_RE, _ORIGIN_RE, _SLD_LABELS, _SHARED_DOMAINS,
     _version_at_least, registered_domain, _split_hostport, cloudtak_addresses, cloudtak_on,
     cloudtak_csp_source, config_console_origins, merged_origins, console_origins_env_lines,
-    _has_origins_env, unit_origins_state, unit_with_console_origins, csp_from_compose_output)
+    _has_origins_env, unit_origins_state, unit_with_console_origins, csp_from_compose_output,
+    CLOUDTAK_FILE_ORIGIN, CLOUDTAK_ON_NOT_LISTED, CSP_STATE_MAX_AGE, clean_line as _clean_line,
+    served_has as _served_has, csp_is_ours as _csp_is_ours, csp_conflict_text as _csp_conflict_text)
 
 KEY = 'meshrelay'
 _BUSY = threading.Lock()        # one update or rollback at a time
@@ -791,11 +793,6 @@ CLOUDTAK_ORIGINS_FULL = 'MeshRelay reads {max} console origins at most, and the 
 CLOUDTAK_FAILED_REPLY = 'The setting could not be changed. The console log has the details.'
 
 
-def _clean_line(text, limit=300):
-    """One printable line for the page."""
-    return ' '.join(''.join(c if c.isprintable() else ' ' for c in str(text or '')).split())[:limit]
-
-
 def _cloudtak_plan(ctx, settings, tag, info):
     """What the switch would do now: {'problem': why it cannot, 'source', 'origin', 'file_origins'}.
     Everything here is a read."""
@@ -848,12 +845,22 @@ def cloudtak_state(ctx, settings, tag):
     if plan['problem']:
         return {'on': on, 'can_change': on,
                 'line': ('The setting is on. ' if on else '') + plan['problem']}
-    return {'on': on, 'can_change': True, 'line': CLOUDTAK_ON if on else CLOUDTAK_OFF}
-
-
-def _served_has(served, source):
-    """True when the CSP connect-src directive CloudTAK serves lists `source`."""
-    return source in (served or '').split()
+    try:
+        have = ctx['cloudtak_csp_value'](CSP_STATE_MAX_AGE)
+    except Exception as e:
+        _LOG.error('MeshRelay CloudTAK setting: CloudTAK settings not readable for the page: %s', e, exc_info=True)
+        have = None                          # unknown: do not lock, the click checks again
+    if not on:
+        if have and not _csp_is_ours(ctx, settings, have, plan['source']):
+            return {'on': False, 'can_change': False, 'line': _csp_conflict_text(have, plan['source'])}
+        line = CLOUDTAK_OFF
+        if plan['origin'] in plan['file_origins']:
+            line += ' ' + CLOUDTAK_FILE_ORIGIN.format(origin=plan['origin'])
+        return {'on': False, 'can_change': True, 'line': line}
+    line = CLOUDTAK_ON
+    if have is not None and not _served_has(have.replace(',', ' '), plan['source']):
+        line += ' ' + CLOUDTAK_ON_NOT_LISTED
+    return {'on': True, 'can_change': True, 'line': line}
 
 
 def _cloudtak_save(ctx, on):
@@ -934,17 +941,8 @@ def set_cloudtak(ctx, on, plog=None):
         have = ctx['cloudtak_csp_value']()
         if have is None:
             return False, CLOUDTAK_CSP_UNREADABLE, 'refused'
-        if have and have != plan['source']:
-            shown = _clean_line(have)
-            if _served_has(have.replace(',', ' '), plan['source']):
-                return False, ('CloudTAK already lists %s in its own NGINX_CSP_CONNECT_SRC (%s). It is set in a file '
-                               'infra-TAK does not own, so infra-TAK does not change it.' % (plan['source'], shown)), 'refused'
-            return False, ('CloudTAK already has its own NGINX_CSP_CONNECT_SRC (%s). It comes from a file infra-TAK '
-                           'does not own: TAK Portal\'s Marketplace (docker-compose.marketplace.yml) or your own '
-                           'edit. That file loads before docker-compose.custom.yml, so infra-TAK cannot add to it. '
-                           'In docker-compose.custom.yml, under the api '
-                           'service, set: NGINX_CSP_CONNECT_SRC: "%s,%s". Then switch this on.'
-                           % (shown, shown, plan['source'])), 'refused'
+        if have and not _csp_is_ours(ctx, settings, have, plan['source']):
+            return False, _csp_conflict_text(have, plan['source']), 'refused'
     _cloudtak_save(ctx, on)
     plog('CloudTAK: %s %s' % ('allowing' if on else 'removing', plan['source'] or 'the MeshRelay address'))
     source = plan['source']
@@ -952,7 +950,14 @@ def set_cloudtak(ctx, on, plog=None):
         ok, served = True, ''                  # no CloudTAK of ours here to change
     else:
         ok, served = ctx['cloudtak_csp_apply'](plog)
-    csp_ok = bool(ok and (served == '' or not source or (served is not None and _served_has(served, source) is on)))
+    if on:
+        csp_ok = bool(ok and (served == '' or not source or (served is not None and _served_has(served, source))))
+    else:
+        # Off only takes OUR line away. A file infra-TAK does not own may still list the address: that is
+        # not a failure here, and the page says so (Ryan, #1391).
+        csp_ok = bool(ok and (served is not None or not source))
+        if csp_ok and source and _served_has(served, source):
+            plog('CloudTAK still lists %s: a file infra-TAK does not own sets it. infra-TAK does not change it.' % source)
     if not csp_ok and on:
         plog('⚠ CloudTAK does not serve the new setting. Putting it back.')
         _cloudtak_save(ctx, False)
@@ -985,6 +990,8 @@ def set_cloudtak(ctx, on, plog=None):
         return False, ('The setting is off and MeshRelay no longer lists CloudTAK, but CloudTAK did not '
                        'confirm the change. It is corrected at the next console start.'), 'failed'
     _audit(ctx, 'meshrelay_cloudtak', 'on' if on else 'off')
+    if not on and plan['origin'] and plan['origin'] in plan['file_origins']:
+        plog(CLOUDTAK_FILE_ORIGIN.format(origin=plan['origin']))
     plog('✓ Show MeshRelay inside CloudTAK switched ' + ('on' if on else 'off'))
     return True, '', ''
 

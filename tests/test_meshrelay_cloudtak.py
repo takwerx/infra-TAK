@@ -227,9 +227,13 @@ class Rig(G.Site):
         self.ct.update(ct or {})
         self.csp = ''
         self.csp_unreadable, self.apply_ok, self.ignores = False, True, False
-        self.applies, self.asked_slow, self.logs = [], [], []
+        self.csp_gone = False            # the resolved value lost our line (the console restart, Ryan #1391)
+        self.other_file = False          # a file infra-TAK does not own lists our address, so it stays served
+        self.override_csp = False        # our own override file carries an NGINX_CSP_CONNECT_SRC line
+        self.applies, self.asked_slow, self.logs, self.csp_asked = [], [], [], []
         ctx = self.ctx()
-        ctx.update(cloudtak_info=self.info, cloudtak_csp_value=self.csp_value, cloudtak_csp_apply=self.apply)
+        ctx.update(cloudtak_info=self.info, cloudtak_csp_value=self.csp_value, cloudtak_csp_apply=self.apply,
+                   cloudtak_override_has_csp=lambda: self.override_csp)
 
     def info(self, slow=False):
         self.asked_slow.append(slow)
@@ -239,9 +243,12 @@ class Rig(G.Site):
         ctx = self.ctx()
         return ctx['_pub_hostport'](ctx['_get_service_domain'](self.settings, 'meshrelay'), self.settings)
 
-    def csp_value(self):
+    def csp_value(self, max_age=0):
+        self.csp_asked.append(max_age)
         if self.csp_unreadable:
             return None
+        if self.csp_gone:
+            return ''
         return self.csp or M.cloudtak_csp_source(self.settings, self.mr_hostport())
 
     def apply(self, plog=None):
@@ -249,6 +256,8 @@ class Rig(G.Site):
         if not self.apply_ok:
             return False, None
         src = M.cloudtak_csp_source(self.settings, self.mr_hostport())
+        if self.other_file:
+            return True, "connect-src 'self' " + SRC
         if self.ignores:
             return True, "connect-src 'self'"
         return True, "connect-src 'self' " + src if src else "connect-src 'self'"
@@ -494,6 +503,7 @@ def test_a_csp_that_cannot_be_read_changes_nothing(rig):
 def test_a_csp_that_is_only_ours_from_an_earlier_switch_on_is_accepted(rig):
     b = rig()
     b.csp = SRC
+    b.override_csp = True               # our own override wrote it: the next apply rewrites it
     assert _set(b, True)[0] is True
 
 
@@ -866,8 +876,9 @@ def test_the_override_gets_the_csp_only_from_the_module_and_never_for_a_remote_c
     body = S.APP[i:S.APP.index('\ndef ', i + 10)]
     at = body.index("_mr_csp_block = ''")
     block = body[at:body.index('return f"""', at)]
-    assert 'if not _ct_is_remote:' in block and 'mod_registry.meshrelay.cloudtak_csp_source(' in block
-    assert 'except Exception:\n            _mr_src = \'\'' in block
+    assert 'if not _ct_is_remote:' in block and '_mrct.cloudtak_csp_source(' in block
+    assert 'mod_registry.' not in body      # the startup refresh runs before the registry loads (Ryan, #1391)
+    assert 'except Exception as _mr_e:' in block and "_mr_src = ''" in block
     assert block.count('NGINX_CSP_CONNECT_SRC') == 1 and '{_mr_src}' in block
     assert '{tls_env_block}{_sim_env_block}{_mr_csp_block}{cert_vol_block}{_sim_net_block}' in body
     assert '_mr_csp_block' not in body[:at]
@@ -877,7 +888,7 @@ def test_the_console_reads_the_csp_from_compose_over_every_file():
     i = S.APP.index('def _mr_cloudtak_csp_value(')
     body = S.APP[i:S.APP.index('\n\n\n', i)]
     assert "['config', '--format', 'json']" in body
-    assert 'mod_registry.meshrelay.csp_from_compose_output(out)' in body
+    assert '_mrct.csp_from_compose_output(out)' in body and 'mod_registry.' not in body
     assert 'except Exception:\n        return None' in body
 
 
@@ -929,3 +940,230 @@ def test_the_apply_goes_through_the_same_recreate_the_console_uses_elsewhere():
     assert (body.index('_cloudtak_write_override_file(ct_dir)')
             < body.index('_cloudtak_ensure_custom_compose(ct_dir')
             < body.index('_cloudtak_recreate_and_heal(ct_dir, log, wait_s=600)'))
+
+
+# ── Ryan's four faults on the draft PR (ops #3103, infra-TAK #1391, Jan 1, 2027) ──────────────────
+
+def _cut(name):
+    """The source of one top-level function in app.py."""
+    i = S.APP.index('\ndef %s(' % name) + 1
+    return S.APP[i:S.APP.index('\n\n\n', i)]
+
+
+def _override_text(mod_registry, settings, remote=False):
+    """The REAL `_cloudtak_build_override_yml`, run the way the console start runs it: `mod_registry` is
+    whatever the registry holds at that moment. `_mrct` is the module app.py imports at the top."""
+    import os
+    import re
+    ns = {
+        'os': os, 're': re, 'mod_registry': mod_registry,
+        '_mrct': importlib.import_module('modules.meshrelay_cloudtak'),
+        '_pub_hostport': lambda host, s: host, '_get_service_domain': lambda s, k: MR,
+        '_get_takserver_host': lambda s: '', '_cloudtak_video_host_pin': lambda s: '',
+        '_cloudtak_stream_host_pin': lambda s: '', '_cloudtak_takserver_host_pin': lambda s: None,
+        '_get_cloudtak_deployment_config': lambda s: {'target_mode': 'remote' if remote else 'local'},
+        '_container_ca_trust': lambda node=False: ('', ''), '_host_arch': lambda: 'amd64',
+        '_cloudtak_postgis_guard': lambda img, s, r: img,
+        '_cloudtak_webrtc_wanted': lambda s, d=None: False, '_cloudtak_webrtc_ice_port': lambda: 8189,
+        'CLOUDTAK_WEBRTC_LOOPBACK_PORT': 18889, 'CLOUDTAK_WEBRTC_ICE_PORT': 8189,
+        'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.15.1',
+        'POSTGIS_IMAGE': 'postgis/postgis:17-3.4', 'POSTGIS_IMAGE_ARM64': 'imresamu/postgis:17-3.4',
+        'INFRATAK_DOCKER_NETWORK': 'infratak', '_ensure_infratak_docker_network': lambda: None,
+        'CONFIG_DIR': '/nonexistent',
+    }
+    exec(compile(_cut('_cloudtak_build_override_yml'), 'app.py', 'exec'), ns)
+    return ns['_cloudtak_build_override_yml'](dict(settings, fqdn='example.net'))
+
+
+# Fault 1. The console start refreshes CloudTAK's override BEFORE the module registry loads. The line
+# went missing on every restart (3 of 3 on Ryan's box) because the call went through the registry.
+
+def test_the_override_keeps_the_csp_line_when_the_registry_has_not_loaded_yet():
+    before_the_registry = D.types.SimpleNamespace()         # no `.meshrelay` yet: what the startup sees
+    text = _override_text(before_the_registry, ON)
+    assert 'NGINX_CSP_CONNECT_SRC: "%s"' % SRC in text
+
+
+def test_the_override_is_the_same_before_and_after_the_registry_loads():
+    loaded = D.types.SimpleNamespace(meshrelay=M)
+    assert _override_text(D.types.SimpleNamespace(), ON) == _override_text(loaded, ON)
+
+
+def test_the_override_has_no_line_when_the_switch_is_off_or_cloudtak_is_remote():
+    assert 'NGINX_CSP_CONNECT_SRC' not in _override_text(D.types.SimpleNamespace(), OFF)
+    assert 'NGINX_CSP_CONNECT_SRC' not in _override_text(D.types.SimpleNamespace(), {})
+    assert 'NGINX_CSP_CONNECT_SRC' not in _override_text(D.types.SimpleNamespace(), ON, remote=True)
+
+
+def test_an_error_while_building_the_csp_line_is_logged_not_hidden(capsys):
+    mrct = importlib.import_module('modules.meshrelay_cloudtak')
+    ns_reg = D.types.SimpleNamespace()
+    real = mrct.cloudtak_csp_source
+    mrct.cloudtak_csp_source = lambda s, h: (_ for _ in ()).throw(ValueError('boom'))
+    try:
+        text = _override_text(ns_reg, ON)
+    finally:
+        mrct.cloudtak_csp_source = real
+    assert 'NGINX_CSP_CONNECT_SRC' not in text and 'boom' in capsys.readouterr().out
+
+
+# Fault 1, the page side: the switch said "on" while CloudTAK no longer listed the address.
+
+def test_the_page_says_so_when_the_setting_is_on_but_cloudtak_lost_the_address(rig):
+    b = rig(**ON)
+    b.csp_gone = True
+    st = M.cloudtak_state(b.ctx(), b.settings, TAG)
+    assert st['on'] is True and st['can_change'] is True          # it can still be switched off
+    assert st['line'].startswith(M.CLOUDTAK_ON) and M.CLOUDTAK_ON_NOT_LISTED in st['line']
+
+
+def test_the_page_is_plain_when_the_setting_is_on_and_cloudtak_lists_the_address(rig):
+    b = rig(**ON)
+    assert M.cloudtak_state(b.ctx(), b.settings, TAG) == {'on': True, 'can_change': True, 'line': M.CLOUDTAK_ON}
+
+
+def test_an_unreadable_csp_neither_locks_nor_warns_the_page(rig):
+    b = rig()
+    b.csp_unreadable = True
+    assert M.cloudtak_state(b.ctx(), b.settings, TAG) == {'on': False, 'can_change': True, 'line': M.CLOUDTAK_OFF}
+    b = rig(**ON)
+    b.csp_unreadable = True
+    assert M.cloudtak_state(b.ctx(), b.settings, TAG)['line'] == M.CLOUDTAK_ON
+
+
+def test_the_page_may_reuse_an_answer_but_a_click_always_asks_fresh(rig):
+    b = rig()
+    M.cloudtak_state(b.ctx(), b.settings, TAG)
+    assert b.csp_asked == [M.CSP_STATE_MAX_AGE] and M.CSP_STATE_MAX_AGE > 0
+    b.csp_asked.clear()
+    _set(b, True)
+    assert b.csp_asked == [0]
+
+
+def test_the_csp_lookup_is_cached_for_the_page_and_never_for_a_click(monkeypatch):
+    calls = []
+    out = json.dumps({'services': {'api': {'environment': {'NGINX_CSP_CONNECT_SRC': 'https://a.example.test'}}}})
+    ns = {'os': __import__('os'), 'time': D.types.SimpleNamespace(monotonic=lambda: ns['now']), 'now': 100.0,
+          '_cloudtak_compose_at': lambda d, a, timeout=0: (calls.append(timeout) or (0, out)),
+          '_mrct': importlib.import_module('modules.meshrelay_cloudtak'),
+          '_MR_CSP_CACHE': {'at': 0.0, 'val': None}}
+    exec(compile(_cut('_mr_cloudtak_csp_value'), 'app.py', 'exec'), ns)
+    get = ns['_mr_cloudtak_csp_value']
+    assert get(30) == 'https://a.example.test' and get(30) == 'https://a.example.test' and calls == [20]
+    ns['now'] = 131.0
+    assert get(30) == 'https://a.example.test' and calls == [20, 20]       # older than 30 s: asked again
+    assert get() == 'https://a.example.test' and calls == [20, 20, 60]     # a click: never the cached one
+    assert get() == 'https://a.example.test' and calls == [20, 20, 60, 60]
+
+
+def test_a_cached_answer_is_dropped_when_the_stack_is_recreated():
+    body = _cut('_mr_cloudtak_csp_apply')
+    assert "_MR_CSP_CACHE['val'] = None" in body and body.index("_MR_CSP_CACHE['val'] = None") < body.index('try:')
+
+
+def test_the_console_tells_the_module_whether_its_own_override_carries_the_line(tmp_path, monkeypatch):
+    (tmp_path / 'CloudTAK').mkdir()
+    monkeypatch.setenv('HOME', str(tmp_path))
+    ns = {'os': __import__('os')}
+    exec(compile(_cut('_mr_cloudtak_override_has_csp'), 'app.py', 'exec'), ns)
+    has = ns['_mr_cloudtak_override_has_csp']
+    assert has() is False                                                   # no file: nothing of ours
+    (tmp_path / 'CloudTAK' / 'docker-compose.override.yml').write_text('services:\n  api:\n    environment:\n')
+    assert has() is False
+    (tmp_path / 'CloudTAK' / 'docker-compose.override.yml').write_text(
+        'services:\n  api:\n    environment:\n      NGINX_CSP_CONNECT_SRC: "%s"\n' % SRC)
+    assert has() is True
+    assert "'cloudtak_override_has_csp': _mr_cloudtak_override_has_csp," in S.APP
+
+
+# Fault 4. A value from a file we do not own locked the box only after the click.
+
+def test_a_conflicting_csp_locks_the_box_on_the_page_with_the_same_text_as_the_click(rig):
+    b = rig()
+    b.csp = 'https://tiles.example.test'
+    st = M.cloudtak_state(b.ctx(), b.settings, TAG)
+    assert st['on'] is False and st['can_change'] is False
+    why = _set(b, True)[1]
+    assert st['line'] == why and 'NGINX_CSP_CONNECT_SRC: "https://tiles.example.test,%s"' % SRC in st['line']
+
+
+def test_a_value_that_already_has_our_address_also_locks_the_page(rig):
+    b = rig()
+    b.csp = 'https://tiles.example.test,%s' % SRC
+    st = M.cloudtak_state(b.ctx(), b.settings, TAG)
+    assert st['can_change'] is False and 'already lists %s' % SRC in st['line']
+
+
+def test_the_box_on_the_page_is_open_when_no_file_sets_the_csp(rig):
+    b = rig()
+    assert M.cloudtak_state(b.ctx(), b.settings, TAG) == {'on': False, 'can_change': True, 'line': M.CLOUDTAK_OFF}
+
+
+def test_a_setting_that_is_on_is_never_locked_by_a_conflicting_csp(rig):
+    """On can always be switched off, whatever a file sets."""
+    b = rig(**ON)
+    b.csp = 'https://tiles.example.test'
+    st = M.cloudtak_state(b.ctx(), b.settings, TAG)
+    assert st['on'] is True and st['can_change'] is True
+
+
+# Fault 3. The SAME value in the operator's docker-compose.custom.yml: On worked, Off came back as an error.
+
+def test_the_same_address_in_the_operators_own_file_keeps_it_locked_not_on(rig):
+    b = rig()
+    b.csp = SRC                      # their file; our override does not carry a line
+    ok, why, kind = _set(b, True)
+    assert (ok, kind) == (False, 'refused') and 'already lists %s' % SRC in why and 'does not own' in why
+    assert b.applies == [] and b.unit_writes() == [] and M.CLOUDTAK_KEY not in b.settings
+    st = M.cloudtak_state(b.ctx(), b.settings, TAG)
+    assert st['can_change'] is False and st['line'] == why
+
+
+def test_our_own_line_from_an_earlier_switch_on_is_not_a_conflict_on_the_page(rig):
+    b = rig()
+    b.csp, b.override_csp = SRC, True
+    assert M.cloudtak_state(b.ctx(), b.settings, TAG)['can_change'] is True
+
+
+def test_off_is_not_an_error_when_a_file_we_do_not_own_still_lists_the_address(rig):
+    b = rig(**ON)
+    b.other_file = True
+    ok, why, kind = _set(b, False)
+    assert (ok, why, kind) == (True, '', '')
+    assert b.settings[M.CLOUDTAK_KEY] is False and 'MESHRELAY_CONSOLE_ORIGINS' not in b.unit_now
+    assert any('does not own' in m and SRC in m for m in b.logs)
+    assert b.audits[-1] == ('meshrelay_cloudtak', 'off')
+
+
+def test_off_is_still_an_error_when_cloudtak_does_not_come_back(rig):
+    b = rig(**ON)
+    b.apply_ok = False
+    ok, why, kind = _set(b, False)
+    assert (ok, kind) == (False, 'failed') and 'did not confirm' in why and b.settings[M.CLOUDTAK_KEY] is False
+
+
+# Fault 2. Off, but MeshRelay's own config.json already lists CloudTAK: access stays, and the page must say so.
+
+def test_off_says_when_config_json_still_lists_cloudtak(rig):
+    b = rig()
+    b.files[M.CONFIG_PATH] = _config([ORIGIN])
+    st = M.cloudtak_state(b.ctx(), b.settings, TAG)
+    assert st['on'] is False and st['can_change'] is True
+    assert st['line'] == M.CLOUDTAK_OFF + ' ' + M.CLOUDTAK_FILE_ORIGIN.format(origin=ORIGIN)
+    assert 'config.json' in st['line'] and ORIGIN in st['line']
+
+
+def test_off_is_plain_when_config_json_lists_only_other_origins(rig):
+    b = rig()
+    b.files[M.CONFIG_PATH] = _config(['https://other.example.test'])
+    assert M.cloudtak_state(b.ctx(), b.settings, TAG)['line'] == M.CLOUDTAK_OFF
+
+
+def test_switching_off_logs_that_config_json_still_lists_cloudtak_and_never_writes_it(rig):
+    b = rig(**ON)
+    b.files[M.CONFIG_PATH] = _config([ORIGIN])
+    before = b.files[M.CONFIG_PATH][0]
+    assert _set(b, False)[0] is True
+    assert any('config.json still lists %s' % ORIGIN in m for m in b.logs)
+    assert b.files[M.CONFIG_PATH][0] == before
+    assert not [e for e in b.events if e and e[0] == 'WRITE' and e[1] == M.CONFIG_PATH]

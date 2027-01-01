@@ -203,3 +203,49 @@ def csp_from_compose_output(out):
     if not isinstance(env, dict):
         return None
     return str(env.get('NGINX_CSP_CONNECT_SRC') or '').strip()
+
+
+# ── the page and the switch: what is set where (ops #3103, Ryan on #1391) ──
+CLOUDTAK_FILE_ORIGIN = ("MeshRelay's own config.json still lists {origin}, so MeshRelay still accepts CloudTAK. "
+                        'infra-TAK does not change that file.')
+CLOUDTAK_ON_NOT_LISTED = ("But CloudTAK's settings do not list the MeshRelay address now, so the MeshRelay console "
+                          'cannot connect. Switch it off and on again.')
+CSP_STATE_MAX_AGE = 30                      # seconds the page may reuse CloudTAK's settings it read
+
+
+def clean_line(text, limit=300):
+    """One printable line for the page."""
+    return ' '.join(''.join(c if c.isprintable() else ' ' for c in str(text or '')).split())[:limit]
+
+
+def served_has(served, source):
+    """True when the CSP connect-src directive CloudTAK serves lists `source`."""
+    return source in (served or '').split()
+
+
+def csp_is_ours(ctx, settings, have, source):
+    """True when `have` (CloudTAK's resolved NGINX_CSP_CONNECT_SRC) is exactly the one source infra-TAK
+    writes AND infra-TAK's own override is what supplies it. The same text in the operator's
+    docker-compose.custom.yml is not ours: we would never take it out again (Ryan, #1391)."""
+    if have != source:
+        return False
+    if cloudtak_on(settings):
+        return True
+    try:
+        return bool(ctx['cloudtak_override_has_csp']())
+    except Exception:
+        return False
+
+
+def csp_conflict_text(have, source):
+    """Why the switch stays locked: a NGINX_CSP_CONNECT_SRC set in a file infra-TAK does not own."""
+    shown = clean_line(have)
+    if served_has(have.replace(',', ' '), source):
+        return ('CloudTAK already lists %s in its own NGINX_CSP_CONNECT_SRC (%s). It is set in a file '
+                'infra-TAK does not own, so infra-TAK does not change it.' % (source, shown))
+    return ('CloudTAK already has its own NGINX_CSP_CONNECT_SRC (%s). It comes from a file infra-TAK '
+            'does not own: TAK Portal\'s Marketplace (docker-compose.marketplace.yml) or your own '
+            'edit. That file loads before docker-compose.custom.yml, so infra-TAK cannot add to it. '
+            'In docker-compose.custom.yml, under the api '
+            'service, set: NGINX_CSP_CONNECT_SRC: "%s,%s". CloudTAK then allows MeshRelay, and this '
+            'switch stays locked.' % (shown, shown, source))
