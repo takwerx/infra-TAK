@@ -647,3 +647,18 @@ def test_scrub_and_filters_stay_fast_on_a_huge_line():
         offbox_logs.filter_tak('2026-12-30 10:00:01,123 [x] ERROR ' + big)
         offbox_logs.filter_auth('sshd: Failed password for ' + big)
     assert time.time() - t0 < 5
+
+
+def test_sudo_session_lines_are_not_sudo_commands():
+    # Real lines from minirs1 (Ubuntu 26.04), Fri Jan 1, 2027: the session lines were filed as
+    # sudo:command with the user "pam_unix(sudo:session)".
+    op = ('2027-01-01T06:44:18.300508+00:00 minirs1 sudo: pam_unix(sudo:session): session opened for user '
+          'root(uid=0) by labadmin(uid=1000)')
+    cl = '2027-01-01T06:44:18.308711+00:00 minirs1 sudo: pam_unix(sudo:session): session closed for user root'
+    cmd = '2027-01-01T06:44:18.300756+00:00 minirs1 sudo: labadmin : PWD=/home/labadmin ; USER=root ; COMMAND=/usr/bin/true'
+    r = offbox_logs.filter_auth(op)
+    assert r['event'] == 'sudo:session' and r['user'] == 'labadmin'
+    r = offbox_logs.filter_auth(cl)
+    assert r['event'] == 'sudo:session' and 'pam_unix' not in r['user']
+    r = offbox_logs.filter_auth(cmd)
+    assert r['event'] == 'sudo:command' and r['user'] == 'labadmin'

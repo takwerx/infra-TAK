@@ -69,6 +69,8 @@ _HS_RE = re.compile(r'NioNettyServerHandler error\..*?Remote address: (?P<ip>[^;
 _SSH_RE = re.compile(r'(?P<what>Accepted|Failed) (?P<method>\S+) for (?:invalid user )?(?P<user>\S+) from (?P<ip>\S+)')
 _SSH_INVALID_RE = re.compile(r'Invalid user (?P<user>\S*) from (?P<ip>\S+)')
 _SUDO_RE = re.compile(r'sudo(?:\[\d+\])?:\s+(?P<user>\S+)\s*:')
+_SUDO_SESSION_RE = re.compile(r'pam_unix\(sudo(?:-i)?:session\): session (?:opened|closed) for user \S+'
+                              r'(?: by (?P<by>[^\s(]+))?')
 _F2B_RE = re.compile(r'\b(?P<act>Ban|Unban)\s+(?P<ip>\d{1,3}(?:\.\d{1,3}){3})')
 
 
@@ -122,6 +124,9 @@ def filter_auth(line):
     m = _SSH_INVALID_RE.search(line)
     if m:
         return _rec('ssh:invalid-user', line, m.group('user'), m.group('ip'))
+    m = _SUDO_SESSION_RE.search(line)
+    if m:       # pam_unix(sudo:session): session opened for user root(uid=0) by labadmin(uid=1000)
+        return _rec('sudo:session', line, m.group('by') or '')
     m = _SUDO_RE.search(line)
     if m:
         return _rec('sudo:command', line, m.group('user'))
