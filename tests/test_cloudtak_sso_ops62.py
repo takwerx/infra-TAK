@@ -274,9 +274,11 @@ def test_the_link_check():
     assert not chk(say, 'ak.example.org', sleep=no, run=lambda: '302 http://127.0.0.1:5000/login?sso_error=x')
 
 
-def _override(settings, mode='local'):
+def _override(settings, mode='local', meshrelay=''):
     import yaml
-    ns = {'os': os, 're': re, '_ctsso': cs, 'CONFIG_DIR': '/nonexistent', 'MEDIA_INFRA_IMAGE': 'm:1', 'POSTGIS_IMAGE': 'p:1', 'POSTGIS_IMAGE_ARM64': 'p:2',
+    mrct = types.SimpleNamespace(cloudtak_csp_source=lambda s, hostport: meshrelay)
+    ns = {'os': os, 're': re, '_ctsso': cs, '_mrct': mrct, '_pub_hostport': lambda *a: '', '_get_service_domain': lambda s, svc: '',
+          '_ct_is_remote': lambda s: mode == 'remote', 'CONFIG_DIR': '/nonexistent', 'MEDIA_INFRA_IMAGE': 'm:1', 'POSTGIS_IMAGE': 'p:1', 'POSTGIS_IMAGE_ARM64': 'p:2',
           'INFRATAK_DOCKER_NETWORK': 'infratak', '_get_takserver_host': lambda s: '', '_cloudtak_video_host_pin': lambda s: 'video.example.org:10.0.0.9',
           '_cloudtak_stream_host_pin': lambda s: '', '_cloudtak_webrtc_wanted': lambda s, d=None: False, '_get_authentik_host': lambda s: HOSTS['authentik_host'],
           '_get_cloudtak_deployment_config': lambda s: {'target_mode': mode}, '_cloudtak_caddy_bind_ip': lambda s: '10.0.0.9', '_host_arch': lambda: 'amd64',
@@ -294,6 +296,12 @@ def test_the_override_changes_only_when_the_button_was_used():
     off, api = _override({'cloudtak_sso': {'enabled': False, 'managed': True}})
     assert api['environment']['CLOUDTAK_Config_oidc_enabled'] == '${CLOUDTAK_Config_oidc_enabled:-false}' and HOSTS['authentik_host'] not in off
     assert 'oidc' not in _override({'cloudtak_sso': {'enabled': True, 'managed': True}}, mode='remote')[0]
+
+
+def test_the_override_holds_single_sign_on_and_meshrelay_together():
+    _text, api = _override({'cloudtak_sso': {'enabled': True, 'managed': True}}, meshrelay='wss://mr.example.org')
+    assert api['environment']['CLOUDTAK_Config_oidc_client'] == '${CLOUDTAK_Config_oidc_client:-}'
+    assert api['environment']['NGINX_CSP_CONNECT_SRC'] == 'wss://mr.example.org'
 
 
 def test_every_user_may_open_it_and_the_routes_need_a_login():

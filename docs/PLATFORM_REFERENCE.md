@@ -44,6 +44,12 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-31 on test12 (Authentik 2026.8.7): the user's name is `name.formatted`. A source property mapping that returns `name` replaces it, at once on the next `PUT` or `PATCH` of that user. A mapping that returns no `name` leaves the next send to set `name.formatted` again.
 - ✅ verified 2026-12-31 on test12 (Authentik 2026.8.7): a `PATCH` with only `name.familyName` answers 200, but saves nothing (stored SCIM data and user name do not change). A `PUT`, a `PATCH` of the whole `name` object, or `name.familyName` together with `displayName` in one `PATCH` is saved.
 
+## Authentik: the API strips text when it saves it
+
+**Source (official, the serializer library Authentik uses):** https://www.django-rest-framework.org/api-guide/fields/#charfield. `trim_whitespace` removes leading and trailing whitespace, and defaults to `True`.
+
+- ✅ verified 2026-12-31 on nuc (Authentik 2026.8.7): the `expression` field of a SCIM source property mapping has `trim_whitespace=True`. Text sent with a final new line is stored without it. Code that compares stored text with sent text must strip both, or it writes on every run, and each write is a `model_updated` audit event.
+
 ## Authentik: updates across release families (the upgrade step)
 
 **Source (official):** upstream `lifecycle/migrate.py` (`ensure_allowed_version`, `VERSION_FAMILY_PREVIOUS`): 2026.8 starts only on a database from 2026.8 or 2026.5. Release notes per patch: https://docs.goauthentik.io/releases/2026.5#fixed-in-202659 (the 2026.5.9 release is a same-minor patch). A box on 2026.2.x or older therefore stops at `AUTHENTIK_UPGRADE_STEPS` first and takes the pin on its second Update press.
@@ -192,6 +198,18 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-07: since 14.2.0 many Marketplace plugins are runtime plugins that live in CloudTAK's plugin table and load per browser (Settings > Plugins > Load); a check that greps the served JavaScript for them says "not loaded" and is wrong for those plugins.
 - ✅ verified 2026-12-07 on 14.5.2 and 14.10.0 alike (Ubuntu 22.04, Rocky 9): `PUT /api/basemap` with an ArcGIS MapServer or FeatureServer layer URL answers 200 with a TileJSON; a vector TileJSON source (OpenFreeMap) answers 500 `Internal Validation Error ... value pbf`. Same on both versions, so this is upstream and not new in 14.10.0.
 - Not verified: a phone on the Android or iOS CloudTAK app (only Chrome was used).
+
+## CloudTAK 14.22.x: the file-config path on TAK Server 5.8 build 105, and why that build stays on 14.21.12 (ops #1523)
+
+**Source (official):** `@tak-ps/node-tak` (dfpc-coe/node-tak), `Files.config()`. Upstream report: dfpc-coe/node-tak#55.
+
+- ✅ verified 2026-12-31 on a kept fresh-install box (TAK Server 5.8-RELEASE105, Ubuntu 22.04): CloudTAK 14.22.x ships node-tak 12.54.0. Its `Files.config()` calls `/Marti/api/files/config` first and falls back to the old `/files/api/config` path only when TAK Server answers 404. Build 105 answers HTTP 400 with the text "Byte array must not be null", so no fallback happens and the first-run `PATCH /api/server` fails. A hand patch that used the old path made the same box pass.
+- ✅ verified 2026-12-30 on fresh-install Ubuntu 22.04 and Rocky 9 (TAK Server 5.8 build 116): the new path works, and a fresh Deploy of CloudTAK 14.22.4 passes.
+- ✅ verified 2027-01-01 on fresh-install rocky-9 (TAK Server 5.8-RELEASE105, run fi-20270101-063333) and ubuntu-22.04 (run fi-20270101-072225): CloudTAK 14.21.12 locks node-tak 12.48.0, which uses the old path. A fresh Deploy passes on build 105 (15 of 15 stages). An Update from 14.5.2 to 14.21.12 passes too, with CloudTAK sign-in, video and a Marketplace plugin.
+- ✅ verified 2026-12-25 and 2027-01-01 (run fi-20270101-063316, TAK Server build 105): CloudTAK 14.21.13 does not build. Its own lint step fails in `stateless/routes/marti-mission-logs.ts` (line 15, column 23). So 14.21.12 is the newest 14.21.x that installs.
+- ✅ verified 2027-01-01 on fresh-install rocky-9 (run fi-20270101-063333): an Update to 14.21.12 leaves one `SigningSecret` line in CloudTAK's `.env` (14.22.0 and newer need it; infra-TAK writes it).
+- Our code: `_cloudtak_max_version()` (`app.py`) reads the local TAK Server build. It gives 14.21.12 on 5.8-RELEASE105 and 14.22.4 on every other build. An unreadable build gives 14.22.4, and Deploy is never blocked by it.
+- Not verified: other TAK Server builds between 105 and 116, and a CloudTAK on a different host than TAK Server (the function reads only the local TAK Server). The guard should lift when upstream fixes the path fallback.
 
 ## TAK Server 5.8 two-server database move: what TAK's scripts do to PostgreSQL's config (ops #1645, infra-TAK #886)
 

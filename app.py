@@ -105,6 +105,7 @@ from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
 from modules import ddns as _ddns   # ops #2555: Dynamic DNS (hidden until every phase is done)
 from modules import guarddog_maintenance as _gdm   # ops #2276: Guard Dog maintenance switch with an end time
 from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
+from modules import meshrelay_cloudtak as _mrct   # ops #3103: pure helpers; the startup refresh runs before mod_registry loads
 from modules import etlrunner as _etl
 from modules import cloudtak_sso as _ctsso   # GH #154, ops #62: CloudTAK sign-in through Authentik
 from modules import takportal_verified as _tpv
@@ -3112,7 +3113,7 @@ CLOUDTAK_MAX_MAJOR = 14
 # all 17 Marketplace plugins, Go Live, video, console rollback). 14.10.0 adds database migrations 0234 and 0235.
 # ops #1523, Dec 24-25, 2026 (SECURITY): 14.10.0 -> 14.21.12. NEVER 14.21.3 to 14.21.8: GHSA-h89j-98gw-5vh3 (high, 8.9) is a
 # stored XSS through a Basemap attribution plus a blob route that serves an uploaded file as a same-origin script (it
-# defeats the CSP). It affects v14.18.0 to v14.21.8 and is fixed in 14.21.9 (14.21.12 is the newest tag). 14.10.0 has the
+# defeats the CSP). It affects v14.18.0 to v14.21.8 and is fixed in 14.21.9 (14.21.12 was the pin until Dec 28). 14.10.0 has the
 # innerHTML sink only, so 14.21.3 would be worse than the old pin. Fallback: 14.21.2 only if 14.21.9 or later breaks
 # something we can show. 14.21.3 also closes the Docker Compose
 # hole where a signed-in user could make the server fetch internal addresses (SSRF; StackName=test turned the
@@ -3127,7 +3128,27 @@ CLOUDTAK_MAX_MAJOR = 14
 # 14.21.13 (Dec 25, 2026) is NOT usable: its own lint step fails (oxlint no-base-to-string in
 # api/stateless/routes/marti-mission-logs.ts:15), so the CloudTAK image never builds. Seen on Ubuntu and
 # ARM64 (fresh-install run fi-20261225-221533). Move past 14.21.12 only to a release that builds.
-CLOUDTAK_MAX_VERSION = "14.21.12"
+# ops #1523, Dec 28, 2026 (SECURITY): 14.21.12 -> 14.22.2, a security hardening release (the reason is in the private
+# ops issue). 14.22.0 and later refuse to start without a SigningSecret: infra-TAK writes one into every CloudTAK .env and
+# keeps an existing one. 14.22.1 moves the gdal user to uid 20000 and makes CHILD_RUN_AS a name or uid; we set none.
+# 14.21.13 does not build (see above); the 14.22.x source types that csvCell argument as string | number | null, which
+# is what oxlint wanted. Whether 14.22.2 builds is shown by the box runs on ops #1523, not by the changelog.
+# ops #1523, Dec 29, 2026 (SECURITY): 14.22.2 -> 14.22.3. 14.22.3 swaps `handlebars` for the hardened
+# `@tak-ps/handlebars` 4.8.0 (a Basemap title template could run code on the server). The ceiling is the whole fix.
+# Whether 14.22.3 builds is shown by the box runs on ops #1523, not by the changelog.
+# ops #1523, Dec 30, 2026 (SECURITY): 14.22.3 -> 14.22.4. A Layer token holding only `mission:read` could read a Mission's
+# features, logs and archive. An Outgoing Layer filter whose query fails on a feature now withholds that feature (it was sent
+# before). The P12 password no longer goes on the `openssl` command line. The ceiling is the whole fix.
+# Whether 14.22.4 builds is shown by the box runs on ops #1523, not by the changelog.
+CLOUDTAK_MAX_VERSION = "14.22.4"
+# ops #1523, Dec 31, 2026: TAK Server 5.8 build 105 keeps CloudTAK at 14.21.12. CloudTAK 14.22.x ships node-tak 12.54.0. Its
+# Files.config() asks /Marti/api/files/config first and falls back to /files/api/config ONLY on a 404. TAK 105 answers 400
+# ("Byte array must not be null"; "config" is read as a file hash), so the first-run PATCH /api/server fails with HTTP 400 on a fresh
+# Deploy. 14.21.12 locks node-tak 12.48.0 (old path only). TAK 116 answers the new path, so every other build keeps the ceiling above.
+# Lift this guard only after a CloudTAK release fixes it and a fresh Deploy on TAK 105 passes (upstream report linked on ops #1523).
+# 14.21.13 was tried first and does NOT build on TAK 105 either: its own lint step fails (fresh-install run fi-20270101-063316,
+# Dec 31, 2026 PT; same error as Dec 25). So the guard uses 14.21.12, which passed on Ubuntu, Rocky and ARM64 on Dec 24.
+CLOUDTAK_MAX_VERSION_TAK105 = "14.21.12"
 CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
 # _caddy_save_first_copy). Never read by Caddy or by us; it is there for a person to restore from.
@@ -11445,12 +11466,23 @@ def _offbox_backlog():
     except Exception:
         return 0
 
+def _cef_ext(v):
+    """Escape one CEF extension value: backslash, '=' and line breaks."""
+    return (str(v).replace('\\', '\\\\').replace('=', '\\=')
+            .replace('\r', '\\n').replace('\n', '\\n'))
+
+def _cef_hdr(v):
+    """Escape one CEF header field: backslash and the pipe."""
+    return str(v).replace('\\', '\\\\').replace('|', '\\|').replace('\r', ' ').replace('\n', ' ')
+
 def _offbox_to_cef(rec):
     """Map one audit record to a CEF line (ArcSight-style) for SIEM ingestion."""
-    hdr = 'CEF:0|infra-TAK|console|%s|audit|%s|3|' % (VERSION, rec.get('event', 'event'))
+    hdr = 'CEF:0|infra-TAK|console|%s|audit|%s|3|' % (_cef_hdr(VERSION), _cef_hdr(rec.get('event', 'event')))
     ext = 'rt=%s suser=%s src=%s msg=%s' % (
-        rec.get('ts', ''), rec.get('user', ''), rec.get('ip', ''),
-        str(rec.get('detail', '')).replace('\n', ' ').replace('=', '\\='))
+        _cef_ext(rec.get('ts', '')), _cef_ext(rec.get('user', '')), _cef_ext(rec.get('ip', '')),
+        _cef_ext(rec.get('detail', '')))
+    if rec.get('source'):   # log-feed records (ops #2979 part 2) name their source
+        ext += ' cs1Label=source cs1=%s' % _cef_ext(rec['source'])
     return hdr + ext
 
 def _offbox_ship_syslog(lines, cfg):
@@ -11489,7 +11521,7 @@ def _offbox_ship_syslog(lines, cfg):
             pass
     return (n, None)
 
-def _offbox_ship_s3(lines, cfg):
+def _offbox_ship_s3(lines, cfg, stream='audit'):
     """Ship the spooled audit lines as ONE immutable S3 Object-Lock (WORM) segment via a
     SigV4-signed PUT — no boto3 dependency. Object-Lock mode=COMPLIANCE with
     retain-until = now + retention_days makes the object un-deletable / un-overwritable
@@ -11520,8 +11552,8 @@ def _offbox_ship_s3(lines, cfg):
     retain_until = (now + timedelta(days=retention_days)).strftime('%Y-%m-%dT%H:%M:%SZ')
 
     fqdn = (load_settings().get('fqdn') or 'console').split(':')[0]
-    key = '%s/%s/%s/audit-%s-%s.jsonl' % (prefix, fqdn, now.strftime('%Y/%m/%d'),
-                                          amzdate, payload_hash[:12])
+    key = '%s/%s/%s/%s-%s-%s.jsonl' % (prefix, fqdn, now.strftime('%Y/%m/%d'),
+                                       stream, amzdate, payload_hash[:12])
 
     if endpoint:  # path-style: <endpoint>/<bucket>/<key>  (MinIO / S3-compatible)
         host = endpoint.split('://', 1)[-1].split('/', 1)[0]
@@ -11618,10 +11650,74 @@ def _offbox_flush_once():
         if not err:
             _offbox_status['last_ship_ts'] = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
 
+# --- Log feed (ops #2979 part 2): TAK Server, sign-in and system logs to the same sink ---
+# Off until the operator ticks the box (offbox_config['logs']). Same gate as the audit feed:
+# hardened posture + W7 applied + a sink. The collector is in offbox_logs.py.
+OFFBOX_LOGS_SPOOL_NAME = 'offbox-logs-spool.jsonl'
+OFFBOX_LOGS_STATE_NAME = 'offbox-logs-state.json'
+OFFBOX_LOGS_S3_EVERY = 60               # seconds between S3 objects (each one is locked for 365 days)
+_offbox_logs_status = {'last_ship_ts': None, 'last_error': None, 'shipped_total': 0, 'last_s3_mono': 0.0}
+_offbox_logs_collector = None
+
+def _offbox_logs_enabled():
+    return bool(_offbox_enabled() and _offbox_config().get('logs'))
+
+def _offbox_logs_run_cmd(argv):
+    return _diag_cmd(argv, timeout=20)
+
+def _offbox_logs_get():
+    global _offbox_logs_collector
+    if _offbox_logs_collector is None:
+        import offbox_logs
+        d = os.path.join(CONFIG_DIR, AUDIT_DIR_NAME)
+        _offbox_logs_collector = offbox_logs.Collector(
+            os.path.join(d, OFFBOX_LOGS_SPOOL_NAME), os.path.join(d, OFFBOX_LOGS_STATE_NAME),
+            run_cmd=_offbox_logs_run_cmd)
+    return _offbox_logs_collector
+
+def _offbox_logs_flush_once():
+    """Collect new log lines, then send one batch. Never raises."""
+    if not _offbox_logs_enabled():
+        return
+    col = _offbox_logs_get()
+    col.collect_once()
+    cfg = _offbox_config()
+    mode = cfg.get('mode')
+    if mode == 's3objlock' and time.monotonic() - _offbox_logs_status['last_s3_mono'] < OFFBOX_LOGS_S3_EVERY:
+        return
+    lines = col.take_batch()
+    if not lines:
+        return
+    if mode == 'syslog':
+        n, err = _offbox_ship_syslog(lines, cfg)
+    elif mode == 's3objlock':
+        _offbox_logs_status['last_s3_mono'] = time.monotonic()
+        n, err = _offbox_ship_s3(lines, cfg, stream='logs')
+    else:
+        return
+    col.mark_shipped(lines, n)
+    _offbox_logs_status['shipped_total'] += n
+    _offbox_logs_status['last_error'] = err
+    if not err:
+        _offbox_logs_status['last_ship_ts'] = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+
+def _offbox_logs_snapshot():
+    snap = {'enabled': _offbox_logs_enabled(), 'wanted': bool(_offbox_config().get('logs')),
+            'last_ship_ts': _offbox_logs_status['last_ship_ts'],
+            'last_error': _offbox_logs_status['last_error'],
+            'shipped_total': _offbox_logs_status['shipped_total']}
+    if _offbox_logs_collector is not None:
+        snap.update(_offbox_logs_collector.snapshot())
+    return snap
+
 def _offbox_shipper_loop():
     while True:
         try:
             _offbox_flush_once()
+        except Exception:
+            pass
+        try:
+            _offbox_logs_flush_once()
         except Exception:
             pass
         time.sleep(15)
@@ -11638,6 +11734,16 @@ def _offbox_status_snapshot():
         'shipped_total': _offbox_status['shipped_total'],
         'syslog_host': (cfg.get('syslog') or {}).get('host'),
         's3_bucket': (cfg.get('s3') or {}).get('bucket'),
+        'logs': _offbox_logs_snapshot(),
+        # Non-secret sink fields, so the Hardening page can show and keep them (keys never leave).
+        'syslog': {'host': (cfg.get('syslog') or {}).get('host') or '',
+                   'port': (cfg.get('syslog') or {}).get('port') or 6514,
+                   'tls': (cfg.get('syslog') or {}).get('tls', True)},
+        's3': {'endpoint': (cfg.get('s3') or {}).get('endpoint') or '',
+               'region': (cfg.get('s3') or {}).get('region') or '',
+               'bucket': (cfg.get('s3') or {}).get('bucket') or '',
+               'prefix': (cfg.get('s3') or {}).get('prefix') or '',
+               'has_keys': bool((cfg.get('s3') or {}).get('access_key') and (cfg.get('s3') or {}).get('secret_key'))},
     }
 
 # Start the background shipper once (daemon; idle-cheap when W7 is off).
@@ -11671,6 +11777,8 @@ def _hardening_control_w7():
         bl = _offbox_backlog()
         if err and bl:
             return (False, 'sink error (%s); %d lines backlogged' % (str(err)[:60], bl))
+        if cfg.get('logs') and _offbox_logs_collector is not None and _offbox_logs_collector.paused:
+            return (False, 'log feed paused: the log spool is full (sink not taking lines)')
         return (True, 'shipping via %s; backlog=%d, retention>=%dd'
                 % (mode, bl, int(cfg.get('retention_days') or OFFBOX_RETENTION_FLOOR)))
     def revert(h, log):
@@ -13872,16 +13980,32 @@ def hardening_offbox_config():
     cfg = h.get('offbox_config') or {}
     cfg['mode'] = mode
     cfg['retention_days'] = max(OFFBOX_RETENTION_FLOOR, int(body.get('retention_days') or OFFBOX_RETENTION_FLOOR))
-    if isinstance(body.get('syslog'), dict):
-        cfg['syslog'] = body['syslog']
-    if isinstance(body.get('s3'), dict):
-        cfg['s3'] = body['s3']
+    # A blank secret or key in the body keeps the stored one (the Hardening page never sees them).
+    for _k, _keep in (('syslog', ()), ('s3', ('access_key', 'secret_key'))):
+        if isinstance(body.get(_k), dict):
+            _new = dict(body[_k])
+            if _k == 'syslog' and _new.get('port') not in (None, ''):
+                try:
+                    _new['port'] = int(_new['port'])
+                except (TypeError, ValueError):
+                    return jsonify({'error': 'syslog port must be a number'}), 400
+                if not 0 < _new['port'] < 65536:
+                    return jsonify({'error': 'syslog port must be 1-65535'}), 400
+            for _f in _keep:
+                if not _new.get(_f) and (cfg.get(_k) or {}).get(_f):
+                    _new[_f] = cfg[_k][_f]
+            cfg[_k] = _new
+    if 'logs' in body:
+        _lg = body['logs']
+        if isinstance(_lg, str):
+            _lg = _lg.strip().lower() in ('1', 'true', 'yes', 'on')
+        cfg['logs'] = bool(_lg)
     # If W7 is already applied, keep its recorded mode in step with the new config.
     if (h.get('applied') or {}).get('W7_offbox'):
         h['applied']['W7_offbox']['mode'] = mode
     h['offbox_config'] = cfg
     save_hardening(h)
-    audit('hardening:offbox-config', 'mode=%s retention=%dd' % (mode, cfg['retention_days']))
+    audit('hardening:offbox-config', 'mode=%s retention=%dd logs=%s' % (mode, cfg['retention_days'], bool(cfg.get('logs'))))
     return jsonify({'success': True, 'status': _offbox_status_snapshot()})
 
 @app.route('/api/hardening/offbox/test', methods=['POST'])
@@ -13906,6 +14030,10 @@ def hardening_offbox_test():
 def hardening_offbox_ship_now():
     """Force a flush of the spool to the sink (else it flushes every 15s)."""
     _offbox_flush_once()
+    try:
+        _offbox_logs_flush_once()   # the log feed (ops #2979 part 2) goes out with it
+    except Exception:
+        pass
     return jsonify({'success': True, 'status': _offbox_status_snapshot()})
 
 @app.route('/hardening')
@@ -44527,6 +44655,7 @@ def cloudtak_page():
         cloudtak_update_available=ct_update_available,
         cloudtak_latest=ct_latest,
         cloudtak_version_info=ct_vinfo,
+        cloudtak_guard_note=_cloudtak_guard_note(),   # ops #1523: TAK Server 5.8 build 105 holds CloudTAK at 14.21.12
         cloudtak_icon=CLOUDTAK_ICON,
         cloudtak_cfg=cloudtak_cfg,
         cloudtak_tak_suggest=cloudtak_tak_suggest,
@@ -60803,13 +60932,42 @@ def _get_nodered_version_info():
 
 _cloudtak_release_cache = {'tag': None, 'ts': 0}
 
-def _cloudtak_newest_allowed_tag(tags, max_major=None):
+
+def _tak_build_is_5_8_105(version):
+    """True only for TAK Server 5.8 build 105 ('5.8-RELEASE105', 'takserver_5.8-RELEASE-105_all.deb').
+    Builds 104, 106 and 116, 5.9, an empty string and a string we cannot read are False (ops #1523)."""
+    m = re.search(r'(?<!\d)(\d+)\.(\d+)-RELEASE-?(\d+)(?!\d)', str(version or ''))
+    return bool(m) and (int(m.group(1)), int(m.group(2)), int(m.group(3))) == (5, 8, 105)
+
+
+def _cloudtak_max_version():
+    """The CloudTAK ceiling for THIS box: CLOUDTAK_MAX_VERSION_TAK105 on TAK Server 5.8 build 105,
+    else CLOUDTAK_MAX_VERSION (ops #1523). Never raises: a TAK Server we cannot read gets the normal ceiling."""
+    try:
+        _ver = (_get_takserver_version_info() or {}).get('version') or ''
+    except Exception:
+        _ver = ''
+    return CLOUDTAK_MAX_VERSION_TAK105 if _tak_build_is_5_8_105(_ver) else CLOUDTAK_MAX_VERSION
+
+
+def _cloudtak_guard_note():
+    """Plain-words note for the CloudTAK page while the TAK 105 guard holds the ceiling down, else ''."""
+    if _cloudtak_max_version() == CLOUDTAK_MAX_VERSION:
+        return ''
+    return ('CloudTAK stays on ' + CLOUDTAK_MAX_VERSION_TAK105 + ' on TAK Server 5.8 build 105. '
+            'Newer CloudTAK (' + CLOUDTAK_MAX_VERSION + ') fails its first setup on that build with error 400, '
+            'because it asks TAK Server for a file path that build does not know. '
+            'We reported it to the CloudTAK project. We lift this limit when a CloudTAK release fixes it. '
+            'A CloudTAK that runs on a different host than TAK Server is not covered by this limit.')
+
+
+def _cloudtak_newest_allowed_tag(tags, max_major=None, ceiling=None):
     """Newest plain-version CloudTAK tag ('v13.128.0') whose major is at or under
     CLOUDTAK_MAX_MAJOR (or the lower `max_major` when given), or None. Pre-releases
-    ('v14.0.0-rc.1') and other names never match (ops #1074). Never above CLOUDTAK_MAX_VERSION
-    either (ops #1523)."""
+    ('v14.0.0-rc.1') and other names never match (ops #1074). Never above the ceiling either
+    (ops #1523): `ceiling` when given, else _cloudtak_max_version() (lower on TAK Server 5.8 build 105)."""
     _cap = CLOUDTAK_MAX_MAJOR if max_major is None else min(max_major, CLOUDTAK_MAX_MAJOR)
-    _ceiling = tuple(int(x) for x in CLOUDTAK_MAX_VERSION.split('.'))
+    _ceiling = tuple(int(x) for x in (ceiling or _cloudtak_max_version()).split('.'))
     best = None
     for t in tags or []:
         m = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)', (t or '').strip())
@@ -60835,7 +60993,11 @@ def _get_cloudtak_latest_release_tag(use_cache=True, max_major=None):
     import time as _time
     if max_major is not None:
         use_cache = False
-    if use_cache and _cloudtak_release_cache['tag'] and (_time.time() - _cloudtak_release_cache['ts'] < 14400):
+    # ops #1523: the cache holds the ceiling it was made under, so a TAK Server installed or changed
+    # after the lookup cannot leave a tag above the new ceiling in it.
+    _max_now = _cloudtak_max_version()
+    _cache_ok = _cloudtak_release_cache.get('max') == _max_now
+    if use_cache and _cache_ok and _cloudtak_release_cache['tag'] and (_time.time() - _cloudtak_release_cache['ts'] < 14400):
         return _cloudtak_release_cache['tag']
     try:
         import urllib.request as _ur
@@ -60855,6 +61017,7 @@ def _get_cloudtak_latest_release_tag(use_cache=True, max_major=None):
         if max_major is None:
             _cloudtak_release_cache['tag'] = tag
             _cloudtak_release_cache['ts'] = _time.time()
+            _cloudtak_release_cache['max'] = _max_now
         return tag
     except Exception:
         # gh #365: the API answers 403 "rate limit exceeded" to shared home/CGNAT addresses.
@@ -60864,12 +61027,14 @@ def _get_cloudtak_latest_release_tag(use_cache=True, max_major=None):
             if max_major is None:
                 _cloudtak_release_cache['tag'] = tag
                 _cloudtak_release_cache['ts'] = _time.time()
+                _cloudtak_release_cache['max'] = _max_now
             return tag
         if max_major is not None:
             return None
         # Stale cache is better than nothing — return it regardless of use_cache so that
         # a GitHub rate-limit or cold-start doesn't hard-block the update flow.
-        return _cloudtak_release_cache.get('tag') or None
+        # ops #1523: but never one made under a higher ceiling than this box has now.
+        return (_cloudtak_release_cache.get('tag') or None) if _cache_ok else None
 
 
 def _cloudtak_latest_tag_from_git(max_major=None):
@@ -72384,6 +72549,27 @@ def _cloudtak_build_override_yml(settings):
         )
         cert_vol_block = ""
 
+    # ops #3103 (infra-TAK #1391): the MeshRelay page's "Show MeshRelay inside CloudTAK" box. When it is
+    # on, CloudTAK may open a socket to MeshRelay's wss:// address: one source in the api's CSP
+    # connect-src list (CloudTAK adds it to its own). The module decides; never raises, because this
+    # file is built on every console start. A remote CloudTAK is not changed.
+    # Call the pure function directly, never through mod_registry: the startup refresh
+    # (_startup_migrations) builds this file BEFORE the registry loads, and a registry lookup there
+    # wrote an empty block and dropped the line on every console restart (Ryan, #1391).
+    _mr_csp_block = ''
+    if not _ct_is_remote:
+        try:
+            _mr_src = _mrct.cloudtak_csp_source(
+                settings, _pub_hostport(_get_service_domain(settings, 'meshrelay') or '', settings))
+        except Exception as _mr_e:
+            print(f"[cloudtak] MeshRelay CSP source not built: {_mr_e}", flush=True)
+            _mr_src = ''
+        if _mr_src:
+            _mr_csp_block = (
+                '      # ops #3103: MeshRelay page, "Show MeshRelay inside CloudTAK". One wss:// source,\n'
+                '      # added to CloudTAK\'s own connect-src list. Switch it off on that page.\n'
+                f'      NGINX_CSP_CONNECT_SRC: "{_mr_src}"\n')
+
     return f"""# TAKWERX: CloudTAK container overrides — v0.9.11+v0.9.12 security hardening
 # Port hardening applied directly to compose.yaml by _patch_cloudtak_compose_ports().
 services:
@@ -72391,7 +72577,7 @@ services:
     extra_hosts:
 {api_hosts_block}
     environment:
-{tls_env_block}{_sim_env_block}{ct_sso_env_block}{cert_vol_block}{_sim_net_block}
+{ct_sso_env_block}{tls_env_block}{_sim_env_block}{_mr_csp_block}{cert_vol_block}{_sim_net_block}
   tiles:
     # ops #392: CloudTAK 13.117.0's tile server loads each basemap from the API and defaults
     # to localhost:5001, which does not exist in Docker, so every basemap tile came back 500.
@@ -73885,6 +74071,30 @@ const older = (a, b) => { for (let i = 0; i < 3; i++) { if ((a[i] || 0) !== b[i]
 _cloudtak_media_allow_lock = threading.Lock()
 
 
+def _cloudtak_stream_allow_name(settings):
+    """The console's own stream name (stream.<fqdn>) for a REMOTE CloudTAK's `media::proxy::allow`.
+
+    ops #1523 (run fi-20261228-201510, `--extra remote --remote-cloudtak`, media-infra v9.19.0):
+    the remote media container pulls rtsp://stream.<fqdn>:8554/... from the console's MediaMTX.
+    When that name resolves to an internal address (a home or office network, split DNS, the
+    test lab), the media server's source guard refused it ("source address ... resolves to a
+    private address") because the list held only the console's address and loopback: the guard
+    compares the host a source NAMES with the list before it resolves it. A local CloudTAK has
+    the pin (_cloudtak_stream_host_pin) and gets the name from it; a remote one has no pin, so
+    the name comes from here. '' on a local CloudTAK, with no local MediaMTX, or with no domain."""
+    try:
+        if _get_cloudtak_deployment_config(settings).get('target_mode') != 'remote':
+            return ''
+    except Exception:
+        return ''
+    if not os.path.exists('/usr/local/bin/mediamtx'):
+        return ''
+    stream = (_get_service_domain(settings, 'mediamtx') or '').strip()
+    if not stream or not (settings.get('fqdn') or '').strip():
+        return ''
+    return stream.split()[0].strip().lower()
+
+
 def _cloudtak_media_allow_hosts(settings=None):
     """The hosts a private-address video source can name: this box's own address (the one Caddy's
     :9997 listener and MediaMTX use), the loopback address, and this box's own stream name
@@ -73914,6 +74124,13 @@ def _cloudtak_media_allow_hosts(settings=None):
     except Exception:
         pin = ''
     name = pin.rsplit(':', 1)[0].strip().lower() if pin else ''
+    if not name:
+        # ops #1523: a remote CloudTAK has no pin, but its media container still names the console's
+        # stream host. A caller without the helper counts as no name.
+        try:
+            name = _cloudtak_stream_allow_name(s)
+        except Exception:
+            name = ''
     if name and name not in hosts and re.fullmatch(
             r'[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+', name):
         hosts.append(name)
@@ -94185,8 +94402,9 @@ def _idp_ensure_property_mapping(ak_url, ak_headers, source_slug, agency, bridge
         ours, authentik stops running the stock mappings and the roster loses
         email/display name. We read the current list and add ours to it.
       * **Regenerate every time.** The expression has the agency's token and
-        placement baked in, so re-writing it on every create/save keeps the box
+        placement baked in, so comparing a fresh copy on every run keeps the box
         fleet-uniform and self-correcting rather than trusting stored state.
+        Write only when it differs: each write is an Authentik audit event.
     """
     name = IDP_MAPPING_NAME_FMT.format(slug=source_slug)
     expr = _idp_property_mapping_expression(agency, bridge)
@@ -94198,7 +94416,8 @@ def _idp_ensure_property_mapping(ak_url, ak_headers, source_slug, agency, bridge
                 existing = m
                 break
         if existing:
-            if (existing.get('expression') or '') != expr:
+            # Authentik's API strips both ends of the text when it saves it.
+            if (existing.get('expression') or '').strip() != expr.strip():
                 _idp_ak_json(ak_url, ak_headers,
                              f"propertymappings/source/scim/{existing['pk']}/",
                              {'name': name, 'expression': expr}, 'PATCH')
@@ -136786,11 +137005,9 @@ def _deploy_takserver_container(config):
                     stripped = line.lstrip()
                     if stripped.startswith(var + '='):
                         indent = line[:len(line) - len(stripped)]
-                        safe = str(val).replace('"', '\\"')
-                        if var in ('CAPASS', 'PASS'):   # ops #1528: the password is written as plain text
-                            lines[i] = f'{indent}{var}={_sh_single_quote(val)}\n'
-                        else:
-                            lines[i] = f'{indent}{var}="{safe}"\n'
+                        # ops #1528: the password is written as plain text. ops #3049: so is every
+                        # other value (a DN with $( or a backtick is data, not a command)
+                        lines[i] = f'{indent}{var}={_sh_single_quote(val)}\n'
                         break
             _write_priv(cm_path, ''.join(lines))
             # The hardened 5.8 image runs as tak:0 (uid 1001), not root, so a 0600
@@ -137842,11 +138059,9 @@ def run_takserver_deploy(config):
                     stripped = line.lstrip()
                     if stripped.startswith(var + '='):
                         indent = line[:len(line) - len(stripped)]
-                        safe = str(val).replace('"', '\\"')
-                        if var in ('CAPASS', 'PASS'):   # ops #1528: the password is written as plain text
-                            lines[i] = f'{indent}{var}={_sh_single_quote(val)}\n'
-                        else:
-                            lines[i] = f'{indent}{var}="{safe}"\n'
+                        # ops #1528: the password is written as plain text. ops #3049: so is every
+                        # other value (a DN with $( or a backtick is data, not a command)
+                        lines[i] = f'{indent}{var}={_sh_single_quote(val)}\n'
                         break
             _write_priv(cm_path, ''.join(lines), perm=0o600)
             run_cmd('chown -h tak:tak /opt/tak/certs/cert-metadata.sh /opt/tak/certs/cert-metadata.sh.original', check=False)
@@ -148713,6 +148928,17 @@ def _mediamtx_converge_cloudtak_read(log=None, cfg=None, probe=True):
             _cloudtak_media_allow_heal(plog=_log, wait=_ov_changed)
         except Exception as e:
             _log(f"  ⚠ CloudTAK video allow-list skipped (non-fatal): {e}")
+    elif (remote_mode and probe and cfg.get('deployed') and cfg.get('remote')
+          and os.path.exists('/usr/local/bin/mediamtx')
+          and not _hands_off_skip('cloudtak', 'the remote CloudTAK video allow-list')):
+        # ops #1523: a remote CloudTAK has no pin, but its media container still pulls
+        # rtsp://stream.<fqdn>:8554 from this MediaMTX, and the allow list needs that name
+        # (_cloudtak_stream_allow_name). A fresh install deploys the remote CloudTAK before
+        # MediaMTX, so the list is written again here. One ssh; nothing changes when current.
+        try:
+            _cloudtak_media_allow_heal(plog=_log, remote_cfg=cfg.get('remote'), wait=False)
+        except Exception as e:
+            _log(f"  ⚠ Remote CloudTAK video allow-list skipped (non-fatal): {e}")
     cfg_path = '/usr/local/etc/mediamtx.yml'
     if not os.path.exists('/usr/local/bin/mediamtx') or not os.path.exists(cfg_path):
         return False
@@ -151781,6 +152007,112 @@ def _cloudtak_recreate_and_heal(ct_dir, log, pull=False, wait_s=0, db_heal=False
     if not _cloudtak_media_hls_heal(wait=True):
         return 'heal'
     return 'ok'
+
+
+# ── ops #3103 (infra-TAK #1391): seams for the MeshRelay page's "Show MeshRelay inside CloudTAK" box ──
+# The module decides and asks; these four answer and act. None of them raises.
+
+def _mr_cloudtak_info(slow=False):
+    """What the MeshRelay module needs to know about CloudTAK: installed, remote, version, the public
+    host name (with its port when it is not 443) and why the console is busy. `slow` asks the running
+    container for the version (an action); the page reads the checkout's api/package.json instead."""
+    info = {'installed': False, 'remote': False, 'version': '', 'host': '', 'hostport': '', 'busy': ''}
+    try:
+        settings = load_settings()
+        ct_dir = os.path.expanduser('~/CloudTAK')
+        try:
+            info['remote'] = _get_cloudtak_deployment_config(settings).get('target_mode') == 'remote'
+        except Exception:
+            info['remote'] = False
+        tv = _cloudtak_tree_version(ct_dir)
+        info['installed'] = bool(os.path.isdir(os.path.join(ct_dir, 'api')) or info['remote'])
+        if slow:
+            info['version'] = _cloudtak_running_version(ct_dir, container_only=True) or (
+                '.'.join(str(x) for x in tv) if tv else '')
+        elif tv:
+            info['version'] = '.'.join(str(x) for x in tv)
+        host = (_get_service_domain(settings, 'cloudtak_map') or '').strip()   # the map host (map.<domain>), the page's own origin
+        info['host'] = host
+        info['hostport'] = _pub_hostport(host, settings) if host else ''
+        info['busy'] = _console_busy_reason() or ''
+    except Exception:
+        pass
+    return info
+
+
+_MR_CSP_CACHE = {'at': 0.0, 'val': None}
+
+
+def _mr_cloudtak_csp_value(max_age=0):
+    """The api's NGINX_CSP_CONNECT_SRC as Compose resolves it over every file (base, our override,
+    Portal's marketplace file, the operator's docker-compose.custom.yml). '' when none sets it, None
+    when it cannot be read. `max_age` (seconds) lets the page reuse a recent answer: the page asks on
+    every load, a switch click always asks fresh (max_age 0)."""
+    try:
+        now = time.monotonic()
+        if max_age and _MR_CSP_CACHE['val'] is not None and now - _MR_CSP_CACHE['at'] < max_age:
+            return _MR_CSP_CACHE['val']
+        rc, out = _cloudtak_compose_at(os.path.expanduser('~/CloudTAK'), ['config', '--format', 'json'],
+                                       timeout=20 if max_age else 60)
+        if rc != 0:
+            return None
+        # `out` is stdout and stderr joined: Compose warnings follow the JSON, so the module reads the first object only.
+        val = _mrct.csp_from_compose_output(out)
+        if val is not None:
+            _MR_CSP_CACHE.update(at=now, val=val)
+        return val
+    except Exception:
+        return None
+
+
+def _mr_cloudtak_override_has_csp():
+    """True when OUR docker-compose.override.yml carries an NGINX_CSP_CONNECT_SRC line. The module uses it
+    to tell a value infra-TAK wrote from one the operator's own file sets (ops #3103, Ryan, #1391)."""
+    try:
+        with open(os.path.join(os.path.expanduser('~/CloudTAK'), 'docker-compose.override.yml')) as f:
+            return 'NGINX_CSP_CONNECT_SRC' in f.read()
+    except Exception:
+        return False
+
+
+def _mr_cloudtak_served_connect_src(tries=18):
+    """The connect-src directive CloudTAK's api serves now. '' when it serves a page with no CSP header
+    (nothing is blocked), None when it does not answer. It waits for the api after a recreate."""
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen('http://127.0.0.1:5000/', timeout=8) as r:
+                hdr, code = r.headers.get('Content-Security-Policy') or '', r.status
+        except urllib.error.HTTPError as e:
+            hdr, code = e.headers.get('Content-Security-Policy') or '', e.code
+        except Exception:
+            hdr, code = None, 0
+        if hdr is not None and 0 < code < 500:
+            for part in hdr.split(';'):
+                part = part.strip()
+                if part.startswith('connect-src '):
+                    return part
+            return ''
+        time.sleep(5)
+    return None
+
+
+def _mr_cloudtak_csp_apply(log):
+    """Write CloudTAK's override from the current settings and recreate the stack so the api takes
+    it (the whole stack, with the heals, through the same path Guard Dog uses). Returns
+    (ok, served connect-src directive or None)."""
+    _MR_CSP_CACHE['val'] = None                 # the answer the page cached is old after this
+    try:
+        ct_dir = os.path.expanduser('~/CloudTAK')
+        _cloudtak_write_override_file(ct_dir)
+        _cloudtak_ensure_custom_compose(ct_dir, plog=log)
+        res = _cloudtak_recreate_and_heal(ct_dir, log, wait_s=600)
+        if res != 'ok':
+            log(f"  \u26a0 CloudTAK did not come back cleanly ({res})")
+            return False, None
+        return True, _mr_cloudtak_served_connect_src()
+    except Exception as e:
+        log(f"  \u26a0 CloudTAK could not be restarted: {str(e)[:120]}")
+        return False, None
 
 
 def _startup_harden_cloudtak_ports():
@@ -162701,6 +163033,11 @@ _MODULE_CTX = {
     # meshrelay seams (ops #973): the `ptt` account (broker op), its Authentik proxy app, and
     # the firewall "closed to the outside" call (ufw deny / firewalld remove)
     '_ensure_meshrelay_account': _ensure_meshrelay_account,
+    # ops #3103: the "Show MeshRelay inside CloudTAK" box (see _mr_cloudtak_info)
+    'cloudtak_info': _mr_cloudtak_info,
+    'cloudtak_csp_value': _mr_cloudtak_csp_value,
+    'cloudtak_override_has_csp': _mr_cloudtak_override_has_csp,
+    'cloudtak_csp_apply': _mr_cloudtak_csp_apply,
     '_wazuh_agent_op': _wazuh_agent_op,     # ops #1421
     '_wazuh_server_op': _wazuh_server_op,   # ops #1421 phase 2a
     '_ensure_authentik_meshrelay_app': _ensure_authentik_meshrelay_app,
@@ -163111,6 +163448,7 @@ def meshrelay_page():
                            mr_ptt_port=mr.PTT_PORT, mr_first_password=settings.get(mr.FIRST_PW_KEY, ''),
                            mr_directory=mr.directory_status(settings, _mr_installed),
                            mr_guest=mr.guest_page_state(settings, _mr_installed),
+                           mr_cloudtak=mr.cloudtak_state(mod_registry.get_ctx(), settings, _mr_installed),
                            mr_notice=mr.NOTICE, mr_source=mr.NOTICE_SOURCE,
                            deploying=_job.get('running', False), version=VERSION)
 
