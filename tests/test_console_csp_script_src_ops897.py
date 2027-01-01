@@ -7,11 +7,13 @@
 script from any host. No console page needs that: every script is inline or a file of the
 console itself. This test holds both halves:
 
-  1. the header: `script-src` is exactly 'self' and 'unsafe-inline';
+  1. the header: `script-src` is exactly 'self' and 'unsafe-inline' (on every page not in the
+     strict set; the strict login page is tests/test_console_csp_strict_login_ops897.py);
   2. the pages: nothing in the console's pages asks for a script (or a worker) from another host,
      so the header cannot break a page. A new page that needs one fails here, with its line.
 """
 import ast
+import copy
 import pathlib
 import re
 import types
@@ -23,12 +25,15 @@ APP = (REPO / 'app.py').read_text(encoding='utf-8')
 
 
 def _csp():
-    """The CSP header the console's after_request hook sets, as {directive: [sources]}."""
+    """The CSP header the console's after_request hook sets on a page that is not in the strict
+    set, as {directive: [sources]}."""
     fn = [n for n in ast.parse(APP).body if isinstance(n, ast.FunctionDef) and n.name == 'apply_security_headers']
     assert len(fn) == 1
-    fn[0].decorator_list = []
-    ns = {'request': types.SimpleNamespace(headers={}, is_secure=False)}
-    exec(compile(ast.Module(body=fn, type_ignores=[]), 'app.py', 'exec'), ns)
+    fn = copy.copy(fn[0])  # ast.parse of app.py is shared by every test (conftest.py): never edit it
+    fn.decorator_list = []
+    ns = {'request': types.SimpleNamespace(headers={}, is_secure=False),
+          'g': {'_rendered_templates': ['console.html']}, '_CSP_STRICT_TEMPLATES': frozenset({'login.html'})}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), 'app.py', 'exec'), ns)
     response = ns['apply_security_headers'](types.SimpleNamespace(headers={}))
     out = {}
     for part in response.headers['Content-Security-Policy'].split(';'):

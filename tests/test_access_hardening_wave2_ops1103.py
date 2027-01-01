@@ -96,6 +96,14 @@ class FakeBox:
         monkeypatch.setattr(B, 'ACCESS_CRON', tuple((t + '/' + p, m) for p, m in (
             ('cron.d', 0o700), ('cron.daily', 0o700), ('cron.hourly', 0o700),
             ('cron.monthly', 0o700), ('cron.weekly', 0o700), ('crontab', 0o600))))
+        # wave 3 (ops #1103): cron.allow and at.allow and the spools they are made from
+        (self.tmp / 'spool' / 'crontabs').mkdir(parents=True)
+        (self.tmp / 'spool' / 'atjobs').mkdir()
+        monkeypatch.setattr(B, 'ACCESS_CRON_ALLOW', t + '/cron.allow')
+        monkeypatch.setattr(B, 'ACCESS_AT_ALLOW', t + '/at.allow')
+        monkeypatch.setattr(B, 'ACCESS_CRON_SPOOLS', (t + '/spool/crontabs',))
+        monkeypatch.setattr(B, 'ACCESS_AT_SPOOLS', (t + '/spool/atjobs',))
+        monkeypatch.setattr(B, '_access_allow_group', lambda path: (os.getgid(), 0o640))
         monkeypatch.setattr(B, 'ACCESS_OWNER_UID', os.getuid())
         monkeypatch.setattr(B, '_write_root_file', self._write)
         monkeypatch.setattr(B, '_sudoers_safe_binaries', lambda n: ['/usr/bin/' + n])

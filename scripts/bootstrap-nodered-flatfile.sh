@@ -33,6 +33,40 @@ CERT_DIR="$TAK_DIR/certs/files"
 UAF="$TAK_DIR/UserAuthenticationFile.xml"
 USERMGR="$TAK_DIR/utils/UserManager.jar"
 
+# ops #2610: this script runs as root, and the TAK Server folder belongs to the TAK Server
+# account. Each file step on a name in that folder goes through the broker's checked step
+# (`tak-tree`, the one the console uses when it runs as root): a name that is a link is refused
+# with a message that names it, and nothing is changed. The script stops there.
+_TKX_BROKER="${TAKWERX_BROKER:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/broker/takwerx_broker.py}"
+_tak_step() {
+  if [ ! -f "$_TKX_BROKER" ]; then
+    echo "ERROR: $_TKX_BROKER not found. Run this script from the infra-TAK folder (scripts/)." >&2
+    return 1
+  fi
+  python3 -I "$_TKX_BROKER" tak-tree -- "$@"
+}
+# Copy $UAF into a private temp file (root only, mode 600) and print the temp file name.
+_uaf_fetch() {
+  local _t
+  _t="$(mktemp /tmp/nodered-uaf.XXXXXX)"
+  if ! _tak_step cat "$UAF" > "$_t"; then
+    rm -f "$_t"
+    echo "ERROR: could not read $UAF" >&2
+    return 1
+  fi
+  echo "$_t"
+}
+# Write the edited temp file $1 back to $UAF (same file, same owner and mode), then remove it.
+_uaf_store() {
+  local _rc=0
+  _tak_step tee "$UAF" < "$1" > /dev/null || _rc=$?
+  rm -f "$1"
+  if [ "$_rc" -ne 0 ]; then
+    echo "ERROR: could not write $UAF" >&2
+  fi
+  return "$_rc"
+}
+
 need_root() {
   if [ "$EUID" -ne 0 ]; then
     echo "ERROR: must run as root (sudo)" >&2
@@ -102,9 +136,12 @@ add_user_to_uaf() {
   fi
   echo "==> Adding nodered user to $UAF (group: $NODERED_GROUP)"
   # Backup before editing
-  cp "$UAF" "$UAF.pre-nodered-$(date +%Y%m%d-%H%M%S).bak"
-  # Use python (already in TAK install for related tooling) to safely insert via XML parser
-  python3 - "$UAF" "$NODERED_GROUP" <<'PYEOF'
+  _tak_step cp "$UAF" "$UAF.pre-nodered-$(date +%Y%m%d-%H%M%S).bak"
+  # Use python (already in TAK install for related tooling) to safely insert via XML parser.
+  # ops #2610: the parser works on a private copy; exit 3 means "no change, write nothing back".
+  local _uaf_tmp _uaf_rc=0
+  _uaf_tmp="$(_uaf_fetch)"
+  python3 -I - "$_uaf_tmp" "$NODERED_GROUP" <<'PYEOF' || _uaf_rc=$?
 import sys, xml.etree.ElementTree as ET
 uaf_path, group = sys.argv[1], sys.argv[2]
 tree = ET.parse(uaf_path)
@@ -115,7 +152,7 @@ root = tree.getroot()
 existing = [u for u in root.iter() if u.tag.endswith('user') and u.get('identifier') == 'nodered']
 if existing:
     print('  (already present after re-read — no change)')
-    sys.exit(0)
+    sys.exit(3)
 # Determine namespace if any
 ns = ''
 if root.tag.startswith('{'):
@@ -135,6 +172,14 @@ gl.text = group
 tree.write(uaf_path, xml_declaration=True, encoding='UTF-8')
 print(f'  Added <user identifier="nodered" role="ROLE_USER"> with <groupList>{group}</groupList>')
 PYEOF
+  if [ "$_uaf_rc" -eq 0 ]; then
+    _uaf_store "$_uaf_tmp"
+  else
+    rm -f "$_uaf_tmp"
+    if [ "$_uaf_rc" -ne 3 ]; then
+      return "$_uaf_rc"
+    fi
+  fi
   echo "    Backup saved next to $UAF (.pre-nodered-*.bak)"
 }
 
@@ -144,8 +189,11 @@ remove_user_from_uaf() {
     return 0
   fi
   echo "==> Removing nodered user from $UAF"
-  cp "$UAF" "$UAF.pre-remove-$(date +%Y%m%d-%H%M%S).bak"
-  python3 - "$UAF" <<'PYEOF'
+  _tak_step cp "$UAF" "$UAF.pre-remove-$(date +%Y%m%d-%H%M%S).bak"
+  # ops #2610: the parser works on a private copy; exit 3 means "no change, write nothing back".
+  local _uaf_tmp _uaf_rc=0
+  _uaf_tmp="$(_uaf_fetch)"
+  python3 -I - "$_uaf_tmp" <<'PYEOF' || _uaf_rc=$?
 import sys, xml.etree.ElementTree as ET
 uaf_path = sys.argv[1]
 tree = ET.parse(uaf_path)
@@ -161,7 +209,16 @@ if removed:
     print('  Removed nodered user element')
 else:
     print('  (no element found at parse time)')
+    sys.exit(3)
 PYEOF
+  if [ "$_uaf_rc" -eq 0 ]; then
+    _uaf_store "$_uaf_tmp"
+  else
+    rm -f "$_uaf_tmp"
+    if [ "$_uaf_rc" -ne 3 ]; then
+      return "$_uaf_rc"
+    fi
+  fi
 }
 
 restart_takserver() {
@@ -180,16 +237,17 @@ restart_takserver() {
 
 fix_perms() {
   if [ -f "$CERT_DIR/nodered.key" ]; then
-    chmod 644 "$CERT_DIR/nodered.pem"
+    # ops #2610: each step here is the checked step (see _tak_step above).
+    _tak_step chmod 644 "$CERT_DIR/nodered.pem"
     # ops #1872: the private key was 644, readable by every account on the host. The Node-RED
     # container reads it as UID/GID 1000, so give the key to GROUP 1000 and take it from everyone else
     # (root:1000 0640). If the group cannot be changed here, keep the old 644 and say so: Node-RED
     # losing its TAK Server certificate is worse than a world-readable key.
-    if chown ":1000" "$CERT_DIR/nodered.key" 2>/dev/null; then
-      chmod 640 "$CERT_DIR/nodered.key"
+    if _tak_step chown ":1000" "$CERT_DIR/nodered.key" 2>/dev/null; then
+      _tak_step chmod 640 "$CERT_DIR/nodered.key"
       echo "==> $CERT_DIR/nodered.key set to group 1000, mode 640 (Node-RED container UID/GID 1000 can read); nodered.pem 644"
     else
-      chmod 644 "$CERT_DIR/nodered.key"
+      _tak_step chmod 644 "$CERT_DIR/nodered.key"
       echo "WARNING: could not set group 1000 on $CERT_DIR/nodered.key; left it 644 so Node-RED can read it" >&2
     fi
   fi

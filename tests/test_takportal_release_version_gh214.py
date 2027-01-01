@@ -39,6 +39,8 @@ APP = (REPO / 'app.py').read_text(encoding='utf-8')
 HELPERS = APP[APP.index('def _takportal_version_tuple(ver):'):APP.index('def _fetch_takportal_latest(')]
 VINFO = APP[APP.index('def _get_takportal_version_info('):APP.index('def _get_takserver_version_info(')]
 GIT = APP[APP.index('def _takportal_git_hint(stderr):'):APP.index('def _takportal_build_settings_dict(')]
+PRUNE = (APP[APP.index('_IMAGE_PRUNE_TIMEOUT = '):APP.index('# ops #190 (GHSA-27r3-jxmh-p828, High)')]
+         if '_IMAGE_PRUNE_TIMEOUT = ' in APP else '')   # '' on a base without the helper: the bare call runs
 JOB = APP[APP.index('# ops #72: TAK Portal Update as a background job'):APP.index("@app.route('/api/takportal/deploy'")]
 
 _GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
@@ -218,7 +220,7 @@ def test_a_checkout_that_lands_elsewhere_fails_and_puts_the_tree_back(portal):
 # the update job's verdict
 # --------------------------------------------------------------------------- #
 
-def _job(gitr, reported, calls):
+def _job(gitr, reported, calls, real_prune_run=None):
     n = {'os': os, 're': re, 'json': json, 'threading': __import__('threading'), 'secrets': __import__('secrets'),
          'time': types.SimpleNamespace(sleep=lambda s: None),
          'app': types.SimpleNamespace(route=lambda *a, **k: (lambda f: f)),
@@ -231,6 +233,7 @@ def _job(gitr, reported, calls):
          'load_settings': lambda: {}, '_takportal_merged_settings_json': lambda s: '{}',
          '_takportal_project_containers': lambda all_states=True: [],
          '_gd_maintenance_begin': lambda *a: None, '_pull_base_images': lambda *a, **k: None,
+         '_prune_images_best_effort': lambda *a, **k: '',  # ops #2680
          '_mod_result_step': lambda *a, **k: None, '_mod_result_versions': lambda *a, **k: None,  # ops #380
          '_apply_npm_security_overrides': lambda *a, **k: {},  # ops #190
          '_sudo_wrap': lambda a: a,
@@ -244,6 +247,11 @@ def _job(gitr, reported, calls):
          '_get_takportal_version_info': lambda: {'version': reported},
          '_takportal_web_running': lambda: True,
          '_mod_result_last': lambda m: None}
+    if real_prune_run is not None:   # ops #2680: the real prune helper, over a fake docker
+        n['subprocess'] = types.SimpleNamespace(run=real_prune_run, TimeoutExpired=subprocess.TimeoutExpired,
+                                                CompletedProcess=subprocess.CompletedProcess)
+        del n['_prune_images_best_effort']
+        exec(compile(PRUNE, 'app.py', 'exec'), n)   # the update then calls the real helper (or, on a base, the bare prune)
     exec(compile(HELPERS, 'app.py', 'exec'), n)
     exec(compile(JOB, 'app.py', 'exec'), n)
     return n['_takportal_run_update']
@@ -278,3 +286,18 @@ def test_a_git_failure_reapplies_the_loopback_port_patch_and_builds_nothing():
     # GH #756: the read-only `docker inspect` check before the git step is not a build.
     calls = [c for c in calls if not (isinstance(c, list) and c[:2] == ['docker', 'inspect'])]
     assert calls == ['patch_ports']
+
+
+def test_a_slow_image_prune_after_a_good_build_does_not_fail_the_update():
+    """ops #2680: test12 2.1.11 -> 2.1.13 ended `failed` on `docker image prune -f timed out after
+    30 seconds`, over a portal that was running 2.1.13."""
+    pruned = []
+
+    def run(argv, **kw):
+        if argv[:3] == ['docker', 'image', 'prune']:
+            pruned.append(kw.get('timeout'))
+            raise subprocess.TimeoutExpired(argv, kw.get('timeout'))
+        return subprocess.CompletedProcess(argv, 0, '', '')
+    body, code = _job(GITR, '2.0.15', [], real_prune_run=run)('/p')
+    assert pruned, 'the prune never ran'
+    assert code == 200 and body['success'] is True and body['version'] == '2.0.15'

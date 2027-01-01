@@ -392,7 +392,8 @@ def _access_policies(apps, bindings):
     src = APP[start:APP.index('\n\n\ndef ', start + 10)]
     ns = {'__name__': 'mrtest', 'json': json, 'urllib': urllib, 'W1_MFA_POLICY_NAME': 'infratak-require-mfa',
           'REMOTE_ASSIST_OIDC_SLUG': 'remote-assist-oidc',
-          '_atlas_access': types.SimpleNamespace(is_access_binding=lambda b: False)}
+          '_atlas_access': types.SimpleNamespace(is_access_binding=lambda b: False),
+          '_uaslog_access': __import__('modules.uaslog_access', fromlist=['x'])}
     import urllib.request
     real = urllib.request.urlopen
     urllib.request.urlopen = urlopen

@@ -40,7 +40,7 @@ function gdUpdate(){var btn=document.getElementById('gd-update-btn');var msg=doc
 function gdUninstall(){var pw=document.getElementById('gd-uninstall-password');var msg=document.getElementById('gd-uninstall-msg');if(!pw||!msg)return;msg.textContent='';fetch('/api/guarddog/uninstall',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pw.value}),credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){if(d.error){msg.textContent=d.error;return;}msg.textContent='Done. Reloading...';document.getElementById('gd-uninstall-modal').classList.remove('open');setTimeout(function(){location.reload();},800);}).catch(function(e){msg.textContent=e.message||'Request failed';});}
 function gdToggleNotifications(){var body=document.getElementById('gd-notify-body');var btn=document.getElementById('gd-notify-toggle-btn');var label=document.getElementById('gd-notify-toggle-label');if(!body)return;var show=body.style.display==='none';body.style.display=show?'block':'none';if(btn){var icon=btn.querySelector('.material-symbols-outlined');if(icon)icon.textContent=show?'expand_less':'expand_more';}if(label)label.textContent=show?'Collapse':'Expand to edit';}
 function gdSaveNotifications(){var el=document.getElementById('gd-save-notify-msg');var btn=document.getElementById('gd-save-notify-btn');var emailEl=document.getElementById('gd-notify-email');var nickEl=document.getElementById('gd-server-nickname');var email=(emailEl&&emailEl.value)?emailEl.value.trim():'';var nick=(nickEl&&nickEl.value)?nickEl.value.trim():'';if(el){el.textContent='Saving...';el.style.color='var(--text-dim)';}if(btn)btn.disabled=true;fetch('/api/guarddog/notifications/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({alert_email:email,server_nickname:nick}),credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){if(btn)btn.disabled=false;if(el){el.textContent=d.success?(d.message||'Saved.'):(d.error||'Failed');el.style.color=d.success?'var(--green)':'var(--red)';}if(d.success&&typeof gdLoadPauseState==='function')gdLoadPauseState();}).catch(function(e){if(btn)btn.disabled=false;if(el){el.textContent=e.message||'Request failed';el.style.color='var(--red)';}});}
-function gdTestEmail(){var el=document.getElementById('gd-test-email-msg');var btn=document.getElementById('gd-test-email-btn');var email=document.getElementById('gd-notify-email');var to=(email&&email.value)?email.value.trim():'';if(!to){el.textContent='Enter an email address.';el.style.color='var(--red)';return;}el.textContent='Sending...';el.style.color='var(--text-dim)';if(btn)btn.disabled=true;fetch('/api/guarddog/test-email',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({to:to,save:true}),credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){if(btn)btn.disabled=false;if(d.success){el.textContent=d.message||'Sent.';el.style.color='var(--green)';if(typeof gdLoadPauseState==='function')gdLoadPauseState();}else{el.textContent=d.error||'Failed';el.style.color='var(--red)';}}).catch(function(e){if(btn)btn.disabled=false;el.textContent=e.message||'Request failed';el.style.color='var(--red)';});}
+function gdTestEmail(){var el=document.getElementById('gd-test-email-msg');var btn=document.getElementById('gd-test-email-btn');var email=document.getElementById('gd-notify-email');var to=(email&&email.value)?email.value.trim():'';if(!to){el.textContent='Enter an email address.';el.style.color='var(--red)';return;}el.textContent='Sending...';el.style.color='var(--text-dim)';if(btn)btn.disabled=true;fetch('/api/guarddog/test-email',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({to:to,save:true}),credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){if(btn)btn.disabled=false;if(d.success){el.textContent=d.message||'Sent.';el.style.color='var(--green)';if(typeof gdLoadPauseState==='function')gdLoadPauseState();if(document.getElementById('gd-delivery-card')||document.querySelector('.itk-notice[data-key^="gddeliv:"]')){setTimeout(function(){location.reload();},1500);}}else{el.textContent=d.error||'Failed';el.style.color='var(--red)';}}).catch(function(e){if(btn)btn.disabled=false;el.textContent=e.message||'Request failed';el.style.color='var(--red)';});}
 function gdSmsProviderChange(){var p=document.getElementById('gd-sms-provider');var v=p?p.value:'';document.getElementById('gd-sms-twilio').style.display=(v==='twilio')?'block':'none';document.getElementById('gd-sms-brevo').style.display=(v==='brevo')?'block':'none';var eb=document.getElementById('gd-brevo-events-btn');if(eb)eb.style.display=(v==='brevo')?'inline-block':'none';if(v==='brevo')gdSenderCheck();}
 function gdSenderCheck(){var inp=document.getElementById('gd-sms-br-sender');var ok=document.getElementById('gd-sms-sender-check');var warn=document.getElementById('gd-sms-sender-warn');if(!inp||!ok||!warn)return;var n=(inp.value||'').trim().length;if(n===0){ok.style.display='none';warn.style.display='none';return;}if(n<=11){ok.style.display='inline';warn.style.display='none';}else{warn.style.display='inline';warn.textContent=n+' chars (max 11)';ok.style.display='none';}}
 function gdSmsSave(){var el=document.getElementById('gd-sms-msg');var p=document.getElementById('gd-sms-provider');var provider=(p&&p.value)?p.value.trim():'';var body={provider:provider};if(provider==='twilio'){body.account_sid=document.getElementById('gd-sms-tw-account').value.trim();body.auth_token=document.getElementById('gd-sms-tw-auth').value;body.from_number=document.getElementById('gd-sms-tw-from').value.trim();body.to_numbers=document.getElementById('gd-sms-tw-to').value.trim();}else if(provider==='brevo'){body.api_key=document.getElementById('gd-sms-br-api').value;body.sender=document.getElementById('gd-sms-br-sender').value.trim();body.to_numbers=document.getElementById('gd-sms-br-to').value.trim();}el.textContent='Saving...';el.style.color='var(--text-dim)';fetch('/api/guarddog/sms/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){if(d.success){el.textContent=d.message||'Saved.';el.style.color='var(--green)';}else{el.textContent=d.error||'Failed';el.style.color='var(--red)';}}).catch(function(e){el.textContent=e.message||'Request failed';el.style.color='var(--red)';});}
@@ -619,4 +619,69 @@ function gdResumeAlerts(){gdSetPause(false,'');}
   }
   gdRenderEmailChips();
   gdLoadRestarts();
+})();
+
+/* ops #2276 (public #1108): Guard Dog maintenance mode. One switch with an END TIME. The console
+   writes the end time to /var/lib/takguard/maintenance; every acting watcher stands down until
+   then. gdMaintView(st) is pure (state in, text and flags out) so a test can run it in node. */
+function gdMaintView(st){
+  st=st||{};
+  var out={active:!!st.active,warn:'',line:'',hoursButtons:[]};
+  var choices=(st.choices_hours&&st.choices_hours.length)?st.choices_hours:[1,4,8,24,72];
+  out.hoursButtons=choices.map(function(h){return {hours:h,label:h+(h===1?' hour':' hours')};});
+  if(st.active){
+    var s=+st.seconds_left||0,m=Math.max(Math.round(s/60),1),h=Math.floor(m/60);
+    var left=h>0?(h+'h '+(m%60)+'m'):(m+'m');
+    var endTxt=st.until?new Date(st.until*1000).toLocaleString():'';
+    out.line='Maintenance mode is ON. Guard Dog changes nothing and sends no repair alerts until '+endTxt+' ('+left+' left).';
+  }else{
+    out.line='Maintenance mode is off. Guard Dog is watching and repairing as normal.';
+  }
+  if(st.scripts_ready===false){
+    out.warn='The Guard Dog scripts on this server are older than this page. They do not know about maintenance mode yet, so this switch will not stop them. Update Guard Dog first.';
+  }
+  return out;
+}
+function gdMaintRender(st){
+  var box=document.getElementById('gd-maint-state');
+  if(!box)return;
+  var v=gdMaintView(st);
+  var banner=document.getElementById('gd-maint-banner');
+  box.innerHTML=(v.active?'<strong style="color:var(--yellow)">':'<span style="color:var(--green)">')+gdEsc(v.line)+(v.active?'</strong>':'</span>');
+  var w=document.getElementById('gd-maint-warn');
+  if(w){w.textContent=v.warn;w.style.display=v.warn?'block':'none';}
+  var endBtn=document.getElementById('gd-maint-end-btn');
+  if(endBtn)endBtn.style.display=v.active?'':'none';
+  var startRow=document.getElementById('gd-maint-start-row');
+  if(startRow)startRow.style.display=v.active?'none':'flex';
+  if(banner)banner.style.display=v.active?'block':'none';
+}
+function gdMaintLoad(){
+  var box=document.getElementById('gd-maint-state');
+  if(!box)return;
+  fetch('/api/guarddog/maintenance',{credentials:'same-origin'})
+    .then(function(r){return r.json();}).then(function(d){
+      if(d.error){box.textContent=d.error;return;}
+      gdMaintRender(d);
+    }).catch(function(){box.textContent='Could not read maintenance mode.';});
+}
+function gdMaintCall(method,body){
+  var msg=document.getElementById('gd-maint-msg');
+  if(msg){msg.textContent='Saving...';msg.style.color='var(--text-dim)';}
+  var opt={method:method,credentials:'same-origin'};
+  if(body){opt.headers={'Content-Type':'application/json'};opt.body=JSON.stringify(body);}
+  fetch('/api/guarddog/maintenance',opt)
+    .then(function(r){return r.json();}).then(function(d){
+      if(msg){msg.textContent=d.success?(method==='DELETE'?'Maintenance mode ended. Guard Dog works as normal.':'Maintenance mode is ON.'):(d.error||'Failed');
+              msg.style.color=d.success?'var(--green)':'var(--red)';}
+      if(!d.error)gdMaintRender(d);
+    }).catch(function(e){if(msg){msg.textContent=e.message||'Request failed';msg.style.color='var(--red)';}});
+}
+function gdMaintStart(hours){gdMaintCall('POST',{hours:+hours});}
+function gdMaintEnd(){gdMaintCall('DELETE',null);}
+(function(){
+  if(document.getElementById('gd-maint-section')){
+    gdMaintLoad();
+    setInterval(gdMaintLoad,60000);   /* picks up an end time that passed while the page sat open */
+  }
 })();

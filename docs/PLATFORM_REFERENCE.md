@@ -97,6 +97,17 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-01 on the Rocky 9.9 host with firewalld running: `firewall-cmd --reload` leaves a chain that DOCKER-USER jumps to, and the jumps, in place.
 - ✅ verified 2026-12-01 on both: iptables rules are gone after a reboot, and Docker has published its ports before a unit ordered `After=docker.service` runs. The port guard unit ran 3 to 4 s after Docker became active.
 - ✅ verified 2026-12-01 on the Ubuntu 22.04 host: Docker published the Authentik LDAP ports 389 and 636 on IPv4 and on `[::]`, and 9090, 1880 and 8765 on IPv4 only.
+- ✅ verified Dec 16, 2026 on fi-20261216-065912 (Ubuntu 22.04, behind a relay): Docker publishes a port with a DNAT rule in the `nat` table, after the `mangle` PREROUTING chain. The relay CONNMARK (0x990000) is set on the packet before the DNAT. The reply to the container leaves with that mark. Policy rule `fwmark 0x990000/0xff0000 lookup 5959` sends it out `wg0`, and FORWARD drops it. Rule `ip rule add fwmark 0x990000/0xff0000 lookup main suppress_prefixlength 0 priority 5958` sends marked replies by the connected routes (the Docker bridge) and leaves only the default route to table 5959. Traccar 5027 got a Teltonika ack after the rule, and none before it.
+
+## Docker: a container that calls the host's own address goes through INPUT, not FORWARD (ops #2497, found in ops #2227)
+
+**Source (official):** https://docs.docker.com/engine/network/packet-filtering-firewalls/ (Docker puts container traffic through `FORWARD`, and `DOCKER-USER` is the chain for your own rules there), https://man7.org/linux/man-pages/man8/iptables.8.html (`INPUT` is for packets destined for local sockets, `FORWARD` for packets routed through the box).
+
+- A packet from a container to another host goes through `FORWARD` (so `DOCKER-USER`). A packet from a container to an address that belongs to the host itself (its LAN address, the bridge gateway, `127.0.0.1` through the bridge) is delivered locally and goes through `INPUT`. A rule set that only sits in `DOCKER-USER` never sees it.
+- infra-TAK's ETL egress block (`broker/takwerx_broker.py`, `_etl_egress_specs`) hooks both: `DOCKER-USER` jumps to `TAKWERX-ETL` for traffic leaving the box, and `INPUT` jumps to `TAKWERX-ETL-IN` for `-i br-cloudtak-etl`. `TAKWERX-ETL-IN` lets established and related packets through and rejects the rest, by design ("nothing from ETLs reaches the host", pinned by `tests/test_etl_egress.py`). The admin allow-list (`TAKWERX-ETL`) is checked only in the forward path, so it can open another host but never a service on the same box.
+- ✅ verified 2026-12-21 (ops #2227, run fi-20261221-090507, read from the box by that worker; Traccar on the same box, ETL pointed at the box's LAN address): the ETL log shows `EHOSTUNREACH`, the same Traccar on another LAN host works once that host is on the allow-list, and the `INPUT` jump for `br-cloudtak-etl` goes to `TAKWERX-ETL-IN`. ✅ verified 2026-12-21 (ops #2497, unit test): the generated `TAKWERX-ETL-IN` rules are the established rule plus one reject, whatever the allow-list holds.
+- Not checked: the box's own public name. On a cloud box the name may not loop back to the box (the cloud's address translation sits outside the VM), so the packet may leave the box and come back on the real NIC, where the ETL rules do not apply, or it may be dropped. Treat it as unknown until someone tests it on a cloud box.
+- Customer text for this: an ETL cannot reach a service on the same server as CloudTAK, even when the address is allow-listed. Put the service on another host.
 
 ## Docker: `log-opts` in daemon.json reach only containers made after the change (ops #1747)
 
@@ -125,6 +136,7 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-11-26 on the same box: the new images build while the old containers keep running; `docker tag` of the old image under a spare tag and a retag back put the old version in place again after a failed start (failed on purpose by holding host port 8446).
 - ✅ verified 2026-11-26: `pg_dump` of the `cot` database as `martiuser` refuses (`permission denied for table`) when a table in it belongs to `postgres`; the update treats a failed dump as a stop before any change.
 - ✅ verified 2026-11-27 on fresh-install ubuntu-22.04-arm64 (TAK Server 5.8 R104 hardened, Docker 29.10.1): the hardened database image builds TAK's schema on its FIRST start. A brand-new EMPTY `takserver_pgsql` volume answers `max(schema_version)` = 106, and TAK starts healthy on it with no data. So the schema cannot tell the box's own database from a new empty one (ops #1367). The update tells them apart by age instead: after the old failed update (it only removed containers) the volume is older than the half-built bundle folder; the 5.8 migration makes the volume after it unpacks the folder. `docker volume inspect -f '{{.CreatedAt}}'` prints `2026-11-27T16:21:09Z`.
+- ✅ verified 2026-12-19 (zip contents read, anonymous pull tried from the Mac Studio; ops #2435): the 5.7 hardened bundle `takserver-docker-hardened-5.7-RELEASE-43.zip` builds its database image `FROM registry1.dso.mil` (Iron Bank, `BASE_REGISTRY`), and Iron Bank answers an anonymous pull with 401 for every tag. The standard 5.7 zip and the 5.8 and 5.9 hardened zips (R24, R39, R75, R104, R105) use public base images and pull fine. infra-TAK refuses `takserver-docker-hardened-5.7-*` at upload, deploy and update, and says to use the standard 5.7 zip or a 5.8 or later hardened zip. Not checked: whether tak.gov still lists the 5.7 hardened zip.
 - ✅ verified 2026-11-27 on the same box: `docker inspect takserver` answers for the IMAGE of that name when no container exists, so a "no container" test uses `docker container inspect`.
 - Not verified on a box: the 5.7 layout (`<volume>/15/data`): no 5.7 Docker bundle is in our files folder. It is read from the Dockerfile only.
 
@@ -181,6 +193,13 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - Hardened Docker bundle 5.9: `Dockerfile.hardened-takserver` pins `BASE_DEPLOY_TAG=25.0.5.1_2-jdk-ubi10-minimal` (Docker Hub lists that exact tag for amd64 and arm64, checked Dec 7, 2026); the CA and database images install `temurin-25-jdk` with dnf; a new build step removes rpcbind, nfs-utils, avahi, dnsmasq, bind, dhcp-server and kea. 5.8's bundle pinned `17-ubi10-minimal`.
 - The OOM guard's text `Out of memory in data region` is the same string in 5.9's `ignite-core` 2.18.0 (5.8-RELEASE105 has the same version).
 - Port 10800 (Ignite thin client, loopback only): `SYS.METRICS` lists no data-region (`io.dataregion.*`) rows on the lane box, so the region's size cannot be read there without turning region metrics on. Use the JVM's memory (`ps`) to watch the leak.
+
+## TAK Server SchemaManager `upgrade`: when it drops extensions (Azure `azure.extensions`) (ops #2895)
+
+**Source (official):** `SchemaManager.jar` from the tak.gov packages 5.7-RELEASE62, 5.8-RELEASE116 and 5.9-RELEASE43 (bytecode of `com.bbn.tak.schema.UpgradeCommand.execute` read with `javap -c`, and every `db/migration/*.sql` in the jar). Checked Mon Dec 28, 2026. Code-only, not a box run.
+- 5.7-RELEASE62: `UpgradeCommand` calls `SchemaManager.purge()` (DROP EXTENSION IF EXISTS fuzzystrmatch, postgis_topology, postgis) **only** in the branch "No TAK server data found. Rebuilding database from scratch.", that is, an empty database.
+- 5.8-RELEASE116 and 5.9-RELEASE43: `UpgradeCommand` never calls `purge()`. The registered commands are clone, help, upgrade, validate, SetupRds and SetupGenericDatabase (no purge command). No migration SQL (up to V106 in R116, V109 in R43) names an extension.
+- So on Azure, an `azure.extensions` list that leaves out FUZZYSTRMATCH or POSTGIS_TOPOLOGY breaks a **new** 5.7 build (measured az-test-rds Sep 19, 2026), and cannot break a TAK update of an existing schema. Provision still blocks on a short list; the pre-update check only warns.
 
 ## TAK Server 5.8: never restart `takserver-messaging` alone (ops #2223, infra-TAK #1087)
 
@@ -301,6 +320,24 @@ Official: none found. This comes from one box (Rocky-9-EC2-Base-9.9-20261112.0, 
 - ✅ verified 2026-12-14 on the same box: module 1.2 (the same read, execute and entrypoint rules on `admin_home_t`, installed by hand) starts the console under Enforcing with 0 AVCs, https 200 and `NRestarts=0`. The console runs as `unconfined_service_t`. `gunicorn` keeps the label `admin_home_t`.
 - A `chcon -t bin_t` on `gunicorn` also works, but pip or a venv rebuild makes new files with the label of `/root` again. So the fix is a policy rule, not a relabel.
 - Assumed, not tested: an older Rocky 9.x policy let this pass.
+
+## Skydio: live telemetry and live video (ops #2548)
+
+**Source (official, read Mon Dec 21, 2026):** `https://apidocs.skydio.com/reference/live-telemetry.md`, `.../rtsp-streaming.md`, `.../authentication.md`, `.../vehicles_get_v0_vehicles.md`. REST is `https://api.skydio.com/api/v0/...` with the raw token in the `Authorization` header. Live Telemetry is a websocket at `wss://stream.skydio.com/data/<serial>`. Live video is `rtsps://<token id>:<token secret>@stream.skydio.com:322/<serial>/<color|thermal>` with digest auth.
+
+- Our design: the Node-RED Skydio feed turns telemetry into CoT. For video, the CoT carries `rtsp://<viewer>:<pass>@<stream name>:8554/skydio_<serial>_<color|thermal>`. The standalone MediaMTX answers that name with one regex path that pulls the real Skydio link on demand. The console card writes and removes that marked block in `mediamtx.yml` (`/api/mediamtx/skydio-video`). The Skydio token is in that file in plain text, so the file is mode 640 (owner `mediamtx`, group `takwerx`); the card never returns the token or the viewer password.
+- ✅ verified Dec 2026 (commit 574a5070) on test12 (Ubuntu) and nuc (Rocky 9, behind a relay): the card turns the block on, off and on again with no change; rollback then update keeps it; the web editor saves and re-reads it; the token does not appear in logs, API answers or the page; with the relay, the video host in the CoT is the relay name; a fake token gets HTTP 401 from Skydio.
+- ✅ verified Wed Dec 23, 2026 (commit 574a5070) on two fresh Ubuntu 22.04 home boxes with no domain, one x86 (nuc13-c) and one ARM (minirs1), each with the console, MediaMTX and Node-RED 4.1.18-22 just installed:
+  - MediaMTX not installed: the card state says `installed: false`; turning it on or off gives HTTP 409 "MediaMTX is not installed on this box" and no `mediamtx.yml` is made.
+  - Card on gives `changed` with 5 Skydio lines; on again gives `unchanged` with the same checksum; off gives `changed` and the file has the exact checksum it had before the card; off again gives `unchanged`. The mode stays 640 and the YAML parses.
+  - Viewer over the box's LAN address: a wrong password, no login and a stream name outside `skydio_*` are refused (401 or 404); the right viewer reaches the Skydio pull and Skydio answers 401 for the fake token (the client sees 400 after the 15 s start timeout). Requests from the box itself (127.0.0.1) skip the login by design.
+  - The token secret, the viewer password and the token id are not in the console journal, the MediaMTX journal or `settings.json`.
+  - Reboot with the card on: MediaMTX, the console and Node-RED come back, `mediamtx.yml` is byte for byte the same, `nodeWs` is still in `settings.js`.
+  - Node-RED uninstall with the card on removes the Skydio block (the answer lists "MediaMTX: Skydio video is off in MediaMTX") and the file returns to its pre-card checksum; the MediaMTX uninstall afterwards removes the config, and none of the three test strings is left on disk.
+  - The `ws` module resolves in the container (ws 7.5.13, Node 22.23.5) on x86 and on arm64.
+- ✅ verified Wed Dec 23, 2026 on the x86 box: an older Node-RED image (`nodered/node-red:4.0`, Node-RED 4.0.9, Node 20.19.0, ws 7.5.10) with no `nodeWs` in `settings.js`: `nodered/deploy.sh --no-pull` adds `nodeWs`, the container stays healthy, answers HTTP 200 on 1880 and logs no error.
+- **Assumed, not seen (no Skydio drone or real token was available):** that a live stream plays through MediaMTX with the on-demand regex path; the websocket authentication header name; the shape of `media_files` and `marker_details`; the trajectory and battery formats; how ATAK draws the `<sensor>` element. Replace each line here with a `verified` line after a test with a real token.
+- Not verified: a drone on a relay-only network with the real Skydio cloud; the websocket connection cap per token.
 
 ## Customer states: what Update does to a box that is not "the last release, built by us"
 

@@ -132,6 +132,9 @@ def _call(pg, host, admin_user='postgres', monkeypatch=None):
     }
     exec(_const('_PG_IDENT_RE'), ns)
     exec(_const('_AZURE_EXTENSIONS_RECOMMENDED'), ns)
+    exec(_const('_AZURE_EXTENSIONS_REQUIRED'), ns)
+    exec(_cut('_azure_extensions_missing'), ns)
+    exec(_cut('_azure_extensions_portal_hint'), ns)
     exec(_cut('_safe_migration_db_host'), ns)
     exec(_cut('takserver_external_db_provision'), ns)
     res = ns['takserver_external_db_provision']()

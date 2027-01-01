@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # infra-TAK — TAK Infrastructure Platform
 # Copyright (C) 2026 Andreas Johansson (TAKWERX)
-"""ops #977: the weekly "is the bundled ETL catalog behind the live one" check.
+"""ops #977: the daily (weekly until ops #2257) "is the bundled ETL catalog behind the live one" check.
 
 tools/etl_catalog_freshness.py compares the bundled catalog's serial with the signed live one.
 Pins:
@@ -10,7 +10,7 @@ Pins:
   * a live catalog whose signature does not verify fails (exit 2) even when its serial looks
     newer: an unsigned catalog never counts as "the live one";
   * a fetch failure fails (exit 3) instead of passing quietly;
-  * the workflow is scheduled, can be started by hand, is NOT a pull_request check, is read-only
+  * the workflow is scheduled every day, can be started by hand, is NOT a pull_request check, is read-only
     and pins every action to a commit SHA.
 """
 import base64
@@ -171,7 +171,8 @@ def _wf():
     return WORKFLOW.read_text(encoding='utf-8')
 
 
-def test_workflow_is_weekly_and_manual_not_a_pr_check():
+def test_workflow_is_daily_and_manual_not_a_pr_check():
+    """ops #2257: it was weekly and three catalog misses went unseen for days. Daily now."""
     wf = _wf()
     assert re.search(r"^\s*schedule:\s*\n\s*- cron: '[^']+'", wf, re.M)
     assert re.search(r'^\s*workflow_dispatch:', wf, re.M)
@@ -179,7 +180,10 @@ def test_workflow_is_weekly_and_manual_not_a_pr_check():
     assert not re.search(r'^\s*(pull_request|pull_request_target|push):', wf, re.M)
     assert '0 * * * *' not in wf
     m = re.search(r"cron: '(\S+) (\S+) (\S+) (\S+) (\S+)'", wf)
-    assert m and m.group(5) not in ('*', '*/1'), 'weekly means one weekday, not every day'
+    assert m, 'one cron line'
+    minute, hour, dom, mon, dow = m.groups()
+    assert minute.isdigit() and hour.isdigit(), 'once a day, not every hour or minute'
+    assert (dom, mon, dow) == ('*', '*', '*'), 'every day: no weekday or month limit'
 
 
 def test_workflow_actions_are_pinned_to_a_commit_sha():

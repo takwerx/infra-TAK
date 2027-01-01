@@ -26,7 +26,7 @@
       var d=await r.json();
       if(d.ok){box.style.display='none';return;}
       set('relay-health-headline',d.headline); set('relay-health-detail',d.detail); set('relay-health-fix',d.fix);
-      document.getElementById('relay-health-retry').style.display=d.kind==='login'||d.kind==='stopped'?'none':'';
+      document.getElementById('relay-health-retry').style.display=d.kind==='login'||d.kind==='sender'||d.kind==='stopped'?'none':'';
       box.style.display='block';
     }catch(e){}
   };

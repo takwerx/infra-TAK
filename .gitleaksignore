@@ -1,0 +1,6 @@
+# gitleaks fingerprints (commit:file:rule:line) for made-up test markers (ops #2548).
+# Commit e68c46ab added these two lines before they carried `gitleaks:allow`; the next commit fixed
+# the file, but the secret check reads every commit, so the early commit still flags. The values are
+# test markers, not credentials. Never add a real secret here: rotate it.
+e68c46ab65d8b34ccf3b70fb9225386c18bd8091:tests/test_nodered_ctx_modes_ops2548.py:generic-api-key:37
+e68c46ab65d8b34ccf3b70fb9225386c18bd8091:tests/test_nodered_ctx_modes_ops2548.py:generic-api-key:38

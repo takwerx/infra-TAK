@@ -4,7 +4,7 @@ Team Awareness Kit Infrastructure Management Platform.
 
 One clone. One password. One URL. Manage everything from your browser.
 
-**Current release: [v10.5.1-alpha](https://github.com/takwerx/infra-TAK/releases/tag/v10.5.1-alpha)**
+**Current release: [v10.5.2-alpha](https://github.com/takwerx/infra-TAK/releases/tag/v10.5.2-alpha)**
 
 Older releases on the [GitHub Releases tab](https://github.com/takwerx/infra-TAK/releases) — each tag carries its full release notes.
 
@@ -19,6 +19,7 @@ Older releases on the [GitHub Releases tab](https://github.com/takwerx/infra-TAK
 - [Documentation](#documentation)
 - [Architecture](#architecture)
 - [QR Code Enrollment](#qr-code-enrollment)
+- [Troubleshooting](#troubleshooting)
 - [Security](#security)
 - [Design notes](#design-notes)
 - [Changelog](#changelog)
@@ -103,6 +104,10 @@ The full codebase map is in **[ARCHITECTURE.md](ARCHITECTURE.md)**. To build a M
 |--------|--------|-------|
 | ATAK (Android) | ✅ Working | Requires FQDN mode with Let's Encrypt |
 | TAKAware (iOS) | ✅ Working | Works in both IP and FQDN mode |
+
+## Troubleshooting
+
+- **WebTAK turned red and stays red.** TAK Server's web login ends after about 2 hours, and WebTAK does not say so. Reload the WebTAK page and sign in again.
 
 ## Security
 

@@ -167,9 +167,24 @@ def test_lock_files_carry_a_hash_for_every_pin():
 
 def test_shellcheck_lock_matches_its_source():
     # The console pins have ONE copy now (ops #1113, tests/test_requirements_one_copy_ops1113.py).
+    # ops #2211: the version is read from the .in file, not written in this test, so a hand bump needs no test edit.
+    # Dependabot edits only the .in file (it cannot run uv), so a bump that forgets the lock fails right here.
     sc = _lock_pins(CI / 'requirements-shellcheck.lock')
-    assert sc.get('shellcheck-py') == '0.11.0.1'
-    assert _req_pins(CI / 'requirements-shellcheck.in').get('shellcheck-py') == '0.11.0.1'
+    src = _req_pins(CI / 'requirements-shellcheck.in')
+    assert src.get('shellcheck-py'), 'the .in file has no shellcheck-py pin'
+    assert sc.get('shellcheck-py') == src['shellcheck-py'], (sc.get('shellcheck-py'), src['shellcheck-py'])
+
+
+def test_dependabot_leaves_shellcheck_py_to_a_hand_relock_ops2211():
+    """PR 1160: Dependabot moved shellcheck-py in the .in file alone, so the hash lock and the baseline did not match."""
+    import yaml
+    cfg = yaml.safe_load((ROOT / '.github' / 'dependabot.yml').read_text(encoding='utf-8'))
+    ci = [u for u in cfg['updates'] if u['package-ecosystem'] == 'pip' and u['directory'] == '/.github/ci']
+    assert len(ci) == 1
+    whole = [i['dependency-name'] for i in ci[0]['ignore'] if 'versions' not in i and 'update-types' not in i]
+    assert 'shellcheck-py' in whole, whole
+    # test tools Dependabot edits with their own hashes stay open to it
+    assert not {'pytest', 'pytest-xdist', 'pytest-timeout'} & set(whole), whole
 
 
 def test_ldap_diagnose_script_never_pipes_curl_straight_into_an_interpreter():

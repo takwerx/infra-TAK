@@ -341,12 +341,40 @@ def _lock_lines(name):
             for m in re.finditer(r"^%s==([\w.]+)(?: ; ([^\\\n]+?))? \\$" % re.escape(name), LOCK, re.M)]
 
 
+def urllib3_lock_ok(lock_text):
+    """ops #2211: urllib3 sits in the lock only as a transitive pin, so Dependabot moves it (2.8.0 -> 2.8.1, PR 1159)
+    and app.py has no pin to move with it. The lock must hold ONE unmarked urllib3 line on the 2.8 line (2.8.0 is
+    the first release that closes the advisories ops #2199 lists; a major or minor jump gets its own issue and test).
+    Returns True when the lock text holds exactly that."""
+    lines = [(m.group(1), (m.group(2) or '').strip())
+             for m in re.finditer(r"^urllib3==([\w.]+)(?: ; ([^\\\n]+?))? \\$", lock_text, re.M)]
+    return len(lines) == 1 and lines[0][1] == '' and re.fullmatch(r'2\.8\.\d+', lines[0][0]) is not None
+
+
 def test_lock_has_one_line_per_package_no_python_3_9_split_ops2214():
     """ops #2214: the editor runs on Python 3.10+ on every OS (python3.12 on Rocky/RHEL 9), so ONE lock serves
-    all of them: requests 2.33.0 and urllib3 2.8.0, no Python marker, no 3.9 line (the scanner listed those)."""
+    all of them: requests 2.33.0 and urllib3 2.8.x, no Python marker, no 3.9 line (the scanner listed those).
+    ops #2211: urllib3 may move by a patch bump (Dependabot) without a test edit; requests moves by hand with app.py."""
     assert dict((m, v) for v, m in _lock_lines('requests')) == {'': '2.33.0'}
-    assert dict((m, v) for v, m in _lock_lines('urllib3')) == {'': '2.8.0'}
+    assert urllib3_lock_ok(LOCK)
     assert 'python_full_version' not in LOCK and '2.32.5' not in LOCK and '2.6.3' not in LOCK
+
+
+@pytest.mark.parametrize('lock,ok', [
+    ('urllib3==2.8.0 \\\n    --hash=sha256:aa\n', True),                      # the old pin
+    ('urllib3==2.8.1 \\\n    --hash=sha256:aa\n', True),                      # Dependabot's patch bump (PR 1159)
+    ('urllib3==2.8.12 \\\n    --hash=sha256:aa\n', True),                     # two-digit patch
+    ('requests==2.33.0 \\\n    --hash=sha256:aa\n', False),                   # missing
+    ('', False),                                                              # empty
+    ('urllib3==2.7.9 \\\n    --hash=sha256:aa\n', False),                     # downgrade below the advisories fix
+    ('urllib3==2.6.3 \\\n    --hash=sha256:aa\n', False),                     # the pin ops #2199 replaced
+    ('urllib3==2.9.0 \\\n    --hash=sha256:aa\n', False),                     # a minor jump needs its own test
+    ('urllib3==3.0.0 \\\n    --hash=sha256:aa\n', False),                     # a major jump needs its own test
+    ('urllib3==2.8.1 ; python_full_version < "3.10" \\\n    --hash=sha256:aa\n', False),   # a Python marker
+    ('urllib3==2.8.0 \\\n    --hash=sha256:aa\nurllib3==2.8.1 \\\n    --hash=sha256:bb\n', False),  # two lines
+])
+def test_urllib3_lock_check_takes_a_patch_bump_and_nothing_else_ops2211(lock, ok):
+    assert urllib3_lock_ok(lock) is ok
 
 
 def test_app_pins_match_the_lock_ops2199():

@@ -21,8 +21,8 @@ Go Live's ICE media on 8190 while /usr/local/etc/mediamtx.yml says `webrtc: yes`
 rebuilt on a console start or a CloudTAK Update, so switching WebRTC on in the MediaMTX editor left Go Live
 on 8189, and MediaMTX crash-looped (`listen udp :8189: bind: address already in use`): every stream stopped.
 
-The MediaMTX editor (mediamtx-installer PR #139) writes `webrtc: yes`, keeps MediaMTX running and waits up
-to 90 s for 8189 to be free. A console thread now looks every 10 s and moves Go Live when the yml and the
+The MediaMTX editor (mediamtx-installer PR #139, #140) makes a signal file next to the yml, keeps MediaMTX
+running and waits up to 90 s for 8189 to be free; only then does it write `webrtc: yes`. A console thread now looks every 10 s and moves Go Live when the yml and the
 override disagree, with the same refresh as console start (media container only, HLS heal, firewall).
 
 app.py cannot be imported in a test, so the functions are cut out of it.
@@ -168,6 +168,58 @@ def test_webrtc_switched_off_moves_go_live_back_to_8189(tmp_path):
     assert box.tick() == 'moved'
     assert box.ice() == 8189
     assert box.calls == ['refresh', 'firewall']
+
+
+# ---- the editor's signal file (mediamtx-installer PR #140) ----------------------------------------
+# The editor asks before it writes `webrtc: yes`: MediaMTX reloads its yml by itself, so the flag in the yml
+# while Go Live still held 8189 made MediaMTX exit and every stream stopped for a few seconds.
+
+def _wanted(box, age=0):
+    import time
+    f = box.sa.parent / 'mediamtx-webrtc-wanted'
+    f.write_text('1\n')
+    t = time.time() - age
+    os.utime(f, (t, t))
+    return f
+
+
+def test_signal_file_moves_go_live_before_the_yml_says_yes(tmp_path):
+    box = Box(tmp_path, yml=NO, ice=8189)
+    _wanted(box)
+    assert box.tick() == 'moved'
+    assert box.ice() == 8190
+    assert box.sa.read_text() == NO                           # the watch never writes the editor's yml
+    assert box.calls == ['refresh', 'firewall']
+
+
+def test_signal_file_removed_with_the_yml_saying_yes_keeps_8190(tmp_path):
+    box = Box(tmp_path, yml=NO, ice=8189)
+    f = _wanted(box)
+    assert box.tick() == 'moved'
+    box.sa.write_text(YES)                                    # the editor writes the flag, then removes the file
+    f.unlink()
+    assert box.tick() == 'idle'
+    assert box.ice() == 8190
+
+
+def test_signal_file_removed_after_a_failed_switch_moves_go_live_back(tmp_path):
+    box = Box(tmp_path, yml=NO, ice=8189)
+    f = _wanted(box)
+    assert box.tick() == 'moved'
+    f.unlink()                                                # the switch failed: the yml still says no
+    assert box.tick() == 'moved'
+    assert box.ice() == 8189
+
+
+def test_a_signal_file_left_from_a_stopped_editor_counts_as_off(tmp_path):
+    box = Box(tmp_path, yml=NO, ice=8189)
+    _wanted(box, age=301)
+    assert box.tick() == 'idle'
+    assert box.ice() == 8189
+    on = box.ns['_cloudtak_standalone_webrtc_on']
+    import time
+    assert on(now=time.time() - 200) is True                  # the same file, 101 s old
+    assert on(now=time.time() + 60) is False
 
 
 def test_nothing_to_do_reads_no_settings_and_restarts_nothing(tmp_path):

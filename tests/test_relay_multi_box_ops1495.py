@@ -604,13 +604,14 @@ APP = (REPO / 'app.py').read_text(encoding='utf-8')
 _CONSOLE_CONSTS = ('_CONN_WG_IF', '_CONN_BOX_WG_IP', '_CONN_ANCHOR_WG_IP', '_CONN_WG_KEY_RE', '_CONN_TUNNEL_IP_RE',
                    '_CONN_RELAY_ERR_RE', '_CONN_ANCHOR_BOOTSTRAP_COMMIT', '_CONN_ANCHOR_BOOTSTRAP_SHA256',
                    '_CONN_ANCHOR_BOOTSTRAP_RAW', '_CONN_ANCHOR_KEY_PATH', '_CONN_SSH_USER_RE',
-                   '_connectivity_provision_status', '_CONN_BOX_LINE_RE')
+                   '_connectivity_provision_status', '_CONN_BOX_LINE_RE', '_CONN_BOX_KEY_PATH', '_CONN_BOX_KEY_PUB_RE')
 _CONSOLE_FUNCS = ('_conn_forget_relay_key', '_startup_forget_relay_key_on_extra_box', '_run_connectivity_join_inner', '_conn_relay_admin',
                   'connectivity_anchor_boxes_api', 'connectivity_anchor_boxes_remove_api', '_conn_wg_conf_path', '_conn_box_wg_ip', '_conn_validate_join_inputs', '_conn_relay_error',
                   '_conn_relay_remove_box', '_run_connectivity_join', '_conn_prov_log',
                   '_ct_video_bind_addrs', 'connectivity_anchor_disconnect_api',
                   '_conn_validate_anchor_inputs', '_conn_reassert_relay',
-                  '_rollback_relay_slot_hazard', '_rollback_relay_slot_hazard_here')
+                  '_rollback_relay_slot_hazard', '_rollback_relay_slot_hazard_here',
+                  '_conn_forget_box_key', '_conn_make_box_key', '_conn_authorize_box_key')
 
 
 def _console():
@@ -636,6 +637,9 @@ def _console():
         # test_relay_caddy_bind_ops2350.py, so here it only records that it was asked.
         'threading': threading, 'caddy_bind_calls': [],
         '_conn_apply_caddy_bind': lambda *a, **k: ns['caddy_bind_calls'].append(1) or ('skipped', ''),
+        # ops #2749: disconnect takes the return-route script off (tested in test_relay_return_routes_broker_ops2749.py)
+        'rr_removed': [],
+        '_conn_remove_return_routes': lambda: ns['rr_removed'].append(1) or True,
     }
     exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
     # the uploaded relay key exists on a real box by the time any of this runs
@@ -643,6 +647,10 @@ def _console():
     keyfile.write_text('key')
     ns['_CONN_ANCHOR_KEY_PATH'] = str(keyfile)
     ns['_CONN_JOIN_MARKER_PATH'] = str(keyfile) + '.join-pending'
+    # ops #2280: the box makes its own small relay key during Join. Keep it in the temp folder
+    # and do not run ssh-keygen here (the new test file covers the real key).
+    ns['_CONN_BOX_KEY_PATH'] = str(keyfile.parent / 'infratak_relay_box')
+    ns['_conn_make_box_key'] = lambda: ('AAAAC3NzaC1lZDI1NTE5AAAAI' + 'k' * 43, '')
     return ns
 
 
@@ -943,6 +951,7 @@ def test_disconnect_of_box_1_or_an_older_box_is_unchanged():
     r = c['connectivity_anchor_disconnect_api']()
     assert r == {'success': True}
     assert pathlib.Path(c['_CONN_ANCHOR_KEY_PATH']).exists()       # box 1 keeps its login, as before
+    assert c['rr_removed'] == [1]                                  # ops #2749: the script goes too
 
 
 def test_verify_probes_this_boxs_own_public_address():
@@ -968,7 +977,8 @@ def _tunnel_conf(**kw):
             parts.append(ast.get_source_segment(APP, n))
         if isinstance(n, ast.FunctionDef) and n.name in ('_conn_wg_conf_path', '_conn_gen_box_keypair',
                                                          '_conn_configure_box_tunnel', '_conn_box_tunnel_conf',
-                                                         '_conn_install_return_routes', '_conn_ensure_iptables'):
+                                                         '_conn_install_return_routes', '_conn_ensure_iptables',
+                                                         '_conn_rr_broker'):
             parts.append(ast.get_source_segment(APP, n))
     written = {}
 
@@ -977,7 +987,8 @@ def _tunnel_conf(**kw):
             written['conf'] = pathlib.Path(chains[0][-2]).read_text()
         return types.SimpleNamespace(returncode=0, stderr='')
     ns = {'re': re, 'os': os, 'shutil': types.SimpleNamespace(which=lambda n: '/usr/bin/wg'),
-          'tempfile': tempfile, 'subprocess': subprocess, '_run_priv_chain': priv_chain, '_pkg_install': lambda x: None}
+          'tempfile': tempfile, 'subprocess': subprocess, '_run_priv_chain': priv_chain, '_pkg_install': lambda x: None,
+          '_broker_should_route': lambda: False}
     exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
     res = ns['_conn_configure_box_tunnel']('203.0.113.9', RELAY_PUB, 443, keypair=(BOX_PRIV, BOX_PUB), **kw)
     return res, written.get('conf', '')
@@ -1003,7 +1014,7 @@ def test_box_tunnel_config_falls_back_to_the_old_file_when_the_script_cannot_be_
             parts.append(ast.get_source_segment(APP, n))
         if isinstance(n, ast.FunctionDef) and n.name in ('_conn_wg_conf_path', '_conn_configure_box_tunnel',
                                                          '_conn_box_tunnel_conf', '_conn_install_return_routes',
-                                                         '_conn_ensure_iptables'):
+                                                         '_conn_ensure_iptables', '_conn_rr_broker'):
             parts.append(ast.get_source_segment(APP, n))
     written = []
 
@@ -1014,7 +1025,8 @@ def test_box_tunnel_config_falls_back_to_the_old_file_when_the_script_cannot_be_
             return types.SimpleNamespace(returncode=rc, stderr='denied')
         return types.SimpleNamespace(returncode=0, stderr='')
     ns = {'re': re, 'os': os, 'shutil': types.SimpleNamespace(which=lambda n: '/usr/bin/wg'),
-          'tempfile': tempfile, 'subprocess': subprocess, '_run_priv_chain': priv_chain, '_pkg_install': lambda x: None}
+          'tempfile': tempfile, 'subprocess': subprocess, '_run_priv_chain': priv_chain, '_pkg_install': lambda x: None,
+          '_broker_should_route': lambda: False}
     exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
     res = ns['_conn_configure_box_tunnel']('203.0.113.9', RELAY_PUB, 443, keypair=(BOX_PRIV, BOX_PUB))
     assert res[0] is True

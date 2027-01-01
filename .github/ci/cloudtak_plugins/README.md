@@ -10,6 +10,7 @@ at the finished app (ops #297).
 | Job | What it proves |
 |---|---|
 | all plugins, latest release / main | infra-TAK's install + its pre-build step (`_cloudtak_shield_foreign_plugins` in `app.py`, taken from the file as written) put every plugin in the build. Also runs the console's own in-container look (`_CT_IN_APP_SH`) in the built image. |
+| all plugins, Dispatcher dev, latest release / main | The same as "all plugins", but the Dispatcher comes from its `dev` branch (`install-catalog --plugin-ref tak-dispatcher=dev`). Shows before a release whether the next Dispatcher builds with every other plugin (ops #2674). The step summary lists the commit of every plugin in the build. |
 | Dispatcher install.sh (main / dev) | The Dispatcher's own installer, as people without infra-TAK run it. `main` is what users get today, `dev` is what ships next. |
 | canary: old Dispatcher install.sh | Must come out red inside the check (the job is green when it does). Proves the check still catches the 13.102 folder bug. |
 | canary: main without infra-TAK build step | Same for CloudTAK main's `.dockerignore` change: without our pre-build step the plugins must be missing. |
@@ -47,6 +48,13 @@ nightly a read token for the two private repos would let it build and check them
 
 Not covered (still true): the plugin's request and response shapes, chat and location behaviour, and a click in a logged-in
 CloudTAK with a TAK Server. This check says a route is gone, not that a route that is still there answers the way the plugin expects.
+
+**Does the API start? (ops #2674)** A green `docker build` does not show it. ops #2668 built fine, then the API stopped at
+start-up with "must declare security when securityHandlers are set". Every leg runs `route_load_check.mjs` inside the built
+image: it calls CloudTAK's own route loader (`buildApi`) with a stand-in config, so every route file, the plugins' too, is
+loaded without Postgres or a TAK Server. A canary adds a route with no `security` and requires the load to fail.
+Not covered: anything that needs a real database or TAK Server (migrations, a login, a request that is answered). Those are
+covered by the fresh-install box runs, not by this workflow.
 
 Each plugin's expected menu entry is read from the plugin's own `menu.add({key, label, ...})`, so renaming a menu entry
 needs no edit here. A plugin whose `menu.add` can't be read is a failure, not a skip.

@@ -13,6 +13,7 @@ import os
 import ssl
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -33,6 +34,27 @@ def _log(msg):
     try:
         subprocess.run(["logger", "-t", "guarddog-sms", "--", msg], timeout=5,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def _record_delivery(result, reason):
+    """ops #2385: one line per real attempt in the shared delivery record, `epoch ok|fail sms
+    reason`. Keeps the last 50 lines, cuts the reason to 80 characters. Never raises: a write
+    error must not change what this script returns."""
+    path = os.environ.get("GD_DELIVERY_FILE", "/var/lib/takguard/alert_delivery")
+    try:
+        reason = " ".join(str(reason or "none").split())[:80] or "none"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as f:
+            f.write("%d %s sms %s\n" % (int(time.time()), result, reason))
+        with open(path) as f:
+            lines = f.read().splitlines()
+        if len(lines) > 60:
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                f.write("\n".join(lines[-50:]) + "\n")
+            os.replace(tmp, path)
     except Exception:
         pass
 
@@ -74,10 +96,16 @@ def main(argv):
     if status is None:
         _log("NOT SENT (console unreachable on :%d; https: %s; http: %s): %s"
              % (PORT, https_err, http_err, subj))
+        _record_delivery("fail", "console unreachable on :%d" % PORT)
         return 3
     if status != 200:
         _log("NOT SENT (console answered HTTP %d): %s" % (status, subj))
+        # 4xx = SMS not set up (400) or refused by policy: nobody asked for a text, so it is
+        # not a delivery failure. Only a console error (5xx) is one.
+        if status >= 500:
+            _record_delivery("fail", "console answered HTTP %d" % status)
         return 3
+    _record_delivery("ok", "sent")
     return 0
 
 
