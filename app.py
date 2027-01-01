@@ -3139,13 +3139,14 @@ CLOUDTAK_MAX_MAJOR = 14
 # before). The P12 password no longer goes on the `openssl` command line. The ceiling is the whole fix.
 # Whether 14.22.4 builds is shown by the box runs on ops #1523, not by the changelog.
 CLOUDTAK_MAX_VERSION = "14.22.4"
-# ops #1523, Dec 31, 2026: TAK Server 5.8 build 105 keeps CloudTAK at 14.21.13. CloudTAK 14.22.x ships node-tak 12.54.0. Its
+# ops #1523, Dec 31, 2026: TAK Server 5.8 build 105 keeps CloudTAK at 14.21.12. CloudTAK 14.22.x ships node-tak 12.54.0. Its
 # Files.config() asks /Marti/api/files/config first and falls back to /files/api/config ONLY on a 404. TAK 105 answers 400
 # ("Byte array must not be null"; "config" is read as a file hash), so the first-run PATCH /api/server fails with HTTP 400 on a fresh
-# Deploy. 14.21.13 ships node-tak 12.48.1 (old path only). TAK 116 answers the new path, so every other build keeps the ceiling above.
+# Deploy. 14.21.12 locks node-tak 12.48.0 (old path only). TAK 116 answers the new path, so every other build keeps the ceiling above.
 # Lift this guard only after a CloudTAK release fixes it and a fresh Deploy on TAK 105 passes (upstream report linked on ops #1523).
-# 14.21.13 failed its own lint step once (Dec 25): the box run on TAK 105 shows whether it builds. If it does not, use 14.21.12.
-CLOUDTAK_MAX_VERSION_TAK105 = "14.21.13"
+# 14.21.13 was tried first and does NOT build on TAK 105 either: its own lint step fails (fresh-install run fi-20270101-063316,
+# Dec 31, 2026 PT; same error as Dec 25). So the guard uses 14.21.12, which passed on Ubuntu, Rocky and ARM64 on Dec 24.
+CLOUDTAK_MAX_VERSION_TAK105 = "14.21.12"
 CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
 # _caddy_save_first_copy). Never read by Caddy or by us; it is there for a person to restore from.
@@ -44545,7 +44546,7 @@ def cloudtak_page():
         cloudtak_update_available=ct_update_available,
         cloudtak_latest=ct_latest,
         cloudtak_version_info=ct_vinfo,
-        cloudtak_guard_note=_cloudtak_guard_note(),   # ops #1523: TAK Server 5.8 build 105 holds CloudTAK at 14.21.13
+        cloudtak_guard_note=_cloudtak_guard_note(),   # ops #1523: TAK Server 5.8 build 105 holds CloudTAK at 14.21.12
         cloudtak_icon=CLOUDTAK_ICON,
         cloudtak_cfg=cloudtak_cfg,
         cloudtak_tak_suggest=cloudtak_tak_suggest,
