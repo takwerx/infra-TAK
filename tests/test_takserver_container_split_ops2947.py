@@ -255,7 +255,82 @@ def test_page_offers_split_server_only_when_tak_is_not_a_container():
 
 
 def test_page_hint_does_not_promise_split_server_on_a_container_box():
-    hint = next(l for l in HTML.splitlines() if 'id="deploy-mode-first-hint"' in l)
+    hint = [l for l in HTML.splitlines() if 'id="deploy-mode-first-hint"' in l][-1]
     before_if = hint.split('{% if not tak_is_container %}')[0]
     assert 'Split Server' not in before_if, hint
     assert 'tak_is_container' in hint, hint
+
+
+# ── the ARM64 page: one choice, so show no choice (AJ, Dec 31, ops #2947) ───────────────────────
+
+JS = (REPO / 'static' / 'takserver.js').read_text(encoding='utf-8')
+ARM_TEXT = 'Single server. Upload the takserver-docker .zip from tak.gov.'
+
+
+def _render_deploy_box(arch, container, os_type='ubuntu-22.04'):
+    """Render only the 'Deploy TAK Server' part of the page (mode box + upload box)."""
+    jinja2 = pytest.importorskip('jinja2')
+    start = HTML.index('<div id="deploy-mode-first"')
+    end = HTML.index('<div id="progress-area">')
+    env = jinja2.Environment(autoescape=False)
+    return env.from_string(HTML[start:end]).render(
+        settings={'arch': arch, 'os_type': os_type, 'server_ip': '192.0.2.1'},
+        tak_is_container=container)
+
+
+def test_arm64_page_says_single_server_and_upload_the_zip():
+    page = _render_deploy_box('arm64', True)
+    assert page.count(ARM_TEXT) == 1, page
+    # the upload box says the same thing, and keeps the optional .key
+    assert 'Optional: .key' in page
+
+
+def test_arm64_page_has_no_split_or_managed_db_words():
+    page = _render_deploy_box('arm64', True)
+    for word in ('Split Server', 'Split server', 'External / Managed DB', 'dep_mode_split',
+                 'dep_mode_external_db', 'One Server'):
+        assert word not in page, word
+
+
+def test_arm64_page_keeps_single_server_value_for_the_page_script():
+    page = _render_deploy_box('arm64', True)
+    m = re.search(r'<input[^>]*id="dep_mode_single"[^>]*>', page)
+    assert m, page
+    tag = m.group(0)
+    assert 'value="single_server"' in tag and ' checked' in tag and 'name="deployment_mode"' in tag
+    assert ' hidden' in tag
+
+
+def test_arm64_page_no_longer_has_the_one_server_radio_label_or_the_old_hint():
+    page = _render_deploy_box('arm64', True)
+    assert 'id="deploy-mode-first-hint"' not in page  # takserver.js rewrites that id: keep it off ARM64
+    assert 'takserver-docker .zip — container' not in page
+
+
+def test_x86_native_page_still_offers_all_three_choices():
+    page = _render_deploy_box('amd64', False)
+    for word in ('One Server', 'Split Server', 'External / Managed DB', 'dep_mode_split',
+                 'dep_mode_external_db', 'id="deploy-mode-first-hint"'):
+        assert word in page, word
+    assert ARM_TEXT not in page
+
+
+def test_x86_container_page_is_unchanged_one_choice_with_the_old_hint():
+    page = _render_deploy_box('amd64', True)
+    assert 'One Server' in page and 'dep_mode_split' not in page
+    assert 'Split Server and External / Managed DB are not offered' in page
+    assert ARM_TEXT not in page
+
+
+def test_arm64_upload_hint_script_says_the_same_words_and_not_split():
+    body = JS[JS.index('function updateUploadHint()'):JS.index('function toggleTwoServerPanel()')]
+    arm = body[body.index('if(isArm){'):body.index('}else if(mode===\'two_server\')')]
+    assert ARM_TEXT in arm
+    assert 'Split' not in arm and 'One Server only' not in arm
+
+
+def test_arm64_wrong_package_message_does_not_send_the_user_to_split_server():
+    body = JS[JS.index('function validateUploadsForMode()'):JS.index('function updateUploadHint()')]
+    arm = body[body.index("data-arch')==='arm64'"):]
+    arm = arm[:arm.index('\n')]
+    assert 'takserver-docker .zip' in arm and 'Split' not in arm
