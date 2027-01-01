@@ -107,7 +107,7 @@ def _run(tmp_path, body, root_list=()):
 def _merge(tmp_path, ct_current=CURRENT, root_list=()):
     """The real backup lines, then the real merge up to the end of the preserve loop."""
     src = _src()
-    backup = _slice(src, '( umask 077; _cp_outof /data/flows.json', 'chmod 600 /tmp/flows_current.json')
+    backup = _slice(src, '( umask 077; _cp_outof /data/flows.json', 'chmod 600 "$NR_WORK/flows_current.json"')
     push = _slice(src, '# Run merge inside the container', 'docker exec "$CONTAINER" node -e "')
     node = _slice(src, 'docker exec "$CONTAINER" node -e "', '  // Build lookup of new node IDs')
     loop = _slice(src, '  // Build lookup of new node IDs', '  var preserved = [];')
@@ -117,12 +117,7 @@ def _merge(tmp_path, ct_current=CURRENT, root_list=()):
     body += 'cat > "$CT/data/flows.json" <<\'EOF\'\n%s\nEOF\n' % json.dumps(ct_current)
     body += 'cat > @HOST@/new.json <<\'EOF\'\n%s\nEOF\n' % json.dumps(NEW)
     body += 'NEW_FLOWS=@HOST@/new.json\n'
-    steps = backup + push
-    for old, new in (('"/tmp/flows_current.json" ', '"@HOST@/flows_current.json" '),
-                     ('/data/flows.json /tmp/flows_current.json', '/data/flows.json @HOST@/flows_current.json')):
-        assert old in steps, old
-        steps = steps.replace(old, new)
-    body += steps + merge
+    body += 'NR_WORK=@HOST@\n' + backup + push + merge
     return _run(tmp_path, body, root_list)
 
 
@@ -144,8 +139,7 @@ def test_a_root_owned_copy_from_an_earlier_run_is_replaced(tmp_path):
 def test_credentials_stay_readable_after_the_restore(tmp_path):
     src = _src()
     restore = _slice(src, '# Restore credentials file', '# ── Seed the tls_tak key passphrase')
-    restore = restore.replace('/tmp/flows_cred_backup.json', '@HOST@/flows_cred_backup.json')
-    body = ('( umask 077; echo \'{"$":"SAVED"}\' > @HOST@/flows_cred_backup.json )\n' + restore
+    body = ('NR_WORK=@HOST@\n( umask 077; echo \'{"$":"SAVED"}\' > @HOST@/flows_cred_backup.json )\n' + restore
             + '_lock\ndocker exec "$CONTAINER" node -e "'
               "process.stdout.write(require('fs').readFileSync('/tmp/../data/flows_cred.json','utf8'))\"\n")
     body = body.replace('/tmp/../data/', '$CT/data/')

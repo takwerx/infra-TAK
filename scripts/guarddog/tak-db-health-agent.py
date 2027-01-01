@@ -15,10 +15,27 @@ same rules as the console's health endpoint, ops #815):
 - a request line or header block that is too long is refused;
 - the answer is kept for a few seconds, so a steady caller does not start sudo, psql and
   df for every request; and while one caller waits for new checks, the others get the
-  last answer at once."""
+  last answer at once.
+
+Who gets an answer (ops #2843). The console installs CONF_PATH (root only) next to this
+file: a shared token and the addresses to listen on.
+- A caller on this box itself (127.0.0.1) needs no token: the console's check over SSH and
+  the database-server update check ask from here.
+- Every other caller must send the token in the X-Guarddog-Token header. Without the
+  right token the answer is 401 for every path and method, with no health data. With no
+  token installed, no caller from the network gets an answer.
+- The answer carries "agent_auth" ("token", or "unset" when no token is installed), so the
+  console can tell this agent from an older one that has no sign-in.
+- With addresses in the file, the agent listens on 127.0.0.1 and on those only, not on
+  every address of the box. With none it listens on every address, as before."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import subprocess, json, os, glob, shutil, socket, sys, threading, time
+import subprocess, json, os, glob, hmac, ipaddress, shutil, socket, socketserver, sys, threading, time
+
+PORT = 8080
+CONF_PATH = '/opt/tak-guarddog/db-health-agent.conf'
+TOKEN_HEADER = 'X-Guarddog-Token'
+TOKEN_MIN_LEN = 32         # a shorter token counts as not set
 
 REQUEST_TIMEOUT_S = 5      # per read or write on a connection
 REQUEST_DEADLINE_S = 20    # per connection, from accept to the end of the answer (the checks
@@ -54,6 +71,52 @@ def _find_pg_bin(name):
 
 _PG_ISREADY = _find_pg_bin('pg_isready')
 _PSQL = _find_pg_bin('psql')
+
+
+def load_conf(path=None):
+    """The token and the listen addresses from the file the console installs. A file that
+    is missing, unreadable or not as expected gives no token and no addresses: then no
+    network caller is answered, and the agent listens as it always did."""
+    conf = {'token': '', 'bind': []}
+    try:
+        with open(path or CONF_PATH, encoding='utf-8') as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return conf
+    if not isinstance(raw, dict):
+        return conf
+    token = raw.get('token')
+    if isinstance(token, str) and len(token.strip()) >= TOKEN_MIN_LEN:
+        conf['token'] = token.strip()
+    bind = raw.get('bind')
+    for item in bind if isinstance(bind, list) else []:
+        try:
+            address = ipaddress.IPv4Address(str(item).strip())
+        except ValueError:
+            continue
+        if address.is_unspecified or address.is_loopback or address.is_multicast:
+            continue
+        if str(address) not in conf['bind']:
+            conf['bind'].append(str(address))
+    return conf
+
+
+_CONF = load_conf()
+
+
+def listen_addresses(conf=None):
+    """Where to listen: every address when the file names none, else this box itself and
+    the named ones."""
+    bind = (_CONF if conf is None else conf).get('bind') or []
+    return ['127.0.0.1'] + list(bind) if bind else ['0.0.0.0']
+
+
+def token_ok(sent):
+    """True when a token is installed and `sent` is that token."""
+    want = _CONF.get('token') or ''
+    if not want or not isinstance(sent, str):
+        return False
+    return hmac.compare_digest(sent.strip().encode('utf-8', 'replace'), want.encode('utf-8'))
 
 
 def _is_loopback(address):
@@ -95,7 +158,8 @@ def run_checks():
         checks['pg_ready'] = r.returncode == 0
     except Exception as e:
         checks['pg_ready'] = False
-        checks['pg_ready_err'] = str(e)[:120]
+        # The type only: the text of a timeout names the program path and the account.
+        checks['pg_ready_err'] = type(e).__name__
 
     # cot database exists and is accessible
     try:
@@ -106,7 +170,7 @@ def run_checks():
         checks['cot_db'] = 'cot' in (r.stdout or '') if r.returncode == 0 else False
     except Exception as e:
         checks['cot_db'] = False
-        checks['cot_db_err'] = str(e)[:120]
+        checks['cot_db_err'] = type(e).__name__
 
     # Disk usage on root
     try:
@@ -128,7 +192,7 @@ def _safe_run_checks():
     try:
         return run_checks()
     except Exception as e:
-        return {'healthy': False, 'error': str(e)[:160]}
+        return {'healthy': False, 'error': type(e).__name__}
 
 
 def cached_checks():
@@ -151,6 +215,10 @@ def cached_checks():
 
 class DBHealthHandler(BaseHTTPRequestHandler):
     timeout = REQUEST_TIMEOUT_S     # socket timeout, set by StreamRequestHandler.setup()
+
+    def version_string(self):
+        # The Server header of every answer, a refusal too. Not the Python version.
+        return 'tak-db-health'
 
     def setup(self):
         super().setup()
@@ -193,7 +261,12 @@ class DBHealthHandler(BaseHTTPRequestHandler):
                 return
             mname = 'do_' + self.command
             if not hasattr(self, mname):
-                self.send_error(501, "Unsupported method (%r)" % self.command)
+                # Not GET or HEAD. A caller without the token gets the same 401 as for
+                # any other request, not a different answer for each method.
+                if not self._authorized():
+                    self._refuse()
+                else:
+                    self.send_error(501, "Unsupported method (%r)" % self.command)
                 return
             getattr(self, mname)()
             self.wfile.flush()
@@ -202,7 +275,7 @@ class DBHealthHandler(BaseHTTPRequestHandler):
 
     def parse_request(self):
         # http.client.parse_headers() already refuses more than 100 headers and a header
-        # line over 64 KiB. Cap it lower: this endpoint takes no header at all.
+        # line over 64 KiB. Cap it lower: this endpoint reads one short header (the token).
         ok = super().parse_request()
         if ok and (len(self.headers.keys()) > MAX_HEADERS
                    or sum(len(k) + len(v) for k, v in self.headers.items()) > MAX_HEADER_BYTES):
@@ -219,15 +292,35 @@ class DBHealthHandler(BaseHTTPRequestHandler):
     def _safe_check(self):
         return cached_checks()
 
+    def _authorized(self):
+        """This box itself, or a caller with the token. Checked before anything else is
+        done for the request, so a refused caller starts no check and learns no path."""
+        if _is_loopback(self.client_address[0]):
+            return True
+        return token_ok(self.headers.get(TOKEN_HEADER))
+
+    def _refuse(self, body=True):
+        self.send_response(401)
+        self.send_header('Content-type', 'text/plain')
+        self.end_headers()
+        if body:
+            self.wfile.write(b'Unauthorized\n')
+        self.close_connection = True
+
     def do_HEAD(self):
+        if not self._authorized():
+            return self._refuse(body=False)
         checks = self._safe_check()
         self.send_response(200 if checks.get('healthy') else 503)
         self.send_header('Content-type', 'application/json')
         self.end_headers()
 
     def do_GET(self):
+        if not self._authorized():
+            return self._refuse()
         if self.path == '/health':
             checks = self._safe_check()
+            checks['agent_auth'] = 'token' if _CONF.get('token') else 'unset'
             self.send_response(200 if checks.get('healthy') else 503)
             self.send_header('Content-type', 'application/json')
             self.end_headers()
@@ -243,6 +336,20 @@ class DBHealthServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 64
+
+    def server_bind(self):
+        # A named address may not be up yet when the box starts (the unit only waits for
+        # network.target). IP_FREEBIND lets the bind work now; callers get in once it is up.
+        if sys.platform.startswith('linux') and self.server_address[0] not in ('0.0.0.0', '127.0.0.1'):
+            try:
+                self.socket.setsockopt(socket.IPPROTO_IP, getattr(socket, 'IP_FREEBIND', 15), 1)
+            except OSError:
+                pass
+        # Not HTTPServer.server_bind(): it also looks up a name for the address. For a named
+        # address that is a DNS query, and on a box with no resolver in reach the agent would
+        # answer nobody until it times out. Nothing here uses the name.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def process_request(self, request, client_address):
         if not take_slot(client_address[0]):
@@ -268,6 +375,32 @@ class DBHealthServer(ThreadingHTTPServer):
                   file=sys.stderr, flush=True)
 
 
+def make_servers(addresses, port=PORT):
+    """One server per address. If one of the named addresses cannot be bound, listen on
+    every address instead: the token still decides who gets an answer."""
+    servers = []
+    try:
+        for address in addresses:
+            servers.append(DBHealthServer((address, port), DBHealthHandler))
+    except OSError as e:
+        for server in servers:
+            server.server_close()
+        if list(addresses) == ['0.0.0.0']:
+            raise
+        print('db health agent: could not listen on %s (%s); listening on every address'
+              % (', '.join(addresses), type(e).__name__), file=sys.stderr, flush=True)
+        servers = [DBHealthServer(('0.0.0.0', port), DBHealthHandler)]
+    return servers
+
+
+def serve(servers):
+    """Serve them all; return when one of them stops (systemd then starts the agent again)."""
+    threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in servers]
+    for thread in threads:
+        thread.start()
+    while all(thread.is_alive() for thread in threads):
+        time.sleep(1)
+
+
 if __name__ == '__main__':
-    server = DBHealthServer(('0.0.0.0', 8080), DBHealthHandler)
-    server.serve_forever()
+    serve(make_servers(listen_addresses()))

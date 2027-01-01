@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """A step that makes an Authentik application also applies the access policy to it, at once.
 
-ops #3130. app.py cannot be imported in a test, so the functions are cut out of it and run
-against an in-memory Authentik.
+ops #3130. app.py cannot be imported in a test, so tests/app_ns.py loads the functions and they
+run against an in-memory Authentik.
 """
 
 import ast
@@ -10,6 +10,7 @@ import io
 import json
 import os
 import pathlib
+import sys
 import time
 import types
 import urllib.error
@@ -19,8 +20,10 @@ import urllib.request
 import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-APP = (REPO / 'app.py').read_text(encoding='utf-8')
-TREE = ast.parse(APP)
+sys.path.insert(0, str(REPO / 'tests'))
+import app_ns  # noqa: E402
+
+TREE = ast.parse((REPO / 'app.py').read_text(encoding='utf-8'))
 POLICY = 'Allow authentik Admins'
 
 COLLECTIONS = ('flows/instances', 'providers/proxy', 'providers/oauth2', 'providers/ldap',
@@ -112,16 +115,6 @@ class FakeAuthentik:
         return {apps[b['target']] for b in self.data['policies/bindings'] if b['policy'] in policy}
 
 
-def _top_level(kind, name):
-    for node in TREE.body:
-        if kind is ast.FunctionDef and isinstance(node, kind) and node.name == name:
-            return ast.get_source_segment(APP, node)
-        if kind is ast.Assign and isinstance(node, kind) and any(
-                getattr(t, 'id', None) == name for t in node.targets):
-            return ast.get_source_segment(APP, node)
-    raise AssertionError(f'{name} was renamed or removed')
-
-
 @pytest.fixture
 def ak(monkeypatch):
     fake = FakeAuthentik()
@@ -133,38 +126,30 @@ def _load(ak, name):
     """Return (function, log) with app.py's helpers stubbed and the real binding step."""
     log = []
     settings = {'fqdn': 'example.test'}
-    ns = {
-        '__name__': 'cut', 'json': json,
+    ns = app_ns.load(
+        name,
         # the repair step reads Authentik's .env file; this box has none
-        'os': types.SimpleNamespace(environ=os.environ, path=types.SimpleNamespace(
+        os=types.SimpleNamespace(environ=os.environ, path=types.SimpleNamespace(
             expanduser=lambda p: p, exists=lambda p: True, join=os.path.join)),
-        'detect_modules': lambda **k: {},
-        'urllib': urllib,
-        'time': types.SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=lambda s: None),
-        'load_settings': lambda: settings,
-        '_get_authentik_api_url': lambda *a, **k: 'http://ak.test',
-        '_get_authentik_env_value': lambda *a, **k: 'tok',
-        '_get_authentik_base_url': lambda *a, **k: 'https://ak.example.test',
-        '_get_service_domain': lambda s, m: f'{m}.example.test',
-        '_pub_hostport': lambda host, *a, **k: host,
-        '_caddy_https_port': lambda *a, **k: 443,
-        '_proxy_session_validity_to_write': lambda *a, **k: 'hours=24',
-        '_get_fedhub_deployment_config': lambda *a, **k: {'deployed': True, 'target_mode': 'remote',
-                                                         'remote': {'host': 'hub.example.test'}},
-        '_is_module_deployed': lambda *a, **k: True,
-        '_webodm_apply_oidc_local_settings': lambda *a, **k: True,
-        '_ak_admin_account_email': lambda *a, **k: 'admin@example.test',
-        '_portal_enabled': lambda *a, **k: False,
-        '_outpost_add_providers_safe': lambda url, h, pks, plog=None: ak.events.append(('outpost', tuple(pks))),
-        'W1_MFA_POLICY_NAME': 'infratak-require-mfa',
-        'REMOTE_ASSIST_OIDC_SLUG': 'eud-remote-assist',
-        '_atlas_access': types.SimpleNamespace(is_access_binding=lambda b: False),
-        '_uaslog_access': __import__('modules.uaslog_access', fromlist=['x']),
-    }
-    for const in ('_PROXY_SESSION_VALIDITY', '_AUTHENTIK_PROXY_CHAIN_SERVICES'):
-        exec(_top_level(ast.Assign, const), ns)
-    for fn in ('_ak_api_call', '_ensure_app_access_policies', name):
-        exec(compile(_top_level(ast.FunctionDef, fn), 'app.py', 'exec'), ns)
+        detect_modules=lambda **k: {},
+        time=types.SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=lambda s: None),
+        load_settings=lambda: settings,
+        _get_authentik_api_url=lambda *a, **k: 'http://ak.test',
+        _get_authentik_env_value=lambda *a, **k: 'tok',
+        _get_authentik_base_url=lambda *a, **k: 'https://ak.example.test',
+        _get_service_domain=lambda s, m: f'{m}.example.test',
+        _pub_hostport=lambda host, *a, **k: host,
+        _caddy_https_port=lambda *a, **k: 443,
+        _proxy_session_validity_to_write=lambda *a, **k: 'hours=24',
+        _get_fedhub_deployment_config=lambda *a, **k: {'deployed': True, 'target_mode': 'remote',
+                                                       'remote': {'host': 'hub.example.test'}},
+        _is_module_deployed=lambda *a, **k: True,
+        _webodm_apply_oidc_local_settings=lambda *a, **k: True,
+        _ak_admin_account_email=lambda *a, **k: 'admin@example.test',
+        _portal_enabled=lambda *a, **k: False,
+        _outpost_add_providers_safe=lambda url, h, pks, plog=None: ak.events.append(('outpost', tuple(pks))),
+        _atlas_access=types.SimpleNamespace(is_access_binding=lambda b: False),
+    )
     return ns[name], log
 
 
@@ -220,8 +205,8 @@ def test_run_again_adds_no_second_binding(ak):
 
 # Functions that name the application collection but need no call of their own.
 NO_CALL_NEEDED = {
-    'app.py:run_takportal_deploy': 'TAK Portal is open to all signed-in users',
-    'app.py:_sync_authentik_takportal_provider_url': 'TAK Portal is open to all signed-in users',
+    'app.py:_ak_ensure_takportal_app': 'TAK Portal is open to all signed-in users',
+    'app.py:_ak_ensure_proxy_app': 'shared helper; each function that calls it is checked here',
     'app.py:_repair_ldap_outpost_token': 'LDAP must stay open for device sign-in',
     'meshrelay.py:ensure_oidc_app': 'phone setup sign-in is open to all signed-in users',
     'atlas.py:ensure_authentik_app': 'binds its own policy',
@@ -238,11 +223,12 @@ def _application_writers():
             # the collection URL (where a new application is POSTed), not .../applications/{slug}/
             in_front = {id(part) for c in ast.walk(node) if isinstance(c, ast.JoinedStr)
                         for part in c.values[:-1]}
-            if not any(isinstance(c, ast.Constant) and isinstance(c.value, str) and id(c) not in in_front
-                       and c.value.endswith('core/applications/') for c in ast.walk(node)):
-                continue
             calls = {c.func.id for c in ast.walk(node)
                      if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+            posts = any(isinstance(c, ast.Constant) and isinstance(c.value, str) and id(c) not in in_front
+                        and c.value.endswith('core/applications/') for c in ast.walk(node))
+            if not posts and '_ak_ensure_proxy_app' not in calls:
+                continue
             yield f'{path.name}:{node.name}', '_ensure_app_access_policies' in calls
 
 

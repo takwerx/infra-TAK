@@ -318,9 +318,11 @@ def test_os_updates_answer_carries_the_java_state():
          '_java_restart_state': lambda: {'stale': [7], 'sig': 'java@9'},
          '_tak_container_java_facts_cached': lambda: {'applicable': False, 'stale': False, 'running': '',
                                                       'newest': '', 'sig': ''},   # ops #968
+         '_java_floor_state': lambda: {'applicable': False, 'action': ''},   # ops #2981
          '_JAVA_IMAGE_HOW': ''}
     exec(compile(_cut('os_updates_api'), 'app.py', 'exec'), n)
     assert n['os_updates_api']()['java_restart'] == {'stale': [7], 'sig': 'java@9'}
+    assert n['os_updates_api']()['java_floor'] == {'applicable': False, 'action': ''}
 
 
 _BANNER_JS_HARNESS = r'''
