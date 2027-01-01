@@ -18,6 +18,7 @@ spool locations.
 """
 import json
 import os
+import ipaddress
 import re
 import threading
 import time
@@ -31,16 +32,31 @@ SHIP_BATCH_BYTES = 1024 * 1024
 MAX_DETAIL = 1000                       # characters kept of one line
 
 # ---- scrub ---------------------------------------------------------------------------------
+_KEYWORDS = (r'pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|'
+             r'session[_-]?id|credential')
+# key=value where the key NAME holds a secret word (db_password, client_secret, accessToken, ...).
+# No leading [\w.-]*: it would make a long line of word characters cost time in the square.
 _SECRET_RE = re.compile(
-    r'(?i)\b(pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|'
-    r'authorization|cookie|set-cookie)\b(["\']?\s*[:=]\s*)((?:basic|bearer)\s+)?'
+    r'(?i)((?:' + _KEYWORDS + r')[\w.-]{0,40})(["\']?\s*[:=]\s*)((?:basic|bearer)\s+)?'
     r'(?:"[^"]*"|\'[^\']*\'|[^\s,;&"\'}]+)')
+# header-like keys: an unquoted value runs to the end of the line (Cookie: a=1; b=2)
+_HEADER_RE = re.compile(
+    r'(?i)\b(authorization|cookie|set-cookie)\b(["\']?\s*[:=]\s*)(?:"[^"]*"|\'[^\']*\'|[^\r\n]*)')
+_CLI_RE = re.compile(r'(?i)(--(?:' + _KEYWORDS + r')[\w-]{0,40}[ =]+)(?!-)\S+')
+_URLCRED_RE = re.compile(r'(?i)(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s@/]+(@)')
 _BEARER_RE = re.compile(r'(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}')
+
+
+SCRUB_INPUT_MAX = 4000      # the scrub never sees more than this (records keep 1000 characters)
 
 
 def scrub(text):
     """Remove the value after password/token/secret/key/authorization words."""
+    text = text[:SCRUB_INPUT_MAX]
+    text = _HEADER_RE.sub(lambda m: m.group(1) + m.group(2) + '***', text)
     text = _SECRET_RE.sub(lambda m: m.group(1) + m.group(2) + '***', text)
+    text = _CLI_RE.sub(lambda m: m.group(1) + '***', text)
+    text = _URLCRED_RE.sub(lambda m: m.group(1) + '***' + m.group(2), text)
     return _BEARER_RE.sub(lambda m: m.group(1) + ' ***', text)
 
 
@@ -60,9 +76,23 @@ def _now():
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+_CTRL_RE = re.compile(r'[\x00-\x1f\x7f]')
+MAX_USER = 128
+
+
+def _clean_ip(ip):
+    """Only a real IP address is kept: the field comes from attacker-influenced text."""
+    try:
+        return str(ipaddress.ip_address(str(ip).strip()))
+    except ValueError:
+        return ''
+
+
 def _rec(event, detail, user='', ip='', source=''):
-    return {'ts': _now(), 'user': user, 'ip': ip, 'event': event,
-            'detail': scrub(detail.strip())[:MAX_DETAIL], 'source': source}
+    """One record. Every field is cut to a fixed size, so one record can never outgrow a batch."""
+    return {'ts': _now(), 'user': _CTRL_RE.sub(' ', scrub(str(user)))[:MAX_USER], 'ip': _clean_ip(ip),
+            'event': _CTRL_RE.sub(' ', str(event))[:80],
+            'detail': _CTRL_RE.sub(' ', scrub(detail.strip()))[:MAX_DETAIL], 'source': source}
 
 
 def filter_tak(line):
@@ -160,11 +190,11 @@ def read_new(path, st, max_bytes=READ_BYTES, max_lines=READ_LINES):
         except OSError:
             return [], st, 'unreadable'
     lines, used = [], 0
-    for raw in data.splitlines(keepends=True):
-        if not raw.endswith(b'\n'):
-            break                           # half-written line: wait for its newline
-        used += len(raw)
-        lines.append(raw.decode('utf-8', 'replace').rstrip('\r\n'))
+    parts = data.split(b'\n')
+    parts.pop()                             # the text after the last newline is half written: wait
+    for raw in parts:                       # split on \n only: a stray \r must not stall the source
+        used += len(raw) + 1
+        lines.append(raw.decode('utf-8', 'replace').rstrip('\r'))
         if len(lines) >= max_lines:
             break
     if not lines and len(data) >= max_bytes:
@@ -177,7 +207,8 @@ def read_journal(run_cmd, st, max_lines=READ_LINES):
     command output as text (the console passes its broker-aware runner).
     First look: take only the cursor of the newest entry, send nothing (no history)."""
     base = ['journalctl', '--no-pager', '-o', 'json',
-            'SYSLOG_IDENTIFIER=sshd', 'SYSLOG_IDENTIFIER=sudo']
+            'SYSLOG_IDENTIFIER=sshd', 'SYSLOG_IDENTIFIER=sudo',
+            '_COMM=sshd', '_COMM=sshd-session', '_COMM=sudo']
     cur = (st or {}).get('cursor')
     argv = base + (['--after-cursor', cur, '-n', str(max_lines)] if cur else ['-n', '1'])
     out = (run_cmd(argv) or '').strip()
@@ -226,6 +257,7 @@ class Collector(object):
         self.lock = threading.Lock()
         self.status = {}                    # key -> {state, lines_total, last_line_ts, note}
         self.paused = False
+        self._last_snap = None
         self._state = self._load()
 
     # state file: {'src': {key: position}, 'spool_off': int}
@@ -257,6 +289,12 @@ class Collector(object):
             return os.path.getsize(self.spool_path)
         except OSError:
             return 0
+
+    def _fix_off(self):
+        """A saved position past the end of the spool (file deleted or cut) would hide every new
+        line until the file grew past it. Start the spool over instead."""
+        if int(self._state.get('spool_off') or 0) > self._spool_size():
+            self._state['spool_off'] = 0
 
     def backlog_bytes(self):
         return max(0, self._spool_size() - int(self._state.get('spool_off') or 0))
@@ -335,6 +373,7 @@ class Collector(object):
     def take_batch(self, max_lines=SHIP_BATCH_LINES, max_bytes=SHIP_BATCH_BYTES):
         """Next unsent spool lines (whole lines only)."""
         with self.lock:
+            self._fix_off()
             off = int(self._state.get('spool_off') or 0)
             out, used = [], 0
             try:
@@ -343,10 +382,10 @@ class Collector(object):
                     data = f.read(max_bytes + 65536)
             except OSError:
                 return []
-            for raw in data.splitlines(keepends=True):
-                if not raw.endswith(b'\n'):
-                    break
-                used += len(raw)
+            parts = data.split(b'\n')
+            parts.pop()                     # text after the last newline is half written
+            for raw in parts:
+                used += len(raw) + 1
                 s = raw.decode('utf-8', 'replace').strip()
                 if s:
                     out.append(s)
@@ -372,11 +411,20 @@ class Collector(object):
             self._save()
 
     def snapshot(self):
-        with self.lock:
+        # collect_once holds the lock while a journal command runs (up to 20 s): the status page
+        # must not wait for it, so it gets the last snapshot instead.
+        if not self.lock.acquire(timeout=0.5):
+            return dict(self._last_snap) if self._last_snap else {
+                'sources': {}, 'backlog_bytes': 0, 'backlog_lines': None, 'paused_full': self.paused}
+        try:
+            self._fix_off()
             nbytes = self.backlog_bytes()
-            return {
+            self._last_snap = {
                 'sources': {k: dict(v) for k, v in self.status.items()},
                 'backlog_bytes': nbytes,
                 'backlog_lines': self.backlog_lines() if nbytes < 4 * 1024 * 1024 else None,
                 'paused_full': self.paused,
             }
+            return dict(self._last_snap)
+        finally:
+            self.lock.release()

@@ -11444,14 +11444,23 @@ def _offbox_backlog():
     except Exception:
         return 0
 
+def _cef_ext(v):
+    """Escape one CEF extension value: backslash, '=' and line breaks."""
+    return (str(v).replace('\\', '\\\\').replace('=', '\\=')
+            .replace('\r', '\\n').replace('\n', '\\n'))
+
+def _cef_hdr(v):
+    """Escape one CEF header field: backslash and the pipe."""
+    return str(v).replace('\\', '\\\\').replace('|', '\\|').replace('\r', ' ').replace('\n', ' ')
+
 def _offbox_to_cef(rec):
     """Map one audit record to a CEF line (ArcSight-style) for SIEM ingestion."""
-    hdr = 'CEF:0|infra-TAK|console|%s|audit|%s|3|' % (VERSION, rec.get('event', 'event'))
+    hdr = 'CEF:0|infra-TAK|console|%s|audit|%s|3|' % (_cef_hdr(VERSION), _cef_hdr(rec.get('event', 'event')))
     ext = 'rt=%s suser=%s src=%s msg=%s' % (
-        rec.get('ts', ''), rec.get('user', ''), rec.get('ip', ''),
-        str(rec.get('detail', '')).replace('\n', ' ').replace('=', '\\='))
+        _cef_ext(rec.get('ts', '')), _cef_ext(rec.get('user', '')), _cef_ext(rec.get('ip', '')),
+        _cef_ext(rec.get('detail', '')))
     if rec.get('source'):   # log-feed records (ops #2979 part 2) name their source
-        ext += ' cs1Label=source cs1=%s' % str(rec['source']).replace('=', '\\=')
+        ext += ' cs1Label=source cs1=%s' % _cef_ext(rec['source'])
     return hdr + ext
 
 def _offbox_ship_syslog(lines, cfg):
@@ -13953,12 +13962,22 @@ def hardening_offbox_config():
     for _k, _keep in (('syslog', ()), ('s3', ('access_key', 'secret_key'))):
         if isinstance(body.get(_k), dict):
             _new = dict(body[_k])
+            if _k == 'syslog' and _new.get('port') not in (None, ''):
+                try:
+                    _new['port'] = int(_new['port'])
+                except (TypeError, ValueError):
+                    return jsonify({'error': 'syslog port must be a number'}), 400
+                if not 0 < _new['port'] < 65536:
+                    return jsonify({'error': 'syslog port must be 1-65535'}), 400
             for _f in _keep:
                 if not _new.get(_f) and (cfg.get(_k) or {}).get(_f):
                     _new[_f] = cfg[_k][_f]
             cfg[_k] = _new
     if 'logs' in body:
-        cfg['logs'] = bool(body['logs'])
+        _lg = body['logs']
+        if isinstance(_lg, str):
+            _lg = _lg.strip().lower() in ('1', 'true', 'yes', 'on')
+        cfg['logs'] = bool(_lg)
     # If W7 is already applied, keep its recorded mode in step with the new config.
     if (h.get('applied') or {}).get('W7_offbox'):
         h['applied']['W7_offbox']['mode'] = mode
@@ -13989,6 +14008,10 @@ def hardening_offbox_test():
 def hardening_offbox_ship_now():
     """Force a flush of the spool to the sink (else it flushes every 15s)."""
     _offbox_flush_once()
+    try:
+        _offbox_logs_flush_once()   # the log feed (ops #2979 part 2) goes out with it
+    except Exception:
+        pass
     return jsonify({'success': True, 'status': _offbox_status_snapshot()})
 
 @app.route('/hardening')

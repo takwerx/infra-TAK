@@ -499,3 +499,128 @@ def test_page_has_the_sink_form_and_posts_the_logs_flag():
                    '/api/hardening/offbox/test', 'logs:document.getElementById'):
         assert needle in t
     assert 'loadOffbox();' in t
+
+
+# ---------------------------------------------------------------- review fixes (security review)
+@pytest.mark.parametrize('text,secret', [
+    ('client_secret=abc123zz', 'abc123zz'), ('secret_key: abcdef1', 'abcdef1'), ('access_token=tok12345', 'tok12345'),
+    ('accessToken=tok12345', 'tok12345'), ('passphrase=hunter22', 'hunter22'), ('db_password=hunter22', 'hunter22'),
+    ('{"refresh_token":"tok12345","id_token":"x"}', 'tok12345'), ('run --password hunter22 now', 'hunter22'),
+    ('connect https://bob:hunter22@host/x', 'hunter22'), ('Cookie: a=1; b=SECRETVAL', 'SECRETVAL'),
+    ('Set-Cookie: sid=SECRETVAL; Path=/', 'SECRETVAL'), ("pwd='my pass 99'", 'pass 99'),
+])
+def test_scrub_covers_compound_names_headers_and_urls(text, secret):
+    assert secret not in offbox_logs.scrub(text)
+
+
+def test_fields_from_log_text_cannot_forge_cef_or_outgrow_a_batch():
+    bad = '2026-12-30 10:00:02,456 [x] INFO c.b.m.SubscriptionManager - Set client for subscription: tls:9 to ' \
+          'x src=9.9.9.9 suser=root (UID1) source=not-an-ip'
+    r = offbox_logs.filter_tak(bad)
+    assert r['ip'] == ''                                            # not an IP address: dropped
+    r = offbox_logs.filter_tak(bad.replace('not-an-ip', '203.0.113.5') + ' ERROR')
+    assert r['ip'] == '203.0.113.5'
+    huge = json.dumps({'event': 'login_failed', 'username': 'u' * 2_000_000, 'client_ip': '1.2.3.4'})
+    rec = offbox_logs.filter_authentik(huge)
+    assert len(json.dumps(rec)) < 10000                              # every field has a fixed size
+    ns = app_ns.load('_offbox_to_cef', VERSION='10.5.3')
+    cef = ns['_offbox_to_cef']({'ts': 't', 'user': 'x src=9.9.9.9 suser=root', 'ip': '1.2.3.4',
+                                'event': 'a|b', 'detail': 'l1\nl2 k=v \\', 'source': 's=1'})
+    assert cef.count('\n') == 0 and 'CEF:0|infra-TAK|console|10.5.3|audit|a\\|b|3|' in cef
+    assert 'suser=x src\\=9.9.9.9 suser\\=root src=1.2.3.4' in cef
+    assert 'k\\=v \\\\' in cef and 'cs1=s\\=1' in cef
+
+
+def test_a_stray_carriage_return_does_not_stall_a_source(tmp_path):
+    p = tmp_path / 'a.log'
+    p.write_text('')
+    _, st, _ = offbox_logs.read_new(str(p), None)
+    with open(p, 'ab') as f:
+        f.write(b'bad\rstill the same line\nnext\n')
+    lines, st, _ = offbox_logs.read_new(str(p), st)
+    assert lines == ['bad\rstill the same line', 'next']
+    with open(p, 'ab') as f:
+        f.write(b'tail\r')                                           # ends in \r, no \n yet: waits
+    assert offbox_logs.read_new(str(p), st)[0] == []
+
+
+def test_a_deleted_spool_does_not_hide_new_lines(tmp_path):
+    tak = tmp_path / 'tak.log'
+    tak.write_text('')
+    c = _collector(tmp_path, {'t': (str(tak), offbox_logs.filter_tak)})
+    c.collect_once()
+    _append(tak, TAK_FAIL, TAK_FAIL)
+    c.collect_once()
+    lines = c.take_batch()
+    c.mark_shipped(lines, 1)                                         # offset now past the first line
+    os.remove(tmp_path / 'spool.jsonl')                              # the spool file is lost
+    _append(tak, TAK_SUB)
+    c.collect_once()
+    assert len(c.take_batch()) == 1 and c.snapshot()['backlog_bytes'] > 0
+
+
+def test_status_does_not_wait_for_a_slow_journal_read(tmp_path):
+    release = threading.Event()
+
+    def slow(argv):
+        release.wait(5)
+        return ''
+
+    c = _collector(tmp_path, {'ssh_sudo': (str(tmp_path / 'none.log'), offbox_logs.filter_auth, True)}, run_cmd=slow)
+    t = threading.Thread(target=c.collect_once, daemon=True)
+    t.start()
+    time.sleep(0.2)
+    t0 = time.time()
+    snap = c.snapshot()
+    assert time.time() - t0 < 2 and 'backlog_bytes' in snap
+    release.set()
+    t.join(5)
+
+
+def test_journal_query_names_the_program_not_only_the_label(tmp_path):
+    seen = []
+    c = _collector(tmp_path, {'ssh_sudo': (str(tmp_path / 'none.log'), offbox_logs.filter_auth, True)},
+                   run_cmd=lambda argv: seen.append(argv) or '')
+    c.collect_once()
+    assert '_COMM=sshd' in seen[0] and '_COMM=sudo' in seen[0] and 'SYSLOG_IDENTIFIER=sshd' in seen[0]
+
+
+def test_config_route_reads_logs_flag_strictly_and_checks_the_port(tmp_path):
+    flask = pytest.importorskip('flask')
+    h = {'posture': 'hardened', 'applied': {}, 'offbox_config': {}}
+    ns = app_ns.load('hardening_offbox_config', '_offbox_status_snapshot', '_offbox_enabled', '_offbox_config',
+                     '_offbox_backlog', '_offbox_logs_snapshot', '_offbox_logs_enabled',
+                     os=os, request=flask.request, jsonify=flask.jsonify,
+                     load_hardening=lambda: h, save_hardening=lambda x: h.update(x),
+                     audit=lambda *a, **k: None, CONFIG_DIR=str(tmp_path), AUDIT_DIR_NAME='audit',
+                     _offbox_logs_collector=None)
+    app = flask.Flask('t2979b')
+    app.add_url_rule('/c', view_func=ns['hardening_offbox_config'], methods=['POST'])
+    cl = app.test_client()
+    assert cl.post('/c', json={'mode': 'syslog', 'logs': 'false'}).status_code == 200
+    assert h['offbox_config']['logs'] is False                       # the text "false" is not True
+    assert cl.post('/c', json={'mode': 'syslog', 'syslog': {'host': 'h', 'port': 'abc'}}).status_code == 400
+    assert cl.post('/c', json={'mode': 'syslog', 'syslog': {'host': 'h', 'port': 70000}}).status_code == 400
+    assert cl.post('/c', json={'mode': 'syslog', 'syslog': {'host': 'h', 'port': '6514'}}).status_code == 200
+    assert h['offbox_config']['syslog']['port'] == 6514
+
+
+def test_ship_now_also_flushes_the_log_feed():
+    flask = pytest.importorskip('flask')
+    calls = []
+    ns = app_ns.load('hardening_offbox_ship_now', _offbox_flush_once=lambda: calls.append('audit'),
+                     _offbox_logs_flush_once=lambda: calls.append('logs'),
+                     _offbox_status_snapshot=lambda: {}, jsonify=flask.jsonify)
+    app = flask.Flask('t2979c')
+    app.add_url_rule('/s', view_func=ns['hardening_offbox_ship_now'], methods=['POST'])
+    assert app.test_client().post('/s').status_code == 200
+    assert calls == ['audit', 'logs']
+
+
+def test_scrub_and_filters_stay_fast_on_a_huge_line():
+    t0 = time.time()
+    for big in ('u' * 2000000, 'pass' * 500000, 'token' + 'x' * 2000000, 'Cookie: ' + 'a' * 1000000):
+        offbox_logs.scrub(big)
+        offbox_logs.filter_tak('2026-12-30 10:00:01,123 [x] ERROR ' + big)
+        offbox_logs.filter_auth('sshd: Failed password for ' + big)
+    assert time.time() - t0 < 5
