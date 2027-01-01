@@ -832,8 +832,35 @@ def test_the_override_gets_the_csp_only_from_the_module_and_never_for_a_remote_c
 def test_the_console_reads_the_csp_from_compose_over_every_file():
     i = S.APP.index('def _mr_cloudtak_csp_value(')
     body = S.APP[i:S.APP.index('\n\n\n', i)]
-    assert "['config', '--format', 'json']" in body and 'NGINX_CSP_CONNECT_SRC' in body
+    assert "['config', '--format', 'json']" in body
+    assert 'mod_registry.meshrelay.csp_from_compose_output(out)' in body
     assert 'except Exception:\n        return None' in body
+
+
+# Seen on test12 (Dec 31, 2026): Compose prints a warning on stderr and the helper joins it to stdout,
+# so json.loads on the whole text failed and the switch said "settings could not be read".
+_COMPOSE_JSON = json.dumps({'services': {'api': {'environment': {'NGINX_CSP_CONNECT_SRC': ' https://a.test ', 'X': '1'}}}})
+_COMPOSE_WARN = 'time="2027-01-01T05:07:22Z" level=warning msg="The \\"CLOUDTAK_Hub_URL\\" variable is not set."\n'
+
+
+def test_compose_output_with_a_warning_after_the_json_is_read():
+    assert M.csp_from_compose_output(_COMPOSE_JSON + '\n' + _COMPOSE_WARN) == 'https://a.test'
+
+
+def test_compose_output_with_a_warning_before_the_json_is_read():
+    assert M.csp_from_compose_output(_COMPOSE_WARN + _COMPOSE_JSON) == 'https://a.test'
+
+
+def test_compose_output_where_the_api_sets_no_csp_is_empty_not_unreadable():
+    out = json.dumps({'services': {'api': {'environment': {'X': '1'}}}})
+    assert M.csp_from_compose_output(out) == ''
+    assert M.csp_from_compose_output(json.dumps({'services': {'api': {'environment': ['A=1', 'NGINX_CSP_CONNECT_SRC=b']}}})) == 'b'
+
+
+@pytest.mark.parametrize('bad', ['', None, 'not json', '{"services": ', '[]', '{}', '{"services": {"api": 5}}',
+                                 '{"services": {"api": {"environment": 5}}}'])
+def test_compose_output_that_is_not_an_answer_is_unreadable(bad):
+    assert M.csp_from_compose_output(bad) is None
 
 
 def test_the_apply_goes_through_the_same_recreate_the_console_uses_elsewhere():

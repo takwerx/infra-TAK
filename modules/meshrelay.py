@@ -53,7 +53,7 @@ from .meshrelay_cloudtak import (     # the pure checks and edits live there (me
     CLOUDTAK_KEY, ORIGINS_ENV, ORIGINS_MARK, MAX_ORIGINS, _HOSTPORT_RE, _ORIGIN_RE, _SLD_LABELS, _SHARED_DOMAINS,
     _version_at_least, registered_domain, _split_hostport, cloudtak_addresses, cloudtak_on,
     cloudtak_csp_source, config_console_origins, merged_origins, console_origins_env_lines,
-    _has_origins_env, unit_origins_state, unit_with_console_origins)
+    _has_origins_env, unit_origins_state, unit_with_console_origins, csp_from_compose_output)
 
 KEY = 'meshrelay'
 _BUSY = threading.Lock()        # one update or rollback at a time

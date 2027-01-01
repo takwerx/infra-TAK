@@ -176,3 +176,30 @@ def unit_with_console_origins(text, lines):
         return None
     kept[anchors[0] + 1:anchors[0] + 1] = list(lines)
     return '\n'.join(kept)
+
+
+def csp_from_compose_output(out):
+    """The api's NGINX_CSP_CONNECT_SRC from the text of `docker compose config --format json`.
+    The console's compose helper returns stdout and stderr joined, and Compose writes warnings to
+    stderr (for example 'The "CLOUDTAK_Hub_URL" variable is not set'), so the JSON is the first
+    object in the text and anything after it is ignored. '' when the api sets none; None when the
+    text holds no usable answer."""
+    text = str(out or '')
+    start = text.find('{')
+    if start < 0:
+        return None
+    try:
+        data, _end = json.JSONDecoder().raw_decode(text[start:])
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    api = (data.get('services') or {}).get('api')
+    if not isinstance(api, dict):
+        return None
+    env = api.get('environment') or {}
+    if isinstance(env, list):
+        env = dict(e.split('=', 1) for e in env if isinstance(e, str) and '=' in e)
+    if not isinstance(env, dict):
+        return None
+    return str(env.get('NGINX_CSP_CONNECT_SRC') or '').strip()

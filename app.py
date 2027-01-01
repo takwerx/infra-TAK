@@ -151581,10 +151581,8 @@ def _mr_cloudtak_csp_value():
         rc, out = _cloudtak_compose_at(os.path.expanduser('~/CloudTAK'), ['config', '--format', 'json'], timeout=60)
         if rc != 0:
             return None
-        env = (((json.loads(out or '{}').get('services') or {}).get('api') or {}).get('environment')) or {}
-        if isinstance(env, list):
-            env = dict(e.split('=', 1) for e in env if isinstance(e, str) and '=' in e)
-        return str(env.get('NGINX_CSP_CONNECT_SRC') or '').strip()
+        # `out` is stdout and stderr joined: Compose warnings follow the JSON, so the module reads the first object only.
+        return mod_registry.meshrelay.csp_from_compose_output(out)
     except Exception:
         return None
 
