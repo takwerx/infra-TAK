@@ -770,7 +770,7 @@ def set_guest_page(ctx, on, plog=None):
 #      When that variable is set, MeshRelay uses it INSTEAD of config.json's `console_origins`, so the
 #      unit line holds the operator's own origins from config.json plus ours.
 # Off unless the administrator switches it on. Never overwrites the operator's own settings: a
-# NGINX_CSP_CONNECT_SRC that is set by hand, and a MESHRELAY_CONSOLE_ORIGINS line that is not ours,
+# NGINX_CSP_CONNECT_SRC from a file we do not own (TAK Portal's Marketplace file, or the operator's), and a MESHRELAY_CONSOLE_ORIGINS line that is not ours,
 # keep the switch locked and the page shows the line to add by hand.
 CLOUDTAK_MIN_MESHRELAY = 'v4.26.0'           # the console_origins setting
 CLOUDTAK_MIN_CLOUDTAK = (14, 10, 0)          # the oldest CloudTAK the plugin was tested on
@@ -916,10 +916,12 @@ def set_cloudtak(ctx, on, plog=None):
         if have and have != plan['source']:
             shown = _clean_line(have)
             if _served_has(have.replace(',', ' '), plan['source']):
-                return False, ('CloudTAK already lists %s in NGINX_CSP_CONNECT_SRC, set by hand (%s). '
-                               'infra-TAK does not change it.' % (plan['source'], shown)), 'refused'
-            return False, ('CloudTAK already has its own NGINX_CSP_CONNECT_SRC, set by hand (%s). '
-                           'infra-TAK does not change it. In docker-compose.custom.yml, under the api '
+                return False, ('CloudTAK already lists %s in its own NGINX_CSP_CONNECT_SRC (%s). It is set in a file '
+                               'infra-TAK does not own, so infra-TAK does not change it.' % (plan['source'], shown)), 'refused'
+            return False, ('CloudTAK already has its own NGINX_CSP_CONNECT_SRC (%s). It comes from a file infra-TAK '
+                           'does not own: TAK Portal\'s Marketplace (docker-compose.marketplace.yml) or your own '
+                           'edit. That file loads before docker-compose.custom.yml, so infra-TAK cannot add to it. '
+                           'In docker-compose.custom.yml, under the api '
                            'service, set: NGINX_CSP_CONNECT_SRC: "%s,%s". Then switch this on.'
                            % (shown, shown, plan['source'])), 'refused'
     _cloudtak_save(ctx, on)

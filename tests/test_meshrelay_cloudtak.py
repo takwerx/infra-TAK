@@ -472,6 +472,7 @@ def test_a_csp_the_operator_set_by_hand_is_not_changed_and_the_line_to_add_is_sh
     assert (ok, kind) == (False, 'refused')
     assert 'NGINX_CSP_CONNECT_SRC: "https://tiles.example.test,%s"' % SRC in why
     assert 'docker-compose.custom.yml' in why
+    assert 'docker-compose.marketplace.yml' in why      # the value may be TAK Portal's, not the operator's
     assert b.applies == [] and M.CLOUDTAK_KEY not in b.settings and b.unit_writes() == []
 
 
