@@ -49,6 +49,13 @@ import urllib.request
 
 from . import register_module, job_log, job_state, _check_admin_password
 from . import takportal_verified as _tpv      # Vetted vs Available words and version compare (ops #1739)
+from .meshrelay_cloudtak import (     # the pure checks and edits live there (meshrelay.py is at its size limit)
+    CLOUDTAK_KEY, ORIGINS_ENV, ORIGINS_MARK, MAX_ORIGINS, _HOSTPORT_RE, _ORIGIN_RE, _SLD_LABELS, _SHARED_DOMAINS,
+    _version_at_least, registered_domain, _split_hostport, cloudtak_addresses, cloudtak_on,
+    cloudtak_csp_source, config_console_origins, merged_origins, console_origins_env_lines,
+    _has_origins_env, unit_origins_state, unit_with_console_origins, csp_from_compose_output,
+    CLOUDTAK_FILE_ORIGIN, CLOUDTAK_ON_NOT_LISTED, CSP_STATE_MAX_AGE, clean_line as _clean_line,
+    served_has as _served_has, csp_is_ours as _csp_is_ours, csp_conflict_text as _csp_conflict_text)
 
 KEY = 'meshrelay'
 _BUSY = threading.Lock()        # one update or rollback at a time
@@ -752,6 +759,241 @@ def set_guest_page(ctx, on, plog=None):
         closed = _publish_guest_page(ctx, False, plog)
     _audit(ctx, 'meshrelay_guest_page', 'switching %s failed' % ('on' if on else 'off'))
     return False, GUEST_ON_FAILED if closed else GUEST_MAYBE_OPEN
+
+
+# ── Show MeshRelay inside CloudTAK (ops #3103, infra-TAK #1391) ──────────────
+# RyanR3's CloudTAK plugin (MeshRelayCloudTAK, an upload in CloudTAK Admin) shows the MeshRelay
+# dispatch console inside CloudTAK. It needs two things, and this switch sets both:
+#   1. CloudTAK may open a socket to MeshRelay: `wss://<MeshRelay host>` in the CloudTAK api's
+#      NGINX_CSP_CONNECT_SRC. CloudTAK ADDS this list to its own connect-src sources (it does not
+#      replace them). A value that is not a valid source stops the api, so the address is checked
+#      here and nothing else goes in. app.py puts the source in CloudTAK's override file.
+#   2. MeshRelay lets CloudTAK's page call it: CloudTAK's https origin in MESHRELAY_CONSOLE_ORIGINS.
+#      When that variable is set, MeshRelay uses it INSTEAD of config.json's `console_origins`, so the
+#      unit line holds the operator's own origins from config.json plus ours.
+# Off unless the administrator switches it on. Never overwrites the operator's own settings: a
+# NGINX_CSP_CONNECT_SRC from a file we do not own (TAK Portal's Marketplace file, or the operator's), and a MESHRELAY_CONSOLE_ORIGINS line that is not ours,
+# keep the switch locked and the page shows the line to add by hand.
+CLOUDTAK_MIN_MESHRELAY = 'v4.26.0'           # the console_origins setting
+CLOUDTAK_MIN_CLOUDTAK = (14, 10, 0)          # the oldest CloudTAK the plugin was tested on
+
+CLOUDTAK_ON = 'The setting is on. CloudTAK may show the MeshRelay console.'
+CLOUDTAK_OFF = 'The setting is off.'
+CLOUDTAK_OLD_MR = 'This needs MeshRelay {want} or later. The installed version is {have}.'
+CLOUDTAK_OLD_CT = 'This needs CloudTAK {want} or later. The installed version is {have}.'
+CLOUDTAK_NO_CT = 'This needs CloudTAK on this server, installed by infra-TAK.'
+CLOUDTAK_REMOTE = 'CloudTAK runs on another server. infra-TAK does not change its settings from here.'
+CLOUDTAK_BUSY = 'The console is busy: {why}. Try again when it is done.'
+CLOUDTAK_CSP_UNREADABLE = "CloudTAK's settings could not be read. Nothing was changed."
+CLOUDTAK_OWN_ORIGINS = ('The MeshRelay service already has its own {env} line, set by hand. '
+                        'infra-TAK does not change it. Add {origin} to that line, then restart {unit}.')
+CLOUDTAK_ORIGINS_UNSAFE = ('config.json could not be read, or its console_origins list cannot be merged '
+                           'safely. Each entry must be https://name or http://name. Nothing was changed.')
+CLOUDTAK_ORIGINS_FULL = 'MeshRelay reads {max} console origins at most, and the list is full. Nothing was changed.'
+CLOUDTAK_FAILED_REPLY = 'The setting could not be changed. The console log has the details.'
+
+
+def _cloudtak_plan(ctx, settings, tag, info):
+    """What the switch would do now: {'problem': why it cannot, 'source', 'origin', 'file_origins'}.
+    Everything here is a read."""
+    plan = {'problem': '', 'source': '', 'origin': '', 'file_origins': []}
+    if not _version_at_least(tag, CLOUDTAK_MIN_MESHRELAY):
+        plan['problem'] = CLOUDTAK_OLD_MR.format(want=CLOUDTAK_MIN_MESHRELAY, have=tag or 'unknown')
+        return plan
+    if not info.get('installed'):
+        plan['problem'] = CLOUDTAK_NO_CT
+        return plan
+    if info.get('remote'):
+        plan['problem'] = CLOUDTAK_REMOTE
+        return plan
+    if not _version_at_least(info.get('version'), CLOUDTAK_MIN_CLOUDTAK):
+        plan['problem'] = CLOUDTAK_OLD_CT.format(want='.'.join(map(str, CLOUDTAK_MIN_CLOUDTAK)),
+                                                 have=info.get('version') or 'unknown')
+        return plan
+    host = ctx['_get_service_domain'](settings, 'meshrelay') or ''
+    mr_hostport = ctx['_pub_hostport'](host, settings) if host else ''
+    plan['source'], plan['origin'], plan['problem'] = cloudtak_addresses(mr_hostport, info.get('hostport'))
+    if plan['problem']:
+        return plan
+    file_origins = config_console_origins(read_config(ctx))
+    if file_origins is None:
+        plan['problem'] = CLOUDTAK_ORIGINS_UNSAFE
+        return plan
+    plan['file_origins'] = file_origins
+    if len(merged_origins(plan['origin'], file_origins)) > MAX_ORIGINS:
+        plan['problem'] = CLOUDTAK_ORIGINS_FULL.format(max=MAX_ORIGINS)
+        return plan
+    try:
+        unit = ctx['_read_priv'](UNIT_PATH) or ''
+    except Exception:
+        unit = ''
+    if unit_origins_state(unit) == 'operator':
+        plan['problem'] = CLOUDTAK_OWN_ORIGINS.format(env=ORIGINS_ENV, origin=plan['origin'], unit=UNIT)
+    return plan
+
+
+def cloudtak_state(ctx, settings, tag):
+    """What the MeshRelay page shows: the setting, whether it can be changed, and one line about it.
+    A setting that is on can always be switched off. Never raises: the page renders with it."""
+    on = cloudtak_on(settings)
+    try:
+        info = ctx['cloudtak_info']()
+        plan = _cloudtak_plan(ctx, settings, tag, info)
+    except Exception as e:
+        _LOG.error('MeshRelay CloudTAK setting: state not readable: %s', e, exc_info=True)
+        plan = {'problem': 'The state could not be read. The console log has the details.'}
+    if plan['problem']:
+        return {'on': on, 'can_change': on,
+                'line': ('The setting is on. ' if on else '') + plan['problem']}
+    try:
+        have = ctx['cloudtak_csp_value'](CSP_STATE_MAX_AGE)
+    except Exception as e:
+        _LOG.error('MeshRelay CloudTAK setting: CloudTAK settings not readable for the page: %s', e, exc_info=True)
+        have = None                          # unknown: do not lock, the click checks again
+    if not on:
+        if have and not _csp_is_ours(ctx, settings, have, plan['source']):
+            return {'on': False, 'can_change': False, 'line': _csp_conflict_text(have, plan['source'])}
+        line = CLOUDTAK_OFF
+        if plan['origin'] in plan['file_origins']:
+            line += ' ' + CLOUDTAK_FILE_ORIGIN.format(origin=plan['origin'])
+        return {'on': False, 'can_change': True, 'line': line}
+    line = CLOUDTAK_ON
+    if have is not None and not _served_has(have.replace(',', ' '), plan['source']):
+        line += ' ' + CLOUDTAK_ON_NOT_LISTED
+    return {'on': True, 'can_change': True, 'line': line}
+
+
+def _cloudtak_save(ctx, on):
+    s = ctx['load_settings']()
+    s[CLOUDTAK_KEY] = on
+    ctx['save_settings'](s)
+
+
+def _restart_and_check(ctx, plog):
+    """Reload systemd, restart the service, wait for health. (ok, problem)."""
+    _priv(ctx, ['systemctl', 'daemon-reload'])
+    _priv(ctx, ['systemctl', 'restart', UNIT])
+    why = ''
+    for _ in range(15):
+        ok, why = health(ctx)
+        if ok:
+            return True, ''
+        time.sleep(2)
+    return False, why
+
+
+def unit_for_deploy(ctx, text, tag, plog):
+    """`text` is the fresh unit Deploy is about to write. When "Show MeshRelay inside CloudTAK" is on,
+    put our console-origins line back into it: Deploy builds the unit from scratch, and without this
+    the setting would stay on while MeshRelay stopped listing CloudTAK. Never raises: a problem is
+    logged and the unit goes out as it was."""
+    try:
+        settings = ctx['load_settings']()
+        if not cloudtak_on(settings):
+            return text
+        plan = _cloudtak_plan(ctx, settings, tag, ctx['cloudtak_info']())
+        if plan['problem']:
+            plog('⚠ Show MeshRelay inside CloudTAK is on, but the origin line was not added: %s' % plan['problem'])
+            return text
+        new = unit_with_console_origins(text, console_origins_env_lines(plan['origin'], plan['file_origins']))
+        return text if new is None else new
+    except Exception as e:
+        _LOG.error('MeshRelay deploy: CloudTAK origin line not added: %s', e, exc_info=True)
+        plog('⚠ The CloudTAK origin line could not be added to the unit. The console log has the details.')
+        return text
+
+
+def _write_origins_unit(ctx, old, new, plog):
+    """Write `new` as the unit and restart. On a failed health check, put `old` back. (ok, problem)."""
+    ctx['_write_priv'](UNIT_PATH, new, perm=0o644)
+    ok, why = _restart_and_check(ctx, plog)
+    if ok:
+        return True, ''
+    plog('⚠ MeshRelay did not come back: %s. The old unit goes back.' % why)
+    try:
+        ctx['_write_priv'](UNIT_PATH, old, perm=0o644)
+        _restart_and_check(ctx, plog)
+    except Exception as e:
+        plog('⚠ The old unit could not be restored: %s' % str(e)[:120])
+    return False, why
+
+
+def set_cloudtak(ctx, on, plog=None):
+    """Switch "Show MeshRelay inside CloudTAK" on or off, now. Returns (worked, error sentence, kind): kind is "refused" when nothing was changed, "failed" when a step failed.
+    On: check, save, CloudTAK's CSP (CloudTAK restarts for about a minute), then the unit (MeshRelay
+    restarts for a few seconds). Any failure puts the setting, the CSP and the unit back. Off: the
+    setting goes off first, then both are removed; if one step fails the setting stays off and the next
+    console start rewrites CloudTAK's file."""
+    plog = plog or _plog
+    settings = ctx['load_settings']()
+    tag = installed_version(ctx)
+    info = ctx['cloudtak_info'](True)
+    if info.get('busy'):
+        return False, CLOUDTAK_BUSY.format(why=_clean_line(info['busy'], 80)), 'refused'
+    plan = _cloudtak_plan(ctx, settings, tag, info)
+    if on and plan['problem']:
+        return False, plan['problem'], 'refused'
+    try:
+        old_unit = ctx['_read_priv'](UNIT_PATH) or ''
+    except Exception:
+        return False, CLOUDTAK_FAILED_REPLY, 'failed'
+    if on:
+        have = ctx['cloudtak_csp_value']()
+        if have is None:
+            return False, CLOUDTAK_CSP_UNREADABLE, 'refused'
+        if have and not _csp_is_ours(ctx, settings, have, plan['source']):
+            return False, _csp_conflict_text(have, plan['source']), 'refused'
+    _cloudtak_save(ctx, on)
+    plog('CloudTAK: %s %s' % ('allowing' if on else 'removing', plan['source'] or 'the MeshRelay address'))
+    source = plan['source']
+    if not on and (not info.get('installed') or info.get('remote')):
+        ok, served = True, ''                  # no CloudTAK of ours here to change
+    else:
+        ok, served = ctx['cloudtak_csp_apply'](plog)
+    if on:
+        csp_ok = bool(ok and (served == '' or not source or (served is not None and _served_has(served, source))))
+    else:
+        # Off only takes OUR line away. A file infra-TAK does not own may still list the address: that is
+        # not a failure here, and the page says so (Ryan, #1391).
+        csp_ok = bool(ok and (served is not None or not source))
+        if csp_ok and source and _served_has(served, source):
+            plog('CloudTAK still lists %s: a file infra-TAK does not own sets it. infra-TAK does not change it.' % source)
+    if not csp_ok and on:
+        plog('⚠ CloudTAK does not serve the new setting. Putting it back.')
+        _cloudtak_save(ctx, False)
+        ctx['cloudtak_csp_apply'](plog)
+        _audit(ctx, 'meshrelay_cloudtak', 'switching on failed at CloudTAK')
+        return False, ('CloudTAK did not take the change, so nothing was switched on. '
+                       'The console log has the details.'), 'failed'
+    try:
+        if on:
+            new = unit_with_console_origins(old_unit, console_origins_env_lines(plan['origin'], plan['file_origins']))
+        else:
+            new = unit_with_console_origins(old_unit, [])
+        if new is None:
+            raise ValueError('the unit has no [Service] section')
+        if new == old_unit:
+            unit_ok, why = True, ''
+        else:
+            unit_ok, why = _write_origins_unit(ctx, old_unit, new, plog)
+    except Exception as e:
+        unit_ok, why = False, str(e)[:120]
+    if not unit_ok:
+        if on:
+            _cloudtak_save(ctx, False)
+            ctx['cloudtak_csp_apply'](plog)
+        _audit(ctx, 'meshrelay_cloudtak', 'switching %s failed at MeshRelay' % ('on' if on else 'off'))
+        return False, ('MeshRelay did not take the change%s. The console log has the details.'
+                       % (', so nothing was switched on' if on else '')), 'failed'
+    if not csp_ok:
+        _audit(ctx, 'meshrelay_cloudtak', 'off, CloudTAK not confirmed')
+        return False, ('The setting is off and MeshRelay no longer lists CloudTAK, but CloudTAK did not '
+                       'confirm the change. It is corrected at the next console start.'), 'failed'
+    _audit(ctx, 'meshrelay_cloudtak', 'on' if on else 'off')
+    if not on and plan['origin'] and plan['origin'] in plan['file_origins']:
+        plog(CLOUDTAK_FILE_ORIGIN.format(origin=plan['origin']))
+    plog('✓ Show MeshRelay inside CloudTAK switched ' + ('on' if on else 'off'))
+    return True, '', ''
 
 
 def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue, root_url, forward_auth_lines=(),
@@ -2127,10 +2369,10 @@ def deploy(ctx, job, params):
         plog("📡 Step 4/7 — Service")
         directory = directory_setup(ctx, plog, RELEASE['tag'])
         oidc = oidc_setup(ctx, plog, RELEASE['tag'])
-        ctx['_write_priv'](UNIT_PATH, unit_text(_selinux_enforcing(),
-                                                transcribe_env=not config_sets_transcribe_dir(read_config(ctx)),
-                                                directory=directory, oidc=oidc),
-                           perm=0o644)
+        fresh_unit = unit_text(_selinux_enforcing(),
+                               transcribe_env=not config_sets_transcribe_dir(read_config(ctx)),
+                               directory=directory, oidc=oidc)
+        ctx['_write_priv'](UNIT_PATH, unit_for_deploy(ctx, fresh_unit, RELEASE['tag'], plog), perm=0o644)
         _priv(ctx, ['systemctl', 'daemon-reload'])
         _priv(ctx, ['systemctl', 'enable', UNIT])
         plog("📡 Step 5/7 — Firewall")
@@ -2528,8 +2770,17 @@ def uninstall(ctx, job, params):
     s.pop(DIR_KEY, None)
     s.pop(OIDC_KEY, None)
     s.pop(GUEST_KEY, None)              # a new install starts with the guest page closed
+    had_cloudtak = cloudtak_on(s)
+    s.pop(CLOUDTAK_KEY, None)           # and with CloudTAK not allowed to show the console
     drop_first_password(s)
     ctx['save_settings'](s)
+    if had_cloudtak:
+        try:
+            ctx['cloudtak_csp_apply'](_plog)     # CloudTAK stops listing the address of a server that is gone
+            steps.append('CloudTAK no longer lists the MeshRelay address')
+        except Exception as e:
+            _LOG.error('MeshRelay uninstall: CloudTAK not updated: %s', e, exc_info=True)
+            steps.append('CloudTAK still lists the MeshRelay address until the next console start')
     ctx['generate_caddyfile'](s)        # the vhost goes: the module no longer detects as installed
     ctx['_caddy_reload']()
     steps.append('Caddy subdomain removed')
@@ -2637,6 +2888,29 @@ def register(ctx):
         finally:
             _BUSY.release()
 
+    def cloudtak_view():
+        """The "Show MeshRelay inside CloudTAK" switch: {"on": true} or {"on": false}, nothing else."""
+        data = request.get_json(silent=True)
+        on = data.get('on') if isinstance(data, dict) else None
+        if not isinstance(on, bool):
+            return jsonify({'success': False, 'error': 'Send on: true or false'}), 400
+        refused = _busy()
+        if refused:
+            return refused
+        try:
+            if not detect(ctx)['installed']:
+                return jsonify({'success': False, 'error': 'MeshRelay is not installed here'}), 409
+            ok, why, kind = set_cloudtak(ctx, on)
+            now = cloudtak_on(ctx['load_settings']())
+            if ok:
+                return jsonify({'success': True, 'on': now})
+            return jsonify({'success': False, 'on': now, 'error': why}), (409 if kind == 'refused' else 500)
+        except Exception as e:
+            _LOG.error('MeshRelay CloudTAK setting failed: %s', e, exc_info=True)
+            return jsonify({'success': False, 'error': CLOUDTAK_FAILED_REPLY}), 500
+        finally:
+            _BUSY.release()
+
     def status_view():
         expire_first_password(ctx)
         ok, why = health(ctx) if detect(ctx)['installed'] else (False, 'not installed')
@@ -2673,6 +2947,8 @@ def register(ctx):
              'endpoint': 'meshrelay_forget_password', 'view': forget_password_view},
             {'url': '/api/meshrelay/guest-page', 'methods': ['POST'],
              'endpoint': 'meshrelay_guest_page', 'view': guest_page_view},
+            {'url': '/api/meshrelay/cloudtak', 'methods': ['POST'],
+             'endpoint': 'meshrelay_cloudtak', 'view': cloudtak_view},
             {'url': '/api/meshrelay/status', 'methods': ['GET'],
              'endpoint': 'meshrelay_status', 'view': status_view},
         ],
@@ -2680,6 +2956,6 @@ def register(ctx):
         'ports': [f'{PTT_PORT}/udp'],   # the web port listens on 127.0.0.1 only (web_bind) + firewall deny rule
         'service_units': [UNIT],
         'settings_keys': ['meshrelay', 'meshrelay_github_token', FIRST_PW_KEY, FIRST_PW_AT_KEY,
-                          DIR_KEY, DIR_ANY_VERSION_KEY, ACCESS_AUTO_KEY, GUEST_KEY,
+                          DIR_KEY, DIR_ANY_VERSION_KEY, ACCESS_AUTO_KEY, GUEST_KEY, CLOUDTAK_KEY,
                           OIDC_KEY, OIDC_AUTO_KEY],
     })
