@@ -1447,6 +1447,22 @@ def _mongod_conf_write(content):
         raise
 
 
+def _write_perm(perm):
+    """ops #3055: the file mode the console asks for on a `write`. None means no mode was
+    given. Anything else must be a plain int from 0 to 0o7777 with no setuid and no setgid
+    bit. The broker runs as root, so a new file is root-owned: 0o4755 on a program the
+    console wrote is a root shell. A str, float, bool or negative value is refused too:
+    int("2541") is 0o4755, and fchmod keeps only the low 12 bits, so 0o14755 is 0o4755.
+    Returns the int (or None) for the caller to pass to fchmod."""
+    if perm is None:
+        return None
+    if type(perm) is not int or not 0 <= perm <= 0o7777:
+        raise Denied(f'write: perm must be an int from 0 to 0o7777: {perm!r}')
+    if perm & 0o6000:
+        raise Denied(f'write: setuid/setgid perm not allowed: {oct(perm)}')
+    return perm
+
+
 def _check_validated_write(req):
     """ops #645 W2: the `write` op into a validated destination whose parser is
     built. Others pass for now (PATH_CLASS_PENDING says which part brings them)."""
@@ -1497,15 +1513,38 @@ def _opt_tak_dir_landing(dst, verb):
     raise Denied(f'{verb}: a file may not land inside {p} (name it in full): {dst}')
 
 
+def _opt_tak_real(p):
+    """Where the normalised path `p` really is, written below /opt/tak again, or None
+    when a link inside /opt/tak sends it somewhere else (ops #3055, Security's follow-up
+    to PR 1378). /opt/tak is itself a link on a container install, so its real path is
+    the base here, not the text '/opt/tak'."""
+    try:
+        root = os.path.realpath('/opt/tak')
+        rp = os.path.realpath(p)
+    except (OSError, ValueError):
+        return None
+    if rp == root:
+        return '/opt/tak'
+    if root != '/' and rp.startswith(root + '/'):
+        return '/opt/tak' + rp[len(root):]
+    return None
+
+
 def _opt_tak_verb_exception(base, p):
     """True when the one verb `base` may touch the normalised path `p` below /opt/tak
     although the write list does not name it. Deny lists are checked again here."""
     if p in PATH_DENY_EXACT or any(p.startswith(d) for d in PATH_DENY_PREFIX):
         return False
-    if base == 'cat':
-        return p.startswith('/opt/tak/')              # read-only, as before ops #3045
-    if base == 'mkdir':
-        return p.startswith('/opt/tak/')              # makes a new folder, no file content
+    if base in ('cat', 'mkdir'):
+        # cat only reads (as before ops #3045); mkdir makes a new folder, no file content.
+        # A link below /opt/tak (certs/files/x -> /etc) must not take either one outside
+        # it, so the real path has to stay below /opt/tak and pass the deny lists too.
+        if not p.startswith('/opt/tak/'):
+            return False
+        real = _opt_tak_real(p)
+        return (real is not None and real.startswith('/opt/tak/')
+                and real not in PATH_DENY_EXACT
+                and not any(real.startswith(d) for d in PATH_DENY_PREFIX))
     if base == 'rm':
         return p in _OPT_TAK_RM_ONLY                  # removing the legacy root-run script
     return False
@@ -5593,6 +5632,7 @@ def _atomic_replace(path, content, perm):
     a file with other hard links, or a mount point (rename gives EBUSY/EXDEV). Any other
     failure (disk full...) raises with the target untouched. It never falls back after a
     failed write: truncating the target then would be the very bug this fixes."""
+    perm = _write_perm(perm)        # ops #3055: also when permissive mode runs a WOULD-DENY write
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -5609,7 +5649,7 @@ def _atomic_replace(path, content, perm):
     try:
         try:
             if perm is not None:
-                os.fchmod(fd, int(perm))
+                os.fchmod(fd, perm)
             elif st is not None:
                 os.fchmod(fd, stat.S_IMODE(st.st_mode))
             if st is not None:
@@ -5846,6 +5886,7 @@ def _tak_tree_open_file(dfd, name, path, append=False):
 def _tak_tree_write(path, content, append=False, perm=None, atomic=False):
     """The `write` op for a path below TAK_TREE_ROOT. In place, like every other
     write (same inode, owner, mode and label), but no name is resolved through a link."""
+    perm = _write_perm(perm)        # ops #3055: before any folder or file is opened
     dfd, name = _tak_tree_open_parent(path)
     try:
         if atomic and not append:
@@ -5858,7 +5899,7 @@ def _tak_tree_write(path, content, append=False, perm=None, atomic=False):
         try:
             _write_all(fd, content)
             if perm is not None:
-                os.fchmod(fd, int(perm))
+                os.fchmod(fd, perm)
         finally:
             os.close(fd)
     finally:
@@ -7278,6 +7319,7 @@ def _do_write(req):
     # (TOCTOU), so open the final component O_NOFOLLOW there — a swapped symlink
     # then fails the open instead of redirecting a root write off-allowlist.
     path = _abs(req.get('path'))
+    perm = _write_perm(req.get('perm'))     # ops #3055: before the file is opened or truncated
     content = base64.b64decode(req.get('content_b64') or '')
     mode = req.get('mode', 'w')
     append = mode in ('a', 'ab')
@@ -7290,7 +7332,7 @@ def _do_write(req):
     # resolving any name there through a link.
     tak_path = _tak_tree_norm(path)
     if _tak_tree_parts(tak_path):
-        _tak_tree_write(tak_path, content, append=append, perm=req.get('perm'),
+        _tak_tree_write(tak_path, content, append=append, perm=perm,
                         atomic=req.get('atomic') is True)
         return {'ok': True}
     # ops #666: `atomic` is the console asking for temp file + rename (scripts a running
@@ -7298,7 +7340,7 @@ def _do_write(req):
     # request because a rename breaks a single-file bind mount into a container and a log
     # a running process holds open, and in-place writes keep both working.
     if req.get('atomic') is True and not append:
-        if _atomic_replace(path, content, req.get('perm')):
+        if _atomic_replace(path, content, perm):
             return {'ok': True}
     flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
     if _is_console_owned(path):
@@ -7307,9 +7349,8 @@ def _do_write(req):
     try:
         if content:
             os.write(fd, content)
-        perm = req.get('perm')
         if perm is not None:
-            os.fchmod(fd, int(perm))   # fchmod on the fd — never re-resolves the path
+            os.fchmod(fd, perm)   # fchmod on the fd — never re-resolves the path
     finally:
         os.close(fd)
     return {'ok': True}
@@ -14600,6 +14641,8 @@ def _evaluate(req):
     it. Never raises."""
     op = req.get('op')
     try:
+        if op == 'write':
+            _write_perm(req.get('perm'))        # ops #3055: no setuid/setgid, on every path
         if op == 'exec':
             # has_stdin uses the same test as _do_exec (`if inp`): keep the two the same.
             check_exec(req.get('argv') or [], req.get('cwd'), has_stdin=bool(req.get('input_b64')),
