@@ -1333,6 +1333,7 @@ def _load_ak_app_func(monkeypatch, fake, logs):
           '_get_authentik_api_url': lambda s: 'http://ak.test',
           '_pub_hostport': lambda h: h,
           '_get_service_domain': lambda s, k: 'meshrelay.example.test',
+          '_ensure_app_access_policies': lambda *a, **k: True,
           '_outpost_add_providers_safe': lambda *a, **k: logs.append('outpost'),
           }
     # the sign-in length helpers are the real ones from app.py (ops #1159), not stand-ins

@@ -98,6 +98,7 @@ def _run(monkeypatch, settings, authentik_base, **kwargs):
         '_PROXY_SESSION_VALIDITY': 'hours=24',
         '_ak_api_call': lambda url, data=None, method='GET', headers=None, max_retries=3, timeout=15:
             net(url, method=method),
+        '_ensure_app_access_policies': lambda *a, **k: True,
         '_outpost_add_providers_safe': lambda url, headers, pks, plog=None: outpost.append((url, list(pks))),
     }
     monkeypatch.setattr('urllib.request.urlopen', lambda req, timeout=None: net(req))
@@ -164,6 +165,7 @@ def test_ops1535_unreadable_settings_fall_back_to_loopback(monkeypatch):
           '_get_service_domain': lambda s, k: 'x', '_pub_hostport': lambda d: d,
           '_is_module_deployed': lambda s, m: False, '_AUTHENTIK_PROXY_CHAIN_SERVICES': [],
           '_PROXY_SESSION_VALIDITY': 'hours=24', '_ak_api_call': net,
+          '_ensure_app_access_policies': lambda *a, **k: True,
           '_outpost_add_providers_safe': lambda *a, **k: None,
           '_normalize_module_deployment_config': lambda cfg: cfg or {}}
     monkeypatch.setattr('urllib.request.urlopen', lambda req, timeout=None: net(req))

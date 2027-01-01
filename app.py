@@ -83270,6 +83270,7 @@ def _ensure_authentik_webodm_app(fqdn, ak_token, plog=None, flow_pk=None, inv_fl
                 else:
                     log(f"  ⚠ Application error: {str(e)[:80]}")
 
+            _ensure_app_access_policies(_ak_url, _ak_headers, plog=log, only_slugs=('webodm',))
             _outpost_add_providers_safe(_ak_url, _ak_headers, [provider_pk], plog=log)
         else:
             log("  ⚠ Could not create or find WebODM proxy provider")
@@ -83390,6 +83391,7 @@ def _ensure_authentik_webodm_app(fqdn, ak_token, plog=None, flow_pk=None, inv_fl
                 log("  ✓ Application 'WebODM OIDC' updated")
             else:
                 log(f'  ⚠ WebODM OIDC application error: {str(e)[:80]}')
+        _ensure_app_access_policies(_ak_url, _ak_headers, plog=log, only_slugs=('webodm-oidc',))
 
         # webadmin ships WITHOUT an email, but WebODM's OIDC callback hard-requires
         # a non-empty email claim ("OIDC claims missing required sub or email" →
@@ -83509,6 +83511,7 @@ def _ensure_authentik_tvr_app(fqdn, ak_token, plog=None, flow_pk=None, inv_flow_
                 else:
                     log(f"  ⚠ Application error: {str(e)[:80]}")
 
+            _ensure_app_access_policies(_ak_url, _ak_headers, plog=log, only_slugs=('tak-video-restreamer',))
             _outpost_add_providers_safe(_ak_url, _ak_headers, [provider_pk], plog=log)
         else:
             log("  ⚠ Could not create or find TAK Video Restreamer proxy provider")
@@ -83678,6 +83681,7 @@ def _ensure_authentik_meshrelay_app(fqdn, ak_token, plog=None, flow_pk=None, inv
                 data=json.dumps({'provider': provider_pk}).encode(), headers=_ak_headers, method='PATCH')
             _urlreq.urlopen(req, timeout=10)
             log("  ✓ Application 'MeshRelay' updated")
+        _ensure_app_access_policies(_ak_url, _ak_headers, plog=log, only_slugs=('meshrelay',))
         _outpost_add_providers_safe(_ak_url, _ak_headers, [provider_pk], plog=log)
         return True
     except Exception as e:
@@ -83774,6 +83778,7 @@ def _ensure_authentik_fedhub_proxy_app(fqdn, ak_token, plog=None, flow_pk=None, 
                 else:
                     log(f"  ⚠ Application error: {str(e)[:80]}")
 
+            _ensure_app_access_policies(_ak_url, _ak_headers, plog=log, only_slugs=('federation-hub',))
             _outpost_add_providers_safe(_ak_url, _ak_headers, [provider_pk], plog=log)
         else:
             log("  ⚠ Could not create or find Federation Hub proxy provider")
@@ -83942,6 +83947,7 @@ def _ensure_authentik_console_app(fqdn, ak_token, plog=None, flow_pk=None, inv_f
                     except Exception:
                         pass
 
+        _ensure_app_access_policies(_ak_url, _ak_headers, plog=log, only_slugs=('infratak',))
         if provider_pks:
             _outpost_add_providers_safe(_ak_url, _ak_headers, provider_pks, plog=log)
         return True
@@ -84157,6 +84163,8 @@ def _ensure_authentik_fedhub_oauth_app(settings, plog=None):
         except Exception:
             pass
 
+        _ensure_app_access_policies(ak_url, _ak_headers, plog=log, only_slugs=('fedhub',))
+
         authorize_url = f'{ak_public}/application/o/authorize/'
         token_url = f'{ak_public}/application/o/token/'
         return client_id, client_secret, authorize_url, token_url
@@ -84371,6 +84379,8 @@ def _ensure_authentik_netbird_app(settings, plog=None):
                 log(f'  ✓ Application already exists (updated)')
             else:
                 log(f'  ⚠ Application error: {str(e)[:80]}')
+
+        _ensure_app_access_policies(ak_url, _ak_headers, plog=log, only_slugs=('netbird',))
 
         return client_id, client_secret
 
@@ -86406,10 +86416,11 @@ def _authentik_enable_show_password(ak_url, ak_headers, plog=None):
         _log(f"  ⚠ Enable show password: {str(e)[:80]}")
 
 
-def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
+def _ensure_app_access_policies(ak_url, ak_headers, plog=None, only_slugs=None):
     """Restrict infra-TAK, Node-RED, NetBird, Remote Assist (and LDAP) to authentik Admins. TAK Portal and MediaMTX open to all authenticated users.
     Creates a 'Group membership: authentik Admins' policy and binds it only to admin-only apps. No binding on TAK Portal/MediaMTX = everyone sees them.
-    Idempotent — safe to call on every deploy."""
+    Idempotent — safe to call on every deploy.
+    only_slugs: a step that just made an application passes its slug, so no other app is changed."""
     import urllib.request as _req
     import urllib.error
     from urllib.parse import quote as _quote
@@ -86575,6 +86586,11 @@ def _ensure_app_access_policies(ak_url, ak_headers, plog=None):
             _log("  ✗ Authentik returned 0 applications — cannot verify or apply access "
                  "policies. Check the token is a superuser (akadmin) token.")
             return False
+        if only_slugs is not None:
+            all_apps = [a for a in all_apps if a.get('slug') in only_slugs]
+            if not all_apps:
+                _log(f"  ⚠ Access policy: application {', '.join(only_slugs)} not found")
+                return False
         _log(f"  ✓ {len(all_apps)} applications visible for policy binding")
 
         def _bind_policy_to_app(app_pk, app_name, pol_pk, pol_name):
@@ -103572,6 +103588,7 @@ def _heal_authentik_proxy_chain_all_services(plog=None, settings=None):
                 providers_by_name[n] = p
 
         outpost_provider_pks = []
+        made_slugs = []
 
         # Install snapshot for orphan GC below (computed once, not per-service).
         try:
@@ -103780,6 +103797,7 @@ def _heal_authentik_proxy_chain_all_services(plog=None, settings=None):
                         method='POST', headers=ak_headers, max_retries=3, timeout=30
                     )
                     result['app'] = 'created'
+                    made_slugs.append(app_slug)
                     _log(f"  ✓ {app_name}: application created (slug={app_slug}, provider={provider_pk})")
                 except urllib.error.HTTPError as he:
                     if he.code == 400:
@@ -103820,6 +103838,9 @@ def _heal_authentik_proxy_chain_all_services(plog=None, settings=None):
             # ---------- (3) Outpost membership ----------
             outpost_provider_pks.append(provider_pk)
             summary[module_key] = result
+
+        if made_slugs:
+            _ensure_app_access_policies(ak_url, ak_headers, plog=_log, only_slugs=tuple(made_slugs))
 
         # ---------- (3b) One outpost PATCH covers all services ----------
         if outpost_provider_pks:
