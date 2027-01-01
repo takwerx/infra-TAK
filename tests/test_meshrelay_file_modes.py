@@ -25,7 +25,7 @@ import modules.meshrelay as M
 from test_meshrelay_ops973 import _run_deploy, box  # noqa: F401  (`box` is a fixture)
 
 DATA_FILES = ('config.json', 'users.json', 'web_admins.json', 'agencies.json', 'mutual_aid.json',
-              'guest_events.json', 'tak_connections.json')
+              'guest_events.json', 'tak_connections.json', 'adhoc_groups.json')
 
 
 def _on_a_temp_folder(argv):

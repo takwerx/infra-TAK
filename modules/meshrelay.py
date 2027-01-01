@@ -62,7 +62,9 @@ BACKUP_DIR = INSTALL_DIR + '/backup'
 # first start and says an older server cannot read the converted file ("no downgrade", ops #1737),
 # so a Rollback that put only the old binary back would leave every phone unable to sign in.
 DATA_BACKUP = BACKUP_DIR + '/data'
-DATA_BACKUP_FILES = ('users.json', 'web_admins.json', 'agencies.json')
+# adhoc_groups.json (v4.26.0 and later) holds the groups made in the app. Its members are accounts of
+# users.json, so the two are saved and put back together. Older releases have no such file and ignore it.
+DATA_BACKUP_FILES = ('users.json', 'web_admins.json', 'agencies.json', 'adhoc_groups.json')
 DATA_DIR = '/var/lib/meshrelay'           # `ptt`-owned: config, users, recordings
 # The dashboard's static files are root-owned, next to the binary, and linked into the data folder
 # (the app serves ./web from its working directory). Root then never copies into the `ptt`
@@ -205,23 +207,23 @@ ACCESS_EXPRESSION_GROUPS_HARDENED = (
 # Admins only again, from the next Deploy, Update or console start.
 ACCESS_AUTO_KEY = 'meshrelay_access_auto'
 
-# The pinned release: Ryan's public v4.25.1 (RyanR3/MeshRelayServer, AGPL-3.0, published
-# Wed Dec 30, 2026, 7:41 AM PT; tag commit 435bdd541305b786a7564c43c4f9916d62fbf1da, not signed).
+# The pinned release: Ryan's public v4.26.0 (RyanR3/MeshRelayServer, AGPL-3.0, published
+# Thu Dec 31, 2026, 1:04 PM PT; tag commit 605f4940f82acd564cbde5b56fbe98517c0fc294, not signed).
 # Never pin v4.25.0: it can lock up inside while a group made in the app is on.
 # The SHA-256 values below were computed from files downloaded from the public release
 # (v4.20.0 was ops #2484, v4.16.0 ops #1864) and match the release's SHA256SUMS and GitHub's own asset
 # digests. Raise the pin only in a PR, with every value re-checked the same way. An empty or
 # wrong value makes the install refuse (pin_problem).
 RELEASE = {
-    'tag': 'v4.25.1',
+    'tag': 'v4.26.0',
     'assets': {
         # arch -> (file name in the release, sha256)
         'amd64': ('ptt-server-linux',
-                  'b3fa38355d892c88fce11411daf9e4b70c1891bbb93890d1226bd1979cd2cbc2'),
+                  'ccbc7ad5e19e47e0ceb2095ee7ae1dead235ba98f01ffbc0b9e85bd847e0489c'),
         'arm64': ('ptt-server-linux-arm64',
-                  '8988369db4d7463edbe715c2272a54f76c6d43baa9ca27f4205797341d8ee07f'),
+                  '766236a2f7d9c9c79cbac2a9f67ee9571df75270af7a903aab7d216bdb7dfbaf'),
     },
-    'web': ('web.tar.gz', '8c47299f02d064346eb385b0ca925af84311181466cc0ec2e9cd7d7475df8a78'),
+    'web': ('web.tar.gz', '953d57d5bdb58405efa1d9a65e768d4a0d1f1f1e00d98950dbd00be3598ed584'),
 }
 
 # Vetted vs Available (ops #1739), the same two words TAK Portal shows. Vetted is RELEASE above: the
@@ -2065,7 +2067,7 @@ def _fix_perms(ctx, plog=None):
     _priv(ctx, ['chmod', '700', DATA_DIR])
     # data files hold users, TAK client keys and recordings: owner only
     for f in (CONFIG_PATH, 'users.json', 'web_admins.json', 'agencies.json', 'mutual_aid.json',
-              'guest_events.json', 'tak_connections.json'):
+              'guest_events.json', 'tak_connections.json', 'adhoc_groups.json'):
         path = os.path.join(DATA_DIR, f)
         plain = _is_plain_file(ctx, path)
         if plain:

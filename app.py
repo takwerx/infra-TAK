@@ -14507,6 +14507,8 @@ def _diag_section_connectivity(settings):
                     note = "   (this box's relay address)"
                 elif _box_local_ipv4s().intersection(ips):
                     note = "   (this box's own address: split-horizon DNS)"
+                elif settings.get('ssl_mode') == 'custom':  # ops #3106: no ACME, so a proxy is allowed
+                    note = f'   (not server_ip {sip}: a proxy or gateway in front can cause this)'
                 else:
                     note = '   <-- not server_ip ' + sip
                 out.append(f"dns {host}: {', '.join(ips)}{note}")
@@ -48260,6 +48262,28 @@ def _extract_cert_names(cert_file):
     return names
 
 
+def _cert_uncovered_message(names, host, key):
+    """Warning for a service name the uploaded certificate does not cover (ops #3106)."""
+    why = next((f' A wildcard covers one label only, so {n} does not cover it.' for n in sorted(names)
+                if n.startswith('*.') and host.lower().endswith(n[1:])), '')
+    return (f"Cert does not cover {host} ({key}).{why} Add {host} to the certificate, "
+            f"or that address shows a certificate error.")
+
+
+def _custom_cert_uncovered(names, settings, modules):
+    """Warnings for installed services whose name the stored certificate does not cover."""
+    if not names:          # certificate unreadable: say nothing rather than list every name
+        return []
+    out = {}
+    for key, host in _get_all_service_domains(settings).items():
+        module = 'cloudtak' if key.startswith('cloudtak_') else key
+        if not host or not (key == 'infratak' or modules.get(module, {}).get('installed')):
+            continue
+        if not any(_cert_name_matches(n, host) for n in names):
+            out.setdefault(host, _cert_uncovered_message(names, host, key))
+    return list(out.values())
+
+
 def _atak_chain_check(chain_pem, at_time=None):
     """Would ATAK accept this chain on 8446? (ops #2170, W2)
 
@@ -48349,8 +48373,7 @@ def _validate_custom_cert(cert_pem, key_pem, settings):
             return result
         for k, host in sd.items():
             if host and host != infratak_host and not _covered(host):
-                result['warnings'].append(
-                    f"Cert does not cover {host} ({k}) — that subdomain will show a TLS trust warning.")
+                result['warnings'].append(_cert_uncovered_message(names, host, k))
         if cert_pem.count('BEGIN CERTIFICATE') < 2:
             result['warnings'].append(
                 'Only one certificate in the file (no intermediate chain). If your CA issues via '
@@ -48702,6 +48725,7 @@ def caddy_custom_cert_info():
                             capture_output=True, text=True, timeout=10)
         info['not_after'] = ((ed.stdout or '').strip().split('=', 1)[-1].strip() or None)
         info['names'] = sorted(_extract_cert_names(cert_path))
+        info['uncovered'] = _custom_cert_uncovered(info['names'], load_settings(), detect_modules())
         # ops #2170 W2: would ATAK accept the stored chain on 8446? ok is null when the
         # check could not run (the page shows no banner then).
         try:
@@ -93917,6 +93941,18 @@ def _idp_derive_base(scim_user, bridge=None):
         _idp_read_scim_field(scim_user, _idp_username_field(bridge)))
 
 
+def _idp_name_last_first(scim_user):
+    """'Last, First' from a SCIM record, or '' unless both parts are present."""
+    n = scim_user.get('name') if isinstance(scim_user, dict) else None
+    if not isinstance(n, dict):
+        return ''
+    last, first = n.get('familyName'), n.get('givenName')
+    if not isinstance(last, str) or not isinstance(first, str):
+        return ''
+    last, first = last.strip(), first.strip()
+    return f'{last}, {first}' if last and first else ''
+
+
 def _idp_agency_token(agency):
     """(token, placement) for an agency record — mirrors the portal exactly:
     token is `suffix` LOWERCASED (never groupPrefix, not even for prefix
@@ -94039,6 +94075,19 @@ def _idp_property_mapping_expression(agency, bridge=None):
     """
     token, placement = _idp_agency_token(agency)
     field = _idp_username_field(bridge)
+    username = ("(TOKEN + SEP + _base) if PLACEMENT == 'prefix' "
+                "else (_base + SEP + TOKEN)")
+    result = f"return {{'username': {username}}}\n"
+    if (bridge or {}).get('name_last_first') is True:
+        # Same rule as _idp_name_last_first: both parts, or leave the name alone.
+        result = (
+            f"_out = {{'username': {username}}}\n"
+            "_n = _d.get('name')\n"
+            "_n = _n if isinstance(_n, dict) else {}\n"
+            "_last, _first = _n.get('familyName'), _n.get('givenName')\n"
+            "if isinstance(_last, str) and isinstance(_first, str) and _last.strip() and _first.strip():\n"
+            "    _out['name'] = _last.strip() + ', ' + _first.strip()\n"
+            "return _out\n")
     return (
         "# infra-TAK Identity Bridge - generated, do not hand-edit.\n"
         "# Username = the agency's own employee identifier + the agency code,\n"
@@ -94088,8 +94137,7 @@ def _idp_property_mapping_expression(agency, bridge=None):
         "        'The agency must send a unique employee identifier in that '\n"
         "        'field (letters, digits, dot, dash, underscore only).'\n"
         "        % (FIELD, _d.get('userName')))\n"
-        "return {'username': (TOKEN + SEP + _base) if PLACEMENT == 'prefix' "
-        "else (_base + SEP + TOKEN)}\n"
+        + result
     )
 
 
@@ -94107,8 +94155,9 @@ def _idp_ensure_property_mapping(ak_url, ak_headers, source_slug, agency, bridge
         ours, authentik stops running the stock mappings and the roster loses
         email/display name. We read the current list and add ours to it.
       * **Regenerate every time.** The expression has the agency's token and
-        placement baked in, so re-writing it on every create/save keeps the box
+        placement baked in, so comparing a fresh copy on every run keeps the box
         fleet-uniform and self-correcting rather than trusting stored state.
+        Write only when it differs: each write is an Authentik audit event.
     """
     name = IDP_MAPPING_NAME_FMT.format(slug=source_slug)
     expr = _idp_property_mapping_expression(agency, bridge)
@@ -94120,7 +94169,8 @@ def _idp_ensure_property_mapping(ak_url, ak_headers, source_slug, agency, bridge
                 existing = m
                 break
         if existing:
-            if (existing.get('expression') or '') != expr:
+            # Authentik's API strips both ends of the text when it saves it.
+            if (existing.get('expression') or '').strip() != expr.strip():
                 _idp_ak_json(ak_url, ak_headers,
                              f"propertymappings/source/scim/{existing['pk']}/",
                              {'name': name, 'expression': expr}, 'PATCH')
@@ -94497,7 +94547,7 @@ def _idp_bridge_reconcile(slug, bridge):
     summary = {'ts': now, 'ok': False, 'skipped': False,
                'users_seen': 0, 'converged': 0, 'changed': 0, 'pinned': 0,
                'unmapped': 0, 'multi_role': [], 'warnings': [],
-               'no_group': 0, 'left_group': 0,
+               'no_group': 0, 'left_group': 0, 'names_set': 0,
                'incoming_groups': [],
                # W7
                'renamed': 0, 'rename_detail': [], 'rename_skipped': [],
@@ -94613,11 +94663,14 @@ def _idp_bridge_reconcile(slug, bridge):
     for pks in members_by_group.values():
         user_pks.update(pks)
     source_pks = set()
+    last_first = {}
     try:
         for su in _idp_ak_list(ak_url, ak_headers,
                                f'sources/scim_users/?source__slug={urllib.parse.quote(scim_slug)}'):
             if su.get('user') is not None:
                 source_pks.add(su['user'])
+                if bridge.get('name_last_first') is True:
+                    last_first[su['user']] = _idp_name_last_first(su.get('attributes'))
     except Exception:
         pass
     user_pks.update(source_pks)
@@ -94641,6 +94694,11 @@ def _idp_bridge_reconcile(slug, bridge):
             if ib.get('pinned') is True:
                 summary['pinned'] += 1
                 continue
+            # The mapping only runs when the agency sends a change; this covers everyone else.
+            want_name = last_first.get(pk)
+            if want_name and want_name != user.get('name'):
+                _idp_ak_json(ak_url, ak_headers, f'core/users/{pk}/', {'name': want_name}, 'PATCH')
+                summary['names_set'] += 1
             matched = [nm for nm in sorted(mapping.keys())
                        if pk in (members_by_group.get(nm) or [])]
             in_any_incoming = any(pk in mpks for mpks in members_by_group.values())
@@ -94866,6 +94924,7 @@ def idp_bridge_status_api():
             'default_template': b.get('default_template') or '',
             'no_group_template': b.get('no_group_template') or '',
             'username_field': _idp_username_field(b),
+            'name_last_first': b.get('name_last_first') is True,
             'enabled': bool(b.get('enabled')),
             'policy': b.get('policy') or 'ad_owns_template',
             'last_status': b.get('last_status') or {},
@@ -94922,6 +94981,8 @@ def idp_bridge_save_api():
         if uf not in IDP_USERNAME_FIELDS and not re.match(r'^[A-Za-z0-9_.:-]{1,128}$', uf):
             return jsonify({'ok': False, 'error': 'invalid username field'}), 400
         b['username_field'] = uf
+    if 'name_last_first' in d:
+        b['name_last_first'] = d.get('name_last_first') is True
     if 'enabled' in d:
         b['enabled'] = bool(d.get('enabled'))
     _idp_bridges_save(cfg)
@@ -95003,8 +95064,10 @@ def idp_bridge_create_api():
                         "Identifier set in TAK Portal — usernames cannot be derived. "
                         "Set it on the agency (it cannot be changed later) and reconnect.")
     else:
+        old = (_idp_bridges_load().get('bridges') or {}).get(scim_slug) or {}
         pm_ok, pm_detail = _idp_ensure_property_mapping(
-            ak_url, ak_headers, scim_slug, agency, {'username_field': username_field})
+            ak_url, ak_headers, scim_slug, agency,
+            {'username_field': username_field, 'name_last_first': old.get('name_last_first') is True})
         if not pm_ok:
             mapping_warn = (f'Username mapping could NOT be installed ({pm_detail}). '
                             'Users will land without the agency identifier until this is fixed.')
@@ -95017,6 +95080,7 @@ def idp_bridge_create_api():
     b.setdefault('default_template', '')
     b.setdefault('no_group_template', '')
     b.setdefault('username_field', IDP_USERNAME_FIELD_DEFAULT)
+    b.setdefault('name_last_first', False)
     b.setdefault('enabled', False)
     b.setdefault('created_at', datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'))
     b['agency_suffix'] = suffix

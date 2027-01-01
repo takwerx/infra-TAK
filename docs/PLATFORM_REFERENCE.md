@@ -39,6 +39,17 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 
 - ✅ verified 2026-12-31 on test12: a SCIM `PATCH` on `/source/scim/<slug>/v2/Groups/<id>` with `op: replace`, `path: members` answers 200, but the group membership does not change. `op: add` and `op: remove` on `members` do change it. The official docs and the Authentik source were not checked.
 
+## Authentik: the name of a SCIM source user
+
+- ✅ verified 2026-12-31 on test12 (Authentik 2026.8.7): the user's name is `name.formatted`. A source property mapping that returns `name` replaces it, at once on the next `PUT` or `PATCH` of that user. A mapping that returns no `name` leaves the next send to set `name.formatted` again.
+- ✅ verified 2026-12-31 on test12 (Authentik 2026.8.7): a `PATCH` with only `name.familyName` answers 200, but saves nothing (stored SCIM data and user name do not change). A `PUT`, a `PATCH` of the whole `name` object, or `name.familyName` together with `displayName` in one `PATCH` is saved.
+
+## Authentik: the API strips text when it saves it
+
+**Source (official, the serializer library Authentik uses):** https://www.django-rest-framework.org/api-guide/fields/#charfield. `trim_whitespace` removes leading and trailing whitespace, and defaults to `True`.
+
+- ✅ verified 2026-12-31 on nuc (Authentik 2026.8.7): the `expression` field of a SCIM source property mapping has `trim_whitespace=True`. Text sent with a final new line is stored without it. Code that compares stored text with sent text must strip both, or it writes on every run, and each write is a `model_updated` audit event.
+
 ## Authentik: updates across release families (the upgrade step)
 
 **Source (official):** upstream `lifecycle/migrate.py` (`ensure_allowed_version`, `VERSION_FAMILY_PREVIOUS`): 2026.8 starts only on a database from 2026.8 or 2026.5. Release notes per patch: https://docs.goauthentik.io/releases/2026.5#fixed-in-202659 (the 2026.5.9 release is a same-minor patch). A box on 2026.2.x or older therefore stops at `AUTHENTIK_UPGRADE_STEPS` first and takes the pin on its second Update press.
