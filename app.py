@@ -5662,6 +5662,16 @@ def _tak_jar_argv(argv, cwd=None):
         return ['runuser', '-u', 'tak', '--'] + argv
     return argv
 
+def _tak_jar_prefix():
+    """_tak_jar_argv for a call whose words hold a secret: only the words to put IN FRONT of a
+    literal argv list. The container form hands every word to bash as a positional argument, so
+    no word is ever part of the shell text."""
+    if _tak_is_container():
+        return ['docker', 'exec', TAK_CONTAINER, 'bash', '-c', 'exec "$0" "$@"']
+    if os.getuid() == 0:
+        return ['runuser', '-u', 'tak', '--']
+    return []
+
 def _tak_schema_upgrade_run(timeout):
     """ops #2612 P1: `java -jar SchemaManager.jar upgrade` from /opt/tak (it reads CoreConfig.xml
     there), never as root (_tak_jar_argv). An argv list, no shell. stderr joins stdout, as the
@@ -5971,6 +5981,14 @@ def _fw_labels_prune(st):
         save_settings(s)
 
 
+def _run_error_text(e):
+    """What a caller, and so the browser, may see of a command that did not run: the kind of
+    error, never the exception text."""
+    if isinstance(e, subprocess.TimeoutExpired):
+        return 'command timed out'
+    return 'command did not run: %s' % type(e).__name__
+
+
 def _fw_allow(port, proto='tcp', comment=None):
     """Open a port in the host firewall (ufw or firewalld). Returns (ok, msg).
     No-op-safe (ok=True) when no firewall is installed. `comment` (already cleaned by
@@ -5993,7 +6011,8 @@ def _fw_allow(port, proto='tcp', comment=None):
                 cmd += ['comment', comment]
             r = subprocess.run(_sudo_wrap(cmd), capture_output=True, text=True, timeout=20)
     except Exception as e:
-        return False, str(e)[:160]
+        print('[firewall] allow %s/%s: %s' % (port, proto, e), flush=True)
+        return False, _run_error_text(e)
     return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
 
 def _fw_remove(port, proto='tcp'):
@@ -6014,7 +6033,8 @@ def _fw_remove(port, proto='tcp'):
             r = subprocess.run(_sudo_wrap(['ufw', '--force', 'delete', 'allow', f'{port}/{proto}']),
                                capture_output=True, text=True, timeout=20)
     except Exception as e:
-        return False, str(e)[:160]
+        print('[firewall] remove %s/%s: %s' % (port, proto, e), flush=True)
+        return False, _run_error_text(e)
     return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
 
 def _fw_ensure_installed(log=None):
@@ -6186,7 +6206,8 @@ def _fw_allow_from(source, port, proto='tcp'):
                                            'to', 'any', 'port', str(port), 'proto', proto]),
                                capture_output=True, text=True, timeout=20)
     except Exception as e:
-        return False, str(e)[:160]
+        print('[firewall] allow from, port %s/%s: %s' % (port, proto, e), flush=True)
+        return False, _run_error_text(e)
     return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
 
 
@@ -6218,7 +6239,8 @@ def _fw_remove_from(source, port, proto=None):
                        'to', 'any', 'port', str(port)] + (['proto', p] if p else [])
                 r = subprocess.run(_sudo_wrap(cmd), capture_output=True, text=True, timeout=20)
     except Exception as e:
-        return False, str(e)[:160]
+        print('[firewall] remove from, port %s: %s' % (port, e), flush=True)
+        return False, _run_error_text(e)
     return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
 
 
@@ -13390,9 +13412,11 @@ def _ac_call(action, timeout=120):
         try:
             r = _broker_request({'op': 'access_harden', 'action': action}, timeout=timeout)
         except BrokerError as e:
-            return False, 'broker unreachable: %s' % e
+            print('[access-harden] broker unreachable: %s' % e, flush=True)
+            return False, 'broker unreachable (see the console log)'
         except Exception as e:
-            return False, 'broker request failed: %s' % str(e)[:200]
+            print('[access-harden] broker request failed: %s' % e, flush=True)
+            return False, 'broker request failed: %s (see the console log)' % type(e).__name__
         if not r.get('ok'):
             err = (r.get('error') or 'broker refused the request')[:300]
             if 'unknown op' in err or 'action must be one of' in err:
@@ -13406,7 +13430,8 @@ def _ac_call(action, timeout=120):
         m._check_access_harden({'action': action})
         r = m._do_access_harden({'action': action})
     except Exception as e:
-        return False, str(e)[:300]
+        print('[access-harden] %s failed: %s' % (action, e), flush=True)
+        return False, 'access hardening failed: %s (see the console log)' % type(e).__name__
     if not r.get('ok'):
         return False, (r.get('error') or 'access hardening failed')[:300]
     return True, r
@@ -20813,7 +20838,7 @@ def _setup_server_one(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=None):
         if pw_ok:
             log.append('DB credential verified on Server One.')
         else:
-            log.append(f'Warning: captured password failed validation ({pw_msg}). '
+            log.append(f'Warning: captured password failed validation ({_s1_db_check_reason(pw_msg)}). '
                        'Use Sync DB Password after deploy if TAK Server cannot connect.')
     else:
         log.append('Warning: could not read DB password from Server One — CoreConfig may need manual password fix.')
@@ -21213,8 +21238,8 @@ def _external_db_ca_error(pem):
     try:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.load_verify_locations(cadata=pem)
-    except (ssl.SSLError, ValueError) as e:
-        return 'The CA text could not be read as certificates (%s).' % (str(e).split(']')[-1].strip()[:80] or 'bad PEM')
+    except (ssl.SSLError, ValueError):
+        return 'The CA text could not be read as certificates (bad PEM).'
     try:
         # get_ca_certs lists the certificates that are marked as CAs. Every one past its end date
         # cannot verify a server any more. A bundle with some old expired roots is normal (AWS).
@@ -22462,6 +22487,24 @@ def _fetch_db_password_from_server_one(s1_cfg):
         return '', f'SSH to Server One failed: {first_ssh_error}'
     return '', 'No password= found in CoreConfig.example.xml or CoreConfig.xml on Server One (or password was empty).'
 
+
+def _s1_db_check_reason(msg):
+    """A fixed sentence for why _verify_server_one_db_password said no. Its message can carry text
+    from a command that was given the password, so the deploy log never gets the message itself."""
+    low = str(msg).lower()
+    if 'password authentication failed' in low or 'rejected' in low:
+        return 'PostgreSQL rejected the password'
+    if 'pg_hba' in low:
+        return 'pg_hba.conf has no entry for the 127.0.0.1/martiuser path'
+    if 'db or role missing' in low:
+        return 'the database or the role is missing'
+    if 'psql not available' in low:
+        return 'psql is not available on Server One'
+    if 'did not reach' in low:
+        return 'the password did not reach the check on Server One'
+    if 'line break' in low:
+        return 'the password has a line break in it'
+    return 'the check could not confirm it'
 
 def _verify_server_one_db_password(s1_cfg, db_password, db_port=5432, db_user='martiuser', db_name='cot'):
     """Validate DB credentials directly on Server One via psql.
@@ -51178,8 +51221,11 @@ def _module_run(deploy_cfg, cmd, timeout=120, log_fn=None):
             r = subprocess.run(_cmd, shell=True, capture_output=True, text=True,
                                timeout=timeout, env=_env)
             return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
+        except subprocess.TimeoutExpired:
+            # str(e) of a timeout holds the whole command, which can hold a secret (ops #2610).
+            return False, 'command timed out after %s seconds' % int(timeout)
         except Exception as e:
-            return False, str(e)[:200]
+            return False, _run_error_text(e)
 
 
 def _as_root_sh(cmd):
@@ -117922,8 +117968,8 @@ def takserver_set_webadmin_password():
     if os.path.exists('/opt/tak/utils/UserManager.jar'):
         try:
             r = subprocess.run(
-                _tak_jar_argv(['java', '-jar', '/opt/tak/utils/UserManager.jar',
-                               'usermod', '-A', '-p', pw, 'webadmin']),
+                [*_tak_jar_prefix(), 'java', '-jar', '/opt/tak/utils/UserManager.jar',
+                 'usermod', '-A', '-p', pw, 'webadmin'],
                 capture_output=True, text=True, timeout=30)
             flatfile_ok = r.returncode == 0
         except Exception:

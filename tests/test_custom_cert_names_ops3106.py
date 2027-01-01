@@ -66,15 +66,19 @@ def test_module_not_installed_is_not_listed():
     assert _uncovered(['*.example.com'], 'takportal') == []
 
 
+def _named_host(message):
+    return re.match(r'Cert does not cover (\S+) \(', message).group(1)
+
+
 def test_console_name_is_always_checked():
     out = _uncovered(['other.example.org'])
-    assert len(out) == 1 and 'infratak.example.com' in out[0]
+    assert len(out) == 1 and _named_host(out[0]) == 'infratak.example.com'
     assert 'wildcard' not in out[0]
 
 
 def test_shared_stream_host_is_listed_once():
     out = _uncovered(['infratak.example.com'], 'mediamtx', 'tak_video_restreamer')
-    assert len(out) == 1 and 'stream.example.com' in out[0]
+    assert len(out) == 1 and _named_host(out[0]) == 'stream.example.com'
 
 
 def test_unreadable_certificate_lists_nothing():

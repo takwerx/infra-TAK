@@ -367,7 +367,9 @@ async function doConsoleRollback(){
     if(!f)return;
     if(shotProblem()){msg.textContent=shotProblem();return;}
     var link=document.createElement('a');
-    link.href=shotUrl=URL.createObjectURL(f);
+    shotUrl=URL.createObjectURL(f);
+    // Escaping leaves a blob: URL as it is, but for the brackets of an IPv6 console address.
+    link.href=encodeURI(shotUrl).replace(/%5B/g,'[').replace(/%5D/g,']');
     link.download='infratak-diagnostics-'+generatedAt.replace(/[^0-9T]/g,'')+'-screenshot.'+(f.type==='image/png'?'png':'jpg');
     link.textContent='Save the screenshot too';
     link.style.color='var(--cyan)';
