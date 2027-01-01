@@ -307,5 +307,6 @@ def test_disable_enable_and_uninstall_reach_the_timer():
     ns = {}
     exec(_func_source('_guarddog_timer_list'), ns)
     assert AUTH_TIMER in ns['_guarddog_timer_list']()
-    uninstall = _func_source('guarddog_uninstall')
+    # ops #2997: the Uninstall button and the full uninstall share _guarddog_remove_all()
+    uninstall = _func_source('_guarddog_remove_all')
     assert "'takremotedbauthguard.service'" in uninstall

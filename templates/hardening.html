@@ -68,6 +68,12 @@
   </div>
 
   <div class="card">
+    <div class="card-title">Optional controls</div>
+    <p style="font-size:12px;color:var(--text-dim);margin-bottom:10px">Off until you turn them on. They need Hardened posture, and they go away when you revert to Standard.</p>
+    <div id="options">Loading…</div>
+  </div>
+
+  <div class="card">
     <div class="card-title">Boundary assertions (W4) — read-only</div>
     <p style="font-size:12px;color:var(--text-dim);margin-bottom:10px">Host firewall, fail2ban, console exposure, and TAK Tomcat shielding. Nothing is changed here — these are checks for the readiness report. Deep Tomcat STIG remediation is .57.</p>
     <div id="assertions">Loading…</div>
@@ -88,6 +94,33 @@
     <div class="card-title">Audit log (W3) — local, who/what/when</div>
     <p style="font-size:12px;color:var(--text-dim);margin-bottom:10px">Newest first. Off-box immutable shipping with &ge;365-day retention lands in .56; this is the local record.</p>
     <div id="audit-log" class="log-box" style="background:#070a12;border:1px solid var(--border);border-radius:8px;padding:14px 16px;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);max-height:300px;overflow:auto;white-space:pre-wrap">Loading…</div>
+  </div>
+
+  <div class="card" id="offbox-card">
+    <div class="card-title">Off-box audit and logs (W7)</div>
+    <p style="font-size:12px;color:var(--text-dim);margin-bottom:10px">Send the audit trail to a place the box admin cannot change: a syslog server (CEF, TLS by default) or an S3 Object-Lock bucket (kept at least 365 days). Tick the box below to send TAK Server, sign-in, sshd/sudo and fail2ban log lines there too. New lines only: no old history is sent. Passwords and tokens are removed first. Nothing ships in Standard posture.</p>
+    <div style="display:grid;grid-template-columns:150px 1fr;gap:8px 12px;align-items:center;max-width:620px;font-size:12px">
+      <label for="ob-mode">Destination</label>
+      <select id="ob-mode" onchange="obShowMode()"><option value="off">Off (local audit only)</option><option value="syslog">Syslog server (CEF)</option><option value="s3objlock">S3 Object-Lock bucket</option></select>
+      <label class="ob-sys" for="ob-host">Syslog host</label><input class="ob-sys" id="ob-host" type="text" autocomplete="off">
+      <label class="ob-sys" for="ob-port">Syslog port</label><input class="ob-sys" id="ob-port" type="number" min="1" max="65535" value="6514">
+      <label class="ob-sys" for="ob-tls">Use TLS</label><input class="ob-sys" id="ob-tls" type="checkbox" checked style="justify-self:start">
+      <label class="ob-s3" for="ob-endpoint">S3 endpoint (blank = AWS)</label><input class="ob-s3" id="ob-endpoint" type="text" autocomplete="off">
+      <label class="ob-s3" for="ob-region">Region</label><input class="ob-s3" id="ob-region" type="text" placeholder="us-east-1" autocomplete="off">
+      <label class="ob-s3" for="ob-bucket">Bucket</label><input class="ob-s3" id="ob-bucket" type="text" autocomplete="off">
+      <label class="ob-s3" for="ob-prefix">Key prefix</label><input class="ob-s3" id="ob-prefix" type="text" placeholder="infratak-audit" autocomplete="off">
+      <label class="ob-s3" for="ob-ak">Access key</label><input class="ob-s3" id="ob-ak" type="text" autocomplete="off" placeholder="(leave blank to keep saved)">
+      <label class="ob-s3" for="ob-sk">Secret key</label><input class="ob-s3" id="ob-sk" type="password" autocomplete="new-password" placeholder="(leave blank to keep saved)">
+      <label for="ob-ret">Retention (days)</label><input id="ob-ret" type="number" min="365" value="365">
+      <label for="ob-logs">Also send logs</label><span><input id="ob-logs" type="checkbox"> TAK Server, sign-in, sshd/sudo, fail2ban</span>
+    </div>
+    <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn btn-primary" onclick="obSave()">Save</button>
+      <button class="btn" onclick="obTest()">Send test line</button>
+      <button class="btn" onclick="obShipNow()">Ship now</button>
+    </div>
+    <div id="ob-msg" style="margin-top:8px;font-size:12px;color:var(--text-dim)"></div>
+    <div id="ob-status" style="margin-top:10px;font-size:12px;font-family:'JetBrains Mono',monospace;white-space:pre-wrap"></div>
   </div>
 </div>
 <script>
@@ -128,6 +161,50 @@ function renderStatus(d){
 function loadStatus(){
   fetch('/api/hardening/status').then(function(r){return r.json();}).then(renderStatus).catch(function(){document.getElementById('controls').textContent='Failed to load status.';});
 }
+function optRow(btnId,fn,k,title,desc,onText,offDetail){
+  var on=!!k.on;
+  var detail;
+  if(on){detail=k.in_effect?onText:'The switch is on, but the server does not show it in effect. Turn it off and ask your administrator.';}
+  else if(k.available){detail=offDetail;}
+  else{detail='OFF — cannot be turned on: '+esc(k.reason||k.error||'unknown');}
+  var btn;
+  if(on){btn='<button class="btn btn-ghost" id="'+btnId+'" onclick="'+fn+'(false)">Turn off</button>';}
+  else{btn='<button class="btn btn-primary" id="'+btnId+'" onclick="'+fn+'(true)"'+(k.available?'':' disabled')+'>Turn on</button>';}
+  return '<div class="ctl-row"><div class="ctl-health '+(on&&k.in_effect?'pass':'off')+'"></div>'+
+    '<div class="ctl-body"><div class="ctl-title">'+title+'</div><div class="ctl-desc">'+desc+'</div>'+
+    '<div class="ctl-detail">'+detail+'</div></div><div>'+btn+'</div></div>';
+}
+function renderOptions(d){
+  var k=d.ssh_keys_only||{};
+  var p=d.pam_policy||{};
+  var el=document.getElementById('options');
+  el.innerHTML=optRow('keys-only-btn','setKeysOnly',k,'SSH keys only (no password sign-in)',
+    'Turns off password sign-in for SSH. Only SSH keys work. It will not turn on unless an administrator account on this server already has a working key. Sessions that are open stay open. Before you turn it on, open a second terminal and check that you can sign in with your key. The key check reads the key file name from the sshd settings without any Match block, so a Match block that changes the key file is not seen. You can turn it off here, or on the server with the console on port 5001.',
+    'ON — password sign-in is refused; only SSH keys work.','OFF — keys found for: '+esc((k.accounts||[]).join(', ')))+
+  optRow('pam-policy-btn','setPamPolicy',p,'Account lockout and password rules',
+    'Locks an account for '+esc(String(Math.round((p.unlock_seconds||900)/60)))+' minutes after '+esc(String(p.deny||5))+' wrong password tries, and asks for passwords of at least '+esc(String(p.minlen||12))+' characters when a password is changed. It never locks root, and it never blocks an SSH key sign-in. It will not turn on unless an administrator account already has a working SSH key. You can turn it off here, or on the server with the console on port 5001.',
+    'ON — wrong password tries lock the account for a short time.'+(p.password_rules_apply===false?' Password rules do not apply: this server does not check password strength.':''),
+    'OFF — an administrator can sign in with a key: '+esc((p.accounts||[]).join(', ')));
+}
+function loadOptions(){
+  fetch('/api/hardening/options').then(function(r){return r.json();}).then(renderOptions).catch(function(){document.getElementById('options').textContent='Failed to load optional controls.';});
+}
+function setOption(opt,btnId,label,enabled,confirmOn,confirmOff){
+  if(!confirm(enabled?confirmOn:confirmOff))return;
+  var b=document.getElementById(btnId);if(b)b.disabled=true;
+  var msg=document.getElementById('action-msg');msg.textContent='Working…';msg.style.color='var(--text-dim)';
+  fetch('/api/hardening/option',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({option:opt,enabled:enabled})}).then(function(r){return r.json();}).then(function(d){
+    msg.textContent=d.success?('Done — '+label+' is '+(enabled?'on':'off')):('Not changed: '+(d.error||'failed'));
+    msg.style.color=d.success?'var(--green)':'var(--red)';
+    loadOptions();loadAudit();
+  }).catch(function(){msg.textContent='Request failed';msg.style.color='var(--red)';loadOptions();});
+}
+function setKeysOnly(enabled){
+  setOption('ssh_keys_only','keys-only-btn','SSH keys only',enabled,'Turn on SSH keys only? Password sign-in to SSH stops working. Before you do this, open a second terminal and check that you can sign in with your key. Your open session stays open.','Turn off SSH keys only? Password sign-in to SSH works again.');
+}
+function setPamPolicy(enabled){
+  setOption('pam_policy','pam-policy-btn','Account lockout and password rules',enabled,'Turn on account lockout and password rules? Wrong password tries will lock an account for a short time. Root is not locked and SSH keys still work. A locked account cannot use sudo with a password until the time ends. While SSH keys only is off, anyone who can reach SSH on this server can lock an administrator account that uses a password for 15 minutes by sending wrong passwords. Before you do this, open a second terminal and check that you can sign in with your SSH key.','Turn off account lockout and password rules?');
+}
 function loadAssertions(){
   fetch('/api/hardening/assertions').then(function(r){return r.json();}).then(function(d){
     var map={pass:['pass','&#10003;','var(--green)'],fail:['fail','&#10007;','var(--red)'],warn:['off','&#9888;','var(--yellow)'],na:['off','&#8211;','var(--text-dim)']};
@@ -155,10 +232,11 @@ function postFlip(url,confirmMsg){
   document.getElementById('action-log').textContent='';
   fetch(url,{method:'POST',headers:{'Content-Type':'application/json'}}).then(function(r){return r.json();}).then(function(d){
     setBusy(false);
-    msg.textContent=d.success?('Done — posture: '+d.posture):('Error: '+(d.error||'failed'));
-    msg.style.color=d.success?'var(--green)':'var(--red)';
+    var warn=(d.success&&d.warnings&&d.warnings.length)?d.warnings.join(' '):'';
+    msg.textContent=d.success?('Done — posture: '+d.posture+(warn?(' — but '+warn):'')):('Error: '+(d.error||'failed'));
+    msg.style.color=d.success?(warn?'var(--yellow)':'var(--green)'):'var(--red)';
     document.getElementById('action-log').textContent=(d.log||[]).join('\n');
-    loadStatus();loadAssertions();loadAudit();
+    loadStatus();loadOptions();loadAssertions();loadAudit();
   }).catch(function(e){setBusy(false);msg.textContent='Request failed';msg.style.color='var(--red)';});
 }
 function doApply(){postFlip('/api/hardening/apply','Apply HARDENED posture? This enforces the security controls listed above. You can revert at any time, and on-box break-glass recovery always works.');}
@@ -290,6 +368,58 @@ function pollMigrate(n){
     setTimeout(function(){pollMigrate(n+1);},4000);
   });
 }
-loadStatus();loadAssertions();loadAudit();loadBroker();
+function obShowMode(){
+  var m=document.getElementById('ob-mode').value;
+  Array.prototype.forEach.call(document.querySelectorAll('.ob-sys'),function(e){e.style.display=(m==='syslog')?'':'none';});
+  Array.prototype.forEach.call(document.querySelectorAll('.ob-s3'),function(e){e.style.display=(m==='s3objlock')?'':'none';});
+}
+function obMsg(t,bad){var e=document.getElementById('ob-msg');e.textContent=t;e.style.color=bad?'var(--red)':'var(--text-dim)';}
+function obRender(s){
+  var lg=s.logs||{};var out=[];
+  out.push('Audit: '+(s.enabled?'shipping':'not shipping')+' | mode '+s.mode+' | backlog '+s.backlog+' | sent '+s.shipped_total+(s.last_ship_ts?' | last '+s.last_ship_ts:'')+(s.last_error?' | ERROR '+s.last_error:''));
+  if(lg.wanted){
+    out.push('Logs: '+(lg.enabled?'shipping':'waiting (needs Hardened posture, W7 applied and a destination)')+' | sent '+(lg.shipped_total||0)+(lg.last_ship_ts?' | last '+lg.last_ship_ts:'')+(lg.last_error?' | ERROR '+lg.last_error:'')+(lg.paused_full?' | PAUSED: spool full':''));
+    var src=lg.sources||{};
+    Object.keys(src).forEach(function(k){var v=src[k];out.push('  '+k+': '+v.state+(v.state==='ok'?(' ('+v.lines_total+' lines)'):(' - '+(v.note||'')))); });
+  }
+  document.getElementById('ob-status').textContent=out.join('\n');
+}
+function loadOffbox(){
+  fetch('/api/hardening/offbox/status').then(function(r){return r.json();}).then(function(s){
+    document.getElementById('ob-mode').value=s.mode||'off';
+    var sy=s.syslog||{},s3=s.s3||{};
+    document.getElementById('ob-host').value=sy.host||'';document.getElementById('ob-port').value=sy.port||6514;document.getElementById('ob-tls').checked=(sy.tls!==false);
+    document.getElementById('ob-endpoint').value=s3.endpoint||'';document.getElementById('ob-region').value=s3.region||'';
+    document.getElementById('ob-bucket').value=s3.bucket||'';document.getElementById('ob-prefix').value=s3.prefix||'';
+    document.getElementById('ob-ret').value=s.retention_days||365;
+    document.getElementById('ob-logs').checked=!!(s.logs&&s.logs.wanted);
+    obShowMode();obRender(s);
+  }).catch(function(){document.getElementById('ob-status').textContent='Failed to load off-box status.';});
+}
+function obSave(){
+  var m=document.getElementById('ob-mode').value;
+  var body={mode:m,retention_days:parseInt(document.getElementById('ob-ret').value,10)||365,logs:document.getElementById('ob-logs').checked,
+    syslog:{host:document.getElementById('ob-host').value.trim(),port:parseInt(document.getElementById('ob-port').value,10)||6514,tls:document.getElementById('ob-tls').checked},
+    s3:{endpoint:document.getElementById('ob-endpoint').value.trim(),region:document.getElementById('ob-region').value.trim(),bucket:document.getElementById('ob-bucket').value.trim(),
+        prefix:document.getElementById('ob-prefix').value.trim(),access_key:document.getElementById('ob-ak').value.trim(),secret_key:document.getElementById('ob-sk').value}};
+  if(m!=='syslog')delete body.syslog;
+  if(m!=='s3objlock')delete body.s3;
+  if(m==='syslog'&&!body.syslog.host){obMsg('Enter the syslog host.',true);return;}
+  if(m==='s3objlock'&&!body.s3.bucket){obMsg('Enter the bucket.',true);return;}
+  fetch('/api/hardening/offbox/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(function(r){return r.json();}).then(function(d){
+    if(d.error){obMsg(d.error,true);return;}
+    document.getElementById('ob-ak').value='';document.getElementById('ob-sk').value='';
+    obMsg('Saved.');obRender(d.status||{});loadStatus();
+  }).catch(function(){obMsg('Save failed.',true);});
+}
+function obTest(){
+  fetch('/api/hardening/offbox/test',{method:'POST'}).then(function(r){return r.json();}).then(function(d){
+    obMsg(d.success?'Test line sent.':('Test failed: '+(d.error||'unknown')),!d.success);
+  }).catch(function(){obMsg('Test failed.',true);});
+}
+function obShipNow(){
+  fetch('/api/hardening/offbox/ship-now',{method:'POST'}).then(function(r){return r.json();}).then(function(d){obMsg('Flushed.');obRender(d.status||{});}).catch(function(){obMsg('Ship failed.',true);});
+}
+loadStatus();loadOptions();loadAssertions();loadAudit();loadBroker();loadOffbox();
 </script>
 {% endblock %}

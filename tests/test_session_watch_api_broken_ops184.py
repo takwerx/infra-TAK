@@ -41,7 +41,7 @@ HEALTHY = {'data': [
     {'subscriptionUid': 'tls:2', 'username': 'admin', 'clientUid': '', 'ipAddress': '172.21.0.2',
      'groups': [{'name': 'OPS', 'direction': 'IN'}, {'name': 'OPS', 'direction': 'OUT'}]},
     {'subscriptionUid': 'tls:9', 'username': 'takdev-emu', 'clientUid': 'ANDROID-9d5f', 'takClient': 'ATAK-CIV',
-     'ipAddress': '47.153.3.83', 'groups': [{'name': 'TAKDEV-EMU', 'direction': 'IN'}]},
+     'ipAddress': '203.0.113.83', 'groups': [{'name': 'TAKDEV-EMU', 'direction': 'IN'}]},
 ]}
 
 
@@ -66,7 +66,7 @@ def box(tmp_path):
     (stubs / 'ss').write_text(
         '#!/bin/sh\ncase "$*" in\n'
         '  *-ltn*) echo "State Recv-Q Send-Q Local Peer"; echo "LISTEN 0 4096 *:8089 *:*" ;;\n'
-        '  *) echo "Recv-Q Send-Q Local Peer"; echo "0 0 10.0.0.5:8089 47.153.3.83:49844";'
+        '  *) echo "Recv-Q Send-Q Local Peer"; echo "0 0 10.0.0.5:8089 203.0.113.83:49844";'
         ' echo "0 0 10.0.0.5:8089 172.21.0.2:35378" ;;\nesac\n')
     # TAK started long ago (well past the startup grace)
     (stubs / 'systemctl').write_text('#!/bin/sh\necho 1000000\n')

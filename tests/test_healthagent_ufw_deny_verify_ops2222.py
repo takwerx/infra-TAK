@@ -242,11 +242,18 @@ def test_fw_warn_text_picks_out_only_the_warning_lines():
 
 def test_health_agent_deploy_returns_the_warning_with_the_success_message():
     ns = _ns()
+    # The deploy also installs the agent's sign-in token; that part has its own tests, so here
+    # the token, the state check and the file text are plain stand-ins.
     ns.update(os=os, BASE_DIR=str(REPO), load_settings=lambda: {},
               _fedhub_caddy_source_ip=lambda s: CONSOLE,
               _remotedb_host_port_from_tak_settings=lambda: ('db', DB),
               _s1_stage_health_agent=lambda cfg, src: ({}, '/tmp/stage', ''),
-              _module_stage_release=lambda cfg: None)
+              _module_stage_release=lambda cfg: None,
+              _gd_agent_token=lambda create=False: 'x' * 43,
+              _gd_agent_install_lock=__import__('threading').Lock(),
+              _gd_agent_conf_install_sh=lambda: 'true && ',
+              _s1_health_agent_state=lambda cfg: (True, {'installed': False, 'address': ''}, ''),
+              _gd_agent_conf_for=lambda cfg, state, token: '{}')
     exec(compile(_src('_deploy_health_agent_to_server_one'), 'app.py', 'exec'), ns)
     warn = 'FW_WARN: ufw deny rule missing after retry for port(s): 5432'
     ns['_ssh_probe'] = lambda cfg, cmd, timeout=15, stdin_data=None: (True, warn + '\nAGENT_OK')
@@ -258,6 +265,13 @@ def test_health_agent_deploy_returns_the_warning_with_the_success_message():
 
 
 def test_guard_dog_deploy_log_shows_the_warning():
-    """run_guarddog_deploy is too large to run here: check its source calls the helper."""
+    """run_guarddog_deploy is too large to run here: check its source shows the warning.
+    It installs the agent through _deploy_health_agent_to_server_one now (it had its own copy
+    of those steps), and that function puts the firewall warning after a ⚠ in its message
+    (test above). The deploy log prints that part."""
     i = APP.index('Health agent running on Server One')
-    assert '_fw_warn_text(out)' in APP[i:i + 400]
+    after = APP[i:i + 400]
+    assert "if '⚠' in (_gd_ha_msg or '')" in after
+    assert 'plog(f"⚠ Server One firewall: {_gd_ha_msg.split(\'⚠\', 1)[1].strip()}")' in after
+    j = APP.rindex('_gd_ha_ok, _gd_ha_msg = _deploy_health_agent_to_server_one(', 0, i)
+    assert i - j < 400

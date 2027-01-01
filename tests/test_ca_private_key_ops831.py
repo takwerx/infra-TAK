@@ -315,6 +315,7 @@ class _Harness:
             'load_auth': lambda: auth, 'check_password_hash': werk.check_password_hash,
             'stored_hash_unusable': lambda h: '',
             'audit': lambda ev, detail='', **kw: self.audits.append((ev, detail)),
+            '_backup_encryption_prepare': lambda: (None, None),   # ops #2979: no key saved
         }
         for name in NEW_GLOBALS:
             src = _assign(name)

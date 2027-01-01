@@ -733,11 +733,12 @@ def test_deploy_sh_writes_the_backup_file_private():
 def test_deploy_sh_copy_of_latest_json_is_private_and_not_a_symlink_target():
     # ops #2548: latest.json holds the Skydio token; the temp copy in /tmp must be 0600 and fresh
     text = (NR / 'deploy.sh').read_text()
-    i = text.index('/data/config-backups/latest.json /tmp/_nr_latest.json')
+    i = text.index('/data/config-backups/latest.json "$NR_WORK/_nr_latest.json"')
     block = text[i - 400:i + 300]
-    assert 'rm -f /tmp/_nr_latest.json' in block                 # no old file or link at the fixed name
+    # fresh: the run's own new mktemp folder (ops #3018), so no old file or link can be there
+    assert 'NR_WORK="$(mktemp -d /tmp/nr_deploy.XXXXXX)"' in text
     assert '( umask 077;' in block                                # the docker-exec fallback obeys the umask
-    assert 'chmod 600 /tmp/_nr_latest.json' in block
+    assert 'chmod 600 "$NR_WORK/_nr_latest.json"' in block
 
 
 def _nodews_snippet():

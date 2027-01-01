@@ -41,7 +41,7 @@ for Traccar's own font (ops #115, Dec 14, 2026).
 
 The MeshRelay logo: a 128 px copy of `web/logo.png` from
 [RyanR3/MeshRelayServer](https://github.com/RyanR3/MeshRelayServer), supplied by the
-MeshRelay author for the MeshRelay module tile and sidebar link.
+MeshRelay author for the MeshRelay module tile, sidebar link and page header.
 
 ## `uaslog-logo.png`
 

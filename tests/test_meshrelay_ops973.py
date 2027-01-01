@@ -100,6 +100,8 @@ class Box:
             return ['echo', 'active']
         if list(argv)[:3] == ['stat', '-c', '%F']:
             return ['echo', 'regular file']
+        if list(argv)[:3] == ['stat', '-c', '%f']:
+            return ['echo', '8180']      # raw mode: a plain file, 0600
         return ['true']
 
     def read(self, path):
@@ -234,13 +236,64 @@ def test_deploy_stops_a_running_service_before_it_replaces_the_binary(box):
     assert stops and copies and stops[0] < copies[0]
 
 
-def test_rollback_leaves_no_stale_checksum_or_previous_in_the_record(box, monkeypatch):
+def test_rollback_leaves_no_stale_checksum_and_names_what_the_backup_holds(box, monkeypatch):
     box.files[M.CONFIG_PATH] = M.seed_config_text()
     box.settings['meshrelay'] = {'tag': 'v4.6.0', 'arch': 'amd64', 'sha256': 'a' * 64, 'previous': 'v4.5.0'}
     monkeypatch.setattr(M, '_have_backup', lambda: True)
     monkeypatch.setattr(M, '_have_web_backup', lambda: False)
     M.rollback(box.ctx(), plog=box.logs.append)
-    assert box.settings['meshrelay'] == {'tag': 'v4.5.0', 'arch': 'amd64'}
+    assert box.settings['meshrelay'] == {'tag': 'v4.5.0', 'arch': 'amd64', 'previous': 'v4.5.0'}
+
+
+def test_rollback_again_and_after_a_deploy_still_records_what_the_backup_holds(box, monkeypatch):
+    box.files[M.CONFIG_PATH] = M.seed_config_text()
+    box.settings['meshrelay'] = {'tag': 'v4.6.0', 'arch': 'amd64', 'sha256': 'a' * 64, 'previous': 'v4.5.0'}
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    monkeypatch.setattr(M, '_have_web_backup', lambda: False)
+    for _ in range(2):
+        M.rollback(box.ctx(), plog=box.logs.append)
+        assert box.settings['meshrelay']['tag'] == 'v4.5.0'
+    _run_deploy(box)
+    assert box.settings['meshrelay']['tag'] == 'v4.6.0'
+    M.rollback(box.ctx(), plog=box.logs.append)
+    assert box.settings['meshrelay']['tag'] == 'v4.5.0'
+
+
+@pytest.mark.parametrize('record', [{'tag': 'v4.6.0', 'arch': 'amd64', 'sha256': 'a' * 64},
+                                    {'tag': 'v4.6.0', 'arch': 'amd64', 'previous': ''}, {}])
+def test_rollback_with_no_recorded_previous_never_keeps_the_newer_tag(box, monkeypatch, record):
+    box.files[M.CONFIG_PATH] = M.seed_config_text()
+    box.settings['meshrelay'] = record
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    monkeypatch.setattr(M, '_have_web_backup', lambda: False)
+    M.rollback(box.ctx(), plog=box.logs.append)
+    tag = box.settings['meshrelay']['tag']
+    assert tag == M.UNKNOWN_TAG and 'sha256' not in box.settings['meshrelay']
+    assert ('meshrelay_rollback', 'tag=unknown') in box.audits
+    assert not (M.access_for_everyone(tag) or M.setup_page_ok(box.settings, tag) or M.enroll_page_ok(box.settings, tag)
+                or M.directory_version_ok(box.settings, tag))
+    # the way out: the page offers Update, and it works
+    assert M.get_version_info(box.ctx())['update_available'] is True
+    assert M.update(box.ctx(), plog=box.logs.append)['success'] is True
+    assert box.settings['meshrelay']['tag'] == 'v4.6.0' and box.settings['meshrelay']['previous'] == M.UNKNOWN_TAG
+
+
+def test_a_rollback_that_cannot_start_the_service_has_already_recorded_the_older_version(box, monkeypatch):
+    box.files[M.CONFIG_PATH] = M.seed_config_text()
+    box.settings['meshrelay'] = {'tag': 'v4.6.0', 'arch': 'amd64', 'previous': 'v4.5.0'}
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    monkeypatch.setattr(M, '_have_web_backup', lambda: False)
+    real = M._priv
+
+    def priv(ctx, argv, **k):
+        if list(argv) == ['systemctl', 'start', M.UNIT]:
+            raise RuntimeError('refused')
+        return real(ctx, argv, **k)
+
+    monkeypatch.setattr(M, '_priv', priv)
+    with pytest.raises(RuntimeError):
+        M.rollback(box.ctx(), plog=box.logs.append)
+    assert box.settings['meshrelay']['tag'] == 'v4.5.0'
 
 
 def test_rollback_after_a_second_deploy_still_records_the_version_the_backup_holds(box, monkeypatch):
@@ -254,6 +307,58 @@ def test_rollback_after_a_second_deploy_still_records_the_version_the_backup_hol
     monkeypatch.setattr(M, '_have_web_backup', lambda: False)
     _run_deploy(box)                       # second Deploy on the same pinned tag; the backup folder is untouched
     assert box.settings['meshrelay']['tag'] == 'v4.6.0'
+    M.rollback(box.ctx(), plog=box.logs.append)
+    assert box.settings['meshrelay']['tag'] == 'v4.5.0'
+
+
+def _fail_update(b, monkeypatch, how):
+    """Run an Update to the pin (v4.6.0) that fails: at the health check, at the start after the
+    swap, or while the backup is made (before the swap)."""
+    c, real = b.ctx(), M._priv
+    failed = []
+
+    def priv(ctx, argv, **k):
+        at = {'start': ['systemctl', 'start', M.UNIT],
+              'backup': ['cp', M.BIN_PATH, M.BACKUP_DIR + '/ptt-server']}.get(how)
+        if list(argv) == at and not failed:
+            failed.append(1)
+            raise RuntimeError('refused')
+        return real(ctx, argv, **k)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(M, '_priv', priv)
+        if how == 'health':
+            mp.setattr(M, 'health', lambda ctx: (False, 'no answer'))
+        r = M.update(c, plog=b.logs.append)
+    assert r['success'] is False and (failed or how == 'health')
+
+
+@pytest.mark.parametrize('how', ['health', 'start', 'backup'])
+@pytest.mark.parametrize('before', [{'previous': 'v4.4.0'}, {}], ids=['updated before', 'first update'])
+def test_a_failed_update_leaves_the_running_version_in_the_record(box, monkeypatch, how, before):
+    """The failed Update has replaced the backup with the running v4.5.0. The record must still say
+    v4.5.0, not the v4.4.0 of the backup before it, also after a click on Rollback."""
+    box.files[M.CONFIG_PATH] = M.seed_config_text()
+    box.settings['meshrelay'] = dict({'tag': 'v4.5.0', 'arch': 'amd64', 'sha256': 'b' * 64}, **before)
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    monkeypatch.setattr(M, '_have_web_backup', lambda: True)
+    want = {'tag': 'v4.5.0', 'arch': 'amd64', 'sha256': 'b' * 64, 'previous': 'v4.5.0'}
+    _fail_update(box, monkeypatch, how)
+    assert box.settings['meshrelay'] == want
+    if how != 'backup':
+        assert ('meshrelay_rollback', 'tag=v4.5.0') in box.audits
+    M.rollback(box.ctx(), plog=box.logs.append)
+    assert box.settings['meshrelay'] == want
+
+
+def test_an_update_that_works_after_a_failed_one_can_be_rolled_back(box, monkeypatch):
+    box.files[M.CONFIG_PATH] = M.seed_config_text()
+    box.settings['meshrelay'] = {'tag': 'v4.5.0', 'arch': 'amd64', 'previous': 'v4.4.0'}
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    monkeypatch.setattr(M, '_have_web_backup', lambda: True)
+    _fail_update(box, monkeypatch, 'health')
+    assert M.update(box.ctx(), plog=box.logs.append)['success'] is True
+    assert box.settings['meshrelay']['tag'] == 'v4.6.0' and box.settings['meshrelay']['previous'] == 'v4.5.0'
     M.rollback(box.ctx(), plog=box.logs.append)
     assert box.settings['meshrelay']['tag'] == 'v4.5.0'
 
@@ -748,16 +853,16 @@ def test_an_empty_pin_fails_closed():
     assert M.pin_problem(empty) != ''
 
 
-def test_the_shipped_pin_is_ryans_public_v4200_with_the_hashes_of_its_files():
+def test_the_shipped_pin_is_ryans_public_v4260_with_the_hashes_of_its_files():
     """The values come from files downloaded from the public release and equal its
-    SHA256SUMS and the GitHub digests (ops #2484, Mon Dec 21, 2026). A drifted value would refuse every install."""
-    assert M.RELEASE['tag'] == 'v4.20.0'
+    SHA256SUMS and the GitHub digests (Thu Dec 31, 2026). A drifted value would refuse every install."""
+    assert M.RELEASE['tag'] == 'v4.26.0'
     assert M.RELEASE['assets']['amd64'] == (
-        'ptt-server-linux', 'a54fbdfe0e537dcfd0a24c95f566cc618af0b360f3bb0ec153a0536c976018bf')
+        'ptt-server-linux', 'ccbc7ad5e19e47e0ceb2095ee7ae1dead235ba98f01ffbc0b9e85bd847e0489c')
     assert M.RELEASE['assets']['arm64'] == (
-        'ptt-server-linux-arm64', '30ca5fc155a41f507f55890797065ed25df2efffe6329102af28c1041648dfce')
+        'ptt-server-linux-arm64', '766236a2f7d9c9c79cbac2a9f67ee9571df75270af7a903aab7d216bdb7dfbaf')
     assert M.RELEASE['web'] == (
-        'web.tar.gz', 'b4128d1f077c143e985d1d3aee69b496bf6371355cdfd1bfa61532936e321eaf')
+        'web.tar.gz', '953d57d5bdb58405efa1d9a65e768d4a0d1f1f1e00d98950dbd00be3598ed584')
     assert M.pin_problem(arch='amd64') == '' and M.pin_problem(arch='arm64') == ''
 
 
@@ -917,6 +1022,7 @@ def test_data_files_are_owner_only_and_the_folder_is_700(box):
     assert ['chmod', '700', M.DATA_DIR] in cmds
     assert ['chmod', '600', M.CONFIG_PATH] in cmds
     assert ['chmod', '600', M.DATA_DIR + '/tak_connections.json'] in cmds
+    assert ['chmod', '600', M.DATA_DIR + '/adhoc_groups.json'] in cmds
     assert ['chown', '-h', '-R', 'ptt:ptt', M.DATA_DIR] in cmds
     assert ['chown', 'root:root', M.BIN_PATH] in cmds
 
@@ -1605,6 +1711,35 @@ def test_a_missing_account_file_is_skipped(cbox):
     assert M.update(cbox.ctx(), plog=cbox.logs.append)['success'] is True
     saved = [m for m in cbox.logs if 'saved for a rollback' in m][0]
     assert 'users.json' in saved and 'agencies.json' not in saved
+
+
+def test_the_groups_made_in_the_app_are_saved_with_the_accounts_they_name(cbox, monkeypatch):
+    """v4.26.0 keeps the groups in adhoc_groups.json. Its members are accounts of users.json."""
+    groups = f'{M.DATA_DIR}/adhoc_groups.json'
+    copy = f'{M.DATA_BACKUP}/adhoc_groups.json'
+    cbox.settings['meshrelay'] = {'tag': 'v4.26.0', 'arch': 'amd64'}
+    monkeypatch.setitem(M.RELEASE, 'tag', 'v4.99.0')
+    assert M.update(cbox.ctx(), plog=cbox.logs.append)['success'] is True, cbox.logs
+    assert ['cp', '-P', groups, copy] in cbox.cmds()
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    M.rollback(cbox.ctx(), plog=cbox.logs.append)
+    assert ['mv', '-f', f'{M.DATA_DIR}/.adhoc_groups.json.restore', groups] in cbox.cmds()
+
+
+def test_an_update_from_a_release_without_the_groups_file_works_and_its_rollback_leaves_the_new_file(cbox, monkeypatch):
+    """v4.25.1 has no adhoc_groups.json. The update skips it, and a Rollback does not touch the one that
+    v4.26.0 made meanwhile (v4.25.1 does not read it)."""
+    groups = f'{M.DATA_DIR}/adhoc_groups.json'
+    cbox.kinds = {groups: 'missing', f'{M.DATA_BACKUP}/adhoc_groups.json': 'missing'}
+    cbox.settings['meshrelay'] = {'tag': 'v4.25.1', 'arch': 'amd64'}
+    monkeypatch.setitem(M.RELEASE, 'tag', 'v4.26.0')
+    assert M.update(cbox.ctx(), plog=cbox.logs.append)['success'] is True, cbox.logs
+    cbox.kinds.pop(groups)
+    monkeypatch.setattr(M, '_have_backup', lambda: True)
+    M.rollback(cbox.ctx(), plog=cbox.logs.append)
+    assert cbox.settings['meshrelay']['tag'] == 'v4.25.1'
+    assert not [e for e in cbox.cmds() if e[0] in ('cp', 'mv', 'rm') and groups in e]
+    assert ['mv', '-f', f'{M.DATA_DIR}/.users.json.restore', f'{M.DATA_DIR}/users.json'] in cbox.cmds()
 
 
 @pytest.mark.parametrize('kind', ['symbolic link', 'denied', 'directory'])
