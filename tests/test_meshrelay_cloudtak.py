@@ -674,6 +674,50 @@ def test_the_directory_and_sign_on_edits_keep_our_two_lines():
         '\n'.join(M.console_origins_env_lines(ORIGIN, [])) + '\n', '')
 
 
+def _redeploy(b):
+    M.deploy(b.ctx(), {'running': True, 'complete': False, 'error': False, 'log': []}, {})
+
+
+@pytest.fixture
+def deploy_rig(rig, monkeypatch):
+    """The fake box pins an older release than v4.26.0 (the one the setting needs). Deploy
+    here runs on that pin, so the setting's minimum follows it. Everything else is the real code."""
+    monkeypatch.setattr(M, 'CLOUDTAK_MIN_MESHRELAY', G.NOW)
+    return lambda **kw: rig(tag=G.NOW, **kw)
+
+
+def test_a_deploy_run_again_keeps_our_origin_line_while_the_setting_is_on(deploy_rig):
+    """Found by reading Deploy and confirmed on a real box: it builds the unit from scratch, so the
+    line went while the setting stayed on."""
+    b = deploy_rig(**ON)
+    assert M.unit_origins_state(b.unit_now) == 'none'
+    _redeploy(b)
+    assert b.settings['meshrelay']['tag'] == G.NOW
+    assert M.unit_origins_state(b.unit_now) == 'ours'
+    assert 'Environment=MESHRELAY_CONSOLE_ORIGINS=' + ORIGIN in b.unit_now.split('\n')
+
+
+def test_a_deploy_run_again_keeps_the_operators_origins_from_config_json(deploy_rig):
+    b = deploy_rig(**ON)
+    b.files[M.CONFIG_PATH] = _config(['https://ops.example.org'])
+    _redeploy(b)
+    line = [l for l in b.unit_now.split('\n') if l.startswith('Environment=' + M.ORIGINS_ENV + '=')]
+    assert len(line) == 1 and line[0].split('=', 2)[2].split(',') == ['https://ops.example.org', ORIGIN]
+
+
+def test_a_deploy_with_the_setting_off_adds_no_origin_line(deploy_rig):
+    b = deploy_rig()
+    _redeploy(b)
+    assert M.unit_origins_state(b.unit_now) == 'none' and b.settings['meshrelay']['tag'] == G.NOW
+
+
+def test_a_deploy_goes_on_when_the_origin_line_cannot_be_planned(deploy_rig):
+    b = deploy_rig(**ON)
+    b.ctx()['cloudtak_info'] = lambda slow=False: (_ for _ in ()).throw(RuntimeError('boom'))
+    _redeploy(b)
+    assert b.settings['meshrelay']['tag'] == G.NOW and M.unit_origins_state(b.unit_now) == 'none'
+
+
 # ── uninstall ─────────────────────────────────────────────────────────────────────────
 
 def test_uninstall_forgets_the_setting_and_tells_cloudtak(rig):

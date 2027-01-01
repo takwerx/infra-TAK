@@ -875,6 +875,27 @@ def _restart_and_check(ctx, plog):
     return False, why
 
 
+def unit_for_deploy(ctx, text, tag, plog):
+    """`text` is the fresh unit Deploy is about to write. When "Show MeshRelay inside CloudTAK" is on,
+    put our console-origins line back into it: Deploy builds the unit from scratch, and without this
+    the setting would stay on while MeshRelay stopped listing CloudTAK. Never raises: a problem is
+    logged and the unit goes out as it was."""
+    try:
+        settings = ctx['load_settings']()
+        if not cloudtak_on(settings):
+            return text
+        plan = _cloudtak_plan(ctx, settings, tag, ctx['cloudtak_info']())
+        if plan['problem']:
+            plog('⚠ Show MeshRelay inside CloudTAK is on, but the origin line was not added: %s' % plan['problem'])
+            return text
+        new = unit_with_console_origins(text, console_origins_env_lines(plan['origin'], plan['file_origins']))
+        return text if new is None else new
+    except Exception as e:
+        _LOG.error('MeshRelay deploy: CloudTAK origin line not added: %s', e, exc_info=True)
+        plog('⚠ The CloudTAK origin line could not be added to the unit. The console log has the details.')
+        return text
+
+
 def _write_origins_unit(ctx, old, new, plog):
     """Write `new` as the unit and restart. On a failed health check, put `old` back. (ok, problem)."""
     ctx['_write_priv'](UNIT_PATH, new, perm=0o644)
@@ -2341,10 +2362,10 @@ def deploy(ctx, job, params):
         plog("📡 Step 4/7 — Service")
         directory = directory_setup(ctx, plog, RELEASE['tag'])
         oidc = oidc_setup(ctx, plog, RELEASE['tag'])
-        ctx['_write_priv'](UNIT_PATH, unit_text(_selinux_enforcing(),
-                                                transcribe_env=not config_sets_transcribe_dir(read_config(ctx)),
-                                                directory=directory, oidc=oidc),
-                           perm=0o644)
+        fresh_unit = unit_text(_selinux_enforcing(),
+                               transcribe_env=not config_sets_transcribe_dir(read_config(ctx)),
+                               directory=directory, oidc=oidc)
+        ctx['_write_priv'](UNIT_PATH, unit_for_deploy(ctx, fresh_unit, RELEASE['tag'], plog), perm=0o644)
         _priv(ctx, ['systemctl', 'daemon-reload'])
         _priv(ctx, ['systemctl', 'enable', UNIT])
         plog("📡 Step 5/7 — Firewall")
