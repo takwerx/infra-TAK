@@ -585,6 +585,29 @@ def test_journal_query_names_the_program_not_only_the_label(tmp_path):
     assert '_COMM=sshd' in seen[0] and '_COMM=sudo' in seen[0] and 'SYSLOG_IDENTIFIER=sshd' in seen[0]
 
 
+def test_journal_query_finds_sshd_session_of_openssh_9_8_and_later(tmp_path):
+    # Real box, Thu Dec 31, 2026: Rocky 9.9 (OpenSSH 9.9) logs every login as sshd-session, so a query
+    # for "sshd" alone returned no ssh entry at all.
+    seen = []
+    c = _collector(tmp_path, {'ssh_sudo': (str(tmp_path / 'none.log'), offbox_logs.filter_auth, True)},
+                   run_cmd=lambda argv: seen.append(argv) or '')
+    c.collect_once()
+    for n in ('sshd-session', 'sshd-auth'):
+        assert 'SYSLOG_IDENTIFIER=' + n in seen[0] and '_COMM=' + n in seen[0]
+
+
+def test_journal_reply_is_small_and_bounded(tmp_path):
+    cur_line = json.dumps({'__CURSOR': 's=1', 'MESSAGE': 'x', 'SYSLOG_IDENTIFIER': 'sudo'})
+    seen = []
+    c = _collector(tmp_path, {'ssh_sudo': (str(tmp_path / 'none.log'), offbox_logs.filter_auth, True)},
+                   run_cmd=lambda argv: seen.append(argv) or cur_line)
+    c.collect_once()
+    c.collect_once()
+    argv = seen[1]
+    assert '--output-fields=MESSAGE,SYSLOG_IDENTIFIER' in argv
+    assert argv[argv.index('-n') + 1] == str(offbox_logs.JOURNAL_LINES) and offbox_logs.JOURNAL_LINES <= 500
+
+
 def test_config_route_reads_logs_flag_strictly_and_checks_the_port(tmp_path):
     flask = pytest.importorskip('flask')
     h = {'posture': 'hardened', 'applied': {}, 'offbox_config': {}}

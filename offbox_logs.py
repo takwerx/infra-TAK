@@ -202,15 +202,21 @@ def read_new(path, st, max_bytes=READ_BYTES, max_lines=READ_LINES):
     return lines, {'inode': ino, 'offset': off + used}, 'ok'
 
 
+JOURNAL_LINES = 500         # one journal reply stays far below the broker's 32 MiB cap (a journal line is up to 48 KiB)
+# OpenSSH 9.8 and later log as sshd-session (and 10.x as sshd-auth): Rocky 9.9 on nuc, Ubuntu 25.04 and later.
+# Found on nuc on Thu Dec 31, 2026: the query with only "sshd" returned no ssh entry at all.
+_SSH_NAMES = ('sshd', 'sshd-session', 'sshd-auth')
+
+
 def read_journal(run_cmd, st, max_lines=READ_LINES):
     """New sshd and sudo journal entries after the saved cursor. `run_cmd(argv)` returns the
     command output as text (the console passes its broker-aware runner).
     First look: take only the cursor of the newest entry, send nothing (no history)."""
-    base = ['journalctl', '--no-pager', '-o', 'json',
-            'SYSLOG_IDENTIFIER=sshd', 'SYSLOG_IDENTIFIER=sudo',
-            '_COMM=sshd', '_COMM=sshd-session', '_COMM=sudo']
+    base = ['journalctl', '--no-pager', '-o', 'json', '--output-fields=MESSAGE,SYSLOG_IDENTIFIER']
+    base += ['SYSLOG_IDENTIFIER=' + n for n in _SSH_NAMES + ('sudo',)]
+    base += ['_COMM=' + n for n in _SSH_NAMES + ('sudo',)]
     cur = (st or {}).get('cursor')
-    argv = base + (['--after-cursor', cur, '-n', str(max_lines)] if cur else ['-n', '1'])
+    argv = base + (['--after-cursor', cur, '-n', str(min(max_lines, JOURNAL_LINES))] if cur else ['-n', '1'])
     out = (run_cmd(argv) or '').strip()
     if out and not out.startswith('{'):
         return [], st, 'unreadable'         # error text, not journal entries
