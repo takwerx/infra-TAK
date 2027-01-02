@@ -3315,8 +3315,18 @@ AUTHENTIK_REDIS_IMAGE = 'docker.io/library/redis:8.12.2-alpine'
 # is on Docker Hub for amd64, arm and arm64. Dashboard v2.101.0 is the newest tag. Rollback: re-pin the dev
 # pair to 0.84.1 / v2.100.0; the pin-restore heal converges boxes back, and 0.84.1 on a 0.85-migrated
 # store is a T&E row (ops #2197).
-NETBIRD_SERVER_DEV_IMAGE = "netbirdio/netbird-server:0.85.1"  # UNDER TRIAL (ops #427, #819, #1088, #1522, #2197)
-NETBIRD_DASHBOARD_DEV_IMAGE = "netbirdio/dashboard:v2.101.0"
+# ops #2197 (second step): 0.86.1 / v2.104.0 UNDER TRIAL on dev (T&E only, not promoted; 0.85.1 / v2.101.0,
+# shipped in v10.5.2-alpha, stays the fallback). Upstream compare v0.85.1...v0.86.1 (read Fri Jan 1, 2027):
+# the server makes two new tables (exit nodes and exit-node peers) and one new account-settings column
+# (peer_login_select_account_enabled, default false) on first start; 0.85.1 on that store is a T&E row.
+# Security: reverse-proxy header auth now limits failed credential attempts (a NetBird proxy service we do
+# not deploy); a Management panic on the first peer sync with no CredentialsTTL is fixed. The Traefik
+# v3.7.23 note is for NetBird's own installers; we front NetBird with Caddy. No port, env or compose change.
+# Opt-in only, left off: NB_RELAY_FORCE_PQ_CONN (locks out clients older than 0.60.3) and the post-quantum
+# pre-shared key. Images are on Docker Hub for amd64, arm and arm64. Rollback: re-pin the dev pair to
+# 0.85.1 / v2.101.0 (ops #2197).
+NETBIRD_SERVER_DEV_IMAGE = "netbirdio/netbird-server:0.86.1"  # UNDER TRIAL (ops #427, #819, #1088, #1522, #2197)
+NETBIRD_DASHBOARD_DEV_IMAGE = "netbirdio/dashboard:v2.104.0"
 
 
 def _get_netbird_target_images(settings=None):
