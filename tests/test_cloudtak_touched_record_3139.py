@@ -33,6 +33,8 @@ import subprocess
 
 import pytest
 
+import app_ns
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
@@ -45,14 +47,10 @@ pytestmark = pytest.mark.skipif(not shutil.which('git'), reason='git not install
 
 
 def _load(ssh=None):
-    src = ''.join(ast.get_source_segment(APP, n) + '\n\n' for n in TREE.body
-                  if (isinstance(n, ast.FunctionDef) and n.name in NAMES)
-                  or (isinstance(n, ast.Assign) and any(getattr(t, 'id', '') in NAMES for t in n.targets)))
-    ns = {'os': os, 'subprocess': subprocess, 'shlex': shlex}
+    stubs = {'os': os, 'subprocess': subprocess, 'shlex': shlex}
     if ssh is not None:
-        ns['_ssh_probe'] = ssh
-    exec(compile(src, 'app.py', 'exec'), ns)
-    return ns
+        stubs['_ssh_probe'] = ssh
+    return app_ns.load(*NAMES, **stubs)
 
 
 FILES = ('docker-compose.yml', 'tasks/pmtiles/Dockerfile.compose', 'tasks/events/Dockerfile',
