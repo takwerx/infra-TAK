@@ -66,6 +66,8 @@ class Box:
             '_read_priv': self._read_priv, '_write_priv': self._write_priv,
             '_read_coreconfig': self._read_coreconfig,
             '_tak_is_container': lambda: self.container,
+            # ops #3065: the config reader asks for the install method when a split / external mode is saved
+            '_tak_install_method': lambda: 'container' if self.container else 'native',
         }
         for name in FUNCS:
             exec(compile(_fn(name), f'app.py:{name}', 'exec'), ns)
