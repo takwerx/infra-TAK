@@ -38,7 +38,7 @@ TREE = ast.parse(APP)
 
 NAMES = ('_CT_STRICT_SECURITY_VERSION', '_CT_PLUGIN_ROUTES_SCAN_SH', '_cloudtak_version_tuple',
          '_cloudtak_plugin_routes_without_security', '_cloudtak_plugin_security_blockers',
-         '_cloudtak_plugin_blocker_lines', '_CT_PLUGIN_MARKETPLACE_NAMES', '_cloudtak_plugin_in_marketplace_copy',
+         '_cloudtak_plugin_blocker_lines', '_CT_PLUGIN_MARKETPLACE_NAMES', '_CT_PLUGIN_DISPLAY_NAMES', '_cloudtak_plugin_in_marketplace_copy',
          # the route-block rule (second change on ops #1523, Dec 24): absent from the first guard
          '_CT_PLUGIN_ROUTE_RE', '_CT_PLUGIN_HELPER_DEF_RE', '_CT_PLUGIN_SPREAD_RE',
          '_CT_PLUGIN_ROUTES_SCAN_AWK', '_cloudtak_plugin_file_lacks_security')
@@ -159,6 +159,28 @@ def test_plugin_not_from_marketplace_gets_its_own_line_ops2943(tmp_path):
     (copy / 'plugin-hazcmdr.ts').write_text(OLD_STYLE)
     lines = ns['_cloudtak_plugin_blocker_lines'](['hazcmdr'], 'v14.21.10', str(ct))
     assert len(lines) == 2 and 'did not come from' not in ' '.join(lines)
+
+
+def test_proof_qpd_is_named_quick_point_dropper_ops3139(tmp_path):
+    """ops #3139 (infra-TAK #1407). Red on base: the dialog said only `qpd`, a name the operator cannot find in the
+    Marketplace (it lists "Quick Point Dropper"). The words change, the path does not: a qpd put in by hand
+    still gets the 'did not come from the Marketplace' line."""
+    ns = _load()
+    # names only (remote CloudTAK: no directory to look in)
+    txt = ' '.join(ns['_cloudtak_plugin_blocker_lines'](['qpd'], 'v14.21.10'))
+    assert 'Quick Point Dropper (qpd)' in txt and 'Queue All Updates' in txt
+    # a qpd the Marketplace installed keeps the Marketplace line
+    ct = pathlib.Path(_tree(tmp_path, {'plugin-qpd.ts': OLD_STYLE}))
+    copy = ct / 'cloudtak-marketplace-plugins' / 'quick-point-dropper' / 'core-integration' / 'api' / 'stateless' / 'routes'
+    copy.mkdir(parents=True)
+    (copy / 'plugin-qpd.ts').write_text(OLD_STYLE)
+    lines = ns['_cloudtak_plugin_blocker_lines'](['qpd'], 'v14.21.10', str(ct))
+    assert len(lines) == 2 and 'Quick Point Dropper (qpd)' in lines[0] and 'did not come from' not in ' '.join(lines)
+    # a qpd put in by hand is still told to update the way it was installed
+    (copy / 'plugin-qpd.ts').unlink()
+    lines = ns['_cloudtak_plugin_blocker_lines'](['qpd'], 'v14.21.10', str(ct))
+    assert len(lines) == 2 and 'Quick Point Dropper (qpd) did not come from the Marketplace' in lines[1]
+    assert 'Queue All Updates' not in ' '.join(lines)
 
 
 @pytest.mark.skipif(not shutil.which('grep'), reason='grep not installed')

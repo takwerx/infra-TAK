@@ -4,6 +4,35 @@ All notable changes to infra-TAK, newest first. Each entry opens with a plain-la
 
 Back to the [README](README.md).
 
+## v10.5.2-alpha — 2027-01-01 — TAK Server updates with an RDS or Azure database, CloudTAK security fixes, a TAK UAS Log module, and Guard Dog maintenance mode
+
+**Headline: TAK Server updates work with an RDS or Azure database. CloudTAK security fixes. A new TAK UAS Log module. Guard Dog maintenance mode, and relay, video and Authentik fixes. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.5.2-alpha))
+
+**Security.**
+- CloudTAK 14.21.10 fixes a Basemap XSS, a Docker Compose SSRF and private-address video. PgBouncer for Authentik moves to 1.26.2.
+- Hardened mode turns off the kernel `tls` module (CVE-2026-145930). Tighter file handling for TAK Server, Federation Hub, certificate renewal and snapshot files.
+
+**TAK Server and database.**
+- The TAK Server update reads and updates an RDS or Azure database. It warns first if the Azure extension list is too short.
+- Certificate names are right when `[ server ]` is not the last section (#1190). The certificate screen has clearer messages. A two-server core keeps its database root certificate.
+- Federation Hub local deploy and update work with a non-root console.
+
+**CloudTAK, plugins and video.**
+- CloudTAK Update stops when a plugin would block startup, and names the plugin. TAK UAS Log is a new Marketplace module for drone flight logs.
+- Node-RED deploy and rollback keep flows and saved passwords. MeshRelay v4.20.0.
+- MediaMTX keeps your own login rules. Go Live streams show in stand-alone MediaMTX Active Streams.
+
+**Relay and firewall.**
+- On a shared relay, box 2 and later get the real client address. Relay return routes work on Rocky and RHEL 9. Press Update Relay once.
+- The Firewall page has an optional comment for each port you open (#1067).
+
+**Authentik, TAK Portal and Guard Dog.**
+- Remote Authentik LDAP sign-in works without DNS or a certificate. TAK Portal Update tries again when GitHub is busy.
+- Guard Dog has a maintenance mode with an end time (#1108), lets a slow Authentik finish its start (#1099), checks the whole TAK Portal stack (#1102), heals a stale container task (#1103), and does less work when the CPU is overloaded (#1104).
+
+**Console.**
+- A sidebar status bar shows upgrade progress. The phone layout has larger buttons. Ubuntu 24.04 LTS is listed as supported.
+
 ## v10.5.1-alpha — 2026-12-18 — The TAK Server 5.9 update now finishes on boxes that moved from PostgreSQL 15 to 18
 
 **Headline: The TAK Server 5.9 update now finishes on boxes that moved from PostgreSQL 15 to 18. Update from the Console page, Update Now.** ([Release notes](https://github.com/takwerx/infra-TAK/releases/tag/v10.5.1-alpha))

@@ -263,7 +263,8 @@ def _wait_ns(**extra):
     ns = {'os': _real_os, 'time': types.SimpleNamespace(sleep=lambda s: None, time=lambda: 0),
           'subprocess': subprocess, 're': re}
     ns.update(extra)
-    _load(['_TAK_FIRST_START_EXTRA_WAIT_S', '_tak_first_start_ok', '_tak_first_start_facts',
+    _load(['_TAK_FIRST_START_EXTRA_WAIT_S', '_TAK_CONFIG_CONSOLE_LOG', '_TAK_IGNITE_RACE_MARK',
+           '_tak_first_start_lost_ignite_race', '_tak_first_start_ok', '_tak_first_start_facts',
            '_tak_wait_first_start'], ns)
     return ns
 
@@ -343,7 +344,7 @@ def test_deploy_pins_before_the_first_start_and_stops_when_tak_did_not_start():
     pin = src.index('_tak_deploy_pin_jvm(pkg, log_step)')
     step5 = src.index('Step 5/9: Starting TAK Server')
     start = src.index("run_cmd('systemctl start takserver', \"Starting TAK Server...\")")
-    wait = src.index('_tak_wait_first_start(log_step)')
+    wait = src.index('_tak_wait_first_start(')
     started = src.index('✓ TAK Server started')
     assert pin < step5 < start < wait < started
     block = src[wait:started]
