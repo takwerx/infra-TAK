@@ -24,14 +24,13 @@ authentik/stages/password/models.py PasswordDevice) and leaves the user column e
 the watch never saw a change, the flush never ran and the OLD password kept signing in
 (fi-20270102-075847: old password accepted 240 s after the change).
 
-These tests run the REAL function, cut out of app.py, against a REAL Postgres (a scratch cluster
+These tests run the REAL function, loaded from app.py with tests/app_ns.py, against a REAL Postgres (a scratch cluster
 built with initdb) that holds each layout:
   old      2026.8.x  password_change_date is a column of authentik_core_user, no device table
   new      2026.11.x device table holds the date, the user column exists and is empty
   dropped  later     device table holds the date, the user column is gone
 """
 
-import ast
 import json
 import os
 import pathlib
@@ -43,16 +42,9 @@ import types
 
 import pytest
 
-from test_enroll_race_outpost_refresh import base  # noqa: F401  (same import path setup as the sibling tests)
+import app_ns
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-APP = (REPO / 'app.py').read_text(encoding='utf-8')
-_TREE = ast.parse(APP)
-
-
-def _src(name):
-    return next(ast.get_source_segment(APP, n) for n in _TREE.body
-                if isinstance(n, ast.FunctionDef) and n.name == name)
 
 
 def _pg_bin():
@@ -147,23 +139,20 @@ def snapshot_fn(cluster, layout, calls=None):
         assert cmd[:4] == ['docker', 'exec', 'authentik-postgresql-1', 'psql'], cmd
         r = cluster.psql(layout, *cmd[4 + 4:])       # drop: docker exec NAME psql -U authentik -d authentik
         return types.SimpleNamespace(returncode=r.returncode, stdout=r.stdout, stderr=r.stderr)
-    ns = {
-        'subprocess': types.SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired,
-                                            DEVNULL=subprocess.DEVNULL),
-        'json': json, 'shlex': shlex,
-        '_sudo_wrap': lambda c: list(c),
-        '_broker_env_for': lambda t: {},
-        '_remote_authentik_cfg': lambda: None,
-        '_module_run_root': None,
-    }
-    exec(compile(_src('_ak_user_credential_snapshot'), 'app.py:snap', 'exec'), ns)
+    ns = app_ns.load(
+        '_ak_user_credential_snapshot',
+        subprocess=types.SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired,
+                                         DEVNULL=subprocess.DEVNULL),
+        json=json, shlex=shlex,
+        _sudo_wrap=lambda c: list(c),
+        _broker_env_for=lambda t: {},
+        _remote_authentik_cfg=lambda: None,
+        _module_run_root=None)
     return ns['_ak_user_credential_snapshot']
 
 
 def changed_users_fn():
-    ns = {}
-    exec(compile(_src('_ak_ldap_cache_changed_users'), 'app.py:changed', 'exec'), ns)
-    return ns['_ak_ldap_cache_changed_users']
+    return app_ns.load('_ak_ldap_cache_changed_users', json=json, shlex=shlex)['_ak_ldap_cache_changed_users']
 
 
 def set_password_date(cluster, layout, user, when):
@@ -225,8 +214,20 @@ def test_one_read_per_tick_on_every_layout(cluster, layout):
 # ---- no database needed: the query text ------------------------------------------------------
 
 def test_the_query_reads_the_password_device_table_and_reaches_the_user_column_only_through_json():
-    src = _src('_ak_user_credential_snapshot')
-    sql = src.split('sql = (', 1)[1].split('ak_cfg = ', 1)[0]
+    sent = []
+
+    def run(cmd, **kw):
+        sent.append(list(cmd))
+        return types.SimpleNamespace(returncode=0, stdout='{}\n', stderr='')
+    ns = app_ns.load(
+        '_ak_user_credential_snapshot',
+        subprocess=types.SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired, DEVNULL=subprocess.DEVNULL),
+        json=json, shlex=shlex, _sudo_wrap=lambda c: list(c), _broker_env_for=lambda t: {},
+        _remote_authentik_cfg=lambda: None, _module_run_root=None)
+    assert ns['_ak_user_credential_snapshot']() == {}
+    [argv] = sent
+    sql = argv[-1]
+    assert argv[-2] == '-c'
     assert 'authentik_stages_password_passworddevice' in sql
     assert "to_jsonb(u)->>'password_change_date'" in sql     # a dropped user column is not a query error
     assert 'u.password_change_date' not in sql
