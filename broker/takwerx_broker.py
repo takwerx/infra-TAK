@@ -13729,7 +13729,8 @@ def _cmod_install(req):
     try:
         _cmod_run([systemctl, 'stop', n['unit']], timeout=120)
         _cmod_rm_tree(prev)
-        had_src = os.path.isdir(src) and not os.path.islink(src)
+        # create_user leaves src/ empty: only a src/ with files is a version to put back
+        had_src = os.path.isdir(src) and not os.path.islink(src) and bool(os.listdir(src))
         if had_src:
             os.rename(src, prev)
         elif os.path.lexists(src):

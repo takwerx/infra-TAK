@@ -13649,6 +13649,7 @@ def _cm_install_job(entry, token, sha, remember):
     job_dir = os.path.join(state, mod_id)
     bare = os.path.join(job_dir, 'repo.git')
     tar = os.path.join(job_dir, _cm.TAR_NAME)
+    made_user = False
     try:
         os.makedirs(job_dir, mode=0o700, exist_ok=True)
         os.chmod(job_dir, 0o700)
@@ -13685,14 +13686,9 @@ def _cm_install_job(entry, token, sha, remember):
         if r.returncode != 0:
             raise _cm.CustomModuleError('Could not pack the download: ' + (r.stderr or '').strip()[-300:])
         os.chmod(tar, 0o600)
-        if remember:
-            with _CM_LOCK:
-                _reg, tokens = _cm_load()
-                tokens[mod_id] = token
-                _cm_save_tokens(tokens)
         user = _cm.user_for(mod_id)
         _cm_step(f'Creating the module user {user} and {_cm.module_dir(mod_id)}')
-        _cm_broker('create_user', mod_id)
+        made_user = bool(_cm_broker('create_user', mod_id).get('created'))
         _cm_step(f"Running {manifest['install']} as {user} (not root)")
         _cm_broker('install', mod_id, timeout=_cm_install_timeout(),
                    install=manifest['install'], install_args=manifest['install_args'],
@@ -13718,6 +13714,11 @@ def _cm_install_job(entry, token, sha, remember):
                       'installed_at': int(time.time()), 'last_result': 'ok'})
             registry[mod_id] = e
             _cm_save_registry(registry)
+            # only now: a token kept for a module that did not install has no card to forget it from
+            if remember:
+                _reg, tokens = _cm_load()
+                tokens[mod_id] = token
+                _cm_save_tokens(tokens)
         _cm_step(f"Adding the Caddy route {host or '(no domain set)'} behind a login")
         ok, detail = _cm_publish()
         if not ok:
@@ -13742,7 +13743,29 @@ def _cm_install_job(entry, token, sha, remember):
             if mod_id in registry:
                 registry[mod_id]['last_result'] = 'install failed'
                 _cm_save_registry(registry)
+        try:
+            os.unlink(tar)
+        except FileNotFoundError:
+            pass
+        if mod_id not in registry:
+            _cm_discard_first_install(mod_id, made_user)
         _cm_job_end(False, msg)
+
+
+def _cm_discard_first_install(mod_id, made_user):
+    """A first install that failed has no card on the page, so nothing of it may stay."""
+    if made_user:
+        _CM_JOB['log'] = _cm_job_log(mod_id, 'install')     # remove deletes the log file
+        _cm_step(f'Deleting what the failed install made ({_cm.user_for(mod_id)}, {_cm.module_dir(mod_id)})')
+        try:
+            _cm_broker('remove', mod_id, timeout=900)
+        except _cm.CustomModuleError as e:
+            _cm_step(f'Note: could not delete it all: {e}')
+    with _CM_LOCK:
+        logins = _cm_logins()
+        if logins.pop(mod_id, None) is not None:
+            _cm_save_logins(logins)
+    shutil.rmtree(os.path.join(_cm_paths()[3], mod_id), ignore_errors=True)
 
 
 def _cm_install_timeout():
@@ -13783,14 +13806,19 @@ def _cm_job_view():
     if not _CM_JOB:
         return None
     mod_id = _CM_JOB.get('mod') or ''
-    log = ''
-    if _cm.ID_RE.fullmatch(mod_id):
-        try:
-            text = _read_priv(_cm.log_for(mod_id))
-        except Exception:
-            text = ''
-        log = _cm.redact(_cm.log_tail(text, f"==> [infra-TAK] {_CM_JOB.get('action')} {mod_id}"))
+    log = _CM_JOB['log'] if 'log' in _CM_JOB else _cm_job_log(mod_id, _CM_JOB.get('action'))
     return {k: _CM_JOB.get(k) for k in ('mod', 'action', 'running', 'ok', 'error', 'steps')} | {'log': log}
+
+
+def _cm_job_log(mod_id, action):
+    """This job's part of the module's log."""
+    if not _cm.ID_RE.fullmatch(mod_id):
+        return ''
+    try:
+        text = _read_priv(_cm.log_for(mod_id))
+    except Exception:
+        text = ''
+    return _cm.redact(_cm.log_tail(text, f"==> [infra-TAK] {action} {mod_id}"))
 
 
 def _cm_public_entry(e, tokens, logins, settings):
@@ -14006,6 +14034,9 @@ def custom_modules_forget_token_api(mod_id):
     if _denied:
         return _denied
     with _CM_LOCK:
+        busy = _cm_busy()
+        if busy:
+            return jsonify({'success': False, 'error': busy}), 409
         _registry, tokens = _cm_load()
         if tokens.pop(mod_id, None) is not None:
             _cm_save_tokens(tokens)

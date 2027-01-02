@@ -18,6 +18,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
@@ -567,6 +568,30 @@ def test_write_unit_catches_a_second_port_opened_after_the_first(broker, tmp_pat
     assert ['/bin/systemctl', 'disable', '--now', 'infratak-mod-demo.service'] in ran
 
 
+def test_failed_first_install_does_not_say_a_previous_version_was_restored(broker, tmp_path, monkeypatch):
+    # create_user leaves an empty src/: that is not a version to put back
+    top = tmp_path / 'mod'
+    (top / 'src').mkdir(parents=True)
+    (tmp_path / 'src.tar').write_bytes(b'')
+    n = {'user': 'infratak-mod-demo', 'dir': str(top), 'unit': 'infratak-mod-demo.service',
+         'install_unit': 'infratak-mod-demo-install', 'log': str(tmp_path / 'log')}
+    me = type('P', (), {'pw_uid': os.getuid(), 'pw_gid': os.getgid()})
+    logged = []
+    monkeypatch.setattr(broker, '_cmod_names', lambda i: n)
+    monkeypatch.setattr(broker, '_cmod_user_problem', lambda u: '')
+    monkeypatch.setattr(broker.pwd, 'getpwnam', lambda u: me)
+    monkeypatch.setattr(broker, '_cmod_plain_dir', lambda *a: True)
+    monkeypatch.setattr(broker, '_cmod_tool', lambda name: f'/bin/{name}')
+    monkeypatch.setattr(broker, '_cmod_download_fd', lambda i: os.open(tmp_path / 'src.tar', os.O_RDONLY))
+    monkeypatch.setattr(broker, '_cmod_run', lambda argv, **kw: (0, ''))
+    monkeypatch.setattr(broker, '_cmod_log', lambda path, text: logged.append(text))
+    monkeypatch.setattr(broker, '_cmod_rm_tree', lambda p: shutil.rmtree(p, ignore_errors=True))
+    monkeypatch.setattr(broker.subprocess, 'run',lambda *a, **k: subprocess.CompletedProcess(a, 0, '', ''))
+    r = broker._cmod_install({'id': 'demo', 'install': 'install.sh', 'install_args': [], 'private_lan': False})
+    assert not r['ok'] and r['restored'] is False
+    assert logged[-1] == '==> [infra-TAK] nothing to restore'
+
+
 def test_write_unit_passes_a_module_on_its_own_port(broker, tmp_path, monkeypatch):
     own = ('tcp', '127.0.0.1', 18790)
     req, ran = _write_unit_env(broker, tmp_path, monkeypatch, [[], [own]])
@@ -667,7 +692,7 @@ def console(tmp_path, monkeypatch):
             seen['tars'].append(real_run(['tar', '-tf', str(tar)], capture_output=True, text=True).stdout.split())
         if seen.get('fail') == req['action']:
             return {'ok': False, 'error': f'{req["action"]} failed (exit 1); see the log'}
-        return {'ok': True, 'listening': True, 'active': True}
+        return {'ok': True, 'listening': True, 'active': True, 'created': seen.get('created', True)}
 
     cfg = str(tmp_path / 'cfg')
     app = flask.Flask('t')
@@ -783,6 +808,9 @@ def test_console_check_install_update_remove(console):
     assert not job['ok'] and 'failed' in job['error']
     m = c.get('/api/marketplace/custom-modules').get_json()['modules'][0]
     assert m['commit'] == console['_sha2'] and m['last_result'] == 'install failed'
+    assert m['token_saved'] and m['has_login']
+    assert 'remove' not in [b['action'] for b in seen['broker']]           # a failed update removes nothing
+    assert not pathlib.Path(console['_cfg'], 'custom-modules', 'demo', 'src.tar').exists()
     seen['fail'] = None
     # remove: the broker's remove job, then the record, token and login go, and the route
     r = c.post('/api/marketplace/custom-modules/demo/remove', json={'password': 'pw'})
@@ -791,6 +819,48 @@ def test_console_check_install_update_remove(console):
     assert seen['broker'][-1] == {'op': 'custom_module', 'action': 'remove', 'id': 'demo'}
     assert c.get('/api/marketplace/custom-modules').get_json()['modules'] == []
     assert not cm.load_json(str(tok_file), {}) and console['_cm_caddy_site_lines']({'fqdn': 'ex.org'}) == []
+
+
+def _add_that_fails(console, action):
+    console['_seen']['fail'] = action
+    console['_read_priv'] = lambda p: '==> [infra-TAK] install demo (now)\nboom in install.sh\n'
+    r = console['_client'].post('/api/marketplace/custom-modules', json={
+        'repo_url': 'https://github.com/jpat-12/demo', 'token': TOKEN, 'remember_token': True,
+        'password': 'pw', 'id': 'demo', 'commit': console['_sha1']})
+    assert r.status_code == 200, r.get_json()
+    job = _wait(console)
+    assert not job['ok'] and 'failed' in job['error']
+    return [b['action'] for b in console['_seen']['broker']]
+
+
+@pytest.mark.parametrize('action', ['install', 'write_unit'])
+def test_failed_first_install_leaves_nothing_behind(console, action):
+    # no card is listed for it, so the operator could not delete anything it left
+    assert _add_that_fails(console, action)[-1] == 'remove'
+    cfg = pathlib.Path(console['_cfg'])
+    assert not cm.load_json(str(cfg / cm.TOKENS_NAME), {})
+    assert not cm.load_json(str(cfg / cm.LOGINS_NAME), {})
+    assert not (cfg / 'custom-modules' / 'demo').exists()
+    d = console['_client'].get('/api/marketplace/custom-modules').get_json()
+    assert d['modules'] == []
+    # the broker's remove deletes the log file: the page still shows why it failed
+    console['_read_priv'] = lambda p: ''
+    d = console['_client'].get('/api/marketplace/custom-modules').get_json()
+    assert 'boom in install.sh' in d['job']['log']
+
+
+def test_failed_first_install_keeps_an_account_it_did_not_make(console):
+    console['_seen']['created'] = False
+    assert 'remove' not in _add_that_fails(console, 'install')
+    assert not cm.load_json(str(pathlib.Path(console['_cfg'], cm.TOKENS_NAME)), {})
+
+
+def test_forget_token_waits_for_a_running_job(console):
+    # an update saves the token when it ends: a forget during it would be undone
+    console['_CM_JOB'].update(running=True)
+    r = console['_client'].post('/api/marketplace/custom-modules/demo/forget-token', json={'password': 'pw'})
+    assert r.status_code == 409
+    console['_CM_JOB'].clear()
 
 
 def test_console_refuses_bad_input_and_busy(console):
