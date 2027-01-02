@@ -72232,6 +72232,68 @@ MEDIA_PORT_SRT=18890
 # base image is unchanged, so this upgrade does not close that scan finding.
 MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.21.0'
 MEDIA_INFRA_MULTIARCH = True
+# ops #3156: Update Now does not move CloudTAK, so a CloudTAK without that route keeps the previous
+# image until its own Update button moves it.
+MEDIA_INFRA_IMAGE_OLD_CLOUDTAK = 'ghcr.io/dfpc-coe/media-infra:v9.16.0'
+MEDIA_INFRA_MIN_CLOUDTAK = (14, 21, 12)
+CLOUDTAK_REMOTE_VERSION_KEY = 'cloudtak_remote_version'
+_CT_MEDIA_IMAGE_LINE_RE = r'(image: )ghcr\.io/dfpc-coe/media-infra:v[0-9.]+'
+
+
+def _cloudtak_media_image(settings, cloudtak_dir=None):
+    """The media-infra image for the CloudTAK checkout the override is written for: MEDIA_INFRA_IMAGE
+    only when the version is known to be new enough, since the old image works with every CloudTAK."""
+    if _get_cloudtak_deployment_config(settings).get('target_mode') == 'remote':
+        m = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', str(settings.get(CLOUDTAK_REMOTE_VERSION_KEY) or ''))
+        ver = tuple(int(x) for x in m.groups()) if m else None
+    else:
+        ver = _cloudtak_tree_version(cloudtak_dir)
+    return MEDIA_INFRA_IMAGE if ver and ver >= MEDIA_INFRA_MIN_CLOUDTAK else MEDIA_INFRA_IMAGE_OLD_CLOUDTAK
+
+
+def _cloudtak_remote_version_sync(settings, remote_cfg, plog=None):
+    """Save the CloudTAK version of the remote host's checkout, for _cloudtak_media_image. An ssh failure
+    keeps the saved one. `settings` is updated in place. Never raises."""
+    _log = plog or (lambda m: None)
+    try:
+        ok, out = _ssh_probe(remote_cfg, "grep -m1 '\"version\"' ~/CloudTAK/api/package.json", timeout=30)
+        m = re.search(r'"version":\s*"(\d+\.\d+\.\d+)', out or '') if ok else None
+        if not m:
+            _log("  ⚠ Could not read the CloudTAK version on the remote host; keeping the saved one")
+        elif settings.get(CLOUDTAK_REMOTE_VERSION_KEY) != m.group(1):
+            settings[CLOUDTAK_REMOTE_VERSION_KEY] = m.group(1)
+            fresh = load_settings()
+            fresh[CLOUDTAK_REMOTE_VERSION_KEY] = m.group(1)
+            save_settings(fresh)
+    except Exception as e:
+        _log(f"  ⚠ CloudTAK version check on the remote host did not finish (non-fatal): {str(e)[:150]}")
+
+
+def _cloudtak_repin_media_image(plog, cloudtak_dir=None, remote_cfg=None):
+    """ops #3156: the override is untracked, so reverting a failed CloudTAK Update leaves it naming the
+    new tag's media image. Put the image line back in step with the tree. Never raises."""
+    try:
+        settings = load_settings()
+        if remote_cfg is not None:
+            _cloudtak_remote_version_sync(settings, remote_cfg, plog)
+            image = _cloudtak_media_image(settings)
+            ok, out = _ssh_probe(remote_cfg, f"cd ~/CloudTAK && sed -i -E 's#{_CT_MEDIA_IMAGE_LINE_RE}#\\1{image}#' "
+                                             "docker-compose.override.yml", timeout=30)
+            if not ok:
+                plog(f"  ⚠ Could not set the media server image back on the remote host: {str(out)[:150]}")
+            return
+        path = os.path.join(cloudtak_dir, 'docker-compose.override.yml')
+        if not os.path.exists(path):
+            return
+        with open(path) as f:
+            text = f.read()
+        new = re.sub(_CT_MEDIA_IMAGE_LINE_RE, r'\g<1>' + _cloudtak_media_image(settings, cloudtak_dir), text)
+        if new != text:
+            with open(path, 'w') as f:
+                f.write(new)
+    except Exception as e:
+        plog(f"  ⚠ Could not set the media server image back (non-fatal): {str(e)[:150]}")
+
 
 # ops #110: the postgis image the CloudTAK override pins (wins over CloudTAK's own pin).
 # Upstream's docker-compose.yml pins postgis/postgis:17-3.4-alpine, a tag Docker Hub stopped
@@ -72563,7 +72625,7 @@ def _cloudtak_build_override_yml(settings):
 
     # media-infra pin — one fleet constant for both architectures since v10.2.8 W2; see the
     # comment in the template below and MEDIA_INFRA_IMAGE.
-    media_image = MEDIA_INFRA_IMAGE
+    media_image = _cloudtak_media_image(settings)
     # ops #110: postgis pin. Arch is only known for a CloudTAK on this box; a remote host gets
     # the amd64 tag, the same single-arch repo upstream's own pin already pointed it at.
     postgis_image = POSTGIS_IMAGE_ARM64 if (not _ct_is_remote and _host_arch() == 'arm64') else POSTGIS_IMAGE
@@ -78431,6 +78493,7 @@ def run_cloudtak_deploy(cfg=None):
             env_content = _cloudtak_env_preserve_unknown(env_content, _rem_env)
             # ops #2122: Go Live on the remote host (14.6.0 and newer): read the version there first, the
             # override and the port lock below follow the answer.
+            _cloudtak_remote_version_sync(settings, remote_cfg, plog)
             _cloudtak_webrtc_remote_sync(settings, remote_cfg, plog)
             override_yml = _cloudtak_build_override_yml(settings)
             tmp_dir = tempfile.mkdtemp(prefix='cloudtak-remote-')
@@ -79529,6 +79592,7 @@ def run_cloudtak_redeploy(cfg=None):
                 env_content = _merged
             # ops #2122: Go Live on the remote host (14.6.0 and newer): read the version there first. The
             # port lock below runs before the containers are recreated; it drops the answer if it fails.
+            _cloudtak_remote_version_sync(settings, remote_cfg, plog)
             _cloudtak_webrtc_remote_sync(settings, remote_cfg, plog)
             override_yml = _cloudtak_build_override_yml(settings)
             tmp_dir = tempfile.mkdtemp(prefix='cloudtak-reremote-')
@@ -80248,6 +80312,7 @@ def _cloudtak_revert_checkout(prev_sha, plog, cloudtak_dir=None, remote_cfg=None
                     plog(f"  ⚠ Port-hardening re-apply after revert failed (non-fatal): {_pe}")
         if ok:
             plog(f"↩ Reverted the checkout to {prev_sha[:10]} — the tree matches the images that are still running")
+            _cloudtak_repin_media_image(plog, cloudtak_dir=cloudtak_dir, remote_cfg=remote_cfg)
             if remote_cfg is None and run_hooks:
                 _cloudtak_revert_hooks(cloudtak_dir, prev_sha, plog)
         else:
@@ -82187,6 +82252,7 @@ def run_cloudtak_update():
                  if ok_sed else "  ⚠ Could not check the video port 9997 publish (non-fatal)")
             # ops #2122: the checkout just changed the CloudTAK version. Read it, then lock Go Live's
             # signalling port to the console BEFORE the media container publishes it.
+            _cloudtak_remote_version_sync(settings, remote_cfg, plog)
             _cloudtak_webrtc_remote_sync(settings, remote_cfg, plog)
             if not _remote_cloudtak_port_guard(cfg, settings, log_fn=plog)[0]:
                 plog("  ⚠ Could not re-apply the CloudTAK port lock (the rules from the last Deploy stay in place)")
@@ -160538,6 +160604,7 @@ def _post_update_auto_deploy():
                             # Update). Lock the signalling port to the console BEFORE it is published.
                             _wr_log = lambda m: print(f"Post-update:{m}")
                             _wr_had = bool(settings.get(CLOUDTAK_REMOTE_GOLIVE_KEY))
+                            _cloudtak_remote_version_sync(settings, remote_cfg, _wr_log)
                             _cloudtak_webrtc_remote_sync(settings, remote_cfg, _wr_log)
                             if settings.get(CLOUDTAK_REMOTE_GOLIVE_KEY) and \
                                     not _remote_cloudtak_port_guard(ct_cfg, settings, log_fn=_wr_log)[0]:

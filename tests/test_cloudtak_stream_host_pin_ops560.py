@@ -87,7 +87,7 @@ def _override(stream_pin, video_pin=''):
         '_get_takserver_host': lambda s: 'takserver.cloud.example.com',
         '_get_cloudtak_deployment_config': lambda s: {'target_mode': 'local'},
         '_ensure_infratak_docker_network': lambda: None, 'INFRATAK_DOCKER_NETWORK': 'infratak',
-        'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.12.1',
+        'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.12.1', '_cloudtak_media_image': lambda *a, **k: 'ghcr.io/dfpc-coe/media-infra:v9.12.1',
         'POSTGIS_IMAGE': 'postgis/postgis:17-3.6-alpine', 'POSTGIS_IMAGE_ARM64': 'x',
         '_host_arch': lambda: 'x86_64', '_container_ca_trust': lambda node=False: ('', ''),
         '_cloudtak_video_host_pin': lambda s: video_pin,
