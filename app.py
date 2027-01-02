@@ -77826,6 +77826,97 @@ def _patch_cloudtak_files_config(cloudtak_dir=None):
     return False
 
 
+# ops #3139 (TAK-Portal #357): TAK Portal's CloudTAK Marketplace update helper (wrap-git-pull.sh,
+# Portal 2.1.19 and newer) stops on any edited CloudTAK file it did not make. An outside installer
+# lists the tracked files it edits, one repo-relative path per line, in
+# <CloudTAK dir>/cloudtak-marketplace-plugins/_host/external/<name>.touched. The helper then saves
+# those edits as a patch, pulls and puts them back. We write the file; the Marketplace never does.
+# Older Portal versions do not read it. Only files infra-TAK itself patches are listed here.
+_CLOUDTAK_TOUCHED_DIR = 'cloudtak-marketplace-plugins/_host/external'
+_CLOUDTAK_TOUCHED_NAME = 'infra-tak.touched'
+_CLOUDTAK_TOUCHED_CANDIDATES = (
+    'docker-compose.yml',
+    'compose.yaml',
+    _CLOUDTAK_TILES_DOCKERFILE.replace(os.sep, '/'),
+    _CLOUDTAK_EVENTS_DOCKERFILE.replace(os.sep, '/'),
+) + tuple(_CLOUDTAK_SERVER_ROUTE_FILES)
+
+
+def _cloudtak_write_touched_record(cloudtak_dir=None, plog=None, remote_cfg=None):
+    """ops #3139: list the tracked CloudTAK files infra-TAK edits (and that differ from git HEAD right
+    now) in _host/external/infra-tak.touched, so TAK Portal's Update CloudTAK keeps them instead of
+    stopping. Call it after the patches, on every deploy and update (local and remote).
+
+    Only files that really differ from HEAD are listed; none differ, none listed (a stale record is
+    removed). Nothing is written when CloudTAK is not a git checkout here. Idempotent. Returns the
+    list of files recorded (empty when none), or None when it could not be read or written.
+    Never raises: the deploy or update goes on without it."""
+    log = plog or (lambda _m: None)
+    try:
+        if cloudtak_dir is None:
+            cloudtak_dir = os.path.expanduser('~/CloudTAK')
+        ok, out = _cloudtak_git_at(cloudtak_dir, remote_cfg,
+                                   ['-c', 'core.quotepath=false', 'diff', '--name-only', 'HEAD', '--']
+                                   + list(_CLOUDTAK_TOUCHED_CANDIDATES), timeout=60)
+        if not ok:
+            return None   # not a git checkout (or git failed): nothing to say about it
+        changed = set(x.strip() for x in (out or '').splitlines() if x.strip())
+        names = [p for p in _CLOUDTAK_TOUCHED_CANDIDATES if p in changed]
+        body = ''.join(p + '\n' for p in names)
+        rel = _CLOUDTAK_TOUCHED_DIR + '/' + _CLOUDTAK_TOUCHED_NAME
+        if remote_cfg is not None:
+            if names:
+                cmd = ("cd ~/CloudTAK && (umask 022 && mkdir -p " + shlex.quote(_CLOUDTAK_TOUCHED_DIR) + ") && "
+                       "cat > " + shlex.quote(rel + '.tmp') + " && chmod 644 " + shlex.quote(rel + '.tmp') +
+                       " && mv -f " + shlex.quote(rel + '.tmp') + " " + shlex.quote(rel))
+            else:
+                cmd = "cd ~/CloudTAK && rm -f " + shlex.quote(rel)
+            wok, wout = _ssh_probe(remote_cfg, cmd, timeout=30, stdin_data=body if names else None)
+            if not wok:
+                log(f"  ⚠ Could not write the TAK Portal update record on the remote host (non-fatal): {(wout or '')[:120]}")
+                return None
+            return names
+        path = os.path.join(cloudtak_dir, *rel.split('/'))
+        try:
+            with open(path, encoding='utf-8') as fh:
+                cur = fh.read()
+        except OSError:
+            cur = None
+        if not names:
+            if cur is not None:
+                os.remove(path)
+                log("  CloudTAK: no edited files left, removed the TAK Portal update record")
+            return names
+        if cur == body:
+            return names
+        # Portal's helper runs as the CloudTAK owner: what we create gets that owner.
+        try:
+            owner = os.stat(cloudtak_dir)
+        except OSError:
+            owner = None
+        parts = _CLOUDTAK_TOUCHED_DIR.split('/')
+        cur_dir = cloudtak_dir
+        for part in parts:
+            cur_dir = os.path.join(cur_dir, part)
+            if not os.path.isdir(cur_dir):
+                os.mkdir(cur_dir, 0o755)
+                if owner is not None and os.geteuid() == 0:
+                    os.chown(cur_dir, owner.st_uid, owner.st_gid)
+        tmp = path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            fh.write(body)
+        os.chmod(tmp, 0o644)
+        if owner is not None and os.geteuid() == 0:
+            os.chown(tmp, owner.st_uid, owner.st_gid)
+        os.replace(tmp, path)
+        log(f"  CloudTAK: recorded {len(names)} edited file(s) for TAK Portal's Update "
+            f"({_CLOUDTAK_TOUCHED_DIR}/{_CLOUDTAK_TOUCHED_NAME})")
+        return names
+    except Exception as e:
+        log(f"  ⚠ Could not write the TAK Portal update record (non-fatal): {str(e)[:120]}")
+        return None
+
+
 def _cloudtak_build_arm64_media(cloudtak_dir=None, plog=None):
     """arm64 only: build media-infra from source and tag it as the exact image
     CloudTAK's compose pins, so `docker compose up` uses the local arm64 build
@@ -78575,6 +78666,8 @@ def run_cloudtak_deploy(cfg=None):
 
             plog("")
             plog("━━━ Step 5/6: Building/Starting remote containers ━━━")
+            # ops #3139: tell TAK Portal's CloudTAK Marketplace which tracked files we edited.
+            _cloudtak_write_touched_record(None, plog, remote_cfg=remote_cfg)
             run_cmd = (
                 "cd ~/CloudTAK && "
                 "docker compose build --no-cache && "
@@ -79013,6 +79106,8 @@ def run_cloudtak_deploy(cfg=None):
                 plog("  ✓ Compose port bindings hardened → loopback (media 9997, api 5000, tiles 5002, store 9002; events/postgis/store-9000 unpublished)")
         except Exception as _ppe:
             plog(f"  WARNING: compose port-harden failed (Caddy :9997 may collide): {_ppe}")
+        # ops #3139: tell TAK Portal's CloudTAK Marketplace which tracked files we edited.
+        _cloudtak_write_touched_record(cloudtak_dir, plog)
 
         # v10.0.1 (arm64 only): build media-infra from source when the pinned image is
         # amd64-only. No-op on amd64, and since v10.2.8 W2 a no-op on arm64 too while
@@ -82279,6 +82374,8 @@ def run_cloudtak_update():
             # ops #1924: and the TAK Server 5.9 file-config fallback.
             if not _ssh_probe(remote_cfg, _CLOUDTAK_REMOTE_FILES_CONFIG_PERL, timeout=30)[0]:
                 plog("  ⚠ Could not set the remote CloudTAK TAK Server 5.9 file-config fallback (non-fatal)")
+            # ops #3139: tell TAK Portal's CloudTAK Marketplace which tracked files we edited.
+            _cloudtak_write_touched_record(None, plog, remote_cfg=remote_cfg)
             if os.path.isdir(_cloudtak_hooks_dir()):
                 plog("  ⚠ Pre-build hooks only run for a CloudTAK on this server — not run on the remote host")
         else:
@@ -82313,6 +82410,8 @@ def run_cloudtak_update():
                     plog("  Re-applied port hardening after checkout (loopback/removed)")
             except Exception as _pe:
                 plog(f"  ⚠ Port-hardening patch failed (non-fatal): {_pe}")
+            # ops #3139: tell TAK Portal's CloudTAK Marketplace which tracked files we edited.
+            _cloudtak_write_touched_record(cloudtak_dir, plog)
             try:
                 # ops #1813: a CloudTAK with Go Live (14.6.0 and newer) needs the media container's WebRTC
                 # settings; the new override is read by the `up -d` below. No change for an older CloudTAK.
