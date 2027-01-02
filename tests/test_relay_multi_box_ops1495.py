@@ -182,10 +182,25 @@ def relay(tmp_path):
 
 # ── box 1 is untouched ─────────────────────────────────────────────────────────
 
+#: Forwards added AFTER v10.4.8 on purpose: one DNAT and one FORWARD ACCEPT line per port. The
+#: golden rules stay byte-identical around them. ops #115: Traccar tracker ports (TRACCAR_PORTS).
+_TRACCAR_PORTS = (5093, 5011, 5020, 5004, 5013, 5023, 5027)
+ADDED_AFTER_V10_4_8 = (
+    ['-A PREROUTING -p tcp --dport %d -j DNAT --to-destination 172.31.99.2:%d' % (p, p)
+     for p in _TRACCAR_PORTS]
+    + ['-A FORWARD -d 172.31.99.2 -p tcp --dport %d -j ACCEPT' % p for p in _TRACCAR_PORTS]
+)
+
+
 def test_box1_rules_are_byte_identical_to_the_v10_4_8_script(relay):
-    """The golden file is what the OLD script wrote. A relay with one box must keep it."""
+    """The golden file is what the OLD script wrote. A relay with one box must keep it, plus only
+    the forwards listed in ADDED_AFTER_V10_4_8."""
     relay.run('apply_forward_rules')
-    assert relay.dump() == GOLDEN.read_text(), (
+    lines = relay.dump().splitlines(keepends=True)
+    added = [ln.rstrip('\n') for ln in lines if ln.rstrip('\n') in ADDED_AFTER_V10_4_8]
+    assert added == ADDED_AFTER_V10_4_8, 'the deliberate post-v10.4.8 forwards are missing or moved'
+    rest = ''.join(ln for ln in lines if ln.rstrip('\n') not in ADDED_AFTER_V10_4_8)
+    assert rest == GOLDEN.read_text(), (
         'box 1 rules changed. Existing relays would be re-asserted with different rules.')
 
 
