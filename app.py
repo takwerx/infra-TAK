@@ -18941,6 +18941,26 @@ def _nodered_cred_rollback_start(prep):
         return str(e)[:160] or 'unknown error'
 
 
+def _nodered_flows_rollback_readable(console_dir, target):
+    """ops #3162: every editor Deploy leaves /data/flows.json mode 600. A release without the
+    private copy form (10.5.1 and older) copies it back into the container as root, cannot read
+    that copy, and keeps none of the user's flows. For such a release set mode 644, the mode a
+    console deploy leaves. Never stops the rollback."""
+    try:
+        r = _rollback_git(console_dir, ['show', f'{target}:nodered/deploy.sh'])
+        old_text = r.stdout or ''
+        if r.returncode != 0 or not old_text.strip() or _NR_CRED_RB_FIX_MARK in old_text:
+            return
+        # -O: only the owner can chmod, and a file that root owns is already readable.
+        c = subprocess.run(_sudo_wrap(['docker', 'exec', 'nodered', 'sh', '-c',
+                                       '[ ! -O "$1" ] || chmod 644 "$1"', 'sh', '/data/flows.json']),
+                           capture_output=True, text=True, timeout=20)
+        if c.returncode != 0:
+            print(f'Rollback: Node-RED flows file mode not set: {(c.stderr or "").strip()[:160]}', flush=True)
+    except Exception as e:
+        print(f'Rollback: Node-RED flows file mode not set: {str(e)[:160]}', flush=True)
+
+
 @app.route('/api/console/rollback', methods=['POST'])
 @login_required
 def console_rollback_api():
@@ -19076,6 +19096,10 @@ def console_rollback_api():
             pin_note = ''
         # ops #2727: last step before the restart, so a rollback that stopped earlier leaves
         # nothing behind. A failure here never stops the rollback; the message says what to do.
+        try:
+            _nodered_flows_rollback_readable(console_dir, target)   # ops #3162
+        except Exception:
+            pass                                   # never stops the rollback
         nr_cred_state = 'none'
         if nr_cred_prep:
             nr_cred_state = 'failed' if _nodered_cred_rollback_start(nr_cred_prep) else 'started'

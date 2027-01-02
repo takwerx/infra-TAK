@@ -10,13 +10,15 @@
 # WHAT: this script runs as root in the fixed transient unit infratak-nodered-cred-restore. The
 # console (new code, before the restart) writes this script and ONE root-only copy of the live
 # /data/flows_cred.json, then starts the unit. The unit outlives the console restart.
-#   1. wait for the old console's post-update deploy to start and to end (its lock file);
+#   1. wait for the old console's post-update deploy to start and to end (its lock file), and keep
+#      flows.json readable while it waits (ops #3162);
 #   2. wait for the nodered container to run and stay up;
 #   3. if the live file is SMALLER than the saved copy (or cannot be read), put the saved copy back
 #      with the same private form the fixed deploy.sh uses, check its size, restart nodered once;
 #   4. delete the saved copy. On a failure, or when no finished deploy was seen, the copy stays and
 #      its path is logged.
-# It never makes the live file smaller. It touches one file in one container and nothing else.
+# It never makes the live file smaller. It touches one container: flows_cred.json, and the mode of
+# flows.json.
 #
 # No argument, no input from the network. The only environment it reads is the NRCR_* test hooks
 # below; the transient unit sets none of them (the broker pins --setenv to PATH only).
@@ -81,6 +83,11 @@ wait_nodered_stable() {
   return 1
 }
 
+# ops #3162: an editor Deploy sets flows.json to 600, and the old deploy.sh then keeps no user flow.
+flows_readable() {
+  "$DOCKER" exec "$CONTAINER" sh -c '[ ! -O "$1" ] || chmod 644 "$1"' sh /data/flows.json >/dev/null 2>&1
+}
+
 log "started"
 if [ ! -s "$COPY" ]; then
   log "no saved copy at $COPY; nothing to do"
@@ -101,6 +108,7 @@ sleep "$INITIAL_DELAY"
 A_END=$((SECONDS + PHASE_A_MAX))
 seen=0
 while [ "$SECONDS" -lt "$A_END" ]; do
+  flows_readable
   if lock_live; then seen=1; break; fi
   sleep "$POLL"
 done
@@ -116,6 +124,7 @@ while [ "$seen" = 1 ] && lock_live; do
     log "the deploy lock is still held at the deadline; checking the file anyway"
     break
   fi
+  flows_readable
   sleep "$POLL"
 done
 

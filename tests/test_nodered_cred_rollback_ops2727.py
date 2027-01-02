@@ -205,6 +205,13 @@ case "$1" in
       if [ -n "${FAKE_WRITE_SHORT:-}" ]; then head -c 3 > "$D/live"; else cat > "$D/live"; fi
       exit 0
     fi
+    # ops #3162: the mode step, run for real on a local flows file
+    case "$*" in
+      *chmod*)
+        echo "mode" >> "$D/calls"
+        [ -f "$D/flows.json" ] && sh -c "$4" sh "$D/flows.json"
+        exit 0 ;;
+    esac
     # size query
     lk=free
     if [ -f "$FAKE_LOCK" ]; then
@@ -801,3 +808,74 @@ def test_the_real_route_calls_start_after_the_last_step_and_before_the_restart()
     i_rst = route.index('_detached_console_restart()')
     assert i_prep < i_co < i_start < i_rst
     assert route.index('pin_note =') < i_start               # after everything that can still stop it
+
+
+# --------------------------------------------------------------------------- #
+# ops #3162: an editor Deploy leaves flows.json 600; the old deploy.sh then keeps no user flow
+# --------------------------------------------------------------------------- #
+
+MODE_CMD = ['docker', 'exec', 'nodered', 'sh', '-c', '[ ! -O "$1" ] || chmod 644 "$1"',
+            'sh', '/data/flows.json']
+
+
+def _mode_ns(run):
+    sp = type('subprocess', (), {'run': staticmethod(run), 'TimeoutExpired': subprocess.TimeoutExpired})
+    return _ns(*_CONSTS, '_rollback_git', '_nodered_flows_rollback_readable', subprocess=sp,
+               _sudo_wrap=lambda c: list(c))
+
+
+def test_console_makes_the_flows_file_readable_only_for_a_release_without_the_fix(two_releases):
+    repo, old, new = two_releases
+    for target, want in ((old, [MODE_CMD]), (new, []), ('no-such-release', [])):
+        run, calls = _runner(lambda argv: _CP(0))
+        _mode_ns(run)['_nodered_flows_rollback_readable'](repo, target)
+        assert [c for c in calls if c[0] != 'git'] == want
+
+
+def test_console_mode_step_never_raises(two_releases):
+    repo, old, new = two_releases
+
+    def boom(argv, **kw):
+        raise OSError('boom')
+    _mode_ns(boom)['_nodered_flows_rollback_readable'](repo, old)
+
+
+def test_the_mode_command_passes_the_broker():
+    sys.path.insert(0, str(REPO / 'broker'))
+    import takwerx_broker
+    takwerx_broker.check_exec(list(MODE_CMD))
+
+
+def test_the_route_sets_the_mode_before_the_restart_and_after_the_last_stop():
+    route = _src('console_rollback_api')
+    i_mode = route.index('_nodered_flows_rollback_readable(')
+    assert route.index('pin_note =') < i_mode < route.index('_detached_console_restart()')
+
+
+def test_the_job_keeps_the_flows_file_readable_while_it_waits(box):
+    # A Deploy in the editor after the rollback click sets 600 again, before the old deploy runs.
+    flows = box.fake / 'flows.json'
+    flows.write_text('[]')
+    flows.chmod(0o600)
+    box.save()
+    box.set_live(SAVED)
+    holder = subprocess.Popen(['sleep', '60'])
+    p = subprocess.Popen(['bash', str(SCRIPT)], env=box.env(NRCR_PHASE_A_MAX='5'),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        time.sleep(1.0)
+        assert flows.stat().st_mode & 0o777 == 0o644       # before the deploy lock
+        box.lock.parent.mkdir(parents=True)
+        box.lock.write_text(f'{holder.pid} 10.5.1')
+        time.sleep(0.6)
+        flows.chmod(0o600)
+        time.sleep(1.0)
+        assert flows.stat().st_mode & 0o777 == 0o644       # while the deploy runs
+        holder.kill()
+        holder.wait()
+        box.lock.unlink()
+        out, _ = p.communicate(timeout=30)
+        assert p.returncode == 0, out
+    finally:
+        holder.kill()
+        p.kill()
