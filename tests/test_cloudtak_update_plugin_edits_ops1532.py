@@ -65,6 +65,7 @@ def _load(**extra):
     ns = {'os': os, 're': re, 'shlex': shlex, 'subprocess': subprocess,
           '_run_cloudtak_prebuild_hooks': lambda *a, **k: (True, ''),
           '_cloudtak_shield_foreign_plugins': lambda *a, **k: None,
+          '_cloudtak_repin_media_image': lambda *a, **k: None,   # ops #3156, tested on its own
           '_patch_cloudtak_minio_registry': lambda *a, **k: False,
           '_patch_cloudtak_compose_ports': lambda *a, **k: False}
     ns.update(extra)

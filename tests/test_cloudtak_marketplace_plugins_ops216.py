@@ -87,7 +87,7 @@ def _override(**kw):
     settings = {'simulator_enabled': kw.get('sim', False), 'simulator_control_token': 'tok',
                 'console_cert_docker_san': True}
     ns = _load(['_cloudtak_build_override_yml'],
-               CONFIG_DIR='/nonexistent', MEDIA_INFRA_IMAGE='ghcr.io/dfpc-coe/media-infra:v9.12.1',
+               CONFIG_DIR='/nonexistent', MEDIA_INFRA_IMAGE='ghcr.io/dfpc-coe/media-infra:v9.12.1', _cloudtak_media_image=lambda *a, **k: 'ghcr.io/dfpc-coe/media-infra:v9.12.1',
                POSTGIS_IMAGE='postgis/postgis:17-3.5-alpine', POSTGIS_IMAGE_ARM64='x:arm',
                INFRATAK_DOCKER_NETWORK='infratak',
                _get_takserver_host=lambda s: '',

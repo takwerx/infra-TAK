@@ -130,7 +130,7 @@ def _override(tmp_path, mode='local', bundle=HOST):
         '_get_cloudtak_deployment_config': lambda s: {'target_mode': mode},
         '_host_arch': lambda: 'amd64', '_ensure_infratak_docker_network': lambda: None,
         'INFRATAK_DOCKER_NETWORK': 'infratak',
-        'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.12.1',
+        'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.12.1', '_cloudtak_media_image': lambda *a, **k: 'ghcr.io/dfpc-coe/media-infra:v9.12.1',
         'POSTGIS_IMAGE': 'postgis/postgis:17-3.6-alpine',
         'POSTGIS_IMAGE_ARM64': 'imresamu/postgis:17-3.6-alpine',
     })
