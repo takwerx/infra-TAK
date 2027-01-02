@@ -212,7 +212,7 @@ def _builder(tmp_path, settings, console_ice=8189):
         '_cloudtak_webrtc_wanted': lambda s, d=None: wanted(s),
         '_cloudtak_webrtc_ice_port': lambda: console_ice,
         'CLOUDTAK_WEBRTC_LOOPBACK_PORT': 18889, 'CLOUDTAK_WEBRTC_ICE_PORT': 8189,
-        'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.15.1',
+        'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.15.1', '_cloudtak_media_image': lambda *a, **k: 'ghcr.io/dfpc-coe/media-infra:v9.15.1',
         'POSTGIS_IMAGE': 'postgis/postgis:17-3.4', 'POSTGIS_IMAGE_ARM64': 'imresamu/postgis:17-3.4',
         'INFRATAK_DOCKER_NETWORK': 'infratak',
         '_ensure_infratak_docker_network': lambda: None,
@@ -285,7 +285,7 @@ def _builder_local(tmp_path, settings):
         '_cloudtak_postgis_guard': lambda img, s, r: img, '_cloudtak_webrtc_wanted': lambda s, d=None: True,
         '_cloudtak_webrtc_ice_port': lambda: 8189,   # ops #2123: the local port rule, nothing stand-alone here
         'CLOUDTAK_WEBRTC_LOOPBACK_PORT': 18889, 'CLOUDTAK_WEBRTC_ICE_PORT': 8189,
-        'MEDIA_INFRA_IMAGE': 'x/media:v1', 'POSTGIS_IMAGE': 'p:1', 'POSTGIS_IMAGE_ARM64': 'p:1',
+        'MEDIA_INFRA_IMAGE': 'x/media:v1', '_cloudtak_media_image': lambda *a, **k: 'x/media:v1', 'POSTGIS_IMAGE': 'p:1', 'POSTGIS_IMAGE_ARM64': 'p:1',
         'INFRATAK_DOCKER_NETWORK': 'infratak', '_ensure_infratak_docker_network': lambda: None,
         'CONFIG_DIR': str(tmp_path),
     }
