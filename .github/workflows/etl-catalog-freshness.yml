@@ -17,12 +17,23 @@ name: ETL catalog freshness
 # catalog.json as it is on catalog main into modules/etlrunner/catalog.json and open a PR to dev.
 # Tests that name an ETL version must ask for "at least X", never an exact pin.
 #
+# What it judges (ops #2257, miss number 4): a schedule runs only from main, and main changes only at a release, so
+# main's own copy of the catalog is behind the live one most of the time. The job therefore reads the bundled catalog on
+# the branch the next release is built from (default dev; "Run workflow" can pick claude/dev-next), not the checkout.
+# Red means: the next release would ship an old catalog. Fix it now: merge the copy PR (etl-catalog-copy.yml).
+#
 # Public repo, GitHub-hosted runner, no secrets, read-only token: no cost.
 
 on:
   schedule:
     - cron: '17 15 * * *'   # every day, 8:17 AM PT (7:17 AM in winter)
   workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch whose bundled catalog is judged'
+        type: choice
+        options: ['dev', 'claude/dev-next', 'main']
+        default: 'dev'
 
 concurrency:
   group: etl-catalog-freshness
@@ -41,4 +52,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Compare serials
-        run: python3 -I tools/etl_catalog_freshness.py
+        env:
+          BRANCH: ${{ github.event.inputs.branch || 'dev' }}
+        run: python3 -I tools/etl_catalog_freshness.py --bundled-ref "$BRANCH"

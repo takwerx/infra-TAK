@@ -1249,6 +1249,18 @@ _ensure_container_selinux() {
     rpm -q container-selinux >/dev/null 2>&1
 }
 
+# ops #2115 (module 2.6): label tcp 9898 (the MediaMTX API) http_port_t. The stock policy
+# calls it postgresql_port_t, and a rule for that type would also open 5432. The confined
+# console may already connect to http_port_t. Idempotent; a failure only warns. No package
+# is installed here: the root broker repeats this on each start and installs
+# policycoreutils-python-utils then if semanage is missing (`_selinux_label_mediamtx_api_port`).
+_label_mediamtx_api_port() {
+    command -v semanage >/dev/null 2>&1 || return 1
+    semanage port -l 2>/dev/null | grep -E '^http_port_t[[:space:]]+tcp[[:space:]].*[[:space:],]9898(,|$)' >/dev/null && return 0
+    semanage port -a -t http_port_t -p tcp 9898 >/dev/null 2>&1 \
+        || semanage port -m -t http_port_t -p tcp 9898 >/dev/null 2>&1
+}
+
 install_selinux_console_policy() {
     CONFINED_POLICY_OK=0
     command -v getenforce >/dev/null 2>&1 || return 0
@@ -1277,6 +1289,8 @@ install_selinux_console_policy() {
         if _install_selinux_module takwerx_console_confined "$INSTALL_DIR/selinux/takwerx_console_confined.te"; then
             CONFINED_POLICY_OK=1
             echo "  ✓ SELinux confined console domain installed (takwerx_console_t, permissive until v1.2)"
+            _label_mediamtx_api_port \
+                || echo -e "${YELLOW}  ⚠ tcp 9898 (MediaMTX API) was not labelled http_port_t; the broker retries at its start${NC}"
         else
             echo -e "${YELLOW}  ⚠ SELinux confined console domain was not installed; the console runs in unconfined_service_t${NC}"
         fi

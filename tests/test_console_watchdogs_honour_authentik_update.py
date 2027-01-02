@@ -267,7 +267,7 @@ def ticks():
     return run
 
 
-def _ldap_loop(reason, calls):
+def _ldap_loop(reason, calls, drift=None):
     def rec(name, ret=None):
         def f(*a, **k):
             calls.append(name)
@@ -285,6 +285,8 @@ def _ldap_loop(reason, calls):
         'LDAP_SA_HEAL_BACKOFF_AFTER': 3, 'LDAP_SA_POLICY_REPAIR_GRACE_SECS': 900,
         '_ldap_outpost_token_rejected': rec('token_check', False),
         '_repair_ldap_outpost_token': rec('token_repair', (False, '')),
+        '_ak_cookie_domain_find_drift': rec('cookie_check', drift),  # ops #3097: no drift → the password heal runs
+        '_ak_converge_cookie_domain': rec('cookie_fix', (True, 'AUTHENTIK_COOKIE_DOMAIN .old -> .new')),
         '_ensure_authentik_ldap_service_account': rec('heal', (False, 'Connection refused')),
         '_record_ldap_sa_heal_failure': rec('record_failure'),
         '_resync_ldap_credential_to_coreconfig': rec('cc_resync', (False, '')),
@@ -308,8 +310,18 @@ def test_ldap_sa_watchdog_skips_the_heal_during_an_update(ticks, capsys):
 def test_ldap_sa_watchdog_still_heals_a_real_drift(ticks, capsys):
     calls = []
     ticks(_ldap_loop('', calls), 1)
-    assert calls[:3] == ['bind_probe', 'token_check', 'heal']
+    assert calls[:4] == ['bind_probe', 'token_check', 'cookie_check', 'heal']
     assert 'bind drift DETECTED' in capsys.readouterr().out
+
+
+def test_ldap_sa_watchdog_fixes_a_wrong_cookie_domain_instead_of_the_password(ticks, capsys):
+    # ops #3097: the bind fails with the right password because Authentik's cookie domain is wrong
+    calls = []
+    ticks(_ldap_loop('', calls, drift=('.old', '.new', True)), 1)
+    assert calls[:4] == ['bind_probe', 'token_check', 'cookie_check', 'cookie_fix']
+    assert 'heal' not in calls and 'cc_resync' not in calls
+    out = capsys.readouterr().out
+    assert 'AUTHENTIK_COOKIE_DOMAIN does not match this box' in out and 'bind drift DETECTED' not in out
 
 
 def _channels_loop(reason, calls):

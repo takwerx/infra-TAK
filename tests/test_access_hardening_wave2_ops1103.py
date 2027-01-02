@@ -61,7 +61,9 @@ class FakeBox:
 
     def __init__(self, tmp, monkeypatch, sshd_ok=True, visudo_ok=True, reload_ok=True,
                  probe_ok=True, sshd_running=True, effective=None, with_dir=True,
-                 socket_only=False, visudo_timeout=False, sudo_rs=False, visudo_rs=None):
+                 socket_only=False, visudo_timeout=False, sudo_rs=False, visudo_rs=None,
+                 first_wins=False, rocky=False, bad_x11=False):
+        self.first_wins, self.bad_x11 = first_wins or rocky, bad_x11
         self.sudo_rs = sudo_rs
         self.visudo_rs = sudo_rs if visudo_rs is None else visudo_rs
         self.tmp = pathlib.Path(tmp)
@@ -85,10 +87,16 @@ class FakeBox:
         if with_dir:
             (ssh / 'sshd_config.d' / '50-cloud-init.conf').write_text('PasswordAuthentication no\n')
             os.chmod(ssh / 'sshd_config.d' / '50-cloud-init.conf', 0o644)
+        if rocky and with_dir:          # what Rocky 9 ships (measured, ops #2977): sshd keeps this X11 value
+            (ssh / 'sshd_config.d' / '50-redhat.conf').write_text(
+                'Include /etc/crypto-policies/back-ends/opensshserver.config\nSyslogFacility AUTHPRIV\n'
+                'UsePAM yes\nX11Forwarding yes\nPrintMotd no\n')
+            os.chmod(ssh / 'sshd_config.d' / '50-redhat.conf', 0o644)
         t = str(self.tmp)
         monkeypatch.setattr(B, 'ACCESS_SSHD_DIR', t + '/ssh/sshd_config.d')
         monkeypatch.setattr(B, 'ACCESS_SSHD_MAIN', t + '/ssh/sshd_config')
         monkeypatch.setattr(B, 'ACCESS_SSHD_DROPIN', t + '/ssh/sshd_config.d/99-infra-tak-hardened.conf')
+        monkeypatch.setattr(B, 'ACCESS_SSHD_X11', t + '/ssh/sshd_config.d/00-infra-tak-x11.conf', raising=False)
         monkeypatch.setattr(B, 'ACCESS_SUDOERS', t + '/sudoers.d/99-infra-tak-hardened')
         monkeypatch.setattr(B, 'ACCESS_LOGROTATE', t + '/logrotate.d/infra-tak-sudo')
         monkeypatch.setattr(B, 'ACCESS_STATE', t + '/state/access-harden.json')
@@ -103,6 +111,15 @@ class FakeBox:
         monkeypatch.setattr(B, 'ACCESS_AT_ALLOW', t + '/at.allow')
         monkeypatch.setattr(B, 'ACCESS_CRON_SPOOLS', (t + '/spool/crontabs',))
         monkeypatch.setattr(B, 'ACCESS_AT_SPOOLS', (t + '/spool/atjobs',))
+        # ops #2977 item 3: revert also takes out the PAM lockout switch, so those paths stay in the temp folder
+        monkeypatch.setattr(B, 'ACCESS_PAM_FAILLOCK_CONF', t + '/pam/security/faillock.conf')
+        monkeypatch.setattr(B, 'ACCESS_PAM_PWQUALITY', t + '/pam/security/pwquality.conf.d/99-infra-tak.conf')
+        monkeypatch.setattr(B, 'ACCESS_PAM_PROFILE_DIR', t + '/pam/pam-configs')
+        monkeypatch.setattr(B, 'ACCESS_PAM_STATE', t + '/pam/state/pam-policy.json')
+        monkeypatch.setattr(B, 'ACCESS_PAM_AUTH', {'debian': t + '/pam/pam.d/common-auth', 'rhel': t + '/pam/pam.d/system-auth'})
+        monkeypatch.setattr(B, 'ACCESS_PAM_ACCOUNT', {'debian': t + '/pam/pam.d/common-account', 'rhel': t + '/pam/pam.d/system-auth'})
+        monkeypatch.setattr(B, 'ACCESS_PAM_PASSWORD', {'debian': t + '/pam/pam.d/common-password', 'rhel': t + '/pam/pam.d/system-auth'})
+        monkeypatch.setattr(B, 'ACCESS_PAM_AUTHSELECT_DIR', t + '/pam/authselect/')
         monkeypatch.setattr(B, '_access_allow_group', lambda path: (os.getgid(), 0o640))
         monkeypatch.setattr(B, 'ACCESS_OWNER_UID', os.getuid())
         monkeypatch.setattr(B, '_write_root_file', self._write)
@@ -126,6 +143,8 @@ class FakeBox:
             if self.effective is not None:
                 return 0, self.effective
             lines = ['port 22', 'listenaddress 0.0.0.0:22']
+            if self.first_wins:         # sshd -T: the Include comes first, the first value of a key wins
+                return 0, '\n'.join(lines + [k + ' ' + v for k, v in self._first_wins().items()])
             try:
                 for ln in open(B.ACCESS_SSHD_DROPIN).read().splitlines():
                     if ln and not ln.startswith('#'):
@@ -152,8 +171,27 @@ class FakeBox:
             return (0, '') if self.reload_ok else (1, 'Failed to reload')
         return 0, ''
 
+    def _first_wins(self):
+        seen = {'x11forwarding': 'no'}      # sshd's own default for a key nobody sets
+        files = [os.path.join(B.ACCESS_SSHD_DIR, n) for n in sorted(os.listdir(B.ACCESS_SSHD_DIR))
+                 if n.endswith('.conf')] + [B.ACCESS_SSHD_MAIN]
+        got = {}
+        for path in files:
+            for ln in open(path).read().splitlines():
+                ln = ln.strip()
+                if not ln or ln.startswith('#'):
+                    continue
+                k, _, v = ln.partition(' ')
+                if k.lower() == 'match':
+                    break
+                if k.lower() in ('include', 'subsystem', 'port'):
+                    continue
+                got.setdefault(k.lower(), v.strip())
+        seen.update(got)
+        return seen
+
     def _bad_dropin(self):
-        return False
+        return self.bad_x11 and os.path.exists(getattr(B, 'ACCESS_SSHD_X11', '/nonexistent'))
 
     def _probe(self, listen, wait=None):
         return (self.probe_ok, 'banner' if self.probe_ok else 'refused')
@@ -381,6 +419,114 @@ def test_status_sees_a_file_an_operator_changed(box):
     assert B._do_access_harden({'action': 'status'})['ssh']['dropin_matches'] is False
 
 
+# ── ops #2977 item 4: X11Forwarding on Rocky 9 ───────────────────────────────
+
+def _x11():
+    """What sshd -T says about X11Forwarding on this box."""
+    return B._access_sshd_effective()[0].get('x11forwarding')
+
+
+def _ops_file(box, name, text):
+    (pathlib.Path(box.p('ssh/sshd_config.d')) / name).write_text(text)
+
+
+def test_rocky_x11_is_off_after_apply_not_only_in_our_file(tmp_path, monkeypatch):
+    """The proof test (ops #2977, seen on a Rocky 9 box): 50-redhat.conf sorts before our drop-in and
+    sets X11Forwarding yes, sshd keeps the first value, and the apply log said 'not in effect'."""
+    FakeBox(tmp_path, monkeypatch, rocky=True)
+    assert _x11() == 'yes'                                 # the box as Rocky ships it
+    r = apply()
+    assert r['ok'], r
+    assert _x11() == 'no'
+    assert not any('X11Forwarding' in n for n in r['notes'])
+    assert not any('X11Forwarding' in n for n in r['ssh']['not_in_effect'])
+    assert r['ssh']['x11_dropin_present'] and r['ssh']['x11_dropin_matches'] and not r['ssh']['x11_fixable']
+
+
+def test_the_early_x11_file_carries_one_key_and_the_distro_file_is_not_edited(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, rocky=True)
+    before = open(box.p('ssh/sshd_config.d/50-redhat.conf')).read()
+    apply()
+    keys = [ln.split()[0].lower() for ln in open(B.ACCESS_SSHD_X11).read().splitlines()
+            if ln and not ln.startswith('#')]
+    assert keys == ['x11forwarding']
+    assert os.path.basename(B.ACCESS_SSHD_X11) < '50-redhat.conf'
+    assert open(box.p('ssh/sshd_config.d/50-redhat.conf')).read() == before
+    assert box.mode('ssh/sshd_config.d/00-infra-tak-x11.conf') == 0o600
+
+
+def test_ubuntu_style_box_gets_no_early_file(tmp_path, monkeypatch):
+    FakeBox(tmp_path, monkeypatch, first_wins=True)
+    r = apply()
+    assert r['ok'] and _x11() == 'no'
+    assert not os.path.exists(B.ACCESS_SSHD_X11)
+    assert r['ssh']['x11_dropin_present'] is False and r['ssh']['x11_fixable'] is False
+
+
+def test_a_value_the_operator_set_is_left_alone_and_the_note_says_so(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, first_wins=True)
+    _ops_file(box, '10-ops.conf', 'X11Forwarding yes\n')
+    r = apply()
+    assert r['ok'] and not os.path.exists(B.ACCESS_SSHD_X11)
+    assert any('X11Forwarding is yes' in n for n in r['notes'])
+    assert r['ssh']['x11_fixable'] is False               # so Update Now does not apply again and again
+
+
+def test_an_operator_value_ahead_of_the_distro_file_is_not_overridden(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, rocky=True)
+    _ops_file(box, '10-ops.conf', 'X11Forwarding yes\n')
+    r = apply()
+    assert r['ok'] and not os.path.exists(B.ACCESS_SSHD_X11) and _x11() == 'yes'
+    assert r['ssh']['x11_fixable'] is False
+
+
+def test_a_match_block_that_sets_x11_is_not_a_global_value(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, first_wins=True)
+    _ops_file(box, '50-redhat.conf', 'UsePAM yes\nMatch User ops\n    X11Forwarding yes\n')
+    r = apply()
+    assert r['ok'] and not os.path.exists(B.ACCESS_SSHD_X11) and _x11() == 'no'
+
+
+def test_apply_twice_changes_nothing_the_second_time(tmp_path, monkeypatch):
+    FakeBox(tmp_path, monkeypatch, rocky=True)
+    apply()
+    first = open(B.ACCESS_SSHD_X11).read()
+    r = apply()
+    assert r['ok'] and open(B.ACCESS_SSHD_X11).read() == first and _x11() == 'no'
+
+
+def test_a_box_hardened_before_this_fix_is_seen_as_fixable_then_fixed(tmp_path, monkeypatch):
+    FakeBox(tmp_path, monkeypatch, rocky=True)
+    apply()
+    os.unlink(B.ACCESS_SSHD_X11)                          # the state of a box the old version hardened
+    s = B._do_access_harden({'action': 'status'})
+    assert s['ssh']['x11_fixable'] is True and s['ssh']['x11_dropin_present'] is False
+    assert apply()['ok'] and _x11() == 'no'
+    assert B._do_access_harden({'action': 'status'})['ssh']['x11_fixable'] is False
+
+
+def test_revert_removes_the_early_file_and_leaves_the_distro_file(tmp_path, monkeypatch):
+    box = FakeBox(tmp_path, monkeypatch, rocky=True)
+    apply()
+    r = B._do_access_harden({'action': 'revert'})
+    assert r['ok']
+    assert not os.path.exists(B.ACCESS_SSHD_X11) and not os.path.exists(B.ACCESS_SSHD_DROPIN)
+    assert 'X11Forwarding yes' in open(box.p('ssh/sshd_config.d/50-redhat.conf')).read()
+    assert _x11() == 'yes'
+
+
+@pytest.mark.parametrize('kw', [{'bad_x11': True}, {'probe_ok': False}, {'reload_ok': False}])
+def test_a_failed_apply_leaves_neither_sshd_file(tmp_path, monkeypatch, kw):
+    FakeBox(tmp_path, monkeypatch, rocky=True, **kw)
+    r = apply()
+    assert r['ok'] is False
+    assert not os.path.exists(B.ACCESS_SSHD_X11) and not os.path.exists(B.ACCESS_SSHD_DROPIN)
+
+
+def test_the_console_cannot_rewrite_the_early_file():
+    assert '/etc/ssh/sshd_config.d/00-infra-tak-x11.conf' in B.PATH_DENY_EXACT
+
+
 # ── the console side ─────────────────────────────────────────────────────────
 
 _FUNCS = ('_ac_call', '_ac_apply', '_ac_revert', '_ac_verify', '_hardening_control_w9',
@@ -505,6 +651,19 @@ def test_verify_accepts_a_part_the_broker_skipped_and_says_a_key_is_not_in_effec
                                        'not_in_effect': ['LoginGraceTime is 600']}))
     ok, why = c.ns()['_ac_verify']({'applied': {'W9_access': {'notes': []}}})
     assert ok and 'LoginGraceTime is 600' in why
+
+
+def test_verify_asks_for_the_early_x11_file_where_it_is_missing_or_differs():
+    applied = {'applied': {'W9_access': {'notes': []}}}
+    ssh = {'dropin_present': True, 'dropin_matches': True, 'files_ok': True, 'not_in_effect': [],
+           'x11_fixable': True, 'x11_dropin_present': False, 'x11_dropin_matches': False}
+    ok, why = Console(dict(GOOD_STATUS, ssh=ssh)).ns()['_ac_verify'](applied)
+    assert ok is False and 'sshd X11 drop-in missing' in why
+    ssh = dict(ssh, x11_fixable=False, x11_dropin_present=True)
+    ok, why = Console(dict(GOOD_STATUS, ssh=ssh)).ns()['_ac_verify'](applied)
+    assert ok is False and 'sshd X11 drop-in differs' in why
+    ssh = dict(ssh, x11_dropin_matches=True)
+    assert Console(dict(GOOD_STATUS, ssh=ssh)).ns()['_ac_verify'](applied)[0]
 
 
 def test_verify_is_false_when_it_was_never_applied():

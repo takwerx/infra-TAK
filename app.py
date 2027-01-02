@@ -105,6 +105,7 @@ from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
 from modules import ddns as _ddns   # ops #2555: Dynamic DNS (hidden until every phase is done)
 from modules import guarddog_maintenance as _gdm   # ops #2276: Guard Dog maintenance switch with an end time
 from modules import mediamtx_login as _ml   # ops #1273: keep the operator's MediaMTX login rules
+from modules import meshrelay_cloudtak as _mrct   # ops #3103: pure helpers; the startup refresh runs before mod_registry loads
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
@@ -2359,6 +2360,23 @@ def _coreconfig_db_password(cc):
     return html.unescape(m.group(2)) if m else None
 
 
+# ops #2980: a URL option such as ?sslmode=require is the operator's. Only HOST:PORT/DB is ours.
+_JDBC_URL_RE = re.compile(r'jdbc:postgresql://[^"\'?]*(\?[^"\']*)?')
+
+
+def _coreconfig_jdbc_options(cc):
+    """The `?...` part of the first JDBC URL in CoreConfig text `cc`, in its XML form ('' if none)."""
+    m = _JDBC_URL_RE.search(cc or '')
+    return (m.group(1) or '') if m else ''
+
+
+def _coreconfig_set_jdbc_url(cc, host, port, db='cot', options='', count=0):
+    """Point the JDBC URL in `cc` at host:port/db and keep its options. `options` is used only
+    when the URL has none: the copy TAK Server writes back at shutdown can lack them."""
+    url = f'jdbc:postgresql://{host}:{port}/{db}'
+    return _JDBC_URL_RE.sub(lambda m: url + (m.group(1) or options), cc, count=count)
+
+
 def _read_coreconfig(path=CORECONFIG_PATH):
     """Read CoreConfig.xml as text — the ONE way the console is allowed to read it.
 
@@ -3094,7 +3112,7 @@ CLOUDTAK_MAX_MAJOR = 14
 # all 17 Marketplace plugins, Go Live, video, console rollback). 14.10.0 adds database migrations 0234 and 0235.
 # ops #1523, Dec 24-25, 2026 (SECURITY): 14.10.0 -> 14.21.12. NEVER 14.21.3 to 14.21.8: GHSA-h89j-98gw-5vh3 (high, 8.9) is a
 # stored XSS through a Basemap attribution plus a blob route that serves an uploaded file as a same-origin script (it
-# defeats the CSP). It affects v14.18.0 to v14.21.8 and is fixed in 14.21.9 (14.21.12 is the newest tag). 14.10.0 has the
+# defeats the CSP). It affects v14.18.0 to v14.21.8 and is fixed in 14.21.9 (14.21.12 was the pin until Dec 28). 14.10.0 has the
 # innerHTML sink only, so 14.21.3 would be worse than the old pin. Fallback: 14.21.2 only if 14.21.9 or later breaks
 # something we can show. 14.21.3 also closes the Docker Compose
 # hole where a signed-in user could make the server fetch internal addresses (SSRF; StackName=test turned the
@@ -3109,7 +3127,27 @@ CLOUDTAK_MAX_MAJOR = 14
 # 14.21.13 (Dec 25, 2026) is NOT usable: its own lint step fails (oxlint no-base-to-string in
 # api/stateless/routes/marti-mission-logs.ts:15), so the CloudTAK image never builds. Seen on Ubuntu and
 # ARM64 (fresh-install run fi-20261225-221533). Move past 14.21.12 only to a release that builds.
-CLOUDTAK_MAX_VERSION = "14.21.12"
+# ops #1523, Dec 28, 2026 (SECURITY): 14.21.12 -> 14.22.2, a security hardening release (the reason is in the private
+# ops issue). 14.22.0 and later refuse to start without a SigningSecret: infra-TAK writes one into every CloudTAK .env and
+# keeps an existing one. 14.22.1 moves the gdal user to uid 20000 and makes CHILD_RUN_AS a name or uid; we set none.
+# 14.21.13 does not build (see above); the 14.22.x source types that csvCell argument as string | number | null, which
+# is what oxlint wanted. Whether 14.22.2 builds is shown by the box runs on ops #1523, not by the changelog.
+# ops #1523, Dec 29, 2026 (SECURITY): 14.22.2 -> 14.22.3. 14.22.3 swaps `handlebars` for the hardened
+# `@tak-ps/handlebars` 4.8.0 (a Basemap title template could run code on the server). The ceiling is the whole fix.
+# Whether 14.22.3 builds is shown by the box runs on ops #1523, not by the changelog.
+# ops #1523, Dec 30, 2026 (SECURITY): 14.22.3 -> 14.22.4. A Layer token holding only `mission:read` could read a Mission's
+# features, logs and archive. An Outgoing Layer filter whose query fails on a feature now withholds that feature (it was sent
+# before). The P12 password no longer goes on the `openssl` command line. The ceiling is the whole fix.
+# Whether 14.22.4 builds is shown by the box runs on ops #1523, not by the changelog.
+CLOUDTAK_MAX_VERSION = "14.22.4"
+# ops #1523, Dec 31, 2026: TAK Server 5.8 build 105 keeps CloudTAK at 14.21.12. CloudTAK 14.22.x ships node-tak 12.54.0. Its
+# Files.config() asks /Marti/api/files/config first and falls back to /files/api/config ONLY on a 404. TAK 105 answers 400
+# ("Byte array must not be null"; "config" is read as a file hash), so the first-run PATCH /api/server fails with HTTP 400 on a fresh
+# Deploy. 14.21.12 locks node-tak 12.48.0 (old path only). TAK 116 answers the new path, so every other build keeps the ceiling above.
+# Lift this guard only after a CloudTAK release fixes it and a fresh Deploy on TAK 105 passes (upstream report linked on ops #1523).
+# 14.21.13 was tried first and does NOT build on TAK 105 either: its own lint step fails (fresh-install run fi-20270101-063316,
+# Dec 31, 2026 PT; same error as Dec 25). So the guard uses 14.21.12, which passed on Ubuntu, Rocky and ARM64 on Dec 24.
+CLOUDTAK_MAX_VERSION_TAK105 = "14.21.12"
 CADDYFILE_PATH ="/etc/caddy/Caddyfile"
 # ops #1343: the Caddyfile as it was before infra-TAK first regenerated it (see
 # _caddy_save_first_copy). Never read by Caddy or by us; it is there for a person to restore from.
@@ -5360,6 +5398,43 @@ def _temurin17_fixed_tag():
     return _TEMURIN17_FIXED_TAG
 
 
+# ops #2981: one floor per Java major, used by every Java check (Docker image, native install,
+# Guard Dog JVM watcher). CVE-2026-114938 ("Java4Shell") is a heap overflow in the OpenJDK
+# AVX-512 VBMI Base64 decoder. Java 25.0.5.0.3 is affected; 25.0.5.1 has the fix (Ubuntu
+# USN-9157-1 25.0.5.1+2-1~22.04.1 / ~24.04.1; Rocky 9 java-25-openjdk 25.0.5.1.2). TAK Server
+# 5.7 and 5.8 start with -XX:-UseBASE64Intrinsics; 5.9 does not, so the JDK is its only guard.
+# 17.0.21.1 is the ops #963 floor. scripts/guarddog/tak-jvm-watch.sh carries the same two numbers
+# (tests/test_java_floor_ops2981.py keeps them equal). A major not listed here has no floor.
+_JAVA_FLOORS = {17: (17, 0, 21, 1), 25: (25, 0, 5, 1)}
+# The newest Temurin 25 jdk-ubi10-minimal tag the 5.9 hardened bundle pins
+# (Dockerfile.hardened-takserver, RELEASE-24/-39/-43: ARG BASE_DEPLOY_TAG=25.0.5.1_2-jdk-ubi10-minimal).
+_TEMURIN25_FIXED_TAG = '25.0.5.1_2-jdk-ubi10-minimal'
+
+
+def _temurin_fixed_tag(major):
+    """The Temurin tag a Docker TAK Server of Java `major` should run, or '' when we pin none."""
+    return {17: _TEMURIN17_FIXED_TAG, 25: _TEMURIN25_FIXED_TAG}.get(major, '')
+
+
+def _java_version_tuple(version):
+    """(major, minor, update, patch) from a Java version text such as '25.0.5.1', '17.0.21.1+2'
+    or the 5-part '25.0.5.0.3' (only the first four parts count), or None when it is not a
+    modern Java version (for example '1.8.0_402')."""
+    m = re.match(r'(\d+(?:\.\d+){0,5})', (version or '').strip())
+    if not m:
+        return None
+    parts = [int(x) for x in m.group(1).split('.')][:4]
+    return tuple(parts + [0] * (4 - len(parts)))
+
+
+def _java_below_floor(version):
+    """The floor (a tuple) when `version` is a Java whose major has a floor and it is older than
+    that floor, else None. A version we cannot read, or a major with no floor, claims nothing."""
+    t = _java_version_tuple(version)
+    floor = _JAVA_FLOORS.get(t[0]) if t else None
+    return floor if floor and t < floor else None
+
+
 def _patch_tak_hardened_java_pin(build_ctx, app_dockerfile, log_fn=None):
     """Move the bundle's pinned Temurin 17 base up to _temurin17_fixed_tag(). Idempotent.
 
@@ -5590,10 +5665,27 @@ def _tak_jar_argv(argv, cwd=None):
 def _tak_schema_upgrade_run(timeout):
     """ops #2612 P1: `java -jar SchemaManager.jar upgrade` from /opt/tak (it reads CoreConfig.xml
     there), never as root (_tak_jar_argv). An argv list, no shell. stderr joins stdout, as the
-    old `2>&1` did. Returns the CompletedProcess."""
-    return subprocess.run(
-        _tak_jar_argv(['java', '-jar', '/opt/tak/db-utils/SchemaManager.jar', 'upgrade'], cwd='/opt/tak'),
-        cwd='/opt/tak', stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+    old `2>&1` did. Returns the CompletedProcess.
+    ops #3038: CoreConfig.xml is 0640 tak:tak, so a non-root console cannot read it. On this host
+    it runs this one jar as tak too, through the root broker (exact argv, from /opt/tak only)."""
+    argv = _tak_jar_argv(['java', '-jar', '/opt/tak/db-utils/SchemaManager.jar', 'upgrade'], cwd='/opt/tak')
+    env = None
+    if argv[0] == 'java':
+        argv = _sudo_wrap(['runuser', '-u', 'tak', '--'] + argv)
+        env = _broker_env_for(timeout)   # else the broker stops the upgrade at its 600 s default
+    return subprocess.run(argv, cwd='/opt/tak', stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, timeout=timeout, env=env)
+
+_LOGBACK_STATUS_RE = re.compile(r'^\s*\d{1,2}:\d{2}:\d{2}[,.]\d+\s+\|-')
+
+def _schema_manager_log_lines(out, keep=30):
+    """ops #3007: the LAST `keep` meaningful lines of SchemaManager output. The jar prints about
+    forty logback status lines (`HH:MM:SS,mmm |-INFO in ...`) before it does any work, so the old
+    "first 30 lines" log held only that preamble and a failed run never showed its real error
+    (db-20261230-150420: exit 2, no cause logged). Drop those status lines, then keep the tail."""
+    lines = [ln.rstrip() for ln in (out or '').splitlines()
+             if ln.strip() and not _LOGBACK_STATUS_RE.match(ln)]
+    return lines[-keep:]
 
 def _tak_systemctl(action):
     """Return a shell string for a TAK Server lifecycle action.
@@ -9885,11 +9977,14 @@ def os_updates_api():
     # ops #963: same idea for Java: the new JDK is on disk but TAK Server still runs the old one.
     # A /proc read and a stat, so it is read fresh on every call like the kernel state.
     data['java_restart'] = _java_restart_state()
+    # ops #2981: the Java under TAK Server is older than the first fixed build for its major.
+    data['java_floor'] = _java_floor_state()
     # ops #968: Docker installs: the Java inside the TAK Server image is older than the newest we build.
     # Cached 5 minutes (a `docker exec`); never raises, claims nothing it could not read.
     _jf = _tak_container_java_facts_cached()
     data['java_image'] = {'stale': bool(_jf['applicable'] and _jf['stale']), 'running': _jf['running'],
-                          'newest': _jf['newest'], 'sig': _jf['sig'], 'how': _JAVA_IMAGE_HOW}
+                          'newest': _jf['newest'], 'sig': _jf['sig'], 'how': _JAVA_IMAGE_HOW,
+                          'security': bool(_jf.get('security'))}      # ops #2981: Java 25 below its floor
     return jsonify(data)
 
 
@@ -11370,12 +11465,23 @@ def _offbox_backlog():
     except Exception:
         return 0
 
+def _cef_ext(v):
+    """Escape one CEF extension value: backslash, '=' and line breaks."""
+    return (str(v).replace('\\', '\\\\').replace('=', '\\=')
+            .replace('\r', '\\n').replace('\n', '\\n'))
+
+def _cef_hdr(v):
+    """Escape one CEF header field: backslash and the pipe."""
+    return str(v).replace('\\', '\\\\').replace('|', '\\|').replace('\r', ' ').replace('\n', ' ')
+
 def _offbox_to_cef(rec):
     """Map one audit record to a CEF line (ArcSight-style) for SIEM ingestion."""
-    hdr = 'CEF:0|infra-TAK|console|%s|audit|%s|3|' % (VERSION, rec.get('event', 'event'))
+    hdr = 'CEF:0|infra-TAK|console|%s|audit|%s|3|' % (_cef_hdr(VERSION), _cef_hdr(rec.get('event', 'event')))
     ext = 'rt=%s suser=%s src=%s msg=%s' % (
-        rec.get('ts', ''), rec.get('user', ''), rec.get('ip', ''),
-        str(rec.get('detail', '')).replace('\n', ' ').replace('=', '\\='))
+        _cef_ext(rec.get('ts', '')), _cef_ext(rec.get('user', '')), _cef_ext(rec.get('ip', '')),
+        _cef_ext(rec.get('detail', '')))
+    if rec.get('source'):   # log-feed records (ops #2979 part 2) name their source
+        ext += ' cs1Label=source cs1=%s' % _cef_ext(rec['source'])
     return hdr + ext
 
 def _offbox_ship_syslog(lines, cfg):
@@ -11414,7 +11520,7 @@ def _offbox_ship_syslog(lines, cfg):
             pass
     return (n, None)
 
-def _offbox_ship_s3(lines, cfg):
+def _offbox_ship_s3(lines, cfg, stream='audit'):
     """Ship the spooled audit lines as ONE immutable S3 Object-Lock (WORM) segment via a
     SigV4-signed PUT — no boto3 dependency. Object-Lock mode=COMPLIANCE with
     retain-until = now + retention_days makes the object un-deletable / un-overwritable
@@ -11445,8 +11551,8 @@ def _offbox_ship_s3(lines, cfg):
     retain_until = (now + timedelta(days=retention_days)).strftime('%Y-%m-%dT%H:%M:%SZ')
 
     fqdn = (load_settings().get('fqdn') or 'console').split(':')[0]
-    key = '%s/%s/%s/audit-%s-%s.jsonl' % (prefix, fqdn, now.strftime('%Y/%m/%d'),
-                                          amzdate, payload_hash[:12])
+    key = '%s/%s/%s/%s-%s-%s.jsonl' % (prefix, fqdn, now.strftime('%Y/%m/%d'),
+                                       stream, amzdate, payload_hash[:12])
 
     if endpoint:  # path-style: <endpoint>/<bucket>/<key>  (MinIO / S3-compatible)
         host = endpoint.split('://', 1)[-1].split('/', 1)[0]
@@ -11543,10 +11649,74 @@ def _offbox_flush_once():
         if not err:
             _offbox_status['last_ship_ts'] = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
 
+# --- Log feed (ops #2979 part 2): TAK Server, sign-in and system logs to the same sink ---
+# Off until the operator ticks the box (offbox_config['logs']). Same gate as the audit feed:
+# hardened posture + W7 applied + a sink. The collector is in offbox_logs.py.
+OFFBOX_LOGS_SPOOL_NAME = 'offbox-logs-spool.jsonl'
+OFFBOX_LOGS_STATE_NAME = 'offbox-logs-state.json'
+OFFBOX_LOGS_S3_EVERY = 60               # seconds between S3 objects (each one is locked for 365 days)
+_offbox_logs_status = {'last_ship_ts': None, 'last_error': None, 'shipped_total': 0, 'last_s3_mono': 0.0}
+_offbox_logs_collector = None
+
+def _offbox_logs_enabled():
+    return bool(_offbox_enabled() and _offbox_config().get('logs'))
+
+def _offbox_logs_run_cmd(argv):
+    return _diag_cmd(argv, timeout=20)
+
+def _offbox_logs_get():
+    global _offbox_logs_collector
+    if _offbox_logs_collector is None:
+        import offbox_logs
+        d = os.path.join(CONFIG_DIR, AUDIT_DIR_NAME)
+        _offbox_logs_collector = offbox_logs.Collector(
+            os.path.join(d, OFFBOX_LOGS_SPOOL_NAME), os.path.join(d, OFFBOX_LOGS_STATE_NAME),
+            run_cmd=_offbox_logs_run_cmd)
+    return _offbox_logs_collector
+
+def _offbox_logs_flush_once():
+    """Collect new log lines, then send one batch. Never raises."""
+    if not _offbox_logs_enabled():
+        return
+    col = _offbox_logs_get()
+    col.collect_once()
+    cfg = _offbox_config()
+    mode = cfg.get('mode')
+    if mode == 's3objlock' and time.monotonic() - _offbox_logs_status['last_s3_mono'] < OFFBOX_LOGS_S3_EVERY:
+        return
+    lines = col.take_batch()
+    if not lines:
+        return
+    if mode == 'syslog':
+        n, err = _offbox_ship_syslog(lines, cfg)
+    elif mode == 's3objlock':
+        _offbox_logs_status['last_s3_mono'] = time.monotonic()
+        n, err = _offbox_ship_s3(lines, cfg, stream='logs')
+    else:
+        return
+    col.mark_shipped(lines, n)
+    _offbox_logs_status['shipped_total'] += n
+    _offbox_logs_status['last_error'] = err
+    if not err:
+        _offbox_logs_status['last_ship_ts'] = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+
+def _offbox_logs_snapshot():
+    snap = {'enabled': _offbox_logs_enabled(), 'wanted': bool(_offbox_config().get('logs')),
+            'last_ship_ts': _offbox_logs_status['last_ship_ts'],
+            'last_error': _offbox_logs_status['last_error'],
+            'shipped_total': _offbox_logs_status['shipped_total']}
+    if _offbox_logs_collector is not None:
+        snap.update(_offbox_logs_collector.snapshot())
+    return snap
+
 def _offbox_shipper_loop():
     while True:
         try:
             _offbox_flush_once()
+        except Exception:
+            pass
+        try:
+            _offbox_logs_flush_once()
         except Exception:
             pass
         time.sleep(15)
@@ -11563,6 +11733,16 @@ def _offbox_status_snapshot():
         'shipped_total': _offbox_status['shipped_total'],
         'syslog_host': (cfg.get('syslog') or {}).get('host'),
         's3_bucket': (cfg.get('s3') or {}).get('bucket'),
+        'logs': _offbox_logs_snapshot(),
+        # Non-secret sink fields, so the Hardening page can show and keep them (keys never leave).
+        'syslog': {'host': (cfg.get('syslog') or {}).get('host') or '',
+                   'port': (cfg.get('syslog') or {}).get('port') or 6514,
+                   'tls': (cfg.get('syslog') or {}).get('tls', True)},
+        's3': {'endpoint': (cfg.get('s3') or {}).get('endpoint') or '',
+               'region': (cfg.get('s3') or {}).get('region') or '',
+               'bucket': (cfg.get('s3') or {}).get('bucket') or '',
+               'prefix': (cfg.get('s3') or {}).get('prefix') or '',
+               'has_keys': bool((cfg.get('s3') or {}).get('access_key') and (cfg.get('s3') or {}).get('secret_key'))},
     }
 
 # Start the background shipper once (daemon; idle-cheap when W7 is off).
@@ -11596,6 +11776,8 @@ def _hardening_control_w7():
         bl = _offbox_backlog()
         if err and bl:
             return (False, 'sink error (%s); %d lines backlogged' % (str(err)[:60], bl))
+        if cfg.get('logs') and _offbox_logs_collector is not None and _offbox_logs_collector.paused:
+            return (False, 'log feed paused: the log spool is full (sink not taking lines)')
         return (True, 'shipping via %s; backlog=%d, retention>=%dd'
                 % (mode, bl, int(cfg.get('retention_days') or OFFBOX_RETENTION_FLOOR)))
     def revert(h, log):
@@ -13175,6 +13357,9 @@ def _ensure_host_hardening(plog=None):
 # action and nothing else: the broker owns the file text, runs `sshd -t` and `visudo -c`,
 # reloads sshd and probes it, and takes everything back when a step fails). What it writes:
 #   /etc/ssh/sshd_config.d/99-infra-tak-hardened.conf   12 keys, none of them a way in or out
+#   /etc/ssh/sshd_config.d/00-infra-tak-x11.conf        only on Rocky 9 (ops #2977): `X11Forwarding no`,
+#                                                       because 50-redhat.conf sets yes and sshd keeps
+#                                                       the first value. Never over an operator's file.
 #   /etc/sudoers.d/99-infra-tak-hardened                `Defaults logfile`, `timestamp_timeout`
 #   /etc/logrotate.d/infra-tak-sudo                     rotates that log
 #   /etc/cron.* and /etc/crontab                        modes narrowed (0700 and 0600)
@@ -13192,24 +13377,25 @@ ACCESS_HARDEN_KEYS = ('ClientAliveInterval', 'ClientAliveCountMax', 'LoginGraceT
                       'PubkeyAuthentication', 'X11Forwarding', 'X11UseLocalhost')
 
 
-def _ac_call(action):
+def _ac_call(action, timeout=120):
     """Run the access_harden op. Returns (ok, result dict or error text). `broker_old` is True
     when the broker is older than this console (it answers `unknown op`), which is not a fault:
     the broker restarts at Update Now and the next console start tries again."""
     if not _sys.platform.startswith('linux'):
         return True, {'ok': True, 'skipped': 'not Linux'}
-    if action not in ('status', 'apply', 'revert'):
+    if action not in ('status', 'apply', 'revert', 'auditd', 'ssh_keys_only_check', 'ssh_keys_only_on',
+                      'ssh_keys_only_off', 'pam_policy_check', 'pam_policy_on', 'pam_policy_off'):
         return False, 'bad action %r' % (action,)
     if _broker_should_route() and _broker_available():
         try:
-            r = _broker_request({'op': 'access_harden', 'action': action}, timeout=120)
+            r = _broker_request({'op': 'access_harden', 'action': action}, timeout=timeout)
         except BrokerError as e:
             return False, 'broker unreachable: %s' % e
         except Exception as e:
             return False, 'broker request failed: %s' % str(e)[:200]
         if not r.get('ok'):
             err = (r.get('error') or 'broker refused the request')[:300]
-            if 'unknown op' in err:
+            if 'unknown op' in err or 'action must be one of' in err:
                 return False, 'broker too old, restart pending (%s)' % err
             return False, err
         return True, r
@@ -13234,8 +13420,19 @@ def _ac_apply(h, log):
         log('W9: failed (%s)' % r)
         return False
     notes = list(r.get('notes') or []) if isinstance(r, dict) else []
-    h.setdefault('applied', {})['W9_access'] = {'notes': notes}
-    log('W9: sshd, sudo and cron hardened%s' % (('; ' + '; '.join(notes)) if notes else ''))
+    # ops #2977 (lead, Dec 31): the broker leaves sshd alone when it is not safe to touch (for
+    # example `sshd -t` already fails) and still answers ok, with the reason in `notes`. Keep that
+    # fact: the page must not say "hardened" about sshd then.
+    sk = r.get('skipped') if isinstance(r, dict) else None
+    skipped = [str(x) for x in sk] if isinstance(sk, list) else []
+    rec = {'notes': notes}
+    if skipped:
+        rec['skipped'] = skipped
+    h.setdefault('applied', {})['W9_access'] = rec
+    if 'ssh' in skipped:
+        log('W9: sudo and cron hardened; sshd was NOT changed%s' % (('; ' + '; '.join(notes)) if notes else ''))
+    else:
+        log('W9: sshd, sudo and cron hardened%s' % (('; ' + '; '.join(notes)) if notes else ''))
     return True
 
 
@@ -13245,7 +13442,9 @@ def _ac_revert(h, log):
     ok, r = _ac_call('revert')
     if not ok:
         log('W9: revert problem (%s)' % r)
-        return True
+        # ops #2977: the account lockout is still in the PAM stack. Say so: the caller keeps Hardened
+        # on, so the switch stays on the page and can be turned off or retried.
+        return not ('pam-auth-update' in str(r) or 'authselect' in str(r))
     log('W9: reverted: sshd, sudo and cron files removed, old modes back')
     return True
 
@@ -13256,16 +13455,24 @@ def _ac_verify(h):
     ok, r = _ac_call('status')
     if not ok:
         return (False, str(r)[:200])
-    if not isinstance(r, dict) or r.get('skipped'):
+    # A text `skipped` is the whole op skipped (not Linux). A list names the parts the broker left
+    # alone: that is not "not applicable", it is checked below (ops #2977).
+    if not isinstance(r, dict) or isinstance(r.get('skipped'), str):
         return (True, 'not applicable on this host')
     problems = []
     ssh, sudo = r.get('ssh') or {}, r.get('sudo') or {}
-    skipped = r.get('skipped') or []
+    skipped = list(r.get('skipped') or [])
     if 'ssh' not in skipped:
         if not ssh.get('dropin_present'):
             problems.append('sshd drop-in missing')
         elif not ssh.get('dropin_matches'):
             problems.append('sshd drop-in differs')
+        # ops #2977: Rocky 9's own file sets X11Forwarding yes ahead of ours. An older broker sends
+        # none of these keys: not a fault, the next start checks again.
+        if ssh.get('x11_fixable'):
+            problems.append('sshd X11 drop-in missing')
+        elif ssh.get('x11_dropin_present') and not ssh.get('x11_dropin_matches'):
+            problems.append('sshd X11 drop-in differs')
     if 'sudo' not in skipped:
         if not sudo.get('present'):
             problems.append('sudo drop-in missing')
@@ -13283,6 +13490,15 @@ def _ac_verify(h):
             problems.append('%s missing' % p)
     if problems:
         return (False, '; '.join(problems)[:300])
+    if 'ssh' in skipped:
+        # ops #2977: the broker did not change sshd. Show its note, never "hardened". A config that
+        # already fails `sshd -t` is a fault the operator can fix, so it fails the control: the next
+        # console start tries again. No sshd on the box at all is not a fault.
+        notes = [str(n) for n in (((h.get('applied') or {}).get('W9_access') or {}).get('notes') or [])]
+        note = next((n for n in notes if 'sshd' in n), '') or 'the broker gave no reason'
+        if any('sshd -t fails' in n for n in notes):
+            return (False, ('sshd was not changed: ' + note)[:300])
+        return (True, ('sudo and cron hardened; sshd was not changed: ' + note)[:300])
     extra = list(ssh.get('not_in_effect') or [])
     return (True, 'sshd, sudo and cron hardened%s' % (('; not in effect: ' + '; '.join(extra)) if extra else ''))
 
@@ -13323,6 +13539,90 @@ def _ensure_access_hardening(plog=None):
         return False
 
 
+# ops #2977 item 2: Hardened installs auditd and turns it on where the OS has not. A separate
+# control, so a box that cannot get the package (no network) still gets the other controls.
+# Revert leaves auditd running: you do not un-audit.
+def _ad_apply(h, log):
+    """Install and start auditd. True on every outcome except a console that cannot reach a
+    broker at all: a missing package, an offline box or an older broker is a note, never a
+    reason to roll Hardened back."""
+    ok, r = _ac_call('auditd', timeout=720)
+    rec = h.setdefault('applied', {})
+    if not ok:
+        reason = str(r)[:200]
+        rec['W10_auditd'] = {'skipped': reason, 'retry': 'broker too old' in reason}
+        log('W10: auditd not set up (%s)%s' % (reason, '; the next console start tries again'
+                                               if rec['W10_auditd']['retry'] else ''))
+        return True
+    r = r if isinstance(r, dict) else {}
+    rec['W10_auditd'] = {'notes': list(r.get('notes') or []), 'skipped': str(r.get('skipped') or '')[:260]}
+    if r.get('skipped'):
+        log('W10: auditd not running (%s)' % str(r.get('skipped'))[:200])
+    else:
+        log('W10: auditd running%s' % (('; ' + '; '.join(r.get('notes') or [])) if r.get('notes') else ''))
+    return True
+
+
+def _ad_revert(h, log):
+    (h.get('applied') or {}).pop('W10_auditd', None)
+    log('W10: auditd left running (audit is one-way)')
+    return True
+
+
+def _ad_verify(h):
+    rec = (h.get('applied') or {}).get('W10_auditd')
+    if not isinstance(rec, dict):
+        return (False, 'auditd not set up')
+    if rec.get('retry'):
+        return (False, 'broker too old, restart pending')
+    ok, r = _ac_call('status')
+    if not ok:
+        return (False, str(r)[:200])
+    # A text `skipped` is the whole op skipped (not Linux). A list names the access parts the broker
+    # left alone (for example sshd): that says nothing about auditd, so it is checked below (ops #2977).
+    if not isinstance(r, dict) or isinstance(r.get('skipped'), str):
+        return (True, 'not applicable on this host')
+    a = r.get('auditd')
+    if not isinstance(a, dict):
+        return (False, 'broker too old, restart pending')
+    if a.get('active'):
+        return (True, 'auditd running%s' % ('' if a.get('enabled') else ' (not enabled at boot)'))
+    if rec.get('skipped'):
+        return (True, 'auditd not set up: %s' % rec['skipped'][:200])
+    return (False, 'auditd is not running')
+
+
+def _hardening_control_w10():
+    """W10 — the Linux audit daemon."""
+    return {'key': 'W10_auditd', 'title': 'Linux audit daemon (auditd)',
+            'desc': 'Installs auditd if the server has none, and turns it on so it starts at boot. '
+                    'Its log files have a fixed size cap. Turning Hardened off leaves auditd running. '
+                    'A server that cannot download the package skips this step and still gets the other controls.',
+            'apply': _ad_apply, 'verify': _ad_verify, 'revert': _ad_revert}
+
+
+def _ensure_auditd(plog=None):
+    """Update Now: a box that is already Hardened gets auditd at console start. Standard: nothing.
+    Idempotent: a box that verifies is left alone. Best effort: never raises."""
+    log = plog or (lambda m: print(m, flush=True))
+    try:
+        if not is_hardened():
+            return False
+        h = load_hardening()
+        verdict = _ad_verify(h)
+        if verdict[0]:
+            return False
+        lines = ['was: %s' % verdict[1]]
+        done = _ad_apply(h, lines.append)
+        if done:
+            save_hardening(h)
+        log('Startup migration: auditd (ops #2977): %s' % '; '.join(lines)[:300])
+        return bool(done)
+    except Exception as e:
+        log('Startup migration: auditd skipped (non-fatal): %s' % str(e)[:160])
+        return False
+
+
 def _hardening_registry():
     """Ordered control list. Apply runs in order; revert runs in reverse.
     W1 (the risky auth flip) is always LAST so a working revert exists before it."""
@@ -13334,6 +13634,7 @@ def _hardening_registry():
         _hardening_control_w4(),
         _hardening_control_w8(),
         _hardening_control_w9(),
+        _hardening_control_w10(),
         _hardening_control_w1(),
     ]
 
@@ -13392,7 +13693,13 @@ def hardening_apply():
         # session can be hours old (it is from the login). Pressing Apply is activity:
         # without this the lock fired on the operator's very next request.
         session['last_activity'] = int(time.time())
-        return jsonify({'success': True, 'posture': 'hardened', 'log': log_lines})
+        # ops #2977: the broker can leave sshd alone and still answer ok. Tell the page, so it shows
+        # the broker's note and not a plain "hardened".
+        w9 = (h.get('applied') or {}).get('W9_access') or {}
+        warnings = []
+        if 'ssh' in (w9.get('skipped') or []):
+            warnings.append('sshd was not changed: ' + (next((str(n) for n in (w9.get('notes') or []) if 'sshd' in str(n)), '') or 'no reason given'))
+        return jsonify({'success': True, 'posture': 'hardened', 'log': log_lines, 'warnings': [x[:300] for x in warnings]})
     except Exception as e:
         for c in reversed(applied_ok):
             try:
@@ -13412,16 +13719,98 @@ def hardening_revert():
     h = load_hardening()
     log_lines = []
     log = log_lines.append
+    pam_left = False
     for c in reversed(_hardening_registry()):
         try:
-            c['revert'](h, log)
+            if c['revert'](h, log) is False and c.get('key') == 'W9_access':
+                pam_left = True
         except Exception:
             log('revert error on %s' % c.get('key'))
+    if pam_left:
+        # ops #2977: the account lockout could not be taken out of PAM. Stay on Hardened so the
+        # switch stays on the page. Turning Hardened off again retries it.
+        log('Hardened stays on: the account lockout is still in the PAM stack. Turn Hardened off again to retry.')
+        save_hardening(h)
+        return jsonify({'success': False, 'posture': h.get('posture'), 'log': log_lines,
+                        'error': 'Account lockout could not be removed. Hardened stays on. Try again.'}), 409
     h['posture'] = 'standard'
     _hardening_history(h, 'revert', 'standard')
     save_hardening(h)
     audit('hardening:revert', 'posture=standard', force=True)
     return jsonify({'success': True, 'posture': 'standard', 'log': log_lines})
+
+# ops #2977 item 1: opt-in switches that sit on top of Hardened. Each is off until an operator turns
+# it on, needs Hardened on, and is removed by Hardened off. The console sends the action name and
+# nothing else; the broker owns the file text.
+_HARDENING_OPTIONS = {'ssh_keys_only': {'on': 'ssh_keys_only_on', 'off': 'ssh_keys_only_off',
+                                        'check': 'ssh_keys_only_check', 'key': 'keys_only'},
+                      'pam_policy': {'on': 'pam_policy_on', 'off': 'pam_policy_off',
+                                     'check': 'pam_policy_check', 'key': 'pam_policy'}}
+
+
+def _ho_option_state(opt):
+    """State of one opt-in switch for the page. Never raises."""
+    spec = _HARDENING_OPTIONS[opt]
+    if not is_hardened():
+        return {'on': False, 'in_effect': False, 'available': False,
+                'reason': 'Turn Hardened on first.'}
+    ok, r = _ac_call(spec['check'])
+    if not ok:
+        return {'on': False, 'in_effect': False, 'available': False, 'error': str(r)[:300],
+                'retry': 'broker too old' in str(r), 'reason': str(r)[:300]}
+    if not isinstance(r, dict) or r.get('skipped'):
+        return {'on': False, 'in_effect': False, 'available': False, 'reason': 'Not applicable on this server.'}
+    st = r.get(spec['key']) if isinstance(r.get(spec['key']), dict) else {}
+    out = {'on': bool(st.get('present')), 'in_effect': bool(st.get('in_effect')),
+           'available': bool(r.get('allowed')), 'reason': str(r.get('reason') or '')[:600],
+           'accounts': [str(a)[:64] for a in (r.get('accounts') or [])][:20]}
+    if opt == 'pam_policy':
+        out['password_rules_apply'] = bool(st.get('pwquality_in_stack'))
+        for k in ('deny', 'unlock_seconds', 'minlen', 'minclass'):
+            if isinstance(st.get(k), int) and not isinstance(st.get(k), bool):
+                out[k] = st[k]
+    return out
+
+
+def _ho_ssh_keys_only_state():
+    return _ho_option_state('ssh_keys_only')
+
+
+@app.route('/api/hardening/options', methods=['GET'])
+@login_required
+def hardening_options_get():
+    return jsonify({'hardened': is_hardened(), 'ssh_keys_only': _ho_ssh_keys_only_state(),
+                    'pam_policy': _ho_option_state('pam_policy')})
+
+
+@app.route('/api/hardening/option', methods=['POST'])
+@login_required
+def hardening_option_post():
+    """Turn an optional Hardened control on or off. Body: {"option": "ssh_keys_only", "enabled": true|false}."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'error': 'Bad request'}), 400
+    opt, enabled = data.get('option'), data.get('enabled')
+    if not isinstance(opt, str) or opt not in _HARDENING_OPTIONS:
+        return jsonify({'success': False, 'error': 'Unknown option'}), 400
+    if not isinstance(enabled, bool):
+        return jsonify({'success': False, 'error': 'enabled must be true or false'}), 400
+    if enabled and not is_hardened():
+        return jsonify({'success': False, 'error': 'Turn Hardened on first.'}), 409
+    action = _HARDENING_OPTIONS[opt]['on' if enabled else 'off']
+    ok, r = _ac_call(action)
+    h = load_hardening()
+    if not ok:
+        _hardening_history(h, 'option-%s' % opt, 'refused: %s' % str(r)[:120])
+        save_hardening(h)
+        audit('hardening:option', '%s enabled=%s refused' % (opt, enabled), force=True)
+        return jsonify({'success': False, 'error': str(r)[:600]}), (409 if 'broker too old' not in str(r) else 503)
+    _hardening_history(h, 'option-%s' % opt, 'on' if enabled else 'off')
+    save_hardening(h)
+    audit('hardening:option', '%s enabled=%s' % (opt, enabled), force=True)
+    return jsonify({'success': True, 'option': opt, 'enabled': enabled,
+                    'notes': [str(n)[:300] for n in ((r.get('notes') if isinstance(r, dict) else None) or [])][:10]})
+
 
 def _hardening_tls_posture(settings):
     """Honest TLS line for the report. self-deploy boxes vary; never claim FIPS."""
@@ -13590,16 +13979,32 @@ def hardening_offbox_config():
     cfg = h.get('offbox_config') or {}
     cfg['mode'] = mode
     cfg['retention_days'] = max(OFFBOX_RETENTION_FLOOR, int(body.get('retention_days') or OFFBOX_RETENTION_FLOOR))
-    if isinstance(body.get('syslog'), dict):
-        cfg['syslog'] = body['syslog']
-    if isinstance(body.get('s3'), dict):
-        cfg['s3'] = body['s3']
+    # A blank secret or key in the body keeps the stored one (the Hardening page never sees them).
+    for _k, _keep in (('syslog', ()), ('s3', ('access_key', 'secret_key'))):
+        if isinstance(body.get(_k), dict):
+            _new = dict(body[_k])
+            if _k == 'syslog' and _new.get('port') not in (None, ''):
+                try:
+                    _new['port'] = int(_new['port'])
+                except (TypeError, ValueError):
+                    return jsonify({'error': 'syslog port must be a number'}), 400
+                if not 0 < _new['port'] < 65536:
+                    return jsonify({'error': 'syslog port must be 1-65535'}), 400
+            for _f in _keep:
+                if not _new.get(_f) and (cfg.get(_k) or {}).get(_f):
+                    _new[_f] = cfg[_k][_f]
+            cfg[_k] = _new
+    if 'logs' in body:
+        _lg = body['logs']
+        if isinstance(_lg, str):
+            _lg = _lg.strip().lower() in ('1', 'true', 'yes', 'on')
+        cfg['logs'] = bool(_lg)
     # If W7 is already applied, keep its recorded mode in step with the new config.
     if (h.get('applied') or {}).get('W7_offbox'):
         h['applied']['W7_offbox']['mode'] = mode
     h['offbox_config'] = cfg
     save_hardening(h)
-    audit('hardening:offbox-config', 'mode=%s retention=%dd' % (mode, cfg['retention_days']))
+    audit('hardening:offbox-config', 'mode=%s retention=%dd logs=%s' % (mode, cfg['retention_days'], bool(cfg.get('logs'))))
     return jsonify({'success': True, 'status': _offbox_status_snapshot()})
 
 @app.route('/api/hardening/offbox/test', methods=['POST'])
@@ -13624,6 +14029,10 @@ def hardening_offbox_test():
 def hardening_offbox_ship_now():
     """Force a flush of the spool to the sink (else it flushes every 15s)."""
     _offbox_flush_once()
+    try:
+        _offbox_logs_flush_once()   # the log feed (ops #2979 part 2) goes out with it
+    except Exception:
+        pass
     return jsonify({'success': True, 'status': _offbox_status_snapshot()})
 
 @app.route('/hardening')
@@ -14226,6 +14635,8 @@ def _diag_section_connectivity(settings):
                     note = "   (this box's relay address)"
                 elif _box_local_ipv4s().intersection(ips):
                     note = "   (this box's own address: split-horizon DNS)"
+                elif settings.get('ssl_mode') == 'custom':  # ops #3106: no ACME, so a proxy is allowed
+                    note = f'   (not server_ip {sip}: a proxy or gateway in front can cause this)'
                 else:
                     note = '   <-- not server_ip ' + sip
                 out.append(f"dns {host}: {', '.join(ips)}{note}")
@@ -14441,6 +14852,64 @@ def _diag_section_authentik(settings):
     return out
 
 
+# ops #2951: one SSH call to the database box of a two-server pair. Read-only.
+_DIAG_PAIR_PROBE_CMD = (
+    ". /etc/os-release 2>/dev/null; echo \"OS=${PRETTY_NAME:-unknown}\"; "
+    "echo \"DBVER=$(dpkg-query -W -f '${Version}' takserver-database 2>/dev/null "
+    "|| rpm -q --qf '%{VERSION}-%{RELEASE}' takserver-database 2>/dev/null)\"; true")
+
+
+def _diag_split_pair_lines(tak_cfg, probe=None, core_version='', core_os='', port_open=None):
+    """ops #2951: for a two-server pair, the core and database package versions, the OS of each
+    box, and whether this console can reach the database box (SSH, and its PostgreSQL port).
+    The NC-TAK report named none of these, so a version or OS mismatch was a guess. Never
+    raises; one failed probe is a line in the report. No password or key is printed."""
+    probe = probe or _ssh_probe
+    out = []
+    try:
+        s1 = (tak_cfg or {}).get('server_one', {}) or {}
+        host = (s1.get('host') or '').strip()
+        if (tak_cfg or {}).get('mode') != 'two_server' or not host:
+            return out
+        port = int(((tak_cfg or {}).get('database', {}) or {}).get('port') or 5432)
+        if s1.get('use_localhost') or host in ('127.0.0.1', 'localhost', '::1'):
+            out.append('two-server pair: the database "box" is this box (use_localhost)')
+            return out
+        ok, text = probe(s1, _DIAG_PAIR_PROBE_CMD, timeout=12)
+        text = (text or '').strip()
+        db_os, db_ver = '', ''
+        for line in text.splitlines():
+            if line.startswith('OS='):
+                db_os = line[3:].strip()
+            elif line.startswith('DBVER='):
+                v = line[6:].strip()
+                db_ver = v if v[:1].isdigit() else ''
+        if port_open is None:
+            def port_open(h, p):
+                try:
+                    socket.create_connection((h, p), timeout=5).close()
+                    return True
+                except OSError:
+                    return False
+        out.append(f"two-server pair, core (this box): {core_version or 'not installed / unreadable'}"
+                   f" on {core_os or 'unknown OS'}")
+        if ok:
+            out.append(f"two-server pair, database box {host}: takserver-database "
+                       f"{db_ver or 'NOT INSTALLED / unreadable'} on {db_os or 'unknown OS'}")
+        else:
+            why = text.splitlines()[-1][:160] if text else 'no answer'
+            out.append(f"two-server pair, database box {host}: not read, SSH from this console FAILED: {why}")
+        out.append(f"console to database box: SSH {'ok' if ok else 'FAILED'}; "
+                   f"PostgreSQL port {port} {'open' if port_open(host, port) else 'NOT reachable'}")
+        cv = re.sub(r'^\d+:', '', core_version or '')
+        if ok and db_ver and cv and cv != db_ver:
+            out.append(f"WARNING: core {cv} and database {db_ver} are different releases. "
+                       "A two-server update needs the same release on both.")
+    except Exception as e:
+        out.append(f"two-server pair: could not be read ({type(e).__name__}: {str(e)[:120]})")
+    return out
+
+
 def _diag_section_takserver(settings):
     try:
         method = _tak_install_method()
@@ -14535,6 +15004,24 @@ def _diag_section_takserver(settings):
     _mode = _get_tak_deployment_config(settings).get('mode')
     if _mode in ('two_server', 'external_db'):
         out.append(f"cot database sessions: not shown — the database is not on this box ({_mode})")
+        if _mode == 'two_server':
+            _os_name = ''
+            try:
+                with open('/etc/os-release') as _f:
+                    _m = re.search(r'^PRETTY_NAME="?([^"\n]*)', _f.read(), re.M)
+                    _os_name = _m.group(1) if _m else ''
+            except OSError:
+                pass
+            _core_ver = ''
+            for _pkg in ('takserver-core', 'takserver'):
+                _v = (_diag_cmd(['dpkg-query', '-W', '-f=${Version}', _pkg], priv=False)
+                      if shutil.which('dpkg-query')
+                      else _diag_cmd(['rpm', '-q', '--qf', '%{VERSION}-%{RELEASE}', _pkg], priv=False))
+                if _v[:1].isdigit():
+                    _core_ver = _v
+                    break
+            out.extend(_diag_split_pair_lines(_get_tak_deployment_config(settings),
+                                              core_version=_core_ver, core_os=_os_name))
     else:
         out.extend(_cot_stall_report())
         # ops #306: whether a "failed 5.8 migration" left the database unusable is one number.
@@ -14600,6 +15087,7 @@ def _diag_tak_update_history(tail=150):
     hist = _tak_update_history()
     if not hist:
         out.append('TAK Server updates recorded by this console: none (recording began in v10.2.2)')
+        out.extend(_tak_refusal_lines())   # ops #2951: a refused update never starts a run
         return out
     # 'running' is a checkpoint (v10.2.11). Only the newest can still be live; any other —
     # or the newest when no worker is running — was cut off mid-run.
@@ -14616,6 +15104,7 @@ def _diag_tak_update_history(tail=150):
         out.append(f"log of the latest update that did not succeed or is still running ({bad.get('finished')}, "
                    f"{bad.get('kind')}), last {min(len(lines), tail)} of {bad.get('total_lines', len(lines))} lines:")
         out.extend('    ' + str(l)[:300] for l in lines[-tail:])
+    out.extend(_tak_refusal_lines())   # ops #2951
     return out
 
 
@@ -14778,7 +15267,8 @@ def _diag_section_tak_database(settings):
         out.append(f"  {lbl}  taken {sn.get('taken_at', '?')}  TAK {sn.get('tak_version') or '?'}  "
                    f"{sn.get('size_mb', '?')} MB  db_dump={sn.get('db_dump')}"
                    f"{' (' + str(sn.get('db_dump_bytes') // 1024) + ' KB)' if isinstance(sn.get('db_dump_bytes'), int) else ''}"
-                   f"  on disk: {'yes' if on_disk else 'NO'}")
+                   f"  on disk: {'yes' if on_disk else 'NO'}"
+                   f"{'  no database because: ' + str(sn.get('db_dump_error'))[:300] if sn.get('db_dump') is False and sn.get('db_dump_error') else ''}")
     return out
 
 
@@ -15112,10 +15602,13 @@ def _diag_section_failed_install(settings):
     if not tak_has_tail and deploy_status.get('error') and deploy_log:
         out.append('TAK Server deploy log of this console session (a deploy that failed before it was recorded):')
         out.extend('    ' + l[:240] for l in _mod_log_tail(deploy_log))
+    refused = _tak_refusal_lines()   # ops #2951: refused before any worker started, so no run record exists
     if not shown and not (deploy_status.get('error') and deploy_log):
         out.append('no failed or cut-off install, deploy or update is recorded on this box'
+                   + (' — but the console REFUSED TAK Server update or upload request(s), listed below' if refused else '')
                    + ('' if tak_here else ' — and TAK Server is not installed, so no install attempt reached the '
                       'deploy step on this console'))
+    out.extend(refused)
     return out
 
 
@@ -18306,6 +18799,91 @@ def console_rollback_preview_api():
                     'message': _rollback_pin_message(label, changes, hazards)})
 
 
+# ops #2727: Node-RED saved passwords after a rollback to a release older than the
+# `_cp_private_into` fix in nodered/deploy.sh. That old deploy.sh restores
+# /data/flows_cred.json with a plain `docker cp` (root:root 600, unreadable to Node-RED), and
+# its seed logic then writes a new file with only the TLS entry. The old console that starts
+# after the rollback runs that deploy itself, so no new code can fix the file after the fact.
+# So: before the restart, keep one root-only copy of the live file and start ONE fixed
+# transient unit that outlives the restart, waits for the old deploy to end and puts the copy
+# back (scripts/nodered-cred-restore.sh). The broker allows exactly this unit name, this
+# script path and this log; see broker/takwerx_broker.py _check_systemd_run.
+_NR_CRED_RB_UNIT = 'infratak-nodered-cred-restore'
+_NR_CRED_RB_SCRIPT = '/var/lib/infratak-nodered-cred-restore.sh'
+_NR_CRED_RB_DIR = '/var/lib/infratak-nodered-cred-restore'
+_NR_CRED_RB_COPY = _NR_CRED_RB_DIR + '/flows_cred.json'
+_NR_CRED_RB_LOG = '/var/log/infratak-nodered-cred-restore.log'
+_NR_CRED_RB_SCRIPT_SRC = 'scripts/nodered-cred-restore.sh'
+_NR_CRED_RB_FIX_MARK = '_cp_private_into'
+
+
+def _nodered_cred_rollback_unit_cmd():
+    """The one systemd-run shape the broker allows for the Node-RED cred-restore unit."""
+    return [
+        'systemd-run',
+        '--unit=' + _NR_CRED_RB_UNIT,
+        '--description=infra-TAK restore Node-RED saved passwords after rollback (detached)',
+        '--property=StandardOutput=append:' + _NR_CRED_RB_LOG,
+        '--property=StandardError=append:' + _NR_CRED_RB_LOG,
+        '--setenv=PATH=/usr/sbin:/usr/bin:/sbin:/bin',
+        '--no-block',
+        '--collect',
+        '/bin/bash', _NR_CRED_RB_SCRIPT,
+    ]
+
+
+def _nodered_cred_rollback_prepare(console_dir, target):
+    """Before the checkout. Return {'cred': text, 'script': text} when this rollback needs the
+    restore job, else None. Reads only: nothing on the box changes here.
+
+    The job is needed only when the release we go back to restores flows_cred.json the old way
+    (its nodered/deploy.sh has no _cp_private_into) AND the box has a readable, non-empty file
+    with saved configs in the nodered container."""
+    try:
+        r = _rollback_git(console_dir, ['show', f'{target}:nodered/deploy.sh'])
+        old_text = r.stdout or ''
+        if r.returncode != 0 or not old_text.strip() or _NR_CRED_RB_FIX_MARK in old_text:
+            return None
+        with open(os.path.join(BASE_DIR, _NR_CRED_RB_SCRIPT_SRC), encoding='utf-8') as fh:
+            script = fh.read()
+        if not script.startswith('#!/bin/bash'):
+            return None
+        live = subprocess.run(_sudo_wrap(['docker', 'exec', 'nodered', 'cat', '/data/flows_cred.json']),
+                              capture_output=True, text=True, timeout=20)
+        if live.returncode != 0:
+            return None
+        cred = live.stdout or ''
+        data = json.loads(cred)
+        if not isinstance(data, dict) or not data:
+            return None
+        return {'cred': cred, 'script': script}
+    except Exception as e:
+        print(f'Rollback: Node-RED saved passwords step error (non-fatal): {str(e)[:160]}', flush=True)
+        return None
+
+
+def _nodered_cred_rollback_start(prep):
+    """After the checkout, right before the console restart. Stage the copy and the script, start
+    the unit. Returns '' on success, else a short reason (the rollback goes on either way)."""
+    try:
+        _makedirs_priv(_NR_CRED_RB_DIR, mode=0o700)
+        _write_priv(_NR_CRED_RB_COPY, prep['cred'], perm=0o600, atomic=True)
+        _write_priv(_NR_CRED_RB_SCRIPT, prep['script'], perm=0o755)
+        r = subprocess.run(_sudo_wrap(_nodered_cred_rollback_unit_cmd()),
+                           capture_output=True, text=True, timeout=20)
+        if r.returncode != 0:
+            raise RuntimeError(((r.stderr or r.stdout or '').strip() or f'systemd-run returned {r.returncode}')[:160])
+        print(f'Rollback: Node-RED saved passwords: restore job {_NR_CRED_RB_UNIT} started', flush=True)
+        return ''
+    except Exception as e:
+        try:   # the job did not start: do not leave the copy behind
+            subprocess.run(_sudo_wrap(['rm', '-f', _NR_CRED_RB_COPY]), capture_output=True, timeout=10)
+        except Exception:
+            pass
+        print(f'Rollback: Node-RED saved passwords restore job not started: {str(e)[:160]}', flush=True)
+        return str(e)[:160] or 'unknown error'
+
+
 @app.route('/api/console/rollback', methods=['POST'])
 @login_required
 def console_rollback_api():
@@ -18349,6 +18927,11 @@ def console_rollback_api():
             _start_boot_deferred_containers()      # ops #1877: older scripts do not read the boot list
         except Exception:
             pass
+        # ops #2727: read-only. Does this rollback need the Node-RED saved-password restore job?
+        try:
+            nr_cred_prep = _nodered_cred_rollback_prepare(console_dir, target)
+        except Exception:
+            nr_cred_prep = None                    # never stops the rollback
         # 2. Check out FIRST. If this fails nothing else has been touched.
         checkout_r = _rollback_git(console_dir, ['checkout', '--force', target])
         if checkout_r.returncode != 0:
@@ -18434,8 +19017,19 @@ def console_rollback_api():
                 [redis_hazard, print_hazard, relay_hazard, module_hazard])
         except Exception:
             pin_note = ''
+        # ops #2727: last step before the restart, so a rollback that stopped earlier leaves
+        # nothing behind. A failure here never stops the rollback; the message says what to do.
+        nr_cred_state = 'none'
+        if nr_cred_prep:
+            nr_cred_state = 'failed' if _nodered_cred_rollback_start(nr_cred_prep) else 'started'
         _detached_console_restart()
         message = f'Rolled back to {label}. Console is restarting.'
+        if nr_cred_state == 'started':
+            message += (' The saved Node-RED passwords will be put back by a background job '
+                        'within about 10 minutes after the restart.')
+        elif nr_cred_state == 'failed':
+            message += (' The saved Node-RED passwords could not be kept for that version. '
+                        'Enter them again on the Node-RED page after the restart.')
         if editor_reset['state'] == 'reset':
             message += (' The MediaMTX web editor in that version cannot read the new password '
                         'format, so its accounts got new passwords. The admin password is on '
@@ -18547,6 +19141,11 @@ def takserver_save_deployment_config():
     _ctr_err = _tak_container_external_db_error(cfg.get('mode'), _tak_install_method())
     if _ctr_err:
         return jsonify({'success': False, 'error': _ctr_err}), 400
+    # ops #3007: verify-full needs a readable CA; a key or garbage is refused here, never saved.
+    if cfg.get('mode') == 'external_db':
+        _tls_err = _external_db_tls_error(cfg.get('external_db'))
+        if _tls_err:
+            return jsonify({'success': False, 'error': _tls_err}), 400
     settings = load_settings()
     settings['tak_deployment'] = cfg
     save_settings(settings)
@@ -18676,7 +19275,7 @@ def _azure_extensions_portal_hint(db_host):
             '→ set value to: %s → Save' % (db_host.split('.')[0], _AZURE_EXTENSIONS_RECOMMENDED))
 
 
-def _azure_extensions_probe(db_host, db_port, db_user, db_pass, db_name='postgres'):
+def _azure_extensions_probe(db_host, db_port, db_user, db_pass, db_name='postgres', edb=None):
     """Read Azure's allow-list over psql. Returns the missing required names ([] = all allowed),
     or None when the list could not be read. The caller decides whether that blocks."""
     try:
@@ -18684,7 +19283,7 @@ def _azure_extensions_probe(db_host, db_port, db_user, db_pass, db_name='postgre
             ['psql', '-h', db_host, '-p', str(db_port), '-U', db_user, '-d', db_name,
              '-c', 'show azure.extensions;', '--no-password', '-t', '-A'],
             capture_output=True, text=True, timeout=15,
-            env=dict(os.environ, PGPASSWORD=db_pass or ''))
+            env=_external_db_pg_env(edb, dict(os.environ, PGPASSWORD=db_pass or '')))
     except Exception:
         return None
     if r.returncode != 0:
@@ -18728,6 +19327,9 @@ def takserver_external_db_provision():
 
     if not db_host:
         return jsonify({'success': False, 'error': 'No database host provided', 'log': []}), 400
+    _tls_err = _external_db_tls_error(edb)  # ops #3007
+    if _tls_err:
+        return jsonify({'success': False, 'error': _tls_err, 'log': []}), 400
     if not admin_pass:
         return jsonify({'success': False, 'error': 'Admin password is required to provision the database', 'log': []}), 400
 
@@ -18788,7 +19390,7 @@ def takserver_external_db_provision():
         """
         try:
             target_db = use_db or db_name
-            env = dict(os.environ, PGPASSWORD=admin_pass)
+            env = _external_db_pg_env(edb, dict(os.environ, PGPASSWORD=admin_pass))
             argv = ['psql', '-h', db_host, '-p', str(db_port), '-U', admin_user,
                     '-d', target_db, '--no-password', '-t', '-A']
             if pw_var:
@@ -19024,7 +19626,7 @@ def takserver_external_db_provision():
     # Step 5: Verify app user can connect
     plog(f'  Verifying {app_user} can authenticate...')
     try:
-        env = dict(os.environ, PGPASSWORD=app_pass)
+        env = _external_db_pg_env(edb, dict(os.environ, PGPASSWORD=app_pass))
         r = subprocess.run(
             ['psql', '-h', db_host, '-p', str(db_port), '-U', app_user, '-d', db_name,
              '-c', 'SELECT version();', '--no-password', '-t', '-A'],
@@ -19108,10 +19710,22 @@ def takserver_external_db_test_connection():
     except Exception as e:
         add_check('pg_isready', False, str(e)[:200])
 
+    # Check 2b (ops #3007): the server certificate AND name against the provider CA. Deploy needs
+    # every check green, so a database that fails verify-full cannot be deployed against.
+    if (edb.get('sslmode') or '').strip().lower():
+        _tls_cfg_err = _external_db_tls_error(edb)
+        if _tls_cfg_err:
+            add_check('TLS verify-full', False, _tls_cfg_err)
+        elif tcp_ok:
+            _tls_ok, _tls_detail = _external_db_tls_probe(edb)
+            add_check('TLS verify-full (certificate and name)', _tls_ok, _tls_detail)
+        else:
+            add_check('TLS verify-full (certificate and name)', False, 'Skipped: the database port is not reachable')
+
     # Check 3: psql auth (if password provided and psql available)
     if db_pass and tcp_ok:
         try:
-            env = dict(os.environ, PGPASSWORD=db_pass)
+            env = _external_db_pg_env(edb, dict(os.environ, PGPASSWORD=db_pass))
             r = subprocess.run(
                 ['psql', '-h', db_host, '-p', str(db_port), '-U', db_user, '-d', db_name,
                  '-c', 'SELECT version();', '--no-password', '-t', '-A'],
@@ -19119,7 +19733,8 @@ def takserver_external_db_test_connection():
             )
             auth_ok = r.returncode == 0
             add_check(f'psql auth ({db_user}@{db_name})', auth_ok,
-                      (r.stdout or r.stderr or '').strip()[:200] if not auth_ok else 'Authenticated successfully')
+                      (_external_db_connect_problem(r.stderr) or (r.stdout or r.stderr or '').strip()[:200])
+                      if not auth_ok else 'Authenticated successfully')
         except FileNotFoundError:
             add_check('psql auth', None, 'psql client not installed locally — skipped')
         except Exception as e:
@@ -19146,7 +19761,7 @@ def takserver_external_db_test_connection():
             # Ask for the ALLOW-LIST, not pg_available_extensions. The latter lists
             # what the engine could install and answers "yes" for extensions Azure
             # still refuses, so it passed this check green while the deploy failed.
-            missing = _azure_extensions_probe(db_host, db_port, db_user, db_pass)
+            missing = _azure_extensions_probe(db_host, db_port, db_user, db_pass, edb=edb)
             if missing is None:
                 add_check('Azure extensions allow-listed', None,
                           'Could not read azure.extensions — verify manually in Azure Portal')
@@ -19936,6 +20551,8 @@ def _setup_server_one_rhel(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=N
                        '(8446 login will 500). Output: ' + (scout or '')[:400])
     # Step 8 (v10.1.9 W1): encrypt the core↔DB wire — TLS + SCRAM (CJIS in-transit).
     tls_pem = _server_one_tls_step(s1, core_ip, db_password, log)
+    if tls_pem is None:
+        return False, log, db_password, ''
 
     # Final gate. Everything above logs warnings and carries on, and this function used to
     # `return True` regardless — so a Server One with no martiuser, no tables and a password
@@ -20203,6 +20820,8 @@ def _setup_server_one(s1, core_ip, db_port, db_pkg_path=None, db_pkg_name=None):
 
     # Step 5 (v10.1.9 W1): encrypt the core↔DB wire — TLS + SCRAM (CJIS in-transit).
     tls_pem = _server_one_tls_step(s1, core_ip, db_password, log)
+    if tls_pem is None:
+        return False, log, db_password, ''
 
     # Same final gate as the RHEL path: every step above logs warnings and carries on, so
     # without this a Server One with no martiuser and no tables is handed back as a
@@ -20306,6 +20925,9 @@ def _enable_server_one_db_tls(s1, core_ip, db_password=None, remove_plaintext=Fa
         '&& sudo chown postgres:postgres "$DATA/infratak-db.key" "$DATA/infratak-db.crt" '
         '&& sudo chmod 600 "$DATA/infratak-db.key" && sudo chmod 644 "$DATA/infratak-db.crt" '
         '&& echo CERT_GENERATED || echo CERT_FAILED; else echo CERT_EXISTS; fi; '
+        # `ssl = on` without both files stops PostgreSQL at its next start.
+        '{ sudo test -s "$DATA/infratak-db.crt" && sudo test -s "$DATA/infratak-db.key"; } '
+        '|| { echo CERT_FAILED; exit 0; }; '
         # Managed config lines: delete-then-append keeps this idempotent across re-runs.
         'sudo sed -i "/# infra-TAK-dbtls$/d" "$CONF"; '
         'printf "ssl = on # infra-TAK-dbtls\\n'
@@ -20360,6 +20982,7 @@ def _enable_server_one_db_tls(s1, core_ip, db_password=None, remove_plaintext=Fa
             log.append('DB TLS warning: martiuser SCRAM re-hash did not confirm — '
                        + _redact_db_secret(rout or '', db_password)[:200])
 
+    plain_rule_removed = False
     if remove_plaintext:
         # Only the retrofit calls this, and only after verifying a live TLS connection.
         #
@@ -20411,6 +21034,7 @@ def _enable_server_one_db_tls(s1, core_ip, db_password=None, remove_plaintext=Fa
         rok, rout = _ssh_probe(s1, rm_cmd, timeout=30)
         out_s = rout or ''
         if rok and 'PLAINTEXT_REMOVED=' in out_s:
+            plain_rule_removed = True
             nrem = out_s.split('PLAINTEXT_REMOVED=', 1)[1].split('\n', 1)[0].strip()
             _ips_txt = ', '.join(core_ips)
             log.append('DB TLS: removed %s plaintext pg_hba line(s) for %s.' % (nrem, _ips_txt)
@@ -20441,30 +21065,273 @@ def _enable_server_one_db_tls(s1, core_ip, db_password=None, remove_plaintext=Fa
     if not (pok and pem.startswith('-----BEGIN CERTIFICATE-----')):
         return False, log + ['DB TLS: could not read back the server cert — CoreConfig will NOT be switched to TLS.'], ''
     log.append('DB TLS: server cert captured for JDBC verify-full pinning.')
+    _split_db_link_encrypted(s1.get('host'), plain_rule_removed)
     return True, log, pem
 
 
+def _split_db_link_hosts():
+    """{Server One host: {'failed': its last TLS setup failed, 'plain': the operator allowed a
+    plain link, 'plain_on': the plain rule we added for that is still there}}. Its own 0600 file:
+    settings.json has many writers, and a posted deployment config is merged into it."""
+    try:
+        with open(os.path.join(CONFIG_DIR, 'split-db-link.json')) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _split_db_link_set(host, **flags):
+    h = (host or '').strip().lower()
+    if not h:
+        return
+    data = _split_db_link_hosts()
+    data[h] = dict(data.get(h) or {}, **flags)
+    path = os.path.join(CONFIG_DIR, 'split-db-link.json')
+    tmp = '%s.%d.%d' % (path, os.getpid(), threading.get_ident())
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"Split DB link: could not save the choice file ({e})", flush=True)
+
+
+def _split_db_link_flags(host):
+    entry = _split_db_link_hosts().get((host or '').strip().lower()) or {}
+    return {k: bool(entry.get(k)) for k in ('failed', 'plain', 'plain_on')}
+
+
+def _split_db_link_failed(host):
+    _split_db_link_set(host, failed=True)
+
+
+def _split_db_link_encrypted(host, plain_rule_removed=False):
+    flags = _split_db_link_flags(host)
+    keys = ('failed', 'plain') + (('plain_on',) if plain_rule_removed else ())
+    if any(flags[k] for k in keys):
+        _split_db_link_set(host, **{k: False for k in keys})
+
+
+def _split_db_close_plain_rule_later(host, log):
+    """A repaired link keeps the operator's plain rule until the TLS pass removes it. Start that
+    pass after Deploy Server Two, not at the next console start."""
+    flags = _split_db_link_flags(host)
+    if not flags['plain_on'] or flags['plain'] or flags['failed']:
+        return
+    threading.Thread(target=_migrate_split_db_tls, kwargs={'tries': SPLIT_DB_TLS_POST_DEPLOY_TRIES},
+                     daemon=True).start()
+    log.append('In a few minutes infra-TAK checks that TAK Server uses encryption, then removes the '
+               'plain database access rule on Server One.')
+
+
 def _server_one_tls_step(s1, core_ip, db_password, log):
-    """Deploy-tail TLS step shared by the Debian and RHEL Server One paths. Returns cert_pem
-    ('' on failure). On failure also fail-opens a firewalled plaintext pg_hba line — a fresh
-    split only wrote hostssl, which never matches non-TLS connections, so without this a TLS
-    hiccup would leave the core box with no matching pg_hba entry at all."""
+    """Deploy-tail TLS step shared by the Debian and RHEL Server One paths. Returns cert_pem on
+    success, '' when the operator allowed a plain link for this host, and None to stop the
+    deploy. It never removes a rule, so a working box keeps its link."""
     tls_ok, tls_log, tls_pem = _enable_server_one_db_tls(s1, core_ip, db_password=db_password)
     log.extend(tls_log)
     if tls_ok:
         return tls_pem
-    log.append('WARNING: DB TLS enable failed — falling back to the firewalled plaintext path; '
-               'CoreConfig stays non-TLS until a later pass succeeds.')
-    if _valid_core_ip(core_ip):
-        ip_sed = core_ip.replace('.', r'\.')
-        _ssh_probe(s1, (
-            'HBA=$(sudo -u postgres psql -tAc "show hba_file" 2>/dev/null); '
-            '[ -z "$HBA" ] && exit 0; '
-            f'sudo grep -Eq "^host[[:space:]].*{ip_sed}/32" "$HBA" || '
-            f'printf "\\nhost    all    all    {core_ip}/32    md5\\n" | sudo tee -a "$HBA" >/dev/null; '
-            'sudo -u postgres psql -qc "select pg_reload_conf();" >/dev/null 2>&1; true'
-        ), timeout=30)
+    host = (s1.get('host') or '').strip()
+    _split_db_link_failed(host)
+    if _split_db_link_flags(host)['plain'] and _valid_core_ip(core_ip):
+        audit('split_db_plain_link_used', 'server_one=%s' % host, force=True)
+        if _allow_server_one_plain_db(s1, core_ip, db_password, log):
+            return ''
+    log.append('✗ Database TLS setup failed on Server One, so setup stopped. No plain access rule '
+               'was added. Fix the cause above and deploy Server One again.')
+    return None
+
+
+def _allow_server_one_plain_db(s1, core_ip, db_password, log):
+    """Operator choice only: admit the core without TLS, with scram-sha-256."""
+    if db_password:
+        sql = ("SET password_encryption = 'scram-sha-256';\nALTER USER martiuser WITH PASSWORD '"
+               + db_password.replace("'", "''") + "';\n")
+        _ssh_probe(s1, 'sudo -u postgres psql -q -v ON_ERROR_STOP=1', timeout=30, stdin_data=sql)
+    hba_cmd = 'HBA=$(sudo -u postgres psql -tAc "show hba_file" 2>/dev/null); [ -z "$HBA" ] && exit 1; '
+    for ip in _server_one_core_ips(s1, core_ip):
+        ip_sed = ip.replace('.', r'\.')
+        hba_cmd += (f'sudo grep -Eq "^host[[:space:]].*{ip_sed}/32" "$HBA" || '
+                    f'printf "\\nhost    all    all    {ip}/32    scram-sha-256\\n" | sudo tee -a "$HBA" >/dev/null; ')
+    ok, _ = _ssh_probe(s1, hba_cmd + 'sudo -u postgres psql -qc "select pg_reload_conf();" >/dev/null 2>&1',
+                       timeout=30)
+    if not ok:
+        log.append('✗ Could not add the plain database access rule on Server One.')
+        return False
+    _split_db_link_set(s1.get('host'), plain_on=True)
+    _split_db_tls_state('')   # let a later TLS pass close this rule again
+    log.append('WARNING: the database link is NOT encrypted, because you allowed a plain link. The '
+               'database password and data cross the network readable.')
+    return True
+
+
+# ---------------------------------------------------------------------------------------------
+# ops #3007: an external database (AWS RDS, Azure, the customer's own PostgreSQL) with the server
+# certificate AND name checked against the provider CA (sslmode=verify-full).
+#
+# Config: external_db.sslmode ('' = as before, or 'verify-full') + external_db.ssl_root_cert_pem
+# (the provider CA bundle: a public certificate, not a secret). With 'verify-full':
+#   - TAK Server: `?sslmode=verify-full&sslrootcert=<CA file>` JDBC URL options on the CoreConfig
+#     <connection> and the CA on disk at TAK_EXTERNAL_DB_ROOTCERT_PATH. NOT the sslEnabled/sslMode/
+#     sslRootCert attributes: TAK SchemaManager 5.9 treats sslEnabled="true" as client-certificate
+#     login and drops the CoreConfig password ("The server requested SCRAM-based authentication,
+#     but no password was provided"; reproduced on a local SCRAM server, run db-20261230-153326).
+#     The URL options keep the password and still check the certificate and the host name.
+#   - Console psql / pg_dump / pg_restore: PGSSLMODE + PGSSLROOTCERT from a console-side copy
+#     (Test Connection and Provision run before TAK Server, and /opt/tak, exist).
+# Never `verify=False`, `CERT_NONE` or `-k`. Empty sslmode changes nothing, so an operator's own
+# `?sslmode=require` URL option or hand-made ssl attributes stay as they are (ops #2980).
+# ---------------------------------------------------------------------------------------------
+TAK_EXTERNAL_DB_ROOTCERT_PATH = '/opt/tak/certs/files/external-db-root.crt'
+_EXTERNAL_DB_SSLMODES = ('', 'verify-full')
+_EXTERNAL_DB_CA_MAX_BYTES = 512 * 1024  # the AWS RDS global bundle is about 150 KB
+_PEM_BLOCK_RE = re.compile(r'-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----', re.S)
+
+
+def _external_db_normalize_pem(pem):
+    """The PEM text with Windows line ends and outer blanks removed ('' for nothing). No other change."""
+    return (pem or '').replace('\r\n', '\n').replace('\r', '\n').strip()
+
+
+def _external_db_ca_error(pem):
+    """None when `pem` is one or more PEM certificates (a CA bundle) and nothing dangerous, else the
+    reason in plain words. A private key is refused: this text is saved in settings.json and put on disk."""
+    pem = _external_db_normalize_pem(pem)
+    if not pem:
+        return 'Paste the provider CA certificate (PEM text that starts with -----BEGIN CERTIFICATE-----).'
+    if len(pem.encode('utf-8', 'replace')) > _EXTERNAL_DB_CA_MAX_BYTES:
+        return 'The CA text is too large (more than 512 KB). Paste only the CA bundle of your database provider.'
+    blocks = _PEM_BLOCK_RE.findall(pem)
+    if 'PRIVATE KEY' in pem:
+        return 'This text holds a private key. Paste only the public CA certificate and never a key.'
+    certs = [body for kind, body in blocks if kind == 'CERTIFICATE']
+    if not certs or any(kind != 'CERTIFICATE' for kind, _ in blocks):
+        return 'The CA text must be PEM certificates (-----BEGIN CERTIFICATE-----) and nothing else.'
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(cadata=pem)
+    except (ssl.SSLError, ValueError) as e:
+        return 'The CA text could not be read as certificates (%s).' % (str(e).split(']')[-1].strip()[:80] or 'bad PEM')
+    try:
+        # get_ca_certs lists the certificates that are marked as CAs. Every one past its end date
+        # cannot verify a server any more. A bundle with some old expired roots is normal (AWS).
+        ends = [ssl.cert_time_to_seconds(c['notAfter']) for c in ctx.get_ca_certs()]
+        if ends and max(ends) < time.time():
+            return 'Every certificate in this CA text has expired. Download the current CA bundle from your provider.'
+    except (KeyError, ValueError, OSError):
+        pass
+    return None
+
+
+def _external_db_tls_error(edb):
+    """None when the external_db TLS choice is usable, else why not (plain words). Empty sslmode is always fine."""
+    mode = ((edb or {}).get('sslmode') or '').strip().lower()
+    if mode not in _EXTERNAL_DB_SSLMODES:
+        return 'Unknown database TLS mode "%s": use verify-full, or leave it empty.' % mode[:24]
+    if mode != 'verify-full':
+        return None
+    return _external_db_ca_error((edb or {}).get('ssl_root_cert_pem'))
+
+
+def _external_db_verify_full(edb):
+    """True when this external_db block asks for verify-full with a usable CA."""
+    return ((edb or {}).get('sslmode') or '').strip().lower() == 'verify-full' and not _external_db_tls_error(edb)
+
+
+def _external_db_console_ca_path(edb):
+    """Write the CA to the console's own config folder (mode 0600) and return its path, or None when
+    the block does not ask for verify-full. The name holds a hash of the CA, so two CAs never share a
+    file and a rewrite is only needed when the CA changed. Never raises for a missing folder."""
+    if not _external_db_verify_full(edb):
+        return None
+    pem = _external_db_normalize_pem(edb.get('ssl_root_cert_pem')) + '\n'
+    name = 'external-db-ca-%s.crt' % hashlib.sha256(pem.encode()).hexdigest()[:16]
+    path = os.path.join(CONFIG_DIR, name)
+    try:
+        if os.path.exists(path) and open(path).read() == pem:
+            return path
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            f.write(pem)
+        os.chmod(path, 0o600)
+        return path
+    except OSError as e:
+        print(f"External DB TLS: could not write the CA for psql ({e})", flush=True)
+        return None
+
+
+def _external_db_pg_env(edb, env=None):
+    """`env` (default: the process environment, as a copy) with PGSSLMODE/PGSSLROOTCERT added when the
+    block asks for verify-full. Every psql, pg_dump and pg_restore that talks to the external database
+    uses this. When the CA file cannot be written the mode is still set and the root cert points at a
+    path that does not exist, so libpq refuses the connection: it never falls back to an unchecked one."""
+    env = dict(os.environ if env is None else env)
+    if ((edb or {}).get('sslmode') or '').strip().lower() == 'verify-full':
+        env['PGSSLMODE'] = 'verify-full'
+        env['PGSSLROOTCERT'] = _external_db_console_ca_path(edb) or os.path.join(CONFIG_DIR, 'external-db-ca-missing.crt')
+    return env
+
+
+def _external_db_connect_problem(stderr):
+    """A plain-words reason for a psql TLS refusal (what an operator can act on), or ''."""
+    t = (stderr or '').lower()
+    if 'certificate verify failed' in t and 'expired' in t:
+        return 'The database certificate has expired. Ask the provider or the database owner for a new certificate.'
+    if 'certificate verify failed' in t or 'unable to get local issuer' in t or 'self-signed' in t or 'self signed' in t:
+        # libpq prints only "SSL error: certificate verify failed" for a wrong CA AND for an expired
+        # server certificate (tested with a real server), so the text names both causes.
+        return ('The database certificate is not signed by the CA you gave, or the certificate has expired. '
+                'Use the CA bundle of the same provider and region as this database, and check the '
+                'certificate end date.')
+    if 'server certificate for' in t and 'does not match host name' in t:
+        return ('The database certificate does not match the host name used here. Use the host name on the '
+                'certificate (for an IP address the certificate needs an IP entry).')
+    if 'root certificate file' in t and ('does not exist' in t or 'could not' in t):
+        return 'The CA file could not be read on this server.'
+    if 'server does not support ssl' in t or 'ssl is not enabled' in t:
+        return 'The database does not offer TLS. Turn TLS on at the database, or leave this option empty.'
     return ''
+
+
+def _external_db_tls_probe(edb, psql='psql'):
+    """ops #3007: connect to the external database with verify-full and ask the SERVER whether the
+    session is encrypted. Returns (ok, detail) with a plain-words detail. Works before a password
+    exists: the TLS handshake (certificate and name check) comes first, so a server that then asks
+    for a password has already passed it. The password is passed by environment only and never
+    appears in `detail` (only libpq's own message, which never holds it)."""
+    host = (edb.get('host') or '').strip()
+    env = _external_db_pg_env(edb, dict(os.environ, PGCONNECT_TIMEOUT='10',
+                                        PGPASSWORD=(edb.get('password') or '').strip()))
+    try:
+        r = subprocess.run(
+            [psql, '-h', host, '-p', str(int(edb.get('port') or 5432)),
+             '-U', (edb.get('user') or 'martiuser').strip(), '-d', (edb.get('name') or 'cot').strip(),
+             '-X', '-w', '-t', '-A', '-c', 'SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid();'],
+            capture_output=True, text=True, timeout=20, env=env)
+    except FileNotFoundError:
+        return None, 'psql client not installed locally - skipped'
+    except Exception as e:
+        return False, str(e)[:200]
+    err = (r.stderr or '').strip()
+    if r.returncode == 0:
+        if (r.stdout or '').strip().lower() in ('t', 'true'):
+            return True, 'The connection is encrypted. The server certificate and name match the CA you gave.'
+        return False, 'The connection works but the database says it is not encrypted.'
+    why = _external_db_connect_problem(err)
+    if why:
+        return False, why
+    low = err.lower()
+    if 'password' in low or 'authentication' in low or 'pg_hba' in low:
+        # The TLS handshake passed (libpq checks the certificate first). Only the login is open.
+        return True, 'The server certificate and name match the CA you gave (login not tested here).'
+    if 'database' in low and 'does not exist' in low:
+        # Same: the server answered after the handshake. The database check is a separate line.
+        return True, 'The server certificate and name match the CA you gave (database not checked here).'
+    return False, (err.splitlines()[-1] if err else 'The connection failed')[:200]
 
 
 TAK_DB_TLS_ROOTCERT_PATH = '/opt/tak/certs/files/takdb-root.crt'
@@ -20479,7 +21346,7 @@ def _ensure_db_tls_rootcert(settings=None):
 
     Why it is its own function: the cert steps of a TAK Server deploy and of Rotate CA wipe
     /opt/tak/certs/files, and takdb-root.crt lives in that folder. A TAK Server that starts
-    with sslRootCert pointing at the missing file cannot open its database pool, so 8443
+    with sslrootcert pointing at the missing file cannot open its database pool, so 8443
     never comes up (Rocky 9 two-server fresh install, where CoreConfig is seeded and stamped
     before the cert step; Ubuntu stamps it after, so it never showed there)."""
     try:
@@ -20515,6 +21382,152 @@ def _ensure_db_tls_rootcert(settings=None):
         return 'failed'
 
 
+def _ensure_external_db_rootcert(settings=None, edb=None):
+    """ops #3007: put the provider CA of an external database on this box's disk for TAK Server.
+
+    Returns 'none' (not external_db mode, or no verify-full: nothing to do), 'ok' (the file already
+    holds the CA), 'written' (this call wrote it) or 'failed' (could not write or read it back).
+    Never raises. Same reasons as _ensure_db_tls_rootcert: the cert steps of a deploy wipe
+    /opt/tak/certs/files, and a TAK Server whose sslrootcert names a missing file cannot open its
+    database pool. The caller stamps CoreConfig only on 'ok' or 'written'.
+    `edb` (the external_db block) may be given by a caller that already holds it, such as the deploy;
+    without it the block comes from the saved settings and only in external_db mode."""
+    try:
+        if edb is None:
+            s = settings if settings is not None else load_settings()
+            cfg = _get_tak_deployment_config(s)
+            if cfg.get('mode') != 'external_db':
+                return 'none'
+            edb = cfg.get('external_db') or {}
+        if (edb.get('sslmode') or '').strip().lower() != 'verify-full':
+            return 'none'
+        if _external_db_tls_error(edb):
+            print("External DB TLS: the saved CA is not usable, not writing it", flush=True)
+            return 'failed'
+        pem = _external_db_normalize_pem(edb.get('ssl_root_cert_pem'))
+        try:
+            existing = (_read_priv(TAK_EXTERNAL_DB_ROOTCERT_PATH) or '').strip()
+        except Exception:
+            existing = ''  # not there yet is the normal first-run case
+        if existing == pem:
+            return 'ok'
+        _makedirs_priv(os.path.dirname(TAK_EXTERNAL_DB_ROOTCERT_PATH))
+        _write_priv(TAK_EXTERNAL_DB_ROOTCERT_PATH, pem + '\n')
+        subprocess.run(_sudo_wrap(['chown', '-h', 'tak:tak', TAK_EXTERNAL_DB_ROOTCERT_PATH]), capture_output=True, timeout=15)
+        subprocess.run(_sudo_wrap(['chmod', '644', TAK_EXTERNAL_DB_ROOTCERT_PATH]), capture_output=True, timeout=15)
+        try:
+            if (_read_priv(TAK_EXTERNAL_DB_ROOTCERT_PATH) or '').strip() == pem:
+                return 'written'
+            print("External DB TLS: written but the file does not hold the CA", flush=True)
+        except Exception as _ce:
+            print(f"External DB TLS: unreadable after write ({_ce})", flush=True)
+        return 'failed'
+    except Exception as e:
+        print(f"External DB TLS: could not ensure {TAK_EXTERNAL_DB_ROOTCERT_PATH} ({e})", flush=True)
+        return 'failed'
+
+
+_EXTERNAL_DB_SSL_ATTRS_RE = re.compile(r'\s+ssl(?:Enabled|Mode|RootCert)="[^"]*"')
+_JDBC_OPT_SPLIT_RE = re.compile(r'&amp;|&')
+_CONN_URL_ATTR_RE = re.compile(r'(\burl\s*=\s*")(jdbc:postgresql://[^"?]*)(\?[^"]*)?(")')
+
+
+def _jdbc_option_list(opts):
+    """The options of a CoreConfig JDBC URL (`?a=b&amp;c=d`, XML form) as a list of 'a=b' strings."""
+    return [p for p in _JDBC_OPT_SPLIT_RE.split((opts or '').lstrip('?')) if p]
+
+
+def _jdbc_option_join(parts):
+    return ('?' + '&amp;'.join(parts)) if parts else ''
+
+
+def _jdbc_option_name(part):
+    return part.split('=', 1)[0].strip().lower()
+
+
+def _jdbc_option_value(parts, name):
+    for p in parts:
+        if _jdbc_option_name(p) == name:
+            return p.split('=', 1)[1] if '=' in p else ''
+    return None
+
+
+def _external_db_url_options(opts, want):
+    """ops #3007: the JDBC URL options with our TLS pair set (want) or removed (not want).
+      - want: sslmode and sslrootcert are replaced by `sslmode=verify-full` and `sslrootcert=<our CA file>`.
+        Other options of the operator stay, in their order.
+      - not want: the pair goes only when sslrootcert is OUR file (we put it there). An operator's own
+        ?sslmode=require or own CA path stays exactly as it is (ops #2980)."""
+    parts = _jdbc_option_list(opts)
+    if want:
+        parts = [p for p in parts if _jdbc_option_name(p) not in ('sslmode', 'sslrootcert')]
+        parts += ['sslmode=verify-full', 'sslrootcert=' + TAK_EXTERNAL_DB_ROOTCERT_PATH]
+    elif _jdbc_option_value(parts, 'sslrootcert') == TAK_EXTERNAL_DB_ROOTCERT_PATH:
+        parts = [p for p in parts if _jdbc_option_name(p) not in ('sslmode', 'sslrootcert')]
+    return _jdbc_option_join(parts)
+
+
+def _coreconfig_external_db_tls(cc, cfg, settings=None):
+    """ops #3007: CoreConfig for an external database. Pure string transform; never raises.
+      - sslmode 'verify-full' and the CA verifiably on disk: the <connection> to the external host
+        gets `?sslmode=verify-full&amp;sslrootcert=<our CA file>` in its JDBC URL (an older value of
+        those two options is replaced, other options stay). The password attribute is kept and used.
+        The sslEnabled/sslMode/sslRootCert ATTRIBUTES are never written: TAK SchemaManager drops the
+        password when sslEnabled="true" is set. Our own earlier attribute stamp is removed.
+      - sslmode 'verify-full' but the CA is not on disk: the input is returned unchanged and the
+        reason is logged (the deploy checks for the stamp and stops, so it never goes on unverified).
+      - sslmode empty: nothing changes, except what WE added earlier (the root cert is our own file,
+        as URL option or as attribute) is removed when the operator turned the option off. An
+        operator's own attributes or ?sslmode URL option stay exactly as they are (ops #2980)."""
+    try:
+        edb = (cfg or {}).get('external_db') or {}
+        host = (edb.get('host') or '').strip()
+        if not host:
+            return cc
+        want = (edb.get('sslmode') or '').strip().lower() == 'verify-full'
+        if want:
+            if _ensure_external_db_rootcert(settings, edb=edb) not in ('ok', 'written'):
+                print("External DB TLS: the CA file is not on disk, CoreConfig is left unchanged", flush=True)
+                return cc
+        ours_attr = 'sslRootCert="%s"' % TAK_EXTERNAL_DB_ROOTCERT_PATH
+
+        def _stamp(m):
+            attrs, close = m.group(1), m.group(2)
+            um = re.search(r'jdbc:postgresql://(?:\[([^\]]+)\]|([^:/"?]+))', attrs)
+            if not um or (um.group(1) or um.group(2)) != host:
+                return m.group(0)
+            if ours_attr in attrs:  # the first ops #3007 form (attributes): never keep it
+                attrs = _EXTERNAL_DB_SSL_ATTRS_RE.sub('', attrs)
+            attrs = _CONN_URL_ATTR_RE.sub(
+                lambda u: u.group(1) + u.group(2) + _external_db_url_options(u.group(3) or '', want) + u.group(4),
+                attrs, count=1)
+            return attrs + close
+        return re.sub(r'(<connection\b[^>]*?)(\s*/?>)', _stamp, cc)
+    except Exception as e:
+        print(f"External DB TLS converge: skipped, CoreConfig unchanged ({e})", flush=True)
+        return cc
+
+
+def _coreconfig_external_db_stamped(cc, host):
+    """True when the <connection> to `host` in this CoreConfig text checks the server with our CA:
+    the JDBC URL has sslmode=verify-full and sslrootcert=<our CA file>, and the connection has no
+    sslEnabled="true" attribute (that one makes TAK SchemaManager drop the password). The deploy
+    uses it to stop instead of starting TAK Server unverified."""
+    try:
+        for m in re.finditer(r'<connection\b[^>]*?/?>', cc or ''):
+            tag = m.group(0)
+            um = re.search(r'jdbc:postgresql://(?:\[([^\]]+)\]|([^:/"?]+))', tag)
+            if um and (um.group(1) or um.group(2)) == (host or '').strip():
+                uo = _CONN_URL_ATTR_RE.search(tag)
+                parts = _jdbc_option_list(uo.group(3) if uo else '')
+                return (_jdbc_option_value(parts, 'sslmode') == 'verify-full'
+                        and _jdbc_option_value(parts, 'sslrootcert') == TAK_EXTERNAL_DB_ROOTCERT_PATH
+                        and 'sslEnabled="true"' not in tag)
+    except Exception:
+        pass
+    return False
+
+
 def _coreconfig_db_tls_converge(cc, settings=None):
     """v10.1.9 W1: stamp the TAK-documented ssl attributes (CoreConfig.xsd <connection>:
     sslEnabled/sslMode/sslRootCert — TAK Server Config Guide Appendix D) onto the DB
@@ -20531,6 +21544,8 @@ def _coreconfig_db_tls_converge(cc, settings=None):
             return cc
         s = settings if settings is not None else load_settings()
         cfg = _get_tak_deployment_config(s)
+        if cfg.get('mode') == 'external_db':
+            return _coreconfig_external_db_tls(cc, cfg, s)  # ops #3007
         if cfg.get('mode') != 'two_server':
             return cc
         s1_host = (cfg.get('server_one', {}).get('host') or '').strip()
@@ -20538,6 +21553,10 @@ def _coreconfig_db_tls_converge(cc, settings=None):
             return cc
         # Materialize the pinned root cert (idempotent, tak-readable); stamp only if it is verifiably there.
         stamp_ok = _ensure_db_tls_rootcert(s) in ('ok', 'written')
+        # An allowed plain link while TLS is broken: a pinned cert would only break it.
+        _link = _split_db_link_flags(s1_host)
+        if _link['failed'] and _link['plain']:
+            stamp_ok = False
 
         def _stamp(m):
             attrs, close = m.group(1), m.group(2)
@@ -21076,14 +22095,16 @@ def _migrate_split_db_tls_run(settle_s=90):
     thread from _startup_migrations. Ordered so a failure can never sever a working DB link:
       1. enable TLS server-side (hostssl inserted ABOVE the existing plaintext line)
       2. stamp CoreConfig ssl attrs, restart takserver
-      3. VERIFY live: pg_stat_ssl shows the martiuser connection encrypted
+      3. VERIFY live: pg_stat_ssl shows TAK Server and every other martiuser connection from
+         this box encrypted
       4. only then remove the plaintext pg_hba line and mark split_db_tls_state=enabled
     On verify failure: CoreConfig rolled back, takserver restarted on the plaintext path,
     attempt recorded (held after 3 — clear split_db_tls_attempts in settings to re-arm).
 
     Returns a word the caller can act on (ops #1661): 'done' (finished, or nothing to do),
-    'retry' (stopped for a reason that can pass by itself — SSH, TLS enable, TAK not up — with
-    the link left as it was), 'held' (3 failed attempts) or 'rolled-back' (verify failed; the
+    'retry' (stopped for a reason that can pass by itself — SSH, TLS enable, TAK not up, or
+    another program still plain while TAK is on TLS — with the plaintext rule kept),
+    'held' (3 failed attempts) or 'rolled-back' (verify failed; the
     caller must NOT loop on this, it restarts takserver)."""
     _p = lambda m: print(f"Split DB TLS retrofit: {m}", flush=True)
     try:
@@ -21126,6 +22147,7 @@ def _migrate_split_db_tls_run(settle_s=90):
         for line in tls_log:
             _p(line)
         if not tls_ok or not pem:
+            _split_db_link_failed(_s1_host)
             _p("server-side TLS enable failed — plaintext path untouched; will retry next boot")
             return 'retry'
         s = load_settings()
@@ -21166,22 +22188,35 @@ def _migrate_split_db_tls_run(settle_s=90):
             subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, timeout=180)
 
         # Verify the live link is actually TLS (TAK's pool comes up over ~1-3 min).
-        q = ('sudo -u postgres psql -tAc "SELECT (bool_or(s.ssl))::text || \'/\' || count(*)::text '
+        # ops #2980: removing the plain rule cuts every plain client at the core's address, so
+        # every one must be on TLS, and TAK Server (the JDBC driver) must be one of them. One
+        # TLS session, a console psql for example, proves nothing about TAK Server.
+        addrs = ', '.join("'%s'" % ip for ip in _server_one_core_ips(s1, core_ip))  # validated IPv4
+        q = ('sudo -u postgres psql -tAc "SELECT count(*)::text || \'/\' || '
+             '(count(*) FILTER (WHERE s.ssl))::text || \'/\' || '
+             '(count(*) FILTER (WHERE s.ssl AND a.application_name = \'PostgreSQL JDBC Driver\'))::text '
              'FROM pg_stat_ssl s JOIN pg_stat_activity a USING(pid) '
-             'WHERE a.usename=\'martiuser\' AND a.client_addr IS NOT NULL"')
+             f'WHERE a.usename=\'martiuser\' AND a.client_addr IN ({addrs}) '
+             'AND coalesce(a.application_name, \'\') NOT LIKE \'psql%\' '
+             'AND coalesce(a.application_name, \'\') NOT LIKE \'pg_dump%\'"')
         verified = False
         saw_plain = False
+        total = enc = tak = 0
         for _ in range(24):  # ~4 min
             time.sleep(10)
             vok, vout = _ssh_probe(s1, q, timeout=25)
-            vout = (vout or '').strip()
-            if vok and '/' in vout:
-                flag, cnt = vout.split('/', 1)
-                if cnt.strip().isdigit() and int(cnt.strip()) > 0:
-                    if flag.strip() == 'true':
-                        verified = True
-                        break
-                    saw_plain = True
+            m = re.fullmatch(r'(\d+)/(\d+)/(\d+)', (vout or '').strip())
+            if vok and m:
+                total, enc, tak = (int(n) for n in m.groups())
+                saw_plain = saw_plain or enc < total
+                if tak and enc == total:
+                    verified = True
+                    break
+        if not verified and tak:
+            _p(f"TAK Server uses TLS, but {total - enc} other martiuser connection(s) from this server "
+               "do not. The plaintext rule stays, so they keep their database. Set them to use TLS. "
+               "The console checks again at its next start.")
+            return 'retry'
         if verified:
             rm_ok, rm_log, _pem2 = _enable_server_one_db_tls(s1, core_ip, db_password=db_password,
                                                              remove_plaintext=True)
@@ -21209,6 +22244,7 @@ def _migrate_split_db_tls_run(settle_s=90):
         _write_priv('/opt/tak/CoreConfig.xml', cc_orig)
         subprocess.run(_sudo_wrap(['systemctl', 'restart', 'takserver']), capture_output=True, timeout=180)
         _split_db_tls_state(f'attempts:{attempts + 1}')
+        _split_db_link_failed(_s1_host)
         _p(f"rolled back and takserver restarted; attempt {attempts + 1}/3 recorded — will retry next boot")
         return 'rolled-back'
     except Exception as e:
@@ -21533,6 +22569,167 @@ def takserver_two_server_open_db_firewall():
     return jsonify({'success': True, 'message': f'Server One ready: PostgreSQL listening, UFW open for {core_ip} → port {db_port}. Next: 5. Deploy Server Two (Core), then fill out certs and hit Deploy TAK Server.', 'log': log})
 
 
+@app.route('/api/takserver/two-server/db-plain-link', methods=['POST'])
+@login_required
+def takserver_two_server_db_plain_link():
+    """ops #2976: the operator's explicit choice to run the database link without TLS."""
+    data = request.get_json(silent=True) or {}
+    cfg = _get_tak_deployment_config(load_settings())
+    host = (cfg.get('server_one', {}).get('host') or '').strip().lower()
+    if cfg.get('mode') != 'two_server' or not host:
+        return jsonify({'success': False, 'error': 'This is not a two-server deployment.'}), 400
+    allow = data.get('allow')
+    if allow is True:
+        if not _split_db_link_flags(host)['failed']:
+            return jsonify({'success': False, 'error': 'A plain link is possible only after the '
+                            'database TLS setup failed on Server One.'}), 400
+        _split_db_link_set(host, plain=True)
+        audit('split_db_plain_link_allowed', 'server_one=%s' % host, force=True)
+        return jsonify({'success': True, 'message': 'Plain link allowed. Deploy Server One again.'})
+    if allow is False:
+        _split_db_link_set(host, plain=False)
+        audit('split_db_plain_link_disallowed', 'server_one=%s' % host, force=True)
+        return jsonify({'success': True, 'message': 'Encryption is required again.'})
+    return jsonify({'success': False, 'error': 'allow must be true or false'}), 400
+
+
+def _link_tls_probe(host, port, name=None, timeout=5, cafile=None):
+    """One TLS handshake with the CA and name check: 'ok', 'cert', 'no-tls' or 'unreached'."""
+    try:
+        raw = socket.create_connection((host, int(port)), timeout=timeout)
+    except (OSError, ValueError):
+        return 'unreached'
+    try:
+        ctx = ssl.create_default_context(cafile=cafile)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.wrap_socket(raw, server_hostname=name or host).close()
+    except ssl.SSLCertVerificationError:
+        return 'cert'
+    except (ssl.SSLError, OSError, ValueError):
+        return 'no-tls'
+    finally:
+        raw.close()
+    return 'ok'
+
+
+def _link_state_from_probe(result):
+    return {
+        'ok': ('encrypted', 'TLS works and the certificate is correct.'),
+        'cert': ('unknown', 'The certificate check failed.'),
+        'no-tls': ('plain', 'The port answers without TLS.'),
+    }.get(result, ('unknown', 'The console could not connect.'))
+
+
+def _link_remote_host(settings, key):
+    cfg = _get_module_deployment_config(settings, key)
+    if cfg.get('target_mode') != 'remote' or not cfg.get('deployed'):
+        return ''
+    return (cfg.get('remote', {}).get('host') or '').strip()
+
+
+def _link_state_database(settings):
+    cfg = _get_tak_deployment_config(settings)
+    if cfg.get('mode') == 'external_db':
+        return 'unknown', 'External database. infra-TAK does not check this link.'
+    s1 = cfg.get('server_one', {})
+    if cfg.get('mode') != 'two_server' or not (s1.get('host') or '').strip():
+        return 'unused', ''
+    name = (cfg.get('database', {}).get('name') or 'cot').strip()
+    val = _tak58_s1_sql(
+        s1, "select count(*) || '/' || count(*) filter (where s.ssl) from pg_stat_activity a "
+            "left join pg_stat_ssl s on s.pid = a.pid where a.datname = current_database() "
+            "and a.client_addr is not null and not (a.client_addr <<= inet '127.0.0.0/8' "
+            "or a.client_addr = inet '::1') "
+            "and coalesce(a.application_name, '') not in ('psql', 'pg_dump', 'pg_restore')",
+        db=name, timeout=15)
+    total, _, enc = (val or '').partition('/')
+    if not (total.isdigit() and enc.isdigit()):
+        return 'unknown', 'Server One did not answer.'
+    if int(total) == 0:
+        return 'unknown', 'TAK Server has no database session now.'
+    if int(enc) == int(total):
+        return 'encrypted', '%s of %s database sessions use TLS.' % (enc, total)
+    return 'plain', '%s of %s database sessions do not use TLS.' % (int(total) - int(enc), total)
+
+
+def _link_state_ldap(settings):
+    host = _link_remote_host(settings, 'authentik_deployment')
+    if not host:
+        return 'unused', ''
+    try:
+        coreconfig = _read_priv(CORECONFIG_PATH) or ''
+    except FileNotFoundError:
+        return 'unused', ''
+    m = re.search(r'<ldap\s[^>]*?\burl="(ldaps?)://([^"/:]+)(?::(\d+))?', coreconfig)
+    if not m:
+        return 'unused', ''
+    scheme, url_host, port = m.groups()
+    if url_host.lower() != host.lower():
+        return 'unknown', "TAK Server's LDAP address is not the Authentik host in Settings."
+    if scheme == 'ldap':
+        return 'plain', 'TAK Server uses ldap://, not ldaps://.'
+    return _link_state_from_probe(_link_tls_probe(host, port or 636))
+
+
+def _link_state_authentik(settings):
+    host = _link_remote_host(settings, 'authentik_deployment')
+    if not host:
+        return 'unused', ''
+    url = urllib.parse.urlsplit(_get_authentik_api_url(settings))
+    if url.scheme != 'https':
+        return 'plain', 'The console and Caddy use plain HTTP.'
+    return _link_state_from_probe(_link_tls_probe(url.hostname, url.port or 443))
+
+
+def _link_state_web(settings, key, port):
+    """Node-RED and the MediaMTX editor: what the live Caddyfile sends to the remote host."""
+    host = _link_remote_host(settings, key)
+    if not host:
+        return 'unused', ''
+    try:
+        caddyfile = _read_priv(CADDYFILE_PATH) or ''
+    except Exception:
+        caddyfile = ''
+    upstream = r'(?<![\w.\-])(https://|http://)?' + re.escape('%s:%d' % (host, port)) + r'(?!\d)'
+    schemes = re.findall(upstream, caddyfile)
+    if not schemes:
+        return _link_state_from_probe(_link_tls_probe(host, port))
+    if any(s != 'https://' for s in schemes):
+        return 'plain', 'Caddy uses plain HTTP.'
+    m = re.search(upstream + r'\s*\{(?:(?!reverse_proxy).)*?tls_server_name\s+(\S+)', caddyfile, re.S)
+    state, detail = _link_state_from_probe(_link_tls_probe(host, port, name=m.group(2) if m else None))
+    if state == 'encrypted' and key == 'mediamtx_deployment':
+        detail = 'Caddy uses TLS. The editor port still accepts plain HTTP.'
+    return state, detail
+
+
+@app.route('/api/links/status', methods=['GET'])
+@login_required
+def split_links_status():
+    """ops #2976: the live state of each link between hosts. Addresses come from saved settings,
+    never from the request; the answer holds no secret."""
+    settings = load_settings()
+    checks = (
+        ('database', 'TAK Server → database', lambda: _link_state_database(settings)),
+        ('ldap', 'TAK Server → Authentik (LDAP)', lambda: _link_state_ldap(settings)),
+        ('authentik', 'Console and Caddy → Authentik', lambda: _link_state_authentik(settings)),
+        ('nodered', 'Caddy → Node-RED', lambda: _link_state_web(settings, 'nodered_deployment', 1880)),
+        ('mediamtx', 'Caddy → video editor', lambda: _link_state_web(settings, 'mediamtx_deployment', 5080)),
+    )
+    links = []
+    for key, label, check in checks:
+        try:
+            state, detail = check()
+        except Exception as e:
+            print(f"Links check: {key} failed ({e})", flush=True)
+            state, detail = 'unknown', 'The check failed.'
+        links.append({'key': key, 'label': label, 'state': state, 'detail': detail})
+    cfg = _get_tak_deployment_config(settings)
+    host = ((cfg.get('server_one', {}).get('host') or '').strip()
+            if cfg.get('mode') == 'two_server' else '')
+    return jsonify({'success': True, 'links': links, 'db_choice': _split_db_link_flags(host)})
+
+
 @app.route('/api/takserver/two-server/runbook', methods=['GET'])
 @login_required
 def takserver_two_server_runbook():
@@ -21783,6 +22980,11 @@ def takserver_two_server_deploy_server_two():
     db_host = (s1.get('host') or '').strip()
     if not db_host:
         return jsonify({'success': False, 'error': 'Server One host not set'}), 400
+    # TAK's own database setup leaves a plain rule open, so the core must not be pointed at it.
+    _link = _split_db_link_flags(db_host)
+    if _link['failed'] and not _link['plain']:
+        return jsonify({'success': False, 'error': 'Database TLS setup failed on Server One. Deploy '
+                        'Server One again and wait for it to succeed, then deploy Server Two.'}), 400
     db_port = int(cfg.get('database', {}).get('port') or 5432)
     db_password = (cfg.get('database', {}).get('password') or '').strip()
     # ops #1816: TAK Server 5.9 is not supported yet; refuse a staged 5.9 package before anything starts.
@@ -21936,6 +23138,7 @@ def takserver_two_server_deploy_server_two():
             log.append(f'CoreConfig updated: DB→{db_host}:{db_port}, takserver restarted.')
         except Exception as e:
             return jsonify({'success': False, 'error': f'CoreConfig update failed: {e}', 'log': log}), 400
+    _split_db_close_plain_rule_later(db_host, log)
     return jsonify({'success': True, 'message': 'Server Two (Core) pre-staged. Next: fill out Certificate Information and hit Deploy TAK Server to generate certs, configure auth, and finish setup.', 'log': log})
 
 
@@ -28466,7 +29669,7 @@ def guarddog_page():
     if is_two_server and s1_host:
         guarddog_services.append({'id': 'remotedb', 'name': f'Remote Database ({s1_host})', 'monitored': gd.get('installed'), 'monitors': [
             {'name': 'TCP + SSH', 'id': 'remotedb_tcp', 'interval': '2 min', 'desc': f'Checks port 5432 on Server One / remote server ({s1_host}) is reachable and PostgreSQL cluster is up. Auto-restarts PG via SSH after 3 consecutive failures. Alerts on persistent failure.'},
-            {'name': 'Health Agent', 'id': 'remotedb_agent', 'interval': 'Always', 'desc': f'Lightweight health endpoint on Server One / remote server ({s1_host}:8080/health) — checks PG ready, cot database, disk usage. If red, click "Deploy health agent to Server One / remote server" below.'},
+            {'name': 'Health Agent', 'id': 'remotedb_agent', 'interval': 'Always', 'desc': f'Lightweight health endpoint on Server One / remote server ({s1_host}:8080/health) — checks PG ready, cot database, disk usage. If red or yellow, click "Deploy health agent to Server One / remote server" below.'},
             {'name': 'DB Auth', 'id': 'remotedb_auth', 'interval': '2 min', 'desc': f'Validates martiuser password from CoreConfig.xml against PostgreSQL on Server One / remote server ({s1_host}). Red means credential drift — Guard Dog auto-resyncs and notifies you.'},
         ]})
     fh_cfg = _get_fedhub_deployment_config(settings)
@@ -28863,17 +30066,119 @@ def _s1_stage_health_agent(s1_cfg, agent_src):
     return stage_cfg, stage, ''
 
 
+# ── Guard Dog health agent on Server One: sign-in ────────────────────────────
+# The agent answers a caller from the network only when it sends the token below. The console
+# makes the token, keeps it in .config (mode 600) and installs it next to the agent, in a file
+# only root reads. It travels on the standard input of the SSH command: never in a command
+# line (other accounts read those with `ps`), never in a log, never in settings.json.
+_GD_AGENT_TOKEN_RE = re.compile(r'^[A-Za-z0-9_-]{32,128}$')
+_gd_agent_token_lock = threading.Lock()
+_gd_agent_install_lock = threading.Lock()     # one install at a time (console start and a button)
+_gd_agent_note = {'note': ''}                 # the last Health Agent check: '', 'old', 'token', 'refused'
+
+
+def _gd_agent_token(create=False):
+    """The token this console shows to the Guard Dog health agent on Server One.
+    '' when none is saved and `create` is False. A saved value that is not a token of ours
+    (empty file, cut short, edited) counts as none."""
+    path = os.path.join(CONFIG_DIR, 'guarddog-agent-token')
+    with _gd_agent_token_lock:
+        try:
+            with open(path, encoding='utf-8') as f:
+                token = f.read().strip()
+        except (OSError, ValueError):
+            token = ''
+        if _GD_AGENT_TOKEN_RE.match(token):
+            return token
+        if not create:
+            return ''
+        token = secrets.token_urlsafe(32)
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp = path + '.new'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(token + '\n')
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return token
+
+
+def _gd_agent_conf_text(token, addresses=()):
+    """The one line of /opt/tak-guarddog/db-health-agent.conf on Server One: the token and the
+    addresses the agent listens on beside 127.0.0.1. Only plain IPv4 addresses are kept; with
+    none the agent listens on every address, as it did before."""
+    bind = []
+    for item in addresses or ():
+        try:
+            address = ipaddress.IPv4Address(str(item or '').strip())
+        except ValueError:
+            continue
+        if address.is_unspecified or address.is_loopback or address.is_multicast:
+            continue
+        if str(address) not in bind:
+            bind.append(str(address))
+    return json.dumps({'bind': bind, 'token': token}, sort_keys=True, separators=(',', ':'))
+
+
+def _gd_agent_conf_install_sh():
+    """Shell for Server One, after `IFS= read -r GDCONF`: write that line to the agent's file,
+    readable by root only. printf is a shell builtin, so the token is in no argument list."""
+    conf = '/opt/tak-guarddog/db-health-agent.conf'
+    return ('[ -n "$GDCONF" ] && sudo mkdir -p /opt/tak-guarddog && '
+            'printf \'%s\\n\' "$GDCONF" | sudo sh -c \'umask 077; cat > ' + conf + '.new && '
+            'chown 0:0 ' + conf + '.new && mv -f ' + conf + '.new ' + conf + '\' && ')
+
+
+def _s1_health_agent_state(s1_cfg):
+    """One SSH call: what Server One holds now. Returns (ok, state, output). state has
+    'installed', 'agent_sha', 'conf_sha' (a checksum; the token itself is never printed) and
+    'address' (the address of Server One that this SSH session arrived at)."""
+    dest = '/opt/tak-guarddog/tak-db-health-agent.py'
+    conf = '/opt/tak-guarddog/db-health-agent.conf'
+    ok, out = _ssh_probe(s1_cfg, (
+        'sha256sum ' + dest + ' 2>/dev/null || echo NOT_INSTALLED; '
+        'echo "CONF_SHA=$(sudo sha256sum ' + conf + ' 2>/dev/null | awk \'{print $1}\')"; '
+        'echo "S1_ADDR=$(echo "$SSH_CONNECTION" | awk \'{print $3}\')"'), timeout=15)
+    out = (out or '').strip()
+    state = {'installed': False, 'agent_sha': '', 'conf_sha': '', 'address': ''}
+    if not ok:
+        return False, state, out
+    for line in out.splitlines():
+        line = line.strip()
+        first = line.split()[0] if line.split() else ''
+        if line.startswith('CONF_SHA='):
+            state['conf_sha'] = line[len('CONF_SHA='):].strip()
+        elif line.startswith('S1_ADDR='):
+            state['address'] = line[len('S1_ADDR='):].strip()
+        elif not state['agent_sha'] and len(first) == 64:
+            state['agent_sha'] = first
+    state['installed'] = 'NOT_INSTALLED' not in out
+    return True, state, out
+
+
+def _gd_agent_conf_for(s1_cfg, state, token):
+    """The file text for this Server One: the token, and the address the console reaches it at."""
+    return _gd_agent_conf_text(token, [state.get('address'), (s1_cfg.get('host') or '').strip()])
+
+
 def _deploy_health_agent_to_server_one(s1_cfg):
     """Deploy Guard Dog health agent to Server One (SCP + systemd + 8080). Returns (ok, message).
 
     v0.9.12 hardening: host firewall for port 8080 is source-scoped to the console's
     source IP and explicitly denied otherwise. The health endpoint exposes Postgres state —
     it was publicly reachable pre-v0.9.12. Falls back to public-allow only when no source IP.
+
+    The deploy also installs the agent's sign-in token (see _gd_agent_token). Every deploy
+    path calls this one function (the Guard Dog deploy had its own copy of these steps).
     """
     scripts_dir = os.path.join(BASE_DIR, 'scripts', 'guarddog')
     agent_src = os.path.join(scripts_dir, 'tak-db-health-agent.py')
     if not os.path.isfile(agent_src):
         return False, 'tak-db-health-agent.py not found'
+    try:
+        token = _gd_agent_token(create=True)
+    except OSError as e:
+        return False, f'could not save the health agent token on the console ({type(e).__name__})'
     # v10.0.5: land in /tmp, not /opt — Server One's SSH user (e.g. rocky) is NOT root and
     # scp can't sudo, so a direct scp to the root-owned /opt failed with "Permission denied".
     # setup_cmd then `sudo mv`s it from /tmp into /opt/tak-guarddog.
@@ -28895,41 +30200,50 @@ def _deploy_health_agent_to_server_one(s1_cfg):
     # Backend-aware (firewalld on RHEL/Rocky, ufw on Debian). $SRC is computed in setup_cmd
     # below (the console IP Server One sees via $SSH_CLIENT), unioned with _src_ip.
     _fw_step = _remote_healthagent_fw_step(_db_port, _src_ip)
-    _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
-    if not stage:
-        return False, _stage_err
-    setup_cmd = (
-        'SRC=$(echo "$SSH_CLIENT" | awk \'{print $1}\'); '
-        'sudo mkdir -p /opt/tak-guarddog && '
-        'sudo mv ' + stage + '/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
-        'sudo chmod 644 /opt/tak-guarddog/tak-db-health-agent.py && '
-        'cat > ' + stage + "/tak-db-health.service << 'UNIT'\n"
-        '[Unit]\n'
-        'Description=TAK Database Health Endpoint\n'
-        'After=network.target postgresql.service\n\n'
-        '[Service]\n'
-        'Type=simple\n'
-        'ExecStart=/usr/bin/python3 /opt/tak-guarddog/tak-db-health-agent.py\n'
-        'Restart=always\n'
-        'RestartSec=10\n\n'
-        '[Install]\n'
-        'WantedBy=multi-user.target\n'
-        "UNIT\n"
-        'sudo mv ' + stage + '/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
-        # RHEL/SELinux: a unit mv'd in from /tmp keeps the tmp context → systemd (init_t) gets
-        # "Failed to open …: Permission denied" and the service never starts. restorecon fixes the
-        # unit + agent dir contexts; no-op on Ubuntu (no restorecon). `; true` keeps the && chain.
-        '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog /etc/systemd/system/tak-db-health.service 2>/dev/null; true; } && '
-        'sudo systemctl daemon-reload && '
-        'sudo systemctl enable tak-db-health.service && '
-        'sudo systemctl restart tak-db-health.service && '
-        + _fw_step +
-        'echo AGENT_OK'
-    )
-    try:
-        ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30)
-    finally:
-        _module_stage_release(_stage_cfg)
+    with _gd_agent_install_lock:
+        _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
+        if not stage:
+            return False, _stage_err
+        setup_cmd = (
+            'IFS= read -r GDCONF; '
+            'SRC=$(echo "$SSH_CLIENT" | awk \'{print $1}\'); '
+            'sudo mkdir -p /opt/tak-guarddog && '
+            + _gd_agent_conf_install_sh() +
+            'sudo mv ' + stage + '/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
+            'sudo chmod 644 /opt/tak-guarddog/tak-db-health-agent.py && '
+            'cat > ' + stage + "/tak-db-health.service << 'UNIT'\n"
+            '[Unit]\n'
+            'Description=TAK Database Health Endpoint\n'
+            'After=network.target postgresql.service\n\n'
+            '[Service]\n'
+            'Type=simple\n'
+            'ExecStart=/usr/bin/python3 /opt/tak-guarddog/tak-db-health-agent.py\n'
+            'Restart=always\n'
+            'RestartSec=10\n\n'
+            '[Install]\n'
+            'WantedBy=multi-user.target\n'
+            "UNIT\n"
+            'sudo mv ' + stage + '/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
+            # RHEL/SELinux: a unit mv'd in from /tmp keeps the tmp context → systemd (init_t) gets
+            # "Failed to open …: Permission denied" and the service never starts. restorecon fixes the
+            # unit + agent dir contexts; no-op on Ubuntu (no restorecon). `; true` keeps the && chain.
+            '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog /etc/systemd/system/tak-db-health.service 2>/dev/null; true; } && '
+            'sudo systemctl daemon-reload && '
+            'sudo systemctl enable tak-db-health.service && '
+            # AGENT_OK only when every step up to the restart worked. The firewall step ends
+            # with `fi; `, so a bare `echo` after it ran even after a failed step.
+            'sudo systemctl restart tak-db-health.service && { '
+            + _fw_step +
+            'echo AGENT_OK; }'
+        )
+        try:
+            _st_ok, _state, _st_out = _s1_health_agent_state(s1_cfg)
+            if not _st_ok:
+                return False, f'Setup failed: {_st_out[:150]}'
+            ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30,
+                                 stdin_data=_gd_agent_conf_for(s1_cfg, _state, token) + '\n')
+        finally:
+            _module_stage_release(_stage_cfg)
     if not ok or 'AGENT_OK' not in (out or ''):
         return False, f'Setup failed: {(out or "")[:150]}'
     _fw_warn = _fw_warn_text(out)
@@ -28945,35 +30259,147 @@ def _refresh_health_agent_on_server_one(s1_cfg):
     v10.2.25 (ops #132): only a full deploy or the agent's own button ever copied the agent, so
     a fix to it (here: pg_isready logging `role "root" does not exist` on every poll) never
     reached a split box on Update. Not installed -> nothing to do. No firewall changes: the
-    deploy already scoped 8080, and an Update click is not the place to re-converge it."""
+    deploy already scoped 8080, and an Update click is not the place to re-converge it.
+
+    The agent's sign-in file is part of "current". An agent whose code is current but whose
+    file is missing, or holds another token or address, gets the file and a restart."""
     agent_src = os.path.join(BASE_DIR, 'scripts', 'guarddog', 'tak-db-health-agent.py')
     if not os.path.isfile(agent_src):
         return False, 'tak-db-health-agent.py not found'
     with open(agent_src, 'rb') as f:
         want = hashlib.sha256(f.read()).hexdigest()
     dest = '/opt/tak-guarddog/tak-db-health-agent.py'
-    ok, out = _ssh_probe(s1_cfg, f'sha256sum {dest} 2>/dev/null || echo NOT_INSTALLED', timeout=15)
-    out = (out or '').strip()
-    if not ok:
-        return False, f'could not check the agent on Server One: {out[:150]}'
-    if 'NOT_INSTALLED' in out:
-        return False, 'not installed on Server One'
-    if out.split()[0:1] == [want]:
-        return False, 'already current'
-    # ops #1882: a private folder made with mktemp -d, not the fixed name /tmp/tak-db-health-agent.py
-    _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
-    if not stage:
-        return False, _stage_err
-    try:
-        ok, out = _ssh_probe(s1_cfg, (
-            f'sudo mv {stage}/tak-db-health-agent.py {dest} && sudo chmod 644 {dest} && '
-            '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -F ' + dest + ' 2>/dev/null; true; } && '
-            'sudo systemctl restart tak-db-health.service && echo AGENT_OK'), timeout=30)
-    finally:
-        _module_stage_release(_stage_cfg)
+    with _gd_agent_install_lock:
+        ok, state, out = _s1_health_agent_state(s1_cfg)
+        if not ok:
+            return False, f'could not check the agent on Server One: {out[:150]}'
+        if not state['installed']:
+            return False, 'not installed on Server One'
+        try:
+            conf = _gd_agent_conf_for(s1_cfg, state, _gd_agent_token(create=True))
+        except OSError as e:
+            return False, f'could not save the health agent token on the console ({type(e).__name__})'
+        agent_stale = state['agent_sha'] != want
+        conf_stale = state['conf_sha'] != hashlib.sha256((conf + '\n').encode('utf-8')).hexdigest()
+        if not agent_stale and not conf_stale:
+            return False, 'already current'
+        cmd = 'IFS= read -r GDCONF; ' + _gd_agent_conf_install_sh()
+        _stage_cfg = None
+        if agent_stale:
+            # ops #1882: a private folder made with mktemp -d, not the fixed name /tmp/tak-db-health-agent.py
+            _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
+            if not stage:
+                return False, _stage_err
+            cmd += f'sudo mv {stage}/tak-db-health-agent.py {dest} && sudo chmod 644 {dest} && '
+        cmd += ('{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog 2>/dev/null; true; } && '
+                'sudo systemctl restart tak-db-health.service && echo AGENT_OK')
+        try:
+            ok, out = _ssh_probe(s1_cfg, cmd, timeout=30, stdin_data=conf + '\n')
+        finally:
+            if _stage_cfg is not None:
+                _module_stage_release(_stage_cfg)
     if not ok or 'AGENT_OK' not in (out or ''):
         return False, f'restart failed: {(out or "")[:150]}'
+    if not agent_stale:
+        return True, 'health agent sign-in updated on Server One'
     return True, 'health agent updated on Server One'
+
+
+def _gd_agent_direct_probe(host, token='', timeout=4):
+    """Ask the Server One health agent over the network, with the token when we hold one.
+    Returns (status, answer): the HTTP status (None when nothing answered) and the JSON
+    answer ({} when there is none)."""
+    try:
+        req = urllib.request.Request(f'http://{host}:8080/health', method='GET',
+                                     headers={'X-Guarddog-Token': token} if token else {})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status, raw = resp.status, resp.read(65536)
+    except urllib.error.HTTPError as e:
+        status = e.code
+        try:
+            raw = e.read(65536)
+        except Exception:
+            raw = b''
+    except Exception:
+        return None, {}
+    try:
+        answer = json.loads(raw.decode('utf-8', 'replace'))
+    except ValueError:
+        answer = {}
+    return status, answer if isinstance(answer, dict) else {}
+
+
+def _gd_agent_local_probe(s1_cfg):
+    """Ask the agent from Server One itself, over the SSH channel we already have (the agent
+    answers its own box with no token). Returns (status, answer) as _gd_agent_direct_probe."""
+    if not (s1_cfg or {}).get('host'):
+        return None, {}
+    ok, out = _ssh_probe(s1_cfg, 'curl -s -m4 -w "\\n%{http_code}" http://127.0.0.1:8080/health', timeout=12)
+    if not ok:
+        return None, {}
+    body, _, code = (out or '').strip().rpartition('\n')
+    if not code.strip().isdigit():
+        return None, {}
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        answer = {}
+    return int(code.strip()), answer if isinstance(answer, dict) else {}
+
+
+def _gd_agent_check(db_host, s1_cfg):
+    """The Health Agent check of the Remote Database card. Returns (healthy, note).
+
+    healthy: True or False. note says why the operator should click "Deploy health agent".
+    With True (the database is fine, the dot is yellow):
+      'old'   the agent is from an older version: it has no sign-in at all
+      'token' the agent has no token, or not this console's token
+    An agent that needs an update is not a database that is down, so neither turns the dot red.
+    With False (the dot is red, with the reason):
+      'refused' the agent did not take our token and we cannot ask from the box itself, so
+                this console cannot see the database at all"""
+    status, answer = _gd_agent_direct_probe(db_host, _gd_agent_token())
+    if status == 200:
+        # No mark: an old agent. 'unset': the agent has no token (this caller is on its own box).
+        mark = answer.get('agent_auth')
+        return True, '' if mark == 'token' else ('token' if mark else 'old')
+    # Fallback: poll /health over the SSH channel we ALREADY have to Server One. On cloud
+    # boxes Server One often has NO host firewall, so 8080 is governed by the provider security
+    # group (allows 22/5432 but not 8080) — the direct hit can't reach it even though the agent
+    # is healthy and SSH is open (TCP+SSH green). This also means 8080 never needs to be
+    # network-exposed (the endpoint exposes PG state), so the monitor works AND stays private.
+    refused = status == 401
+    try:
+        local_status, local = _gd_agent_local_probe(s1_cfg)
+    except Exception:
+        local_status, local = None, {}
+    if local_status is None:
+        # The agent is up but did not take our token, and we cannot ask from the box.
+        return False, 'refused' if refused else ''
+    if local_status != 200:
+        return False, ''
+    mark = local.get('agent_auth')
+    return True, 'old' if not mark else ('token' if (mark != 'token' or refused) else '')
+
+
+def _gd_agent_monitor_check():
+    """Guard Dog page, Health Agent dot: (healthy, note) as _gd_agent_check, and (None, '')
+    when this box has no remote database."""
+    db_host, _dbp = _remotedb_host_port_from_tak_settings()
+    if not db_host:
+        conf_path = '/opt/tak-guarddog/guarddog.conf'
+        if not os.path.isfile(conf_path):
+            return None, ''
+        with open(conf_path) as f:
+            conf = json.load(f)
+        db_host = conf.get('db_host', '')
+    if not db_host:
+        return None, ''
+    try:
+        s1 = _get_tak_deployment_config(load_settings()).get('server_one', {})
+    except Exception:
+        s1 = {}
+    return _gd_agent_check(db_host, s1)
 
 
 def _find_ssh_key_for_server_one(s1_cfg):
@@ -29224,7 +30650,7 @@ def _tak_db_topology(settings=None):
     """v10.1.1 (F7): ground truth for WHERE TAK's CoT database actually lives —
     read from CoreConfig.xml's `<connection url="jdbc:postgresql://HOST:PORT/cot">`
     (what TAK Server itself connects to), NOT from settings alone. NE-TAK is a
-    split box whose CoreConfig points at a remote DB (172.93.50.224) but whose
+    split box whose CoreConfig points at a remote DB (203.0.113.224) but whose
     console settings never recorded two-server mode, so the GD monitors checked a
     nonexistent LOCAL postgres and showed permanent false-red — while a REAL
     remote-DB outage was invisible.
@@ -30289,11 +31715,195 @@ def firewall_preflight_api(module_key):
                     'clear': not conflicts})
 
 
+# ── CloudTAK video ports that Docker publishes (ops #2978) ──
+# Docker's own NAT and FORWARD rules take these ports past ufw and firewalld, so a closed or limited
+# port is also saved here and sent to the broker's `video_port_guard`. Nothing saved = nothing changes.
+_VIDEO_LIMITS_KEY = 'cloudtak_video_port_limits'
+_VIDEO_ERROR_KEY = 'cloudtak_video_port_guard_error'
+
+
+def _video_docker_ports():
+    return CLOUDTAK_FW_STREAM + CLOUDTAK_FW_WEBRTC + CLOUDTAK_FW_WEBRTC_ALT
+
+
+def _video_port_limits(settings):
+    """{(port, proto): {'closed', 'allow', 'deny'}} as saved."""
+    raw = settings.get(_VIDEO_LIMITS_KEY)
+    out = {}
+    for port, proto in _video_docker_ports():
+        v = raw.get(f'{port}/{proto}') if isinstance(raw, dict) else None
+        if isinstance(v, dict):
+            out[(port, proto)] = {'closed': v.get('closed') is True,
+                                  'allow': [str(a) for a in (v.get('allow') or [])],
+                                  'deny': [str(a) for a in (v.get('deny') or [])]}
+    return out
+
+
+def _video_ports_closed(settings):
+    return {k for k, v in _video_port_limits(settings).items() if v['closed']}
+
+
+def _video_guard_call(limits):
+    """Send the whole saved choice to the root broker. Returns (ok, text). Never raises."""
+    req = {'op': 'video_port_guard',
+           'rules': [{'port': p, 'proto': pr, **v} for (p, pr), v in sorted(limits.items())]}
+    try:
+        if _broker_should_route() and _broker_available():
+            r = _broker_request(req, timeout=180)
+        elif os.getuid() == 0:
+            m = _broker_module()
+            m._check_video_port_guard(req)
+            r = m._do_video_port_guard(req)
+        else:
+            return False, 'the privileged broker is not running'
+    except Exception as e:
+        print(f'video port guard: {str(e)[:300]}', flush=True)
+        return False, 'the privileged broker did not answer'
+    if r.get('ok'):
+        return True, ''
+    err = str(r.get('error') or 'the broker refused the request')[:200]
+    if 'unknown op' in err:
+        err = 'the privileged broker is older than this console: restart the server, then try again'
+    return False, err
+
+
+def _video_port_apply(port, proto, change):
+    """Edit one port's saved choice and set the Docker guard to match. None when this is not a port
+    Docker publishes for a CloudTAK on this server."""
+    if (port, proto) not in _video_docker_ports():
+        return None
+    s = load_settings()
+    if _get_cloudtak_deployment_config(s).get('target_mode') == 'remote':
+        return None
+    if not detect_modules().get('cloudtak', {}).get('installed'):
+        return None
+    limits = _video_port_limits(s)
+    entry = limits.get((port, proto)) or {'closed': False, 'allow': [], 'deny': []}
+    had_limit = bool(entry['closed'] or entry['deny'])
+    change(entry)
+    if entry['closed'] or entry['allow'] or entry['deny']:
+        limits[(port, proto)] = entry
+    else:
+        limits.pop((port, proto), None)
+    s[_VIDEO_LIMITS_KEY] = {f'{p}/{pr}': v for (p, pr), v in limits.items()}
+    save_settings(s)
+    ok, text = _video_guard_call(limits)
+    if not ok and not had_limit and not (entry['closed'] or entry['deny']):
+        ok, text = True, ''     # this port never had a limit at Docker, so there is nothing to warn about
+    s = load_settings()
+    s[_VIDEO_ERROR_KEY] = '' if ok else text
+    save_settings(s)
+    return {'ok': ok, 'error': text, 'entry': entry, 'had_limit': had_limit}
+
+
+def _video_port_reply(message, port, proto, res, st2):
+    """The route's answer, with what happened at Docker added to the message."""
+    note, warning = '', False
+    if res is not None:
+        e = res['entry']
+        allowed, denied = ', '.join(a for a in e['allow'] if a not in e['deny']), ', '.join(e['deny'])
+        both = ', '.join(a for a in e['allow'] if a in e['deny'])
+        if not res['ok']:
+            warning = True
+            if e['closed'] or e['deny']:
+                note = (f'But {port}/{proto} STAYS OPEN: Docker publishes this port and the guard could not be '
+                        f'set ({res["error"]}).')
+            else:
+                note = f'But an earlier limit on Docker\'s video port may still apply ({res["error"]}).'
+        elif e['closed']:
+            note = (f'Docker\'s video port is closed to all addresses except {allowed}.' if allowed
+                    else 'Docker\'s video port is closed too.')
+            if both:
+                note += f' {both} stays refused until you delete its Deny rule.'
+        elif e['deny']:
+            note = f'Docker\'s video port now refuses {denied}.'
+        elif res['had_limit']:
+            note = 'Docker\'s video port is open again.'
+        elif e['allow']:
+            warning = True
+            note = ('This video port is still open to every address. Close it first, then the allowed '
+                    'addresses are the only ones that can use it.')
+    body = {'success': True, 'message': f'{message}. {note}' if note else message, 'status': st2}
+    if warning:
+        body['warning'] = True
+    return jsonify(body)
+
+
+def _video_source_change(source, action, backend):
+    """The edit for Restrict Source. ufw replaces the address's other rule. firewalld keeps both, and
+    the refusal wins there as it does in the guard."""
+    mine, other = ('allow', 'deny') if action == 'allow' else ('deny', 'allow')
+
+    def change(entry):
+        if source not in entry[mine]:
+            entry[mine].append(source)
+        if backend != 'firewalld' and source in entry[other]:
+            entry[other].remove(source)
+    return change
+
+
+def _video_rule_parse(line):
+    """(port, proto, change) for a numbered rule row the operator deletes, or None. Both backends print
+    '[ N] 8189/udp  ALLOW IN  Anywhere'. An IPv6 copy '(v6)' is left alone."""
+    import ipaddress
+    import re
+    m = re.match(r'^\[\s*\d+\]\s+(\d+)/(tcp|udp)\s+(ALLOW|DENY|REJECT) IN\s+(\S+)', str(line or '').strip())
+    if not m:
+        return None
+    port, proto, action, source = int(m.group(1)), m.group(2), m.group(3), m.group(4)
+    everyone = str(ipaddress.ip_network((0, 0)))
+    try:
+        source = everyone if source == 'Anywhere' else str(ipaddress.ip_network(source, strict=False))
+    except ValueError:
+        return None
+
+    def change(entry):
+        if action == 'ALLOW' and source == everyone:
+            entry['closed'] = True          # the rule that opened the port to everyone is gone
+            return
+        key = 'allow' if action == 'ALLOW' else 'deny'
+        if source in entry[key]:
+            entry[key].remove(source)
+    return port, proto, change
+
+
+def _video_port_limits_clear(log):
+    """CloudTAK uninstall: forget the saved choice and remove the guard."""
+    s = load_settings()
+    if not s.get(_VIDEO_LIMITS_KEY):
+        return
+    s[_VIDEO_LIMITS_KEY] = {}
+    s[_VIDEO_ERROR_KEY] = ''
+    save_settings(s)
+    ok, text = _video_guard_call({})
+    log('cloudtak uninstall: video port guard removed' if ok
+        else f'cloudtak uninstall: ⚠ video port guard not removed: {text}')
+
+
+def _video_port_lines(settings):
+    """What the Firewall page lists for ports held at Docker."""
+    failed = settings.get(_VIDEO_ERROR_KEY) or ''
+    lines = []
+    for (port, proto), e in sorted(_video_port_limits(settings).items()):
+        if e['closed']:
+            allowed = [a for a in e['allow'] if a not in e['deny']]
+            text = 'closed' + (f' except {", ".join(allowed)}' if allowed else '')
+        elif e['deny']:
+            text = f'refuses {", ".join(e["deny"])}'
+        else:
+            continue
+        lines.append(f'{port}/{proto}  {text}')
+    if failed:
+        lines.append(f'WARNING: the last change was not applied at Docker: {failed}')
+    return lines
+
+
 @app.route('/api/firewall/status')
 @login_required
 def firewall_status_api():
     st = _firewall_status_local()
     st['labels'] = _fw_labels_load()   # ops #2175: operator labels, shown next to each rule
+    st['video_ports'] = _video_port_lines(load_settings())   # ops #2978
     return jsonify(st)
 
 
@@ -30320,7 +31930,8 @@ def firewall_open_port_api():
             return jsonify({'success': False, 'error': (msg or 'firewall command failed')[:160], 'status': st2}), 500
         if comment:
             _fw_label_set(port, proto, comment)
-        return jsonify({'success': True, 'message': f'Opened {port}/{proto}', 'status': st2})
+        res = _video_port_apply(port, proto, lambda e: e.update(closed=False))
+        return _video_port_reply(f'Opened {port}/{proto}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -30344,7 +31955,8 @@ def firewall_close_port_api():
         if not ok:
             return jsonify({'success': False, 'error': (msg or 'firewall command failed')[:160], 'status': st2}), 500
         _fw_labels_prune(st2)
-        return jsonify({'success': True, 'message': f'Closed {port}/{proto}', 'status': st2})
+        res = _video_port_apply(port, proto, lambda e: e.update(closed=True))
+        return _video_port_reply(f'Closed {port}/{proto}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -30391,7 +32003,9 @@ def firewall_restrict_source_api():
             subprocess.run(_sudo_wrap(['ufw', action, 'from', source, 'to', 'any', 'port', str(port), 'proto', proto]),
                            capture_output=True, text=True, timeout=12)
         st2 = _firewall_status_local()
-        return jsonify({'success': True, 'message': f'{action.upper()} from {source} to {port}/{proto}', 'status': st2})
+        res = _video_port_apply(port, proto, _video_source_change(
+            str(ipaddress.ip_network(source, strict=False)), action, be))
+        return _video_port_reply(f'{action.upper()} from {source} to {port}/{proto}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -30408,6 +32022,9 @@ def firewall_delete_rule_api():
         return jsonify({'success': False, 'error': st.get('error') or 'No supported firewall (UFW/firewalld) available'}), 400
     try:
         be = _fw_backend()
+        rows = st.get('rules_numbered') or []       # read before the delete: the numbers move
+        video = next((_video_rule_parse(r) for r in rows
+                      if str(r).replace(' ', '').startswith(f'[{number}]')), None)
         if be == 'firewalld':
             # firewalld has no rule numbering — map the displayed [ N] to the Nth entry
             # of rules_meta (same order as the rendered rows) and remove the precise
@@ -30431,7 +32048,9 @@ def firewall_delete_rule_api():
             subprocess.run(_sudo_wrap(['ufw', '--force', 'delete', str(number)]), capture_output=True, text=True, timeout=12)
         st2 = _firewall_status_local()
         _fw_labels_prune(st2)
-        return jsonify({'success': True, 'message': f'Deleted rule #{number}', 'status': st2})
+        res = _video_port_apply(*video) if video else None
+        port, proto = video[:2] if video else (None, None)
+        return _video_port_reply(f'Deleted rule #{number}', port, proto, res, st2)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)[:160]}), 500
 
@@ -30786,7 +32405,7 @@ def _f2b_own_addresses():
     """The box's OWN addresses — never bannable. A machine must not ban itself.
 
     Hit for real on test8, 2026-07-27: five failed logins driven from the box itself
-    made the Authentik jail ban 63.250.55.132 — the box's own public IP — and ufw
+    made the Authentik jail ban the box's own public IP — and ufw
     duly installed rules dropping it on EVERY port. Anything that reaches the box via
     its own public address is then severed: a service dialling its own FQDN, a
     health check, a loopback-through-the-edge path. Nothing in the ignore list
@@ -31530,8 +33149,13 @@ def _ufw_ipv4_parity_heal(plog=None):
                 v6.add(key)
         elif not m.group('src').endswith('(v6)'):
             v4.append(key)
+    try:
+        # ops #2978: Delete rule removes one family only, so a closed video port can keep its (v6) row.
+        closed = {('allow', f'{p}/{pr}') for p, pr in _video_ports_closed(load_settings())}
+    except Exception:
+        closed = set()
     added = []
-    for action, to in sorted(v6 - set(v4)):
+    for action, to in sorted(v6 - set(v4) - closed):
         rr = subprocess.run(_sudo_wrap(['ufw', action, to]), capture_output=True, text=True, timeout=120)
         if rr.returncode == 0:
             added.append(f'{action} {to}')
@@ -33580,7 +35204,7 @@ def _f2b_tak_ban_details(ips, bantime, jail='takserver', lines=None):
 # v10.3.4 W5 — "Devices TAK is refusing" (help-desk view). TAK names a device when it
 # subscribes, never when it's refused, so the refused address is tied back to the last
 # subscription seen from it:
-#   ... Set client for subscription: tls:9 to TAKWERX-S22 (ANDROID-54a5195bbd8830c2) source=98.97.143.175:48746
+#   ... Set client for subscription: tls:9 to TAKWERX-S22 (ANDROID-54a5195bbd8830c2) source=203.0.113.175:48746
 # The callsign and UID are set by the DEVICE: they're shown escaped and never enter SQL.
 _F2B_TAK_TS_RE = re.compile(r'^(\d{4}-\d{2}-\d{2}-\d{2}:\d{2}:\d{2})')
 _F2B_TAK_SUB_RE = re.compile(r'Set client for subscription: \S+ to (?P<callsign>.*) \((?P<uid>[^()\s]+)\) '
@@ -37243,38 +38867,15 @@ def _monitor_health_check(monitor_id):
             except (OSError, socket.timeout):
                 return False
         if monitor_id == 'remotedb_agent':
-            db_host, _dbp = _remotedb_host_port_from_tak_settings()
-            if not db_host:
-                conf_path = '/opt/tak-guarddog/guarddog.conf'
-                if not os.path.isfile(conf_path):
-                    return None
-                with open(conf_path) as f:
-                    conf = json.load(f)
-                db_host = conf.get('db_host', '')
-            if not db_host:
-                return None
-            # 1) Direct HTTP — works when 8080 is reachable from the console (host-firewall-scoped boxes).
+            # The agent wants the console's token from a network caller. The check (direct with
+            # the token, then from Server One itself over SSH) is _gd_agent_monitor_check; the
+            # note makes the page say "update the agent" for an agent with no sign-in.
+            _healthy, _note = None, ''
             try:
-                req = urllib.request.Request(f'http://{db_host}:8080/health', method='GET')
-                with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
-                        return True
-            except Exception:
-                pass
-            # 2) Fallback: poll /health over the SSH channel we ALREADY have to Server One. On cloud
-            # boxes Server One often has NO host firewall, so 8080 is governed by the provider security
-            # group (allows 22/5432 but not 8080) — the direct hit can't reach it even though the agent
-            # is healthy and SSH is open (TCP+SSH green). This also means 8080 never needs to be
-            # network-exposed (the endpoint exposes PG state), so the monitor works AND stays private.
-            try:
-                _s1 = _get_tak_deployment_config(load_settings()).get('server_one', {})
-                if _s1.get('host'):
-                    ok, out = _ssh_probe(_s1, 'curl -s -m4 -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/health', timeout=12)
-                    if ok and (out or '').strip().endswith('200'):
-                        return True
-            except Exception:
-                pass
-            return False
+                _healthy, _note = _gd_agent_monitor_check()
+            finally:
+                _gd_agent_note['note'] = _note
+            return _healthy
         if monitor_id == 'remotedb_auth':
             settings = load_settings()
             tak_cfg = _get_tak_deployment_config(settings)
@@ -37471,6 +39072,18 @@ def _monitor_health_check(monitor_id):
     return None
 
 
+def _gd_monitor_health_notes(subset):
+    """Beside a monitor's True/False, the reason to show with it ("<id>__note"). Only the Health
+    Agent check has one: the agent on Server One needs an update (yellow dot), or it refused
+    this console's sign-in and the console has no other way to ask ('refused', red dot)."""
+    note = _gd_agent_note.get('note') or ''
+    # The value can come from an older run than the note: show a note only with its own colour.
+    if note and 'remotedb_agent' in subset and \
+            (subset['remotedb_agent'] is False) == (note == 'refused'):
+        subset['remotedb_agent__note'] = note
+    return subset
+
+
 @app.route('/api/guarddog/monitor-health')
 @login_required
 def guarddog_monitor_health_api():
@@ -37480,13 +39093,13 @@ def guarddog_monitor_health_api():
     # If cache has all requested ids, return subset immediately
     if cached and monitor_ids and all(mid in cached for mid in monitor_ids):
         subset = {mid: cached[mid] for mid in monitor_ids}
-        return jsonify(subset)
+        return jsonify(_gd_monitor_health_notes(subset))
     # Cold or partial: ensure full cache then return subset
     if not cached or not all(mid in cached for mid in monitor_ids):
         _guarddog_refresh_page_cache()
         cached = _guarddog_page_cache['monitor_result'] or {}
     subset = {mid: cached[mid] for mid in monitor_ids if mid in cached}
-    return jsonify(subset)
+    return jsonify(_gd_monitor_health_notes(subset))
 
 
 @app.route('/api/guarddog/activity-log')
@@ -38229,14 +39842,11 @@ def guarddog_update():
         return jsonify({'success': False, 'error': str(e)[:300]}), 500
 
 
-@app.route('/api/guarddog/uninstall', methods=['POST'])
-@login_required
-def guarddog_uninstall():
-    data = request.json or {}
-    password = data.get('password', '')
-    auth = load_auth()
-    if not auth.get('password_hash') or not check_password_hash(auth['password_hash'], password):
-        return jsonify({'error': 'Invalid admin password'}), 403
+def _guarddog_remove_all():
+    """Stop, disable and delete everything the Guard Dog deploy installs: every timer and its service,
+    the extra units, the scripts last. Shared by the Guard Dog Uninstall button and the console's full
+    uninstall (ops #2997: full uninstall left takretentionguard.timer on; it failed every 15 minutes
+    because the cot database was gone). Needs no password: each caller checks its own."""
     timers = _guarddog_timer_list()
     for t in timers:
         subprocess.run(_sudo_wrap(['systemctl', 'stop', t]), capture_output=True, timeout=5)
@@ -38272,6 +39882,17 @@ def guarddog_uninstall():
     if os.path.exists('/opt/tak-guarddog'):
         subprocess.run(_sudo_wrap(['rm', '-rf', '/opt/tak-guarddog']), capture_output=True, timeout=30)
     subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=10)
+
+
+@app.route('/api/guarddog/uninstall', methods=['POST'])
+@login_required
+def guarddog_uninstall():
+    data = request.json or {}
+    password = data.get('password', '')
+    auth = load_auth()
+    if not auth.get('password_hash') or not check_password_hash(auth['password_hash'], password):
+        return jsonify({'error': 'Invalid admin password'}), 403
+    _guarddog_remove_all()
     return jsonify({'success': True})
 
 # ── v10.1.30: notification pause (operator-requested 2026-08-12) ──────────────
@@ -39025,6 +40646,13 @@ KNOWN_SECURITY_RELEASES = (
     {'component': 'takportal', 'fixed_in': '2.1.9',
      'reason': 'denial-of-service fixes in a library TAK Portal uses (protobufjs), and Live Map '
                "and Data Packages now limited to the user's own channels"},
+    # ops #2834: MediaMTX web editor 2.1.29 is a security release. The component is the row
+    # key `mediamtx`, which the MediaMTX binary item uses too: binary versions are 1.x, so
+    # they stay below 2.1.29 and never match (tests/test_mediamtx_editor_security_ops2834.py
+    # fails if the binary we ship ever reaches a row here). Does nothing until an editor
+    # release 2.1.29 or newer is on offer.
+    {'component': 'mediamtx', 'fixed_in': '2.1.29',
+     'reason': "the web editor's access levels and limits, and how it shows page text"},
 )
 
 
@@ -39564,7 +41192,18 @@ def _java_restart_items(unknown):
         print(f"[update-notify] Java restart check failed: {e}", flush=True)
         return []
     if not sec:
-        return []
+        # ops #2981: no advisory in the package lists (a build the distro has not tagged, or a
+        # list we cannot match), but the Java floor proves it: the running Java is older than the
+        # first fixed build and the installed one is not. That is positive evidence too.
+        try:
+            fl = _java_floor_state()
+        except Exception:
+            fl = {}
+        if fl.get('action') != 'restart':
+            return []
+        sec = {'pkg': 'Java', 'version': fl['installed'],
+               'how_known': 'the running Java %s is older than the first fixed build %s'
+                            % (fl['running'], fl['floor'])}
     return [{'key': 'java-restart', 'label': 'Java (TAK Server)',
              'installed': 'TAK Server is running the old Java',
              'target': f"{sec['pkg']} {sec['version']}",
@@ -39575,6 +41214,87 @@ def _java_restart_items(unknown):
                           f"It fixes Java security flaws, including in the TLS code behind the client "
                           f"ports ({sec['how_known']}: {sec['pkg']} {sec['version']})."],
              'how': _JAVA_RESTART_HOW}]
+
+
+# ── ops #2981: the Java floor on a native install ───────────────────────────────────────────
+# The restart check above speaks only when a newer Java is ALREADY installed. Nothing said that
+# the installed Java itself is older than the first fixed build (a box with no unattended-upgrades
+# or dnf-automatic that nobody updated). _JAVA_FLOORS has that build for each Java major.
+# Read only: the running JVM's version (_running_tak_jvm_version: the live process, or the Guard
+# Dog watcher's reading on a non-root console), and the JAVA_VERSION line in the `release` file of
+# the JDK the process was started from. No package manager call, no change, no restart.
+def _java_release_version(java):
+    """JAVA_VERSION from the `release` file of the JDK behind `java` (a path to bin/java), or ''."""
+    try:
+        real = os.path.realpath(java if os.path.isabs(java) else (shutil.which(java or 'java') or ''))
+        if not real:
+            return ''
+        with open(os.path.join(os.path.dirname(os.path.dirname(real)), 'release')) as f:
+            m = re.search(r'(?m)^JAVA_VERSION="([^"]+)"', f.read())
+        return m.group(1) if m else ''
+    except Exception:
+        return ''
+
+
+def _java_floor_state():
+    """Is the Java under a native TAK Server older than its major's floor? Never raises.
+    {'applicable': TAK runs natively and its running Java is below the floor,
+     'readable': False when TAK's JVM runs but its version could not be read,
+     'action': 'update' (the installed Java is older than the floor too: update Java, then
+               restart TAK Server), 'restart' (the installed Java is fixed, TAK still runs the
+               old one: restart), or '' (nothing claimed),
+     'running', 'installed', 'floor': version texts, 'major': int, 'sig': identity of this gap}."""
+    st = {'applicable': False, 'readable': True, 'action': '', 'running': '', 'installed': '',
+          'floor': '', 'major': 0, 'sig': ''}
+    try:
+        procs = _tak_native_java_procs()
+        if not procs:
+            return st                         # Docker, or TAK Server is not running
+        running = _running_tak_jvm_version()
+        if not running:
+            st['readable'] = False
+            return st
+        floor = _java_below_floor(running)
+        if not floor:
+            return st
+        installed = _java_release_version(procs[0]['java'])
+        fixed_here = bool(installed) and _java_version_tuple(installed) is not None \
+            and not _java_below_floor(installed)
+        st.update({'applicable': True, 'running': running, 'installed': installed,
+                   'floor': '.'.join(str(x) for x in floor), 'major': floor[0],
+                   'action': 'restart' if fixed_here else 'update'})
+        st['sig'] = 'java-floor@%s>%s:%s' % (running, st['floor'], st['action'])
+    except Exception:
+        st['readable'] = False
+    return st
+
+
+def _java_floor_items(unknown):
+    """Update-email item (ops #2981): TAK Server runs a Java older than the first fixed build,
+    and the installed Java is older too, so a restart alone changes nothing: update Java, then
+    restart. Marked a security update on positive evidence: the version itself, against the floor
+    (CVE-2026-114938 for Java 25). One mail per gap (the identity names both versions), gone
+    once the Java is fixed. The 'restart' case (the fix is installed) is _java_restart_items's."""
+    st = _java_floor_state()
+    if not st['readable']:
+        unknown.add('java-floor')
+        return []
+    if st['action'] != 'update':
+        return []
+    major = st['major']
+    mgr = _pkg_mgr()
+    pkg = f'java-{major}-openjdk-headless' if mgr == 'dnf' else f'openjdk-{major}-jre-headless'
+    cmd = f'sudo dnf upgrade {pkg}' if mgr == 'dnf' else f'sudo apt-get install --only-upgrade {pkg}'
+    return [{'key': 'java-floor', 'label': 'Java (TAK Server)',
+             'installed': 'Java ' + st['running'], 'target': 'Java ' + st['floor'] + ' or newer',
+             'summary': 'Java security update needed: update Java, then restart TAK Server',
+             'identity': st['sig'],
+             'security': [f"TAK Server runs Java {st['running']}. Java {st['floor']} is the first build "
+                          f"with the security fixes.",
+                          'The older Java has a flaw in its Base64 decoder (CVE-2026-114938) '
+                          'and older TLS flaws.'],
+             'how': f"Update Java on this machine ({cmd}), then TAK Server page → Restart TAK Server. "
+                    f"Clients reconnect by themselves; pick a quiet moment if you are mid-operation."}]
 
 
 # ── ops #968: Docker TAK Server, the Java inside the image ──────────────────────────────────
@@ -39613,7 +41333,7 @@ def _tak_container_java_facts():
     {'applicable': a Docker install whose running container we could ask,
      'readable': False when it should have been answerable but was not (the email then carries
                  its earlier state instead of guessing),
-     'stale': its Temurin 17 is OLDER than the newest we pin, 'running': '17.0.19+10',
+     'stale': its Temurin (17 or 25) is OLDER than the newest we pin for that major, 'running': '17.0.19+10',
      'newest': '17.0.21+9', 'sig': identity of this gap, 'why': when nothing is claimed}."""
     f = {'applicable': False, 'readable': True, 'stale': False, 'running': '', 'newest': '',
          'sig': '', 'why': ''}
@@ -39633,14 +41353,23 @@ def _tak_container_java_facts():
             f['why'] = 'could not ask the container for its Java'
             return f
         running, rkey = _temurin_runtime_build(out)
-        fixed_tag = _temurin17_fixed_tag()
+        # ops #2981: the pin is chosen by the runtime's own Java major (17 or 25), so a 5.9
+        # container on Java 25 is compared with the 25 pin, not skipped.
+        fixed_tag = _temurin_fixed_tag(rkey[0]) if rkey else ''
         newest = _temurin_tag_build(fixed_tag)
         fkey = _temurin_tag_key(fixed_tag)
         if not running or not newest or not fkey:
             f['why'] = 'the container does not run a Temurin Java we can compare'
             return f
-        f.update({'applicable': True, 'running': running, 'newest': newest})
-        if rkey[0] == fkey[0] and rkey < fkey:        # same Java line (17), older build
+        f.update({'applicable': True, 'running': running, 'newest': newest, 'major': rkey[0]})
+        if rkey[0] == 25:
+            # Java 25: the floor is the CVE-2026-114938 fix, so below it is a proven security gap
+            # (the build number after "+" does not matter).
+            f['security'] = True
+            stale = rkey[:4] < fkey[:4]
+        else:
+            stale = rkey[0] == fkey[0] and rkey < fkey    # same Java line (17), older build
+        if stale:
             f['stale'] = True
             f['sig'] = 'java-image@%s>%s' % (running, newest)
     except Exception as e:
@@ -39678,14 +41407,22 @@ def _java_image_items(unknown):
         return []
     if not (f['applicable'] and f['stale']):
         return []
-    return [{'key': 'java-image', 'label': 'Java (TAK Server container)',
-             'installed': 'Java ' + f['running'], 'target': 'Java ' + f['newest'],
-             'summary': 'Java inside the TAK Server container: a newer Java is available',
-             'identity': f['sig'],
-             'detail': [f"TAK Server runs Java {f['running']}. Java {f['newest']} is available.",
-                        'TAK Server in Docker carries its own Java inside its image, so system updates '
-                        'never change it. New Java releases include fixes for Java security flaws.'],
-             'how': _JAVA_IMAGE_HOW}]
+    item = {'key': 'java-image', 'label': 'Java (TAK Server container)',
+            'installed': 'Java ' + f['running'], 'target': 'Java ' + f['newest'],
+            'summary': 'Java inside the TAK Server container: a newer Java is available',
+            'identity': f['sig'],
+            'detail': [f"TAK Server runs Java {f['running']}. Java {f['newest']} is available.",
+                       'TAK Server in Docker carries its own Java inside its image, so system updates '
+                       'never change it. New Java releases include fixes for Java security flaws.'],
+            'how': _JAVA_IMAGE_HOW}
+    if f.get('security'):
+        # ops #2981: a Java 25 image below its floor is a proven security gap (CVE-2026-114938),
+        # so it goes out as the "Security update pending" mail.
+        item['summary'] = 'Java security update needed inside the TAK Server container'
+        item['security'] = [f"TAK Server runs Java {f['running']}. Java {f['newest']} is the first build "
+                            f"with the security fixes.",
+                            'The older Java has a flaw in its Base64 decoder (CVE-2026-114938).']
+    return [item]
 
 
 # ops #760: TAK Server's database on ANOTHER machine. The host check above only sees PostgreSQL
@@ -41304,6 +43041,8 @@ def _collect_pending_updates(settings, seen=None, unknown=None, etl=None):
     pending.extend(_postgres_security_items(unknown))
     # ops #963: a Java security update that is installed but that TAK Server has not restarted onto
     pending.extend(_java_restart_items(unknown))
+    # ops #2981: the Java itself is older than the first fixed build (update it, then restart)
+    pending.extend(_java_floor_items(unknown))
     # ops #968: the Java INSIDE the Docker TAK Server image (native installs are the line above)
     pending.extend(_java_image_items(unknown))
     # ops #755: ...and the TAK Server database CONTAINER (built once at install, never refreshed)
@@ -42801,66 +44540,15 @@ def run_guarddog_deploy(alert_email, keep_off=False):
         # Two-server: deploy health agent to Server One via SSH/SCP
         if is_two_server and s1_host and os.path.exists(ssh_key_path):
             plog(f"Deploying health agent to Server One / remote server ({s1_host})...")
-            s1_cfg = tak_cfg.get('server_one', {})
-            agent_src = os.path.join(scripts_dir, 'tak-db-health-agent.py')
-            if os.path.isfile(agent_src):
-                # v10.0.5: land in /tmp — Server One's SSH user (e.g. rocky) isn't root and
-                # scp can't sudo, so a scp to root-owned /opt failed ("Permission denied").
-                # ops #1882: a private folder made with mktemp -d, not the fixed names
-                # /tmp/tak-db-health-agent.py and /tmp/tak-db-health.service (installed as root).
-                _gd_stage_cfg, stage, scp_out = _s1_stage_health_agent(s1_cfg, agent_src)
-                scp_ok = bool(stage)
-                if scp_ok:
-                    # Open port 8080 on Server One — backend-aware (firewalld on RHEL, ufw on
-                    # Debian; the old `sudo ufw` hard-code silently no-op'd on a Rocky Server One).
-                    _gd_src_ip = _fedhub_caddy_source_ip(settings)
-                    try:
-                        _gd_dbh, _gd_dbp = _remotedb_host_port_from_tak_settings()
-                        _gd_db_port = int(_gd_dbp or 5432)
-                    except Exception:
-                        _gd_db_port = 5432
-                    _gd_fw_step = _remote_healthagent_fw_step(_gd_db_port, _gd_src_ip)
-                    setup_cmd = (
-                        'SRC=$(echo "$SSH_CLIENT" | awk \'{print $1}\'); '
-                        'sudo mkdir -p /opt/tak-guarddog && '
-                        'sudo mv ' + stage + '/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
-                        'sudo chmod 644 /opt/tak-guarddog/tak-db-health-agent.py && '
-                        'cat > ' + stage + '/tak-db-health.service << \'UNIT\'\n'
-                        '[Unit]\n'
-                        'Description=TAK Database Health Endpoint\n'
-                        'After=network.target postgresql.service\n\n'
-                        '[Service]\n'
-                        'Type=simple\n'
-                        'ExecStart=/usr/bin/python3 /opt/tak-guarddog/tak-db-health-agent.py\n'
-                        'Restart=always\n'
-                        'RestartSec=10\n\n'
-                        '[Install]\n'
-                        'WantedBy=multi-user.target\n'
-                        'UNIT\n'
-                        'sudo mv ' + stage + '/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
-                        # RHEL/SELinux: restore the unit + agent contexts (mv from /tmp keeps tmp_t →
-                        # systemd can't open the unit). No-op on Ubuntu; `; true` keeps the && chain.
-                        '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog /etc/systemd/system/tak-db-health.service 2>/dev/null; true; } && '
-                        'sudo systemctl daemon-reload && '
-                        'sudo systemctl enable tak-db-health.service && '
-                        'sudo systemctl restart tak-db-health.service && '
-                        + _gd_fw_step +
-                        'echo AGENT_OK'
-                    )
-                    try:
-                        ok, out = _ssh_probe(s1_cfg, setup_cmd, timeout=30)
-                    finally:
-                        _module_stage_release(_gd_stage_cfg)
-                    if ok and 'AGENT_OK' in (out or ''):
-                        plog(f"✓ Health agent running on Server One — http://{s1_host}:8080/health")
-                        if _fw_warn_text(out):
-                            plog(f"⚠ Server One firewall: {_fw_warn_text(out)}")
-                    else:
-                        plog(f"⚠ Health agent install on Server One had issues: {(out or '')[:200]}")
-                else:
-                    plog(f"⚠ Could not SCP health agent to Server One: {(scp_out or '')[:200]}")
+            # One deploy for this path, the Deploy button and the database move. This was a second
+            # copy of the same steps; a second copy is where a new step gets lost.
+            _gd_ha_ok, _gd_ha_msg = _deploy_health_agent_to_server_one(tak_cfg.get('server_one', {}))
+            if _gd_ha_ok:
+                plog(f"✓ Health agent running on Server One — http://{s1_host}:8080/health")
+                if '⚠' in (_gd_ha_msg or ''):
+                    plog(f"⚠ Server One firewall: {_gd_ha_msg.split('⚠', 1)[1].strip()}")
             else:
-                plog("⚠ tak-db-health-agent.py not found in scripts — skipping Server One agent")
+                plog(f"⚠ Health agent install on Server One had issues: {(_gd_ha_msg or '')[:200]}")
         elif is_two_server and s1_host:
             plog("⚠ SSH key not found — skipping Server One health agent deploy")
 
@@ -42966,6 +44654,7 @@ def cloudtak_page():
         cloudtak_update_available=ct_update_available,
         cloudtak_latest=ct_latest,
         cloudtak_version_info=ct_vinfo,
+        cloudtak_guard_note=_cloudtak_guard_note(),   # ops #1523: TAK Server 5.8 build 105 holds CloudTAK at 14.21.12
         cloudtak_icon=CLOUDTAK_ICON,
         cloudtak_cfg=cloudtak_cfg,
         cloudtak_tak_suggest=cloudtak_tak_suggest,
@@ -44811,6 +46500,7 @@ def _fedhub_run_remote_package_install(log_list, status_dict, phase_label='Deplo
         if proxy_app_failed:
             plog("✗ Federation Hub runs, but the Authentik application 'Federation Hub' was not made, so the site answers 404.")
             plog('  Run Deploy again when Authentik is healthy.')
+        _fedhub_ui_tls_refresh(cfg, plog)
         status_dict.update({'running': False, 'complete': True, 'error': proxy_app_failed})
         _caddy_regenerate_if_fqdn()
     except Exception as e:
@@ -45390,6 +47080,8 @@ def run_fedhub_remote_rotate_ca(new_root_ca=None, new_int_ca=None):
         save_settings(settings)
 
         plog('✓ federation-hub is active')
+        _fedhub_ui_tls_refresh(cfg, plog)
+        _caddy_regenerate_if_fqdn()
         plog('━━━ Rotation complete ━━━')
         plog('Import the new webadmin-fed.p12 in your browser before next login.')
         fedhub_rotate_status.update({'running': False, 'complete': True, 'error': False})
@@ -46699,6 +48391,28 @@ def _extract_cert_names(cert_file):
     return names
 
 
+def _cert_uncovered_message(names, host, key):
+    """Warning for a service name the uploaded certificate does not cover (ops #3106)."""
+    why = next((f' A wildcard covers one label only, so {n} does not cover it.' for n in sorted(names)
+                if n.startswith('*.') and host.lower().endswith(n[1:])), '')
+    return (f"Cert does not cover {host} ({key}).{why} Add {host} to the certificate, "
+            f"or that address shows a certificate error.")
+
+
+def _custom_cert_uncovered(names, settings, modules):
+    """Warnings for installed services whose name the stored certificate does not cover."""
+    if not names:          # certificate unreadable: say nothing rather than list every name
+        return []
+    out = {}
+    for key, host in _get_all_service_domains(settings).items():
+        module = 'cloudtak' if key.startswith('cloudtak_') else key
+        if not host or not (key == 'infratak' or modules.get(module, {}).get('installed')):
+            continue
+        if not any(_cert_name_matches(n, host) for n in names):
+            out.setdefault(host, _cert_uncovered_message(names, host, key))
+    return list(out.values())
+
+
 def _atak_chain_check(chain_pem, at_time=None):
     """Would ATAK accept this chain on 8446? (ops #2170, W2)
 
@@ -46788,8 +48502,7 @@ def _validate_custom_cert(cert_pem, key_pem, settings):
             return result
         for k, host in sd.items():
             if host and host != infratak_host and not _covered(host):
-                result['warnings'].append(
-                    f"Cert does not cover {host} ({k}) — that subdomain will show a TLS trust warning.")
+                result['warnings'].append(_cert_uncovered_message(names, host, k))
         if cert_pem.count('BEGIN CERTIFICATE') < 2:
             result['warnings'].append(
                 'Only one certificate in the file (no intermediate chain). If your CA issues via '
@@ -47141,6 +48854,7 @@ def caddy_custom_cert_info():
                             capture_output=True, text=True, timeout=10)
         info['not_after'] = ((ed.stdout or '').strip().split('=', 1)[-1].strip() or None)
         info['names'] = sorted(_extract_cert_names(cert_path))
+        info['uncovered'] = _custom_cert_uncovered(info['names'], load_settings(), detect_modules())
         # ops #2170 W2: would ATAK accept the stored chain on 8446? ok is null when the
         # check could not run (the page shows no banner then).
         try:
@@ -49075,7 +50789,9 @@ def _get_fedhub_deployment_config(settings):
         p = int(c.get('web_ui_port') if c.get('web_ui_port') is not None else 8080)
     except (TypeError, ValueError):
         p = 8080
-    c['web_ui_port'] = max(1, min(65535, p))
+    p = max(1, min(65535, p))
+    # The hub's 9100 always asks for a client certificate, which Caddy must not hold (ops #3012).
+    c['web_ui_port'] = 8080 if p == 9100 else p
     return c
 
 
@@ -52784,6 +54500,11 @@ def _tak_deployment_defaults():
             'name': 'cot',
             'user': 'martiuser',
             'password': '',
+            # ops #3007: '' = leave the link as the provider has it (today's behaviour);
+            # 'verify-full' = encrypt AND check the server certificate and name against the
+            # provider CA in ssl_root_cert_pem (a public certificate, not a secret).
+            'sslmode': '',
+            'ssl_root_cert_pem': '',
         },
     }
 
@@ -52817,6 +54538,8 @@ def _normalize_tak_deployment_config(cfg):
     edb['name'] = (edb.get('name') or 'cot').strip() or 'cot'
     edb['user'] = (edb.get('user') or 'martiuser').strip() or 'martiuser'
     edb['password'] = (edb.get('password') or '').strip()
+    edb['sslmode'] = (edb.get('sslmode') or '').strip().lower()  # an unknown value is refused by _external_db_tls_error, never dropped
+    edb['ssl_root_cert_pem'] = _external_db_normalize_pem(edb.get('ssl_root_cert_pem'))
     c['external_db'] = edb
     for key in ('server_one', 'server_two'):
         host_cfg = c.get(key, {}) if isinstance(c.get(key), dict) else {}
@@ -55209,6 +56932,94 @@ def _nodered_no_sso_lines(nodered_up, login):
             '    }']
 
 
+# ops #3006: Caddy checks the Federation Hub certificate on the HTTPS web ports. The hub has its
+# own CA, and its certificate names the host name the hub had at deploy time, so the console reads
+# the CA chain and that name over its SSH link to the hub.
+_FEDHUB_UI_HTTPS_PORTS = (9100, 8446)
+# The content hash in the name changes the Caddyfile text, so Caddy reloads a new CA.
+_FEDHUB_UI_CA_PATH = '/etc/caddy/infratak-fedhub-ca-{}.pem'
+_fedhub_ui_tls_missed = {}
+
+
+def _fedhub_ui_served_chain(cfg, port):
+    """The PEM certificates the hub serves on `port`, leaf first, read on the hub itself."""
+    _, out = _module_run(
+        cfg, f'timeout 10 openssl s_client -connect 127.0.0.1:{int(port)} -showcerts </dev/null 2>/dev/null',
+        timeout=25)
+    return re.findall(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', out or '', re.S)
+
+
+def _fedhub_ui_cert_name(leaf_pem):
+    """The first usable name in the certificate's subjectAltName, or ''."""
+    r = subprocess.run(['openssl', 'x509', '-noout', '-ext', 'subjectAltName'],
+                       input=leaf_pem, capture_output=True, text=True, timeout=10)
+    for name in re.findall(r'(?:DNS|IP Address):([^,\n]*)', r.stdout or ''):
+        name = name.strip()
+        # The name goes into the Caddyfile: a host name or an address, nothing else.
+        if re.fullmatch(r'[A-Za-z0-9._:-]+', name):
+            return name
+    return ''
+
+
+def _fedhub_ui_tls_pin(cfg, refresh=False, wait=0):
+    """{'host', 'port', 'name', 'ca_path'} for Caddy's check of the hub's HTTPS web port, or None.
+
+    The stored value is used until the hub's address or port changes. `refresh` reads the hub
+    again; `wait` gives a restarted hub that many seconds to answer. A failed read keeps the
+    stored value. Never raises."""
+    try:
+        host = (cfg.get('remote', {}).get('host') or '').strip()
+        port = int(cfg.get('web_ui_port') or 8080)
+        if cfg.get('target_mode') != 'remote' or not host or port not in _FEDHUB_UI_HTTPS_PORTS:
+            return None
+        state_path = os.path.join(CONFIG_DIR, 'fedhub_ui_tls.json')
+        pin = None
+        try:
+            with open(state_path) as f:
+                stored = json.load(f)
+            if (stored['host'], stored['port']) == (host, port) and os.path.exists(stored['ca_path']):
+                pin = stored
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        if pin and not refresh:
+            return pin
+        if not refresh and time.time() - _fedhub_ui_tls_missed.get((host, port), 0) < 60:
+            return None
+        deadline = time.time() + wait
+        chain = _fedhub_ui_served_chain(cfg, port)
+        while not chain and time.time() < deadline:
+            time.sleep(5)
+            chain = _fedhub_ui_served_chain(cfg, port)
+        name = _fedhub_ui_cert_name(chain[0]) if chain else ''
+        if not name:
+            _fedhub_ui_tls_missed[(host, port)] = time.time()
+            why = 'its certificate has no usable name' if chain else 'no certificate came back'
+            print(f'Federation Hub web certificate on port {port}: {why}', flush=True)
+            return pin
+        ca = '\n'.join(chain[1:] or chain) + '\n'
+        ca_path = _FEDHUB_UI_CA_PATH.format(hashlib.sha256(ca.encode()).hexdigest()[:12])
+        _write_priv(ca_path, ca, perm=0o644)
+        pin = {'host': host, 'port': port, 'name': name, 'ca_path': ca_path}
+        with open(state_path, 'w') as f:
+            json.dump(pin, f)
+        _fedhub_ui_tls_missed.pop((host, port), None)
+        return pin
+    except Exception as e:
+        print(f'Federation Hub web certificate could not be read: {e}', flush=True)
+        return None
+
+
+def _fedhub_ui_tls_refresh(cfg, plog):
+    """After a step that restarted the hub, read its certificate again for Caddy."""
+    if cfg.get('target_mode') != 'remote' or int(cfg.get('web_ui_port') or 8080) not in _FEDHUB_UI_HTTPS_PORTS:
+        return
+    if _fedhub_ui_tls_pin(cfg, refresh=True, wait=120):
+        plog('✓ Caddy checks the Federation Hub web certificate')
+    else:
+        plog('⚠ Could not read the Federation Hub web certificate. The public Fed Hub page stays '
+             'closed until it can; restart the console to try again.')
+
+
 def _caddy_save_first_copy(prev_text):
     """Keep the Caddyfile an operator had before infra-TAK first replaced it (ops #1343).
 
@@ -55780,7 +57591,12 @@ def generate_caddyfile(settings=None):
             fh_rp_block.append(f"    transport http {{")
             if fh_upstream_scheme == 'https':
                 fh_rp_block.append(f"        tls")
-                fh_rp_block.append(f"        tls_insecure_skip_verify")
+                # ops #3006: with no pin Caddy checks against the system CAs and refuses the hub.
+                fh_tls = _fedhub_ui_tls_pin(fhcfg)
+                if fh_tls:
+                    fh_trust = 'tls_trust_pool file' if _caddy_supports_trust_pool() else 'tls_trusted_ca_certs'
+                    fh_rp_block.append(f"        tls_server_name {fh_tls['name']}")
+                    fh_rp_block.append(f"        {fh_trust} {fh_tls['ca_path']}")
             fh_rp_block.append(f"        read_timeout 120s")
             fh_rp_block.append(f"        write_timeout 120s")
             fh_rp_block.append(f"    }}")
@@ -55907,6 +57723,10 @@ def generate_caddyfile(settings=None):
             enroll=mod_registry.meshrelay.enroll_page_ok(
                 settings, (settings.get('meshrelay') or {}).get('tag', '')),
             setup=mod_registry.meshrelay.setup_page_ok(
+                settings, (settings.get('meshrelay') or {}).get('tag', '')),
+            upload=mod_registry.meshrelay.handset_upload_ok(
+                settings, (settings.get('meshrelay') or {}).get('tag', '')),
+            guest=mod_registry.meshrelay.guest_page_ok(
                 settings, (settings.get('meshrelay') or {}).get('tag', '')))
         _emit_alias_redirect(_get_service_alias(settings, 'meshrelay'), mr_host)
 
@@ -59111,13 +60931,42 @@ def _get_nodered_version_info():
 
 _cloudtak_release_cache = {'tag': None, 'ts': 0}
 
-def _cloudtak_newest_allowed_tag(tags, max_major=None):
+
+def _tak_build_is_5_8_105(version):
+    """True only for TAK Server 5.8 build 105 ('5.8-RELEASE105', 'takserver_5.8-RELEASE-105_all.deb').
+    Builds 104, 106 and 116, 5.9, an empty string and a string we cannot read are False (ops #1523)."""
+    m = re.search(r'(?<!\d)(\d+)\.(\d+)-RELEASE-?(\d+)(?!\d)', str(version or ''))
+    return bool(m) and (int(m.group(1)), int(m.group(2)), int(m.group(3))) == (5, 8, 105)
+
+
+def _cloudtak_max_version():
+    """The CloudTAK ceiling for THIS box: CLOUDTAK_MAX_VERSION_TAK105 on TAK Server 5.8 build 105,
+    else CLOUDTAK_MAX_VERSION (ops #1523). Never raises: a TAK Server we cannot read gets the normal ceiling."""
+    try:
+        _ver = (_get_takserver_version_info() or {}).get('version') or ''
+    except Exception:
+        _ver = ''
+    return CLOUDTAK_MAX_VERSION_TAK105 if _tak_build_is_5_8_105(_ver) else CLOUDTAK_MAX_VERSION
+
+
+def _cloudtak_guard_note():
+    """Plain-words note for the CloudTAK page while the TAK 105 guard holds the ceiling down, else ''."""
+    if _cloudtak_max_version() == CLOUDTAK_MAX_VERSION:
+        return ''
+    return ('CloudTAK stays on ' + CLOUDTAK_MAX_VERSION_TAK105 + ' on TAK Server 5.8 build 105. '
+            'Newer CloudTAK (' + CLOUDTAK_MAX_VERSION + ') fails its first setup on that build with error 400, '
+            'because it asks TAK Server for a file path that build does not know. '
+            'We reported it to the CloudTAK project. We lift this limit when a CloudTAK release fixes it. '
+            'A CloudTAK that runs on a different host than TAK Server is not covered by this limit.')
+
+
+def _cloudtak_newest_allowed_tag(tags, max_major=None, ceiling=None):
     """Newest plain-version CloudTAK tag ('v13.128.0') whose major is at or under
     CLOUDTAK_MAX_MAJOR (or the lower `max_major` when given), or None. Pre-releases
-    ('v14.0.0-rc.1') and other names never match (ops #1074). Never above CLOUDTAK_MAX_VERSION
-    either (ops #1523)."""
+    ('v14.0.0-rc.1') and other names never match (ops #1074). Never above the ceiling either
+    (ops #1523): `ceiling` when given, else _cloudtak_max_version() (lower on TAK Server 5.8 build 105)."""
     _cap = CLOUDTAK_MAX_MAJOR if max_major is None else min(max_major, CLOUDTAK_MAX_MAJOR)
-    _ceiling = tuple(int(x) for x in CLOUDTAK_MAX_VERSION.split('.'))
+    _ceiling = tuple(int(x) for x in (ceiling or _cloudtak_max_version()).split('.'))
     best = None
     for t in tags or []:
         m = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)', (t or '').strip())
@@ -59143,7 +60992,11 @@ def _get_cloudtak_latest_release_tag(use_cache=True, max_major=None):
     import time as _time
     if max_major is not None:
         use_cache = False
-    if use_cache and _cloudtak_release_cache['tag'] and (_time.time() - _cloudtak_release_cache['ts'] < 14400):
+    # ops #1523: the cache holds the ceiling it was made under, so a TAK Server installed or changed
+    # after the lookup cannot leave a tag above the new ceiling in it.
+    _max_now = _cloudtak_max_version()
+    _cache_ok = _cloudtak_release_cache.get('max') == _max_now
+    if use_cache and _cache_ok and _cloudtak_release_cache['tag'] and (_time.time() - _cloudtak_release_cache['ts'] < 14400):
         return _cloudtak_release_cache['tag']
     try:
         import urllib.request as _ur
@@ -59163,6 +61016,7 @@ def _get_cloudtak_latest_release_tag(use_cache=True, max_major=None):
         if max_major is None:
             _cloudtak_release_cache['tag'] = tag
             _cloudtak_release_cache['ts'] = _time.time()
+            _cloudtak_release_cache['max'] = _max_now
         return tag
     except Exception:
         # gh #365: the API answers 403 "rate limit exceeded" to shared home/CGNAT addresses.
@@ -59172,12 +61026,14 @@ def _get_cloudtak_latest_release_tag(use_cache=True, max_major=None):
             if max_major is None:
                 _cloudtak_release_cache['tag'] = tag
                 _cloudtak_release_cache['ts'] = _time.time()
+                _cloudtak_release_cache['max'] = _max_now
             return tag
         if max_major is not None:
             return None
         # Stale cache is better than nothing — return it regardless of use_cache so that
         # a GitHub rate-limit or cold-start doesn't hard-block the update flow.
-        return _cloudtak_release_cache.get('tag') or None
+        # ops #1523: but never one made under a higher ceiling than this box has now.
+        return (_cloudtak_release_cache.get('tag') or None) if _cache_ok else None
 
 
 def _cloudtak_latest_tag_from_git(max_major=None):
@@ -70708,6 +72564,27 @@ def _cloudtak_build_override_yml(settings):
     except Exception:
         _ct_env_file = ''
 
+    # ops #3103 (infra-TAK #1391): the MeshRelay page's "Show MeshRelay inside CloudTAK" box. When it is
+    # on, CloudTAK may open a socket to MeshRelay's wss:// address: one source in the api's CSP
+    # connect-src list (CloudTAK adds it to its own). The module decides; never raises, because this
+    # file is built on every console start. A remote CloudTAK is not changed.
+    # Call the pure function directly, never through mod_registry: the startup refresh
+    # (_startup_migrations) builds this file BEFORE the registry loads, and a registry lookup there
+    # wrote an empty block and dropped the line on every console restart (Ryan, #1391).
+    _mr_csp_block = ''
+    if not _ct_is_remote:
+        try:
+            _mr_src = _mrct.cloudtak_csp_source(
+                settings, _pub_hostport(_get_service_domain(settings, 'meshrelay') or '', settings))
+        except Exception as _mr_e:
+            print(f"[cloudtak] MeshRelay CSP source not built: {_mr_e}", flush=True)
+            _mr_src = ''
+        if _mr_src:
+            _mr_csp_block = (
+                '      # ops #3103: MeshRelay page, "Show MeshRelay inside CloudTAK". One wss:// source,\n'
+                '      # added to CloudTAK\'s own connect-src list. Switch it off on that page.\n'
+                f'      NGINX_CSP_CONNECT_SRC: "{_mr_src}"\n')
+
     return f"""# TAKWERX: CloudTAK container overrides — v0.9.11+v0.9.12 security hardening
 # Port hardening applied directly to compose.yaml by _patch_cloudtak_compose_ports().
 services:
@@ -70715,7 +72592,7 @@ services:
     extra_hosts:
 {api_hosts_block}
 {_ct_env_file}    environment:
-{tls_env_block}{_sim_env_block}{cert_vol_block}{_sim_net_block}
+{tls_env_block}{_sim_env_block}{_mr_csp_block}{cert_vol_block}{_sim_net_block}
   tiles:
     # ops #392: CloudTAK 13.117.0's tile server loads each basemap from the API and defaults
     # to localhost:5001, which does not exist in Docker, so every basemap tile came back 500.
@@ -71424,6 +73301,11 @@ def _cloudtak_close_firewall(cfg, log=None):
                                capture_output=True, text=True, timeout=20)
             except Exception:
                 pass
+    if cfg.get('target_mode') != 'remote':
+        try:
+            _video_port_limits_clear(_log)      # ops #2978
+        except Exception as e:
+            _log(f"cloudtak uninstall: ⚠ video port guard not removed: {str(e)[:100]}")
     if closed:
         _log(f"cloudtak uninstall: firewall closed {', '.join(closed)}")
     if failed:
@@ -71449,6 +73331,12 @@ def _cloudtak_open_stream_ports(log=None):
         if _cloudtak_webrtc_wanted(_s) and not _cloudtak_webrtc_remote_video(_s):
             ports += list(CLOUDTAK_FW_WEBRTC_ALT if _cloudtak_webrtc_ice_port() != CLOUDTAK_WEBRTC_ICE_PORT
                           else CLOUDTAK_FW_WEBRTC)
+    except Exception:
+        pass
+    try:
+        # ops #2978: a port the operator closed is not opened again by a deploy or an update.
+        _closed = _video_ports_closed(load_settings())
+        ports = [p for p in ports if p not in _closed]
     except Exception:
         pass
     for port, proto in ports:
@@ -72198,6 +74086,30 @@ const older = (a, b) => { for (let i = 0; i < 3; i++) { if ((a[i] || 0) !== b[i]
 _cloudtak_media_allow_lock = threading.Lock()
 
 
+def _cloudtak_stream_allow_name(settings):
+    """The console's own stream name (stream.<fqdn>) for a REMOTE CloudTAK's `media::proxy::allow`.
+
+    ops #1523 (run fi-20261228-201510, `--extra remote --remote-cloudtak`, media-infra v9.19.0):
+    the remote media container pulls rtsp://stream.<fqdn>:8554/... from the console's MediaMTX.
+    When that name resolves to an internal address (a home or office network, split DNS, the
+    test lab), the media server's source guard refused it ("source address ... resolves to a
+    private address") because the list held only the console's address and loopback: the guard
+    compares the host a source NAMES with the list before it resolves it. A local CloudTAK has
+    the pin (_cloudtak_stream_host_pin) and gets the name from it; a remote one has no pin, so
+    the name comes from here. '' on a local CloudTAK, with no local MediaMTX, or with no domain."""
+    try:
+        if _get_cloudtak_deployment_config(settings).get('target_mode') != 'remote':
+            return ''
+    except Exception:
+        return ''
+    if not os.path.exists('/usr/local/bin/mediamtx'):
+        return ''
+    stream = (_get_service_domain(settings, 'mediamtx') or '').strip()
+    if not stream or not (settings.get('fqdn') or '').strip():
+        return ''
+    return stream.split()[0].strip().lower()
+
+
 def _cloudtak_media_allow_hosts(settings=None):
     """The hosts a private-address video source can name: this box's own address (the one Caddy's
     :9997 listener and MediaMTX use), the loopback address, and this box's own stream name
@@ -72227,6 +74139,13 @@ def _cloudtak_media_allow_hosts(settings=None):
     except Exception:
         pin = ''
     name = pin.rsplit(':', 1)[0].strip().lower() if pin else ''
+    if not name:
+        # ops #1523: a remote CloudTAK has no pin, but its media container still names the console's
+        # stream host. A caller without the helper counts as no name.
+        try:
+            name = _cloudtak_stream_allow_name(s)
+        except Exception:
+            name = ''
     if name and name not in hosts and re.fullmatch(
             r'[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+', name):
         hosts.append(name)
@@ -78882,6 +80801,9 @@ _CT_PLUGIN_MARKETPLACE_NAMES = {
     'sidebar-config': 'Sidebar Configurator', 'cam-depot': 'Cam Depot',
     'terrain-data-downloader': 'Terrain Data Downloader', 'crosstak': 'CrossTAK',
 }
+# ops #3139 (infra-TAK #1407): qpd is "Quick Point Dropper" in the Marketplace, but a copy put in by hand must
+# still get the "did not come from the Marketplace" line, so this only changes the words, not the path.
+_CT_PLUGIN_DISPLAY_NAMES = {'qpd': 'Quick Point Dropper (qpd)'}
 
 
 def _cloudtak_plugin_in_marketplace_copy(name, ct_dir):
@@ -78914,9 +80836,9 @@ def _cloudtak_plugin_blocker_lines(names, target, ct_dir=None):
                 market.append(label)
         elif ct_dir and not _cloudtak_plugin_in_marketplace_copy(n, ct_dir):
             if n not in other:
-                other.append(n)
+                other.append(_CT_PLUGIN_DISPLAY_NAMES.get(n, n))
         elif n not in market:
-            market.append(n)
+            market.append(_CT_PLUGIN_DISPLAY_NAMES.get(n, n))
     lines = [f"These CloudTAK plugins are old copies with a route that has no login rule: {', '.join(market + other)}. "
              f"CloudTAK 14.21.1 and newer refuse to start with such a route, so the update to CloudTAK {target} "
              "stops here and changes nothing. A newer version of the plugin usually fixes this."]
@@ -89387,7 +91309,10 @@ volumes:
         plog("  ⚠ No console IP set — port 1880 denied publicly. Set Settings → Server IP.")
 
     plog("━━━ Infra-TAK flows + TLS (remote, if repo present) ━━━")
-    _module_run(deploy_cfg, 'test -f "$HOME/infra-TAK/nodered/deploy.sh" && bash "$HOME/infra-TAK/nodered/deploy.sh" --no-pull 2>&1 || echo "(no ~/infra-TAK deploy.sh — skip)"', timeout=240, log_fn=plog)
+    # ops #3086: if/else, not `test && bash || echo`, which reported a failed script as a skip.
+    _flows_ok, _flows_out = _module_run(deploy_cfg, 'if test -f "$HOME/infra-TAK/nodered/deploy.sh"; then bash "$HOME/infra-TAK/nodered/deploy.sh" --no-pull 2>&1; else echo "(no ~/infra-TAK deploy.sh — skip)"; fi', timeout=240, log_fn=plog)
+    for line in (_flows_out or '').splitlines():
+        plog(f"  {line}")
     deploy_cfg['deployed'] = True
     settings['nodered_deployment'] = _normalize_module_deployment_config(deploy_cfg)
     save_settings(settings)
@@ -89411,6 +91336,11 @@ volumes:
             plog(f"  nodered.{domain} answers 404 until it exists. Run Deploy again when Authentik is healthy.")
             nodered_deploy_status.update({'running': False, 'complete': False, 'error': True})
             return
+    if not _flows_ok:
+        plog("✗ Node-RED deploy failed: the infra-TAK flow sync on the remote host did not finish.")
+        plog("  Flows and settings may be out of date. Fix the cause shown above, then run Deploy again.")
+        nodered_deploy_status.update({'running': False, 'complete': False, 'error': True})
+        return
     plog("✓ Node-RED deployed on remote.")
     nodered_deploy_status.update({'running': False, 'complete': True, 'error': False})
 
@@ -89664,6 +91594,8 @@ volumes:
         plog("")
         plog("━━━ Step 3b: Merge infra-TAK flows + TLS (same as post-update) ━━━")
         _deploy_sh = os.path.join(BASE_DIR, 'nodered', 'deploy.sh')
+        # ops #3086: a failed flow sync fails the deploy, after the Caddy and SSO steps below.
+        _flows_failed = False
         if os.path.isfile(_deploy_sh):
             try:
                 # v10.1.25 W3: hand deploy.sh the known TAK cert password so it can
@@ -89687,12 +91619,14 @@ volumes:
                 for line in (r_nr.stdout or '').splitlines():
                     plog(f"  {line}")
                 if r_nr.returncode != 0:
+                    _flows_failed = True
                     plog(f"  ⚠ deploy.sh exited {r_nr.returncode}")
                     for line in (r_nr.stderr or '').splitlines()[-20:]:
                         plog(f"  {line}")
                 else:
                     plog("✓ Flows synced — /certs admin.pem wired if present on host")
             except Exception as e2:
+                _flows_failed = True
                 plog(f"  ⚠ deploy.sh failed: {e2}")
         else:
             plog("  (no nodered/deploy.sh in repo — skip)")
@@ -89763,6 +91697,11 @@ volumes:
             plog("Deployment cancelled.")
         elif ak_app_failed:
             plog("✗ Node-RED deploy did not finish: the Authentik application is missing.")
+        elif _flows_failed:
+            plog("✗ Node-RED deploy failed: the infra-TAK flow sync (Step 3b) did not finish.")
+            plog("  Flows and settings may be out of date. Fix the cause shown in Step 3b, then run Deploy again.")
+            nodered_deploy_status.update({'running': False, 'complete': False, 'error': True})
+            return
         else:
             plog("✅ Node-RED deployed. Open the flow editor and build your flows.")
         if ak_app_failed:
@@ -92267,6 +94206,18 @@ def _idp_derive_base(scim_user, bridge=None):
         _idp_read_scim_field(scim_user, _idp_username_field(bridge)))
 
 
+def _idp_name_last_first(scim_user):
+    """'Last, First' from a SCIM record, or '' unless both parts are present."""
+    n = scim_user.get('name') if isinstance(scim_user, dict) else None
+    if not isinstance(n, dict):
+        return ''
+    last, first = n.get('familyName'), n.get('givenName')
+    if not isinstance(last, str) or not isinstance(first, str):
+        return ''
+    last, first = last.strip(), first.strip()
+    return f'{last}, {first}' if last and first else ''
+
+
 def _idp_agency_token(agency):
     """(token, placement) for an agency record — mirrors the portal exactly:
     token is `suffix` LOWERCASED (never groupPrefix, not even for prefix
@@ -92389,6 +94340,19 @@ def _idp_property_mapping_expression(agency, bridge=None):
     """
     token, placement = _idp_agency_token(agency)
     field = _idp_username_field(bridge)
+    username = ("(TOKEN + SEP + _base) if PLACEMENT == 'prefix' "
+                "else (_base + SEP + TOKEN)")
+    result = f"return {{'username': {username}}}\n"
+    if (bridge or {}).get('name_last_first') is True:
+        # Same rule as _idp_name_last_first: both parts, or leave the name alone.
+        result = (
+            f"_out = {{'username': {username}}}\n"
+            "_n = _d.get('name')\n"
+            "_n = _n if isinstance(_n, dict) else {}\n"
+            "_last, _first = _n.get('familyName'), _n.get('givenName')\n"
+            "if isinstance(_last, str) and isinstance(_first, str) and _last.strip() and _first.strip():\n"
+            "    _out['name'] = _last.strip() + ', ' + _first.strip()\n"
+            "return _out\n")
     return (
         "# infra-TAK Identity Bridge - generated, do not hand-edit.\n"
         "# Username = the agency's own employee identifier + the agency code,\n"
@@ -92438,8 +94402,7 @@ def _idp_property_mapping_expression(agency, bridge=None):
         "        'The agency must send a unique employee identifier in that '\n"
         "        'field (letters, digits, dot, dash, underscore only).'\n"
         "        % (FIELD, _d.get('userName')))\n"
-        "return {'username': (TOKEN + SEP + _base) if PLACEMENT == 'prefix' "
-        "else (_base + SEP + TOKEN)}\n"
+        + result
     )
 
 
@@ -92457,8 +94420,9 @@ def _idp_ensure_property_mapping(ak_url, ak_headers, source_slug, agency, bridge
         ours, authentik stops running the stock mappings and the roster loses
         email/display name. We read the current list and add ours to it.
       * **Regenerate every time.** The expression has the agency's token and
-        placement baked in, so re-writing it on every create/save keeps the box
+        placement baked in, so comparing a fresh copy on every run keeps the box
         fleet-uniform and self-correcting rather than trusting stored state.
+        Write only when it differs: each write is an Authentik audit event.
     """
     name = IDP_MAPPING_NAME_FMT.format(slug=source_slug)
     expr = _idp_property_mapping_expression(agency, bridge)
@@ -92470,7 +94434,8 @@ def _idp_ensure_property_mapping(ak_url, ak_headers, source_slug, agency, bridge
                 existing = m
                 break
         if existing:
-            if (existing.get('expression') or '') != expr:
+            # Authentik's API strips both ends of the text when it saves it.
+            if (existing.get('expression') or '').strip() != expr.strip():
                 _idp_ak_json(ak_url, ak_headers,
                              f"propertymappings/source/scim/{existing['pk']}/",
                              {'name': name, 'expression': expr}, 'PATCH')
@@ -92557,7 +94522,7 @@ except Exception as _e:
 
 # W1 — config store: .config/idp-bridges.json, mode 600.
 # Shape: {'bridges': {slug: {agency_suffix, scim_source_slug,
-#         map:{adGroup:template}, default_template, enabled,
+#         map:{adGroup:template}, default_template, no_group_template, enabled,
 #         policy:'ad_owns_template', last_status:{…}}}}
 # SCIM tokens stay in Authentik — this file holds no secrets.
 IDP_BRIDGES_PATH = os.path.join(CONFIG_DIR, 'idp-bridges.json')
@@ -92772,6 +94737,63 @@ def _idp_converge_usernames(ak_url, ak_headers, slug, agency, bridge, summary, w
     return bases
 
 
+def _idp_bridge_no_group_user(ak_url, ak_headers, pk, user, slug, agency, tpl_name, tpl,
+                              badge, now, gcache, warn):
+    """A user this bridge's SCIM source pushed who has never had a role group:
+    stamp the agency, and give `tpl` once if the user has no template.
+    Returns True when something was written."""
+    attrs = user.get('attributes') or {}
+    ib = attrs.get('idp_bridge') or {}
+    desired = dict(attrs)
+    desired.update({
+        'agency': agency.get('suffix'),
+        'agency_name': agency.get('name'),
+        'agency_abbreviation': agency.get('groupPrefix'),
+    })
+    # TAK Portal can give a template its own colour, so never overwrite one.
+    desired.setdefault('agency_color', agency.get('color'))
+    desired.setdefault('created_method', 'idp-bridge')
+    desired.setdefault('created_at', now)
+    desired.setdefault('created_by_username', 'idp-bridge')
+    desired.setdefault('created_by_display_name', 'Identity Bridge')
+    if badge:
+        desired['badge_number'] = badge
+    new_ib = dict(ib)
+    new_ib.update({'source': slug, 'no_group': True})
+
+    adds = []
+    if (tpl and user.get('is_active') is not False
+            and not attrs.get('current_template') and not ib.get('applied_template')):
+        missing = []
+        for gn in (tpl.get('groups') or []):
+            g = _idp_ak_group_by_name(ak_url, ak_headers, gn, gcache)
+            if not g:
+                missing.append(gn)
+            elif pk not in (g.get('users') or []):
+                adds.append(g)
+        if missing:
+            # One-time grant: all or nothing, so a later pass can retry it.
+            warn(f'template {tpl_name!r} for users with no group not applied — '
+                 f'group {missing[0]!r} missing in Authentik')
+            adds = []
+        else:
+            desired['current_template'] = tpl_name
+            desired.setdefault('created_template', tpl_name)
+            desired.setdefault('role', tpl.get('role') or 'Team Member')
+            new_ib['applied_template'] = tpl_name
+            new_ib['applied_groups'] = [g.get('name') for g in adds]
+    desired['idp_bridge'] = new_ib
+    if desired == attrs and not adds:
+        return False
+    new_ib['applied_at'] = now
+    # Groups first: if an add fails, the template is not recorded and is retried.
+    for g in adds:
+        _idp_ak_json(ak_url, ak_headers, f"core/groups/{g['pk']}/add_user/", {'pk': pk}, 'POST')
+        g.setdefault('users', []).append(pk)
+    _idp_ak_json(ak_url, ak_headers, f'core/users/{pk}/', {'attributes': desired}, 'PATCH')
+    return True
+
+
 def _idp_bridge_reconcile(slug, bridge):
     """W2 — one reconcile pass for one bridge (generalizes the NUC-proven
     poc-glue.py): stamp the portal's create-user attribute contract on every
@@ -92779,7 +94801,8 @@ def _idp_bridge_reconcile(slug, bridge):
 
     Invariants (PLAN v10.1.16): add-only on groups (never remove), merge-only
     on attributes, skip pinned (attributes.idp_bridge.pinned == true), unmapped
-    group → default_template, missing template/group ⇒ warning in status —
+    group → default_template, never had a group → agency attributes (plus
+    no_group_template once, if set), missing template/group ⇒ warning in status —
     never exception-out of the loop. Multi-role users get the UNION of all
     matched templates' groups with current_template = the template of the
     alphabetically-first matched mapping (deterministic), and are flagged.
@@ -92789,6 +94812,7 @@ def _idp_bridge_reconcile(slug, bridge):
     summary = {'ts': now, 'ok': False, 'skipped': False,
                'users_seen': 0, 'converged': 0, 'changed': 0, 'pinned': 0,
                'unmapped': 0, 'multi_role': [], 'warnings': [],
+               'no_group': 0, 'left_group': 0, 'names_set': 0,
                'incoming_groups': [],
                # W7
                'renamed': 0, 'rename_detail': [], 'rename_skipped': [],
@@ -92867,6 +94891,7 @@ def _idp_bridge_reconcile(slug, bridge):
     # boundary break, and unrevertable because group adds are add-only. Only
     # groups this bridge's own source pushed are ever treated as incoming.
     incoming = {}   # name -> group pk (this source only)
+    groups_complete = True   # a failed read must not look like "user has no group"
     try:
         for sg in _idp_ak_list(ak_url, ak_headers,
                                f'sources/scim_groups/?source__slug={urllib.parse.quote(scim_slug)}'):
@@ -92875,6 +94900,7 @@ def _idp_bridge_reconcile(slug, bridge):
             if nm and gpk:
                 incoming[nm] = gpk
     except Exception:
+        groups_complete = False
         warn('could not list SCIM source groups — no incoming groups this pass')
     for nm in mapping:
         if nm not in incoming:
@@ -92886,6 +94912,7 @@ def _idp_bridge_reconcile(slug, bridge):
             g = _idp_ak_json(ak_url, ak_headers,
                              f'core/groups/{urllib.parse.quote(str(incoming[nm]))}/?include_users=true')
         except Exception as e:
+            groups_complete = False
             warn(f'incoming group {nm!r}: {str(e)[:120]}')
             continue
         members_by_group[nm] = list(g.get('users') or [])
@@ -92900,13 +94927,18 @@ def _idp_bridge_reconcile(slug, bridge):
     user_pks = set()
     for pks in members_by_group.values():
         user_pks.update(pks)
+    source_pks = set()
+    last_first = {}
     try:
         for su in _idp_ak_list(ak_url, ak_headers,
                                f'sources/scim_users/?source__slug={urllib.parse.quote(scim_slug)}'):
             if su.get('user') is not None:
-                user_pks.add(su['user'])
+                source_pks.add(su['user'])
+                if bridge.get('name_last_first') is True:
+                    last_first[su['user']] = _idp_name_last_first(su.get('attributes'))
     except Exception:
         pass
+    user_pks.update(source_pks)
     try:
         _attr_q = urllib.parse.quote(json.dumps({'idp_bridge': {'source': slug}}))
         for u in _idp_ak_list(ak_url, ak_headers, f'core/users/?attributes={_attr_q}'):
@@ -92915,7 +94947,8 @@ def _idp_bridge_reconcile(slug, bridge):
     except Exception:
         pass
 
-    orphaned = 0
+    no_group_tpl = (bridge.get('no_group_template') or '').strip()
+    orphaned = other_agency = 0
     for pk in sorted(user_pks):
         try:
             user = _idp_ak_json(ak_url, ak_headers, f'core/users/{pk}/')
@@ -92926,6 +94959,11 @@ def _idp_bridge_reconcile(slug, bridge):
             if ib.get('pinned') is True:
                 summary['pinned'] += 1
                 continue
+            # The mapping only runs when the agency sends a change; this covers everyone else.
+            want_name = last_first.get(pk)
+            if want_name and want_name != user.get('name'):
+                _idp_ak_json(ak_url, ak_headers, f'core/users/{pk}/', {'name': want_name}, 'PATCH')
+                summary['names_set'] += 1
             matched = [nm for nm in sorted(mapping.keys())
                        if pk in (members_by_group.get(nm) or [])]
             in_any_incoming = any(pk in mpks for mpks in members_by_group.values())
@@ -92945,9 +94983,26 @@ def _idp_bridge_reconcile(slug, bridge):
                 tpl_names = [default_tpl]
                 current_tpl = default_tpl
             else:
-                # previously bridge-managed, now in no incoming role group:
-                # merge-only philosophy — leave everything as-is, flag in status
-                orphaned += 1
+                had_group = bool(ib.get('applied_template')) and not ib.get('no_group')
+                if not groups_complete:
+                    pass
+                elif had_group:
+                    # had a role group, now has none: merge-only, leave as-is
+                    orphaned += 1
+                elif pk in source_pks:
+                    held = str(attrs.get('agency') or '')
+                    if held and held.lower() != suffix.lower():
+                        other_agency += 1
+                    else:
+                        summary['no_group'] += 1
+                        tpl = tpl_by_name.get(no_group_tpl)
+                        if no_group_tpl and not tpl:
+                            warn(f'template {no_group_tpl!r} for users with no group '
+                                 f'not found for agency {suffix!r}')
+                        if _idp_bridge_no_group_user(
+                                ak_url, ak_headers, pk, user, slug, agency, no_group_tpl,
+                                tpl, base_by_pk.get(pk), now, gcache, warn):
+                            summary['changed'] += 1
                 summary['converged'] += 1
                 continue
 
@@ -92992,6 +95047,7 @@ def _idp_bridge_reconcile(slug, bridge):
             desired.setdefault('created_by_username', 'idp-bridge')
             desired.setdefault('created_by_display_name', 'Identity Bridge')
             new_ib = dict(ib)
+            new_ib.pop('no_group', None)
             new_ib['source'] = slug
             new_ib['applied_template'] = current_tpl
             desired['idp_bridge'] = new_ib
@@ -93055,8 +95111,11 @@ def _idp_bridge_reconcile(slug, bridge):
         except Exception as e:
             warn(f'user {pk}: {str(e)[:120]}')
 
+    summary['left_group'] = orphaned
     if orphaned:
         warn(f'{orphaned} bridge-managed user(s) no longer in any incoming role group (left untouched)')
+    if other_agency:
+        warn(f'{other_agency} user(s) with no group already belong to another agency (left untouched)')
     summary['ok'] = True
     return summary
 
@@ -93128,7 +95187,9 @@ def idp_bridge_status_api():
             'scim_source_slug': b.get('scim_source_slug'),
             'map': b.get('map') or {},
             'default_template': b.get('default_template') or '',
+            'no_group_template': b.get('no_group_template') or '',
             'username_field': _idp_username_field(b),
+            'name_last_first': b.get('name_last_first') is True,
             'enabled': bool(b.get('enabled')),
             'policy': b.get('policy') or 'ad_owns_template',
             'last_status': b.get('last_status') or {},
@@ -93178,11 +95239,15 @@ def idp_bridge_save_api():
         b['map'] = clean
     if 'default_template' in d:
         b['default_template'] = str(d.get('default_template') or '').strip()[:128]
+    if 'no_group_template' in d:
+        b['no_group_template'] = str(d.get('no_group_template') or '').strip()[:128]
     if 'username_field' in d:
         uf = str(d.get('username_field') or '').strip() or IDP_USERNAME_FIELD_DEFAULT
         if uf not in IDP_USERNAME_FIELDS and not re.match(r'^[A-Za-z0-9_.:-]{1,128}$', uf):
             return jsonify({'ok': False, 'error': 'invalid username field'}), 400
         b['username_field'] = uf
+    if 'name_last_first' in d:
+        b['name_last_first'] = d.get('name_last_first') is True
     if 'enabled' in d:
         b['enabled'] = bool(d.get('enabled'))
     _idp_bridges_save(cfg)
@@ -93264,8 +95329,10 @@ def idp_bridge_create_api():
                         "Identifier set in TAK Portal — usernames cannot be derived. "
                         "Set it on the agency (it cannot be changed later) and reconnect.")
     else:
+        old = (_idp_bridges_load().get('bridges') or {}).get(scim_slug) or {}
         pm_ok, pm_detail = _idp_ensure_property_mapping(
-            ak_url, ak_headers, scim_slug, agency, {'username_field': username_field})
+            ak_url, ak_headers, scim_slug, agency,
+            {'username_field': username_field, 'name_last_first': old.get('name_last_first') is True})
         if not pm_ok:
             mapping_warn = (f'Username mapping could NOT be installed ({pm_detail}). '
                             'Users will land without the agency identifier until this is fixed.')
@@ -93276,7 +95343,9 @@ def idp_bridge_create_api():
     b = cfg['bridges'].get(scim_slug) or {}
     b.setdefault('map', {})
     b.setdefault('default_template', '')
+    b.setdefault('no_group_template', '')
     b.setdefault('username_field', IDP_USERNAME_FIELD_DEFAULT)
+    b.setdefault('name_last_first', False)
     b.setdefault('enabled', False)
     b.setdefault('created_at', datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'))
     b['agency_suffix'] = suffix
@@ -106754,6 +108823,98 @@ def _record_ldap_sa_heal_failure(msg):
         pass
 
 
+def _ak_cookie_domain_covers(cookie_domain, host):
+    """True when a cookie set with Domain=`cookie_domain` is kept by a client that talks to `host`."""
+    cd = (cookie_domain or '').strip().strip('\'"').lstrip('.').lower()
+    h = (host or '').split(':')[0].strip().lower()
+    return bool(cd) and bool(h) and (h == cd or h.endswith('.' + cd))
+
+
+def _ak_cookie_domain_drift(current, ak_host, fqdn):
+    """ops #3097: (current, expected) when AUTHENTIK_COOKIE_DOMAIN is set but belongs to
+    another domain than this box's; None when it is fine, not set, or unreadable.
+
+    A cookie whose Domain does not cover the host the client used is dropped by a client
+    with a cookie jar, and the LDAP outpost is one: every step of its login flow starts a
+    new session, the flow loops ("exceeded stage recursion depth") and every service-account
+    bind answers 49. A parent of the host (".example.com" for tak.example.com) is fine."""
+    base = (fqdn or '').split(':')[0].strip().lower()
+    cur = (current or '').strip().strip('\'"')
+    if not base or not cur:
+        return None
+    if _ak_cookie_domain_covers(cur, ak_host) or _ak_cookie_domain_covers(cur, base):
+        return None
+    return cur, f'.{base}'
+
+
+def _ak_cookie_domain_find_drift(settings):
+    """ops #3097: (current, expected, env_needs_rewrite) when ~/authentik/.env or the running
+    server container carries a cookie domain that does not match this box; None otherwise."""
+    fqdn = (settings.get('fqdn') or '').strip()
+    env_path = os.path.expanduser('~/authentik/.env')
+    if not fqdn or not os.path.exists(env_path):
+        return None
+    ak_host = _get_authentik_host(settings) or ''
+    env_val = None
+    try:
+        with open(env_path) as f:
+            for line in f:
+                if line.strip().startswith('AUTHENTIK_COOKIE_DOMAIN='):
+                    env_val = line.strip().split('=', 1)[1]
+    except OSError:
+        return None
+    d = _ak_cookie_domain_drift(env_val, ak_host, fqdn)
+    if d:
+        return d[0], d[1], True
+    # .env is right but the server was never recreated with it (a plain `restart` keeps the old env).
+    d = _ak_cookie_domain_drift(_ak_container_env_value('authentik-server-1', 'AUTHENTIK_COOKIE_DOMAIN'), ak_host, fqdn)
+    if d:
+        return d[0], d[1], False
+    return None
+
+
+def _ak_converge_cookie_domain(settings, plog=None):
+    """ops #3097: put AUTHENTIK_COOKIE_DOMAIN back to `.<fqdn>`, recreate Authentik's server and
+    worker so they run with it, then recreate the LDAP outpost (its cached refusal dies with
+    the old process). Returns (changed, message); (False, '') when nothing was wrong."""
+    _log = plog or (lambda m: print(f"[ak-cookie-domain] {m}", flush=True))
+    drift = _ak_cookie_domain_find_drift(settings)
+    if not drift:
+        return False, ''
+    current, expected, rewrite = drift
+    ak_dir = os.path.expanduser('~/authentik')
+    env_path = os.path.join(ak_dir, '.env')
+    _log(f"AUTHENTIK_COOKIE_DOMAIN is {current} but this box is {expected}: Authentik's session cookie "
+         f"is dropped by the LDAP outpost and every service-account bind fails — fixing it")
+    if rewrite:
+        with open(env_path) as f:
+            env_lines = f.readlines()
+        with _open_secret_w(f"{env_path}.bak.cookie-domain.{int(time.time())}") as f:
+            f.write(''.join(env_lines))
+        new_lines = [f'AUTHENTIK_COOKIE_DOMAIN={expected}\n' if l.strip().startswith('AUTHENTIK_COOKIE_DOMAIN=') else l
+                     for l in env_lines]
+        with _open_secret_w(env_path) as f:
+            f.writelines(new_lines)
+    # `up -d`, not `restart`: only a recreate gives the container the new .env.
+    r = _ak_compose_run_locked(['up', '-d'], 'cookie-domain-converge', _log, ak_dir,
+                               timeout=180, wait=_AK_COMPOSE_LOCK_WAIT_LONG_S)
+    if r is None:
+        return False, 'compose lock busy; the next check retries'
+    if r.returncode != 0:
+        return False, f"docker compose up -d failed: {(r.stdout or '')[-160:].strip()}"
+    ak_token = (_get_authentik_env_value(settings, 'AUTHENTIK_TOKEN')
+                or _get_authentik_env_value(settings, 'AUTHENTIK_BOOTSTRAP_TOKEN'))
+    if ak_token:
+        _wait_for_authentik_api(_get_authentik_api_url(settings),
+                                {'Authorization': f'Bearer {ak_token}', 'Content-Type': 'application/json'},
+                                max_attempts=36, plog=_log, require_200=True)
+    r = _ak_compose_run_locked(['up', '-d', '--force-recreate', 'ldap'], 'cookie-domain-converge-ldap', _log,
+                               ak_dir, timeout=90, wait=_AK_COMPOSE_LOCK_WAIT_LONG_S)
+    if r is None or r.returncode != 0:
+        return False, 'cookie domain fixed, but the LDAP outpost recreate did not run; the normal heal recreates it'
+    return True, f'AUTHENTIK_COOKIE_DOMAIN {current} -> {expected}'
+
+
 def _authentik_ldap_sa_bind_watchdog_loop():
     """v0.9.23 (Item 1+2 of PLAN-v0.9.23-alpha.md). Background daemon — periodic
     LDAP SA bind verification + webadmin admin-role drift heal.
@@ -106881,6 +109042,30 @@ def _authentik_ldap_sa_bind_watchdog_loop():
                     else:
                         print(f"[ldap-sa-watchdog] LDAP outpost token repair FAILED: {_tok_msg}", flush=True)
                         _record_ldap_sa_heal_failure(f'outpost token repair failed: {_tok_msg}')
+                elif _ak_cookie_domain_find_drift(_settings):
+                    # ops #3097: a cookie domain from another domain (test12 after the DDNS
+                    # trial) makes the outpost's flow loop and every bind answer 49 with the
+                    # password right. Resetting it and recreating the outpost, as the branch
+                    # below does, never helps and was repeated every 5-12 minutes, forever.
+                    print("[ldap-sa-watchdog] AUTHENTIK_COOKIE_DOMAIN does not match this box — "
+                          "repairing it, not the service-account password", flush=True)
+                    try:
+                        _cd_ok, _cd_msg = _ak_converge_cookie_domain(
+                            _settings, plog=lambda m: print(f"[ldap-sa-watchdog] {m}", flush=True))
+                    except Exception as _ce:
+                        _cd_ok, _cd_msg = False, str(_ce)[:160]
+                    if _cd_ok:
+                        print(f"[ldap-sa-watchdog] {_cd_msg} — re-verifying next tick", flush=True)
+                        try:
+                            _s5 = load_settings()
+                            _s5['authentik_ldap_sa_heal_failures'] = 0
+                            _s5['authentik_ldap_sa_heal_next_attempt'] = 0
+                            save_settings(_s5)
+                        except Exception:
+                            pass
+                    else:
+                        print(f"[ldap-sa-watchdog] cookie domain repair FAILED: {_cd_msg}", flush=True)
+                        _record_ldap_sa_heal_failure(f'cookie domain repair failed: {_cd_msg}')
                 else:
                     print("[ldap-sa-watchdog] adm_ldapservice bind drift DETECTED — auto-resyncing", flush=True)
                     try:
@@ -108905,6 +111090,18 @@ def run_authentik_deploy(reconfigure=False):
                     plog("  Set AUTHENTIK_COOKIE_DOMAIN for subdomain shared session; restarting Authentik...")
                     _ak_compose_run_locked(['restart'], 'reconfigure-cookie-domain', plog, ak_dir,
                                            wait=_AK_COMPOSE_LOCK_WAIT_LONG_S)
+                else:
+                    # ops #3097: "set" is not "right". A cookie domain left from another domain
+                    # (the domain sync wrote the old one, a later step wrote only AUTHENTIK_HOST)
+                    # made the LDAP outpost's login flow loop on test12 for hours.
+                    try:
+                        _cd_changed, _cd_msg = _ak_converge_cookie_domain(settings, plog)
+                        if _cd_changed:
+                            plog(f"  ✓ {_cd_msg}; Authentik and the LDAP outpost recreated")
+                        elif _cd_msg:
+                            plog(f"  ⚠ Cookie domain: {_cd_msg}")
+                    except Exception as _cde:
+                        plog(f"  ⚠ Cookie domain check: {str(_cde)[:80]}")
             # Apply app access policies so only authentik Admins see infra-TAK/Node-RED
             if fqdn:
                 ak_token = ''
@@ -121914,7 +124111,7 @@ def takserver_uninstall():
         edb_user = (edb.get('user') or 'martiuser').strip()
         edb_pass = (edb.get('password') or '').strip()
         if edb_host and edb_pass:
-            env = dict(os.environ, PGPASSWORD=edb_pass)
+            env = _external_db_pg_env(edb, dict(os.environ, PGPASSWORD=edb_pass))
             # Terminate active connections then drop the database
             terminate_sql = f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='{edb_name}' AND pid <> pg_backend_pid();"
             drop_sql = f"DROP DATABASE IF EXISTS {edb_name};"
@@ -121960,6 +124157,7 @@ def takserver_uninstall():
         edb['password'] = ''
         td['external_db'] = edb
         _settings['tak_deployment'] = td
+        _settings.pop(_TAK_DEPLOY_UNFINISHED_KEY, None)
         save_settings(_settings)
         steps.append('Cleared saved deployment config')
     except Exception as _ce:
@@ -121976,8 +124174,114 @@ def takserver_uninstall():
         steps.append(f'Caddy regen warning (non-fatal): {caddy_err}')
     return jsonify({'success': True, 'steps': steps})
 
+# ── ops #2951: a refused TAK Server update or package upload leaves a record ─────────────
+# An operator of a two-server box reported that the core package "would not go onto the
+# server". His Diagnostics report said "TAK Server updates recorded by this console: none"
+# and "no failed or cut-off install, deploy or update is recorded on this box". Both were
+# true and no help: the update page and the upload route refuse (HTTP 400/409) BEFORE any
+# worker starts, and only a worker writes a record. The refusal text reached the operator's
+# screen and nowhere else. This keeps the last few refusals and Diagnostics prints them.
+# Recording never changes the answer: a failed write is swallowed.
+TAK_REFUSAL_LOG = os.path.join(CONFIG_DIR, 'takserver_refusals.json')
+_TAK_REFUSAL_KEEP = 10
+_TAK_REFUSAL_LOCK = threading.Lock()
+
+
+def _tak_refusals():
+    """Recorded refusals, newest first ([] when none, unreadable or not a list)."""
+    try:
+        with open(TAK_REFUSAL_LOG) as f:
+            h = json.load(f)
+        return [e for e in h if isinstance(e, dict)] if isinstance(h, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _tak_refusal_record(stage, code, message, files=None):
+    """Save one refusal (console-owned, mode 600). Never raises."""
+    try:
+        entry = {'time': time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime()),
+                 'stage': str(stage), 'code': int(code), 'message': str(message or '')[:600],
+                 'files': [os.path.basename(str(n))[:120] for n in (files or []) if n][:6]}
+        with _TAK_REFUSAL_LOCK:
+            hist = [entry] + _tak_refusals()
+            tmp = TAK_REFUSAL_LOG + '.tmp'
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                json.dump(hist[:_TAK_REFUSAL_KEEP], f)
+            os.replace(tmp, TAK_REFUSAL_LOG)
+    except Exception:
+        pass
+
+
+def _tak_refusal_of(rv):
+    """(status code, message) of what a view returned: Response, (Response, code), dict."""
+    resp, code = rv, None
+    if isinstance(rv, tuple):
+        resp = rv[0] if rv else None
+        code = next((x for x in rv[1:] if isinstance(x, int)), None)
+    if code is None:
+        code = getattr(resp, 'status_code', 200)
+    data = resp if isinstance(resp, dict) else None
+    if data is None and hasattr(resp, 'get_json'):
+        try:
+            data = resp.get_json(silent=True)
+        except Exception:
+            data = None
+    msg = ''
+    if isinstance(data, dict):
+        msg = data.get('error') or data.get('message') or ''
+    return code, msg
+
+
+def _tak_record_refusals(stage):
+    """Decorator (under @login_required): record every answer of 400 or more, and every
+    exception, of a TAK Server update or upload route. The answer itself is not changed."""
+    def deco(fn):
+        @wraps(fn)
+        def wrapper(*a, **kw):
+            def _files():
+                try:
+                    return [x.filename for x in request.files.getlist('files')]
+                except Exception:
+                    return []
+            try:
+                rv = fn(*a, **kw)
+            except Exception as e:
+                code = getattr(e, 'code', None)
+                if not isinstance(code, int):
+                    code = 500
+                _tak_refusal_record(stage, code, getattr(e, 'description', None) or
+                                    '%s: %s' % (type(e).__name__, str(e)[:200]), _files())
+                raise
+            try:
+                code, msg = _tak_refusal_of(rv)
+            except Exception:
+                code, msg = 200, ''
+            if code >= 400:
+                _tak_refusal_record(stage, code, msg, _files() if stage == 'upload' else None)
+            return rv
+        return wrapper
+    return deco
+
+
+def _tak_refusal_lines():
+    """Diagnostics lines for the recorded refusals ([] when there are none)."""
+    hist = _tak_refusals()
+    if not hist:
+        return []
+    out = ['TAK Server %s REFUSED by this console, no worker ran (newest first; this is the text the page showed):'
+           % ('request(s)' if len(hist) > 1 else 'request')]
+    for h in hist:
+        files = ', '.join(h.get('files') or [])
+        out.append(f"  {h.get('time', '?')}  {h.get('stage', '?')}  HTTP {h.get('code', '?')}"
+                   + (f"  files: {files}" if files else '') + f"  {str(h.get('message') or '-')[:400]}")
+    return out
+
+
 @app.route('/api/upload/takserver', methods=['POST'])
 @login_required
+@_tak_record_refusals('upload')
 def upload_takserver_package():
     if 'files' not in request.files:
         return jsonify({'error': 'No files uploaded'}), 400
@@ -122751,7 +125055,7 @@ def _tak58_managed_pg_major(edb):
             ['psql', '-h', host, '-p', str(port), '-U', user, '-d', 'postgres',
              '-c', 'SHOW server_version_num;', '--no-password', '-t', '-A'],
             capture_output=True, text=True, timeout=20,
-            env=dict(os.environ, PGPASSWORD=pw))
+            env=_external_db_pg_env(edb, dict(os.environ, PGPASSWORD=pw)))
     except FileNotFoundError:
         return None, 'no psql client on this host to query the managed database with'
     except Exception as e:
@@ -122790,7 +125094,7 @@ def _tak58_external_schema_version(edb):
                  '-U', (edb.get('user') or 'martiuser'), '-d', (edb.get('name') or 'cot'),
                  '-c', sql, '--no-password', '-t', '-A'],
                 capture_output=True, text=True, timeout=30,
-                env=dict(os.environ, PGPASSWORD=pw))
+                env=_external_db_pg_env(edb, dict(os.environ, PGPASSWORD=pw)))
         except Exception:
             return None
 
@@ -125411,8 +127715,38 @@ def _tak_already_on_58():
         return False
 
 
+def _tak_s1_db_package(s1_cfg, files):
+    """ops #2940: the database package must match Server One's OS, which can differ from this
+    host's. Returns (file name, None) or ('', refusal), before anything is changed. `files` is
+    newest first; ('', None) means no database package is uploaded at all."""
+    dbs = [f for f in files if 'database' in f.lower() and f.endswith(('.deb', '.rpm'))]
+    if not dbs:
+        return '', None
+    host = (s1_cfg.get('host') or '').strip()
+    try:
+        ok, out = _ssh_probe(s1_cfg, '. /etc/os-release 2>/dev/null; echo "${ID} ${ID_LIKE}"', timeout=12)
+    except Exception:
+        ok, out = False, ''
+    ids = ((out or '').strip().splitlines() or [''])[-1].lower() if ok else ''
+    if any(t in ids for t in ('rhel', 'rocky', 'almalinux', 'centos', 'fedora')):
+        ext, os_name = '.rpm', 'Rocky/RHEL'
+    elif any(t in ids for t in ('debian', 'ubuntu')):
+        ext, os_name = '.deb', 'Ubuntu/Debian'
+    else:
+        return '', (f'Could not read the operating system of Server One ({host}) over SSH, so the '
+                    'database package type is not known. Check that Server One is on and that SSH '
+                    'works, then try again. Nothing has been changed.')
+    pick = next((f for f in dbs if f.endswith(ext)), '')
+    if not pick:
+        return '', (f'Server One ({host}) runs {os_name}, so it needs the takserver-database {ext} '
+                    f'package. The upload has only {dbs[0]}. Upload the {ext} of the same release, '
+                    'then try again. Nothing has been changed.')
+    return pick, None
+
+
 @app.route('/api/takserver/update', methods=['POST'])
 @login_required
+@_tak_record_refusals('update')
 def takserver_update():
     """Run TAK Server upgrade. Two-server: core first (local), then database (SSH to Server One)."""
     if not os.path.exists('/opt/tak'):
@@ -125544,11 +127878,13 @@ def takserver_update():
             _all = [f for f in os.listdir(UPLOAD_DIR) if f.endswith(_exts)]
             _core = next((f for f in _all if 'core' in f.lower()
                           and (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM), '')
-            # The database package belongs to SERVER ONE's family, which may differ from
-            # this host's (see the upload gate — that is why it is accepted either way).
-            _dbp = next((f for f in os.listdir(UPLOAD_DIR)
-                         if 'database' in f.lower() and f.endswith(('.deb', '.rpm'))
-                         and (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM), '')
+            # ops #2940: the database package belongs to SERVER ONE's family.
+            _dbp, _db_refusal = _tak_s1_db_package(_s1, sorted(
+                [f for f in os.listdir(UPLOAD_DIR)
+                 if (_tak_artifact_version(f) or (0, 0)) >= TAK_GATE_BLOCK_FROM],
+                key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True))
+            if _db_refusal:
+                return jsonify({'error': _db_refusal}), 400
             if not _core or not _dbp:
                 return jsonify({'error': _tak_msg_for_release(
                     'Two-server 5.8 upgrade needs BOTH the 5.8 '
@@ -125558,6 +127894,8 @@ def takserver_update():
             _mm = _tak_core_db_mismatch_message(_core, _dbp) or _tak_cross_minor_downgrade_message(_core, _dbp)
             if _mm:
                 return jsonify({'error': _mm}), 400
+            if upgrade_status['running']:  # asking Server One for its OS takes seconds
+                return jsonify({'error': 'Update already in progress'}), 409
             upgrade_log.clear()
             upgrade_status.update({'running': True, 'complete': False, 'error': False})
             threading.Thread(target=_tak_update_job('5.8 migration (two-server)', run_takserver_58_two_server_migration,
@@ -125623,20 +127961,26 @@ def takserver_update():
         # single-server path below, so a split update never touched the DB box.
         if _tak_cfg.get('mode') == 'two_server':
             _core_rpm = next((f for f in _all_rpms if 'core' in f.lower()), '')
-            _db_rpm = next((f for f in _all_rpms if 'database' in f.lower()), '')
-            if not _core_rpm or not _db_rpm:
-                return jsonify({'error': 'Two-server update requires both takserver-core and takserver-database .noarch.rpm packages. Upload both.'}), 400
-            _g = _gate(_core_rpm, _db_rpm) or _tak_core_db_mismatch_message(_core_rpm, _db_rpm)
-            if _g:
-                return jsonify({'error': _g}), 400
             _s1 = _tak_cfg.get('server_one', {})
             if not _s1.get('host'):
                 return jsonify({'error': 'Server One host not configured in deployment settings.'}), 400
+            _db_pkg, _db_refusal = _tak_s1_db_package(_s1, sorted(
+                os.listdir(UPLOAD_DIR),
+                key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True))
+            if _db_refusal:
+                return jsonify({'error': _db_refusal}), 400
+            if not _core_rpm or not _db_pkg:
+                return jsonify({'error': 'Two-server update requires both packages: takserver-core .noarch.rpm for this server, and takserver-database for Server One (.rpm or .deb, to match its OS). Upload both.'}), 400
+            _g = _gate(_core_rpm, _db_pkg) or _tak_core_db_mismatch_message(_core_rpm, _db_pkg)
+            if _g:
+                return jsonify({'error': _g}), 400
+            if upgrade_status['running']:  # asking Server One for its OS takes seconds
+                return jsonify({'error': 'Update already in progress'}), 409
             upgrade_log.clear()
             upgrade_status.update({'running': True, 'complete': False, 'error': False})
             threading.Thread(target=_tak_update_job('upgrade (two-server, rpm)', run_takserver_upgrade_two_server_rhel,
                                                     upgrade_log, upgrade_status), args=(
-                os.path.join(UPLOAD_DIR, _core_rpm), os.path.join(UPLOAD_DIR, _db_rpm), _s1, _tak_cfg,
+                os.path.join(UPLOAD_DIR, _core_rpm), os.path.join(UPLOAD_DIR, _db_pkg), _s1, _tak_cfg,
             ), daemon=True).start()
             return jsonify({'success': True})
         _rpms = sorted([f for f in os.listdir(UPLOAD_DIR)
@@ -125665,15 +128009,21 @@ def takserver_update():
         return jsonify({'error': 'No .deb package found. Upload the new TAK Server .deb from tak.gov first.'}), 400
     if is_two_server:
         core_pkg = next((f for f in pkg_files if 'core' in f.lower()), '')
-        db_pkg = next((f for f in pkg_files if 'database' in f.lower()), '')
-        if not core_pkg or not db_pkg:
-            return jsonify({'error': 'Two-server update requires both takserver-core and takserver-database .deb packages. Upload both.'}), 400
-        _g = _gate(core_pkg, db_pkg) or _tak_core_db_mismatch_message(core_pkg, db_pkg)
-        if _g:
-            return jsonify({'error': _g}), 400
         s1 = tak_cfg.get('server_one', {})
         if not s1.get('host'):
             return jsonify({'error': 'Server One host not configured in deployment settings.'}), 400
+        db_pkg, _db_refusal = _tak_s1_db_package(s1, sorted(
+            os.listdir(UPLOAD_DIR),
+            key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True))
+        if _db_refusal:
+            return jsonify({'error': _db_refusal}), 400
+        if not core_pkg or not db_pkg:
+            return jsonify({'error': 'Two-server update requires both packages: takserver-core .deb for this server, and takserver-database for Server One (.deb or .rpm, to match its OS). Upload both.'}), 400
+        _g = _gate(core_pkg, db_pkg) or _tak_core_db_mismatch_message(core_pkg, db_pkg)
+        if _g:
+            return jsonify({'error': _g}), 400
+        if upgrade_status['running']:  # asking Server One for its OS takes seconds
+            return jsonify({'error': 'Update already in progress'}), 409
         upgrade_log.clear()
         upgrade_status.update({'running': True, 'complete': False, 'error': False})
         threading.Thread(target=_tak_update_job('upgrade (two-server)', run_takserver_upgrade_two_server,
@@ -126180,13 +128530,66 @@ def _cot_db_size_for_dump(tak_cfg, edb=None):
                  '-U', edb.get('user') or 'martiuser', '-d', edb.get('name') or 'cot',
                  '--no-password', '-tAc', 'SELECT pg_database_size(current_database());'],
                 capture_output=True, text=True, timeout=20,
-                env=dict(os.environ, PGPASSWORD=edb.get('password') or ''))
+                env=_external_db_pg_env(edb, dict(os.environ, PGPASSWORD=edb.get('password') or '')))
             ok, out = r.returncode == 0, (r.stdout or '').strip()
         else:
             ok, out = _cotdb_psql(tak_cfg, "SELECT pg_database_size('cot');", timeout=20)
         return int(out) if ok and out.isdigit() else None
     except Exception:
         return None
+
+# ops #2955: the last step of a split-server or external-DB snapshot copies the dump from
+# the console's temp file into the root-owned snapshot folder through the broker. That
+# copy had a fixed 120 s limit and no broker limit, so a multi-GB dump (NCTAK: 16 GB)
+# timed out in the console, db_dump stayed False, and the broker's own `cp` (600 s
+# default) went on writing a half file nobody removed. The limit now follows the file
+# size, the broker gets the same limit, and a failed copy removes what it wrote.
+_COT_COPY_MIN_S = 120
+_COT_COPY_S_PER_GB = 60
+_COT_COPY_MAX_S = 7200   # the broker's MAX_TIMEOUT: it clamps anything higher
+
+
+def _cot_copy_timeout(size_bytes):
+    """Seconds the copy of a size_bytes dump into the snapshot folder may take."""
+    size = max(int(size_bytes or 0), 0)
+    return min(_COT_COPY_MIN_S + size * _COT_COPY_S_PER_GB // (1 << 30), _COT_COPY_MAX_S)
+
+
+def _snap_dump_error(meta, why):
+    """Keep the FIRST reason a snapshot has no database dump (meta['db_dump_error']), so the
+    snapshot list and the diagnostics report can say why. One line, at most 300 characters."""
+    if not meta.get('db_dump_error'):
+        meta['db_dump_error'] = ' '.join(str(why).split())[:300]
+
+
+def _cot_copy_into_snapshot(src, dst):
+    """Copy the dump src into the snapshot folder as dst, through the broker when the
+    console is not root. Returns (ok, reason). On a failure or a time-out it removes the
+    partial dst, so a failed copy does not leave a huge half file in the snapshot."""
+    try:
+        size = os.path.getsize(src)
+    except OSError:
+        size = 0
+    limit = _cot_copy_timeout(size)
+    reason = ''
+    try:
+        cp = subprocess.run(_sudo_wrap(['cp', src, dst]), capture_output=True,
+                            timeout=limit, env=_broker_env_for(limit))
+        if cp.returncode == 0:
+            return True, ''
+        reason = ('the copy into the snapshot folder failed: '
+                  + (cp.stderr or b'').decode(errors='replace').strip()[:160])
+    except subprocess.TimeoutExpired:
+        reason = ('the copy of the %s dump into the snapshot folder did not finish within %s'
+                  % (_cotdb_fmt_bytes(size), _cot_dump_window_text(limit)))
+    except Exception as e:
+        reason = 'the copy into the snapshot folder failed: %s' % str(e)[:160]
+    try:
+        subprocess.run(_sudo_wrap(['rm', '-f', dst]), capture_output=True, timeout=60)
+    except Exception:
+        pass
+    return False, reason
+
 
 # The cot sessions that can stall a dump: everything waiting on a lock and whatever it is
 # waiting behind, anything holding an exclusive table lock, transactions left idle for over
@@ -126502,16 +128905,20 @@ def _tak59_install_pick():
 
 
 def _tak59_two_server_pick():
-    """(core, database) file names the ordinary two-server Update installs: the newest core file and the newest
-    database file by upload time, as `takserver_update` picks them. (None, None) when either is missing."""
+    """(core, database) file names for the two-server card, either None when missing. The core is this
+    host's package type. Server One may run the other OS, and the page load does not ask it: the database
+    is the newest file of either type that matches the core's release, else the newest of all."""
     try:
         ext = '.rpm' if (_distro_family() == 'rhel' or load_settings().get('pkg_mgr') == 'dnf') else '.deb'
-        names = [f for f in os.listdir(UPLOAD_DIR) if f.endswith(ext)]
-        names.sort(key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)), reverse=True)
+        names = sorted(os.listdir(UPLOAD_DIR), reverse=True,
+                       key=lambda f: os.path.getmtime(os.path.join(UPLOAD_DIR, f)))
     except OSError:
         return None, None
-    return (next((f for f in names if 'core' in f.lower()), None),
-            next((f for f in names if 'database' in f.lower()), None))
+    core = next((f for f in names if f.endswith(ext) and 'core' in f.lower()), None)
+    dbs = [f for f in names if f.endswith(('.deb', '.rpm')) and 'database' in f.lower()]
+    newest_of_type = [next((f for f in dbs if f.endswith(e)), None) for e in ('.deb', '.rpm')]
+    matching = [f for f in dbs if core and f in newest_of_type and _tak_release_key(f) == _tak_release_key(core)]
+    return core, next(iter(matching or dbs), None)
 
 
 def _tak59_plugin_jars():
@@ -126772,6 +129179,13 @@ def run_takserver_59_rollback(label, pkg_name):
         if not _tak_precheck_coreconfig(plog, what='Roll back'):      # ops #2776: the older package runs the DB scripts too
             _rollback_status = {'running': False, 'complete': False, 'error': True}
             return
+        # ops #2958: a managed database that cannot take the snapshot must stop this before the package swap.
+        ok, safe_label = _validate_snapshot_label(label)
+        why = _tak_rollback_external_precheck(os.path.join(SNAPSHOT_DIR, safe_label), plog)[1] if ok else None
+        if why:
+            plog(f"✗ {why} Nothing was changed.")
+            _rollback_status = {'running': False, 'complete': False, 'error': True}
+            return
         if not _tak_ensure_java_major(17, plog):
             plog("✗ Java 17 is not ready. Nothing was changed.")
             _rollback_status = {'running': False, 'complete': False, 'error': True}
@@ -126892,6 +129306,12 @@ def _tak_snapshot(label, plog=None):
     if plog is None:
         plog = lambda m: print(m, flush=True)
 
+    # Every caller's name goes through the snapshot name rule, as in _tak_rollback (ops #2970).
+    ok, label_or_err = _validate_snapshot_label(label)
+    if not ok:
+        return False, f"Invalid snapshot label: {label_or_err}"
+    label = label_or_err
+
     snap_path = os.path.join(SNAPSHOT_DIR, label)
     plog(f"  snapshot [{label}]: creating at {snap_path}")
 
@@ -127003,6 +129423,8 @@ def _tak_snapshot(label, plog=None):
                      "on this box — DB dump skipped (managed-DB automated backups still apply; "
                      "install the postgresql client tools to capture dumps in snapshots)"
                      % (_emaj if _emaj else '?'))
+                _snap_dump_error(meta, "no pg_dump client able to read PostgreSQL %s is installed on this box"
+                                 % (_emaj if _emaj else '?'))
             else:
                 plog(f"  snapshot: external-DB mode — pg_dump over TCP from {_eh}:{_ep}"
                      + (f" (client {_pgdump})" if _emaj else ""))
@@ -127010,7 +129432,7 @@ def _tak_snapshot(label, plog=None):
                 _fd, _tmp_dump = tempfile.mkstemp(prefix='cot-snap-', suffix='.pgdump')
                 os.close(_fd)
                 try:
-                    _pg_env = dict(os.environ)
+                    _pg_env = _external_db_pg_env(_snap_edb)
                     _pg_env['PGPASSWORD'] = _snap_edb.get('password') or ''
                     with open(_tmp_dump, 'wb') as _f:
                         r2 = subprocess.run(
@@ -127047,17 +129469,23 @@ def _tak_snapshot(label, plog=None):
                         else:
                             plog("  snapshot: no pg_restore able to read PostgreSQL %s — cannot verify the dump"
                                  % (_emaj if _emaj else '?'))
-                        _cp = subprocess.run(_sudo_wrap(['cp', _tmp_dump, pg_dump_path]), capture_output=True, timeout=120) if _toc_n else None
-                        if _toc_n and _cp is not None and _cp.returncode == 0:
+                        _cp_ok, _cp_why = _cot_copy_into_snapshot(_tmp_dump, pg_dump_path) if _toc_n else (False, '')
+                        if _toc_n and _cp_ok:
                             meta['db_dump'] = True
                             meta['db_dump_toc'] = _toc_n
                             meta['db_dump_bytes'] = os.path.getsize(_tmp_dump)
                             plog(f"  snapshot: cot pg_dump (external DB {_eh}) written and verified "
                                  f"({os.path.getsize(_tmp_dump) // 1024} KB, {_toc_n} objects)")
                         elif _toc_n:
-                            plog(f"  snapshot: pg_dump copy into snapshot FAILED: {(_cp.stderr or b'').decode()[:160]}")
+                            plog(f"  snapshot: pg_dump copy into snapshot FAILED: {_cp_why}")
+                            _snap_dump_error(meta, _cp_why)
+                        else:
+                            _snap_dump_error(meta, "the external-database dump did not verify with pg_restore --list")
                     else:
-                        plog(f"  snapshot: external-DB pg_dump FAILED (check network path + client-vs-server version): {(r2.stderr or b'').decode()[:200]}")
+                        _e_err = (r2.stderr or b'').decode(errors='replace')
+                        plog(f"  snapshot: external-DB pg_dump FAILED (check network path + client-vs-server version): {_e_err[:200]}")
+                        _snap_dump_error(meta, "pg_dump from the external database failed (exit %s): %s"
+                                         % (r2.returncode, _e_err.strip()[:200] or 'the dump was empty'))
                 finally:
                     try: os.remove(_tmp_dump)
                     except Exception: pass
@@ -127090,14 +129518,18 @@ def _tak_snapshot(label, plog=None):
                 with open(_tmp_dump, 'wb') as _f:
                     r2 = subprocess.run(_ssh_parts, stdout=_f, stderr=subprocess.PIPE, timeout=_dump_to)
                 if r2.returncode == 0 and os.path.getsize(_tmp_dump) > 0:
-                    _cp = subprocess.run(_sudo_wrap(['cp', _tmp_dump, pg_dump_path]), capture_output=True, timeout=120)
-                    if _cp.returncode == 0:
+                    _cp_ok, _cp_why = _cot_copy_into_snapshot(_tmp_dump, pg_dump_path)
+                    if _cp_ok:
                         meta['db_dump'] = True
                         plog(f"  snapshot: cot pg_dump (remote) written ({os.path.getsize(_tmp_dump) // 1024} KB)")
                     else:
-                        plog(f"  snapshot: pg_dump copy into snapshot FAILED: {(_cp.stderr or b'').decode()[:160]}")
+                        plog(f"  snapshot: pg_dump copy into snapshot FAILED: {_cp_why}")
+                        _snap_dump_error(meta, _cp_why)
                 else:
-                    plog(f"  snapshot: remote pg_dump FAILED: {(r2.stderr or b'').decode()[:200]}")
+                    _r_err = (r2.stderr or b'').decode(errors='replace')
+                    plog(f"  snapshot: remote pg_dump FAILED: {_r_err[:200]}")
+                    _snap_dump_error(meta, "pg_dump on Server One failed (exit %s): %s"
+                                     % (r2.returncode, _r_err.strip()[:200] or 'the dump was empty'))
             finally:
                 try: os.remove(_tmp_dump)
                 except Exception: pass
@@ -127114,8 +129546,10 @@ def _tak_snapshot(label, plog=None):
                     plog(f"  snapshot: cot pg_dump written via broker ({_sz // 1024} KB)")
                 else:
                     plog("  snapshot: broker pg_dump produced an EMPTY dump — db_dump=False (config+certs captured)")
+                    _snap_dump_error(meta, "the broker pg_dump produced an empty dump")
             except Exception as _pg_e:
                 plog(f"  snapshot: broker pg_dump FAILED: {str(_pg_e)[:300]} — db_dump=False (config+certs captured)")
+                _snap_dump_error(meta, "the broker pg_dump failed: %s" % str(_pg_e)[:200])
                 if _cot_dump_lock_gave_up(str(_pg_e)):
                     plog(f"  snapshot: pg_dump waited {_COT_DUMP_LOCK_WAIT} for its table locks and gave "
                          f"up — another session is holding one.")
@@ -127155,6 +129589,7 @@ def _tak_snapshot(label, plog=None):
                         except OSError: _wrote = 0
                         plog(f"  snapshot: pg_dump did not finish within {_dump_win} — it had written "
                              f"{_wrote // 1024} KB. db_dump=False.")
+                        _snap_dump_error(meta, f"pg_dump did not finish within {_dump_win}")
                         for _l in _cot_stall_report():   # before the kill: shows what pg_dump was doing
                             plog('  ' + _l)
                     finally:
@@ -127187,6 +129622,7 @@ def _tak_snapshot(label, plog=None):
                     if r2 is not None:
                         _stderr = (r2.stderr or b'').decode(errors='replace').strip()
                         plog(f"  snapshot: pg_dump FAILED (exit {r2.returncode}): {_stderr[:300]}")
+                        _snap_dump_error(meta, f"pg_dump failed (exit {r2.returncode}): {_stderr[:200] or 'the dump was empty'}")
                         if _cot_dump_lock_gave_up(_stderr):
                             plog(f"  snapshot: pg_dump waited {_COT_DUMP_LOCK_WAIT} for its table locks and "
                                  f"gave up — another session is holding one.")
@@ -127205,6 +129641,11 @@ def _tak_snapshot(label, plog=None):
                 os.close(_dump_dir)
     except Exception as e:
         plog(f"  snapshot: pg_dump exception: {e}")
+        if isinstance(e, subprocess.TimeoutExpired):
+            # str(e) holds the whole command line (ssh host and key path): keep it out of the record.
+            _snap_dump_error(meta, "the database dump did not finish within %s seconds" % int(e.timeout or 0))
+        else:
+            _snap_dump_error(meta, f"{type(e).__name__}: {e}")
 
     # ops #1337: what the dump holds, so a rollback can refuse a dump from a newer PostgreSQL
     # and prove afterwards that the restore really changed the database. Local database only
@@ -127330,6 +129771,213 @@ def _tak_rollback_prepare_local_db(plog, who='rollback'):
     return True
 
 
+# A restore into a managed database does not replay what its admin user owns: the database user is
+# not a superuser and may not. --clean never drops any of these, so they stay as they are.
+_PG_TOC_KEEP_AS_IS_RE = re.compile(
+    r'^\d+; \d+ \d+ (EXTENSION - |COMMENT - EXTENSION |SCHEMA - public |COMMENT - SCHEMA public '
+    r'|ACL - SCHEMA public |ACL public TABLE spatial_ref_sys |ACL pg_catalog |DEFAULT ACL '
+    r'|TABLE DATA public spatial_ref_sys )')
+
+
+def _tak_external_psql(external_db, sql, password=None, psql='psql'):
+    """One query against the managed database over TCP. Returns the completed process."""
+    env = _external_db_pg_env(external_db, dict(os.environ, PGCONNECT_TIMEOUT='15',
+               PGPASSWORD=(external_db.get('password') or '') if password is None else password))
+    return subprocess.run([psql, '-h', external_db['host'], '-p', str(external_db.get('port') or 5432),
+                           '-U', external_db.get('user') or 'martiuser', '-d', external_db.get('name') or 'cot',
+                           '-X', '-w', '-t', '-A', '-c', sql],
+                          capture_output=True, text=True, timeout=30, env=env)
+
+
+def _tak_external_cot_table_oid(external_db):
+    """The id of the managed database's schema_version table, or None."""
+    try:
+        r = _tak_external_psql(external_db, "select oid from pg_class where relname='schema_version' "
+                                            "and relkind='r' and relnamespace='public'::regnamespace")
+        return int(r.stdout.strip()) if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def _tak_rollback_external_precheck(snap_path, plog):
+    """ops #2958: what a restore into an External / Managed DB needs, asked before anything changes.
+
+    Returns (target, None), (None, why), or (None, None) when this box is not in that mode. The
+    local PostgreSQL is never a fallback."""
+    cfg = _get_tak_deployment_config(load_settings())
+    if cfg.get('mode') != 'external_db':
+        return None, None
+    edb = dict(cfg.get('external_db') or {})
+    edb['host'] = (edb.get('host') or '').strip()
+    major, why = _tak58_managed_pg_major(edb)
+    if major is None:
+        return None, f"The managed database did not answer, so this snapshot cannot be restored: {why}."
+    pg_restore = _pg_client_bin('pg_restore', major, plog)
+    if not pg_restore or not os.path.exists(os.path.join(os.path.dirname(pg_restore), 'psql')):
+        return None, (f"No PostgreSQL {major} (or newer) client is installed and it could not be installed, "
+                      f"so the managed database cannot be restored.")
+    # psql runs what pg_restore writes: without \restrict a crafted object name in the dump can run a command here.
+    try:
+        probe = _tak_external_psql(edb, '\\restrict probe', psql=os.path.join(os.path.dirname(pg_restore), 'psql'))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"The managed database did not answer, so this snapshot cannot be restored: {str(e)[:120]}."
+    if probe.returncode != 0:
+        said = (probe.stderr or '').strip()
+        if 'restrict' in said:
+            return None, ("The PostgreSQL client on this server is too old to restore a snapshot safely. "
+                          "Update the postgresql-client packages, then restore again.")
+        return None, f"The managed database refused the connection, so this snapshot cannot be restored: {said[:160]}."
+
+    cc_path = os.path.join(snap_path, 'CoreConfig.xml')
+    if os.path.exists(cc_path):
+        try:
+            conn = re.search(r'<connection\b[^>]*>', _read_coreconfig(cc_path))
+        except OSError as e:
+            return None, f"The snapshot's CoreConfig.xml could not be read ({str(e)[:120]})."
+        conn = conn.group(0) if conn else ''
+        url = re.search(r'jdbc:postgresql://([^:/"\'?]+)(?::(\d+))?/([A-Za-z0-9_]+)', conn)
+        if not url:
+            return None, "The snapshot's CoreConfig.xml does not name a database that can be checked."
+        port, name = int(edb.get('port') or 5432), edb.get('name') or 'cot'
+        snap_db = (url.group(1).lower().rstrip('.'), int(url.group(2) or 5432), url.group(3))
+        if snap_db != (edb['host'].lower().rstrip('.'), port, name):
+            return None, (f"The snapshot's CoreConfig.xml connects TAK Server to {url.group(1)}:{snap_db[1]}/"
+                          f"{snap_db[2]}, but this install uses the managed database {edb['host']}:{port}/{name}. "
+                          f"This snapshot belongs to another database.")
+        pm = re.search(r'\bpassword\s*=\s*["\']([^"\']*)["\']', conn)
+        old_password = html.unescape(pm.group(1)) if pm else ''
+        if old_password != (edb.get('password') or ''):
+            try:
+                login_ok = _tak_external_psql(edb, 'select 1', password=old_password).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                login_ok = False
+            if not login_ok:
+                return None, ("The snapshot's CoreConfig.xml holds a database password that the managed "
+                              "database does not accept, so TAK Server could not connect after the restore.")
+    return {'edb': edb, 'pg_restore': pg_restore}, None
+
+
+def _tak_restore_dump_over_tcp(dump_path, external_db, pg_restore):
+    """Restore a custom-format dump into a managed database in ONE transaction. Returns None, or why not.
+
+    pg_restore writes SQL into psql, and COMMIT is sent only after pg_restore read the whole dump.
+    `pg_restore --single-transaction` cannot be used: a client from PostgreSQL 17 on sets
+    transaction_timeout, which an older server rejects."""
+    psql = os.path.join(os.path.dirname(pg_restore), 'psql')
+    toc = subprocess.run([pg_restore, '-l', dump_path], capture_output=True, text=True, timeout=600)
+    if toc.returncode != 0:
+        return f"the dump could not be read: {(toc.stderr or '').strip()[:200]}"
+    env = _external_db_pg_env(external_db, dict(os.environ, PGCONNECT_TIMEOUT='15', PGPASSWORD=external_db.get('password') or ''))
+    limit = _cot_dump_timeout(os.path.getsize(dump_path) * 10)
+    with tempfile.TemporaryDirectory() as tmp:
+        list_path = os.path.join(tmp, 'toc.list')
+        with open(list_path, 'w') as f:
+            f.writelines(ln + '\n' for ln in toc.stdout.splitlines() if not _PG_TOC_KEEP_AS_IS_RE.match(ln))
+        with open(os.path.join(tmp, 'restore.err'), 'w+b') as rerr, open(os.path.join(tmp, 'psql.err'), 'w+b') as perr:
+            src = subprocess.Popen([pg_restore, '-f', '-', '--clean', '--if-exists', '-L', list_path, dump_path],
+                                   stdout=subprocess.PIPE, stderr=rerr)
+            dst = subprocess.Popen([psql, '-h', external_db['host'], '-p', str(external_db.get('port') or 5432),
+                                    '-U', external_db.get('user') or 'martiuser',
+                                    '-d', external_db.get('name') or 'cot',
+                                    '-X', '-q', '-w', '-v', 'ON_ERROR_STOP=1'],
+                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=perr, env=env)
+            timed_out = threading.Event()
+
+            def _stop():
+                timed_out.set()
+                src.kill()
+                dst.kill()
+
+            timer = threading.Timer(limit, _stop)
+            timer.start()
+            try:
+                dst.stdin.write(b'BEGIN;\n')
+                # Only the settings at the top are edited; table data passes through untouched.
+                for line in src.stdout:
+                    if line.startswith(b'SET transaction_timeout'):
+                        continue
+                    if line.startswith(b'SET lock_timeout'):
+                        line = b"SET lock_timeout = '10min';\n"
+                    dst.stdin.write(line)
+                    if line.startswith((b'DROP ', b'ALTER ', b'CREATE ', b'COPY ')):
+                        break
+                shutil.copyfileobj(src.stdout, dst.stdin)
+                if src.wait() == 0 and not timed_out.is_set():
+                    dst.stdin.write(b'COMMIT;\n')
+            except BrokenPipeError:
+                pass  # psql stopped at an error; it is read below
+            finally:
+                try:
+                    dst.stdin.close()
+                except BrokenPipeError:
+                    pass
+                src.stdout.close()
+                src.wait()
+                dst.wait()
+                timer.cancel()
+            if timed_out.is_set():
+                return f'it did not finish in {limit // 60} minutes'
+            if src.returncode == 0 and dst.returncode == 0:
+                return None
+
+            def _first_error(f):
+                f.seek(0)
+                for ln in f:
+                    if b'ERROR' in ln or b'FATAL' in ln or b'error:' in ln:
+                        return ln.decode('utf-8', 'replace').strip()[:240]
+                return ''
+
+            return ((dst.returncode != 0 and _first_error(perr)) or _first_error(rerr)
+                    or f'pg_restore exit {src.returncode}, psql exit {dst.returncode}')
+
+
+def _tak_rollback_external_db(target, dump_path, plog):
+    """ops #2958: restore the snapshot's dump into the managed database, check it, and bring its schema
+    up to the installed TAK Server. Returns None, or why the database was not restored."""
+    edb = target['edb']
+    readable = dump_path
+    try:
+        if _broker_should_route() and _broker_available():
+            # the dump is root-only; give the console a copy it can read
+            readable = os.path.join(os.path.dirname(dump_path), '.cot.pgdump.staged')
+            copied, why = _cot_copy_into_snapshot(dump_path, readable)
+            if not copied:
+                plog(f"  rollback: managed database restore failed: {why}")
+                return f'the managed database was not restored: {why}'
+            subprocess.run(_sudo_wrap(['chown', f'{os.getuid()}:{os.getgid()}', readable]),
+                           capture_output=True, check=True, timeout=30)
+        oid_before = _tak_external_cot_table_oid(edb)
+        plog(f"  rollback: restoring the managed database at {edb['host']} (one transaction)…")
+        why = _tak_restore_dump_over_tcp(readable, edb, target['pg_restore'])
+    finally:
+        if readable != dump_path:
+            try:
+                subprocess.run(_sudo_wrap(['rm', '-f', readable]), capture_output=True, timeout=30)
+            except Exception:
+                pass
+    if why:
+        plog(f"  rollback: managed database restore failed: {why}")
+        return f'the managed database was not restored: {why}'
+
+    sv = _tak58_external_schema_version(edb)
+    if not sv:
+        return 'the managed database has no readable TAK schema after the restore'
+    if oid_before is not None and _tak_external_cot_table_oid(edb) == oid_before:
+        return 'the restore changed nothing in the managed database (its tables are the same ones as before)'
+    plog(f"  rollback: managed database restored (schema_version {sv})")
+    inst = _tak_artifact_version('takserver_' + (_get_takserver_version_info().get('version') or ''))
+    if (not _tak_is_container() and inst and inst >= TAK_GATE_BLOCK_FROM
+            and sv < _tak_min_schema_version(inst)):
+        plog(f"  rollback: this snapshot predates TAK Server {inst[0]}.{inst[1]} — applying its schema updates…")
+        lines = []
+        why = _tak_external_schema_update(edb, '%d.%d' % inst[:2], plog, lines)
+        for ln in lines:
+            plog(ln)
+        if why:
+            return f'the TAK Server {inst[0]}.{inst[1]} schema update did not apply: {why}'
+    return None
+
+
 def _tak_rollback(label, plog=None):
     """Restore TAK Server from snapshot at /opt/tak/snapshots/<label>/.
 
@@ -127340,6 +129988,8 @@ def _tak_rollback(label, plog=None):
       4. Local DB: make sure martiuser + cot exist (_tak_rollback_prepare_local_db)
       5. pg_restore --clean -d cot from snapshot; check the schema landed, and bring it up
          to the installed TAK Server's schema if the snapshot is older
+         (External / Managed DB: 4 and 5 are _tak_rollback_external_db, over TCP, and
+         what it needs is checked before step 2)
       6. systemctl start takserver
 
     Returns (True, None) on success, (False, error_str) on failure — including a database
@@ -127385,6 +130035,12 @@ def _tak_rollback(label, plog=None):
         if _too_new:
             plog(f"  rollback [{label}]: refused — {_too_new}")
             return False, _too_new
+    _ext_target = None
+    if _rb_cfg0.get('mode') == 'external_db':
+        _ext_target, _ext_why = _tak_rollback_external_precheck(snap_path, plog)
+        if _ext_why:
+            plog(f"  rollback [{label}]: refused — {_ext_why}")
+            return False, f"{_ext_why} Nothing was changed."
 
     # ops #1337: a rollback is the one action that deletes the current state. Take a snapshot of
     # it first, so a bad rollback can itself be undone. Best effort: a database that cannot be
@@ -127555,15 +130211,18 @@ def _tak_rollback(label, plog=None):
     # (both are 1), so on a local database the result is judged by asking the database
     # afterwards, and a failure is returned as one instead of "complete".
     _db_err = None
-    if not _rb_two_server and not _tak_rollback_prepare_local_db(plog):
+    _rb_local = not _rb_two_server and not _ext_target
+    if _rb_local and not _tak_rollback_prepare_local_db(plog):
         _db_err = 'the local database could not be prepared for the restore (see above)'
     # ops #1337: the id of one table, read before the restore. pg_restore --clean makes a new one.
-    _rb_oid_before = _tak_cot_table_oid() if (not _rb_two_server and not _db_err) else None
+    _rb_oid_before = _tak_cot_table_oid() if (_rb_local and not _db_err) else None
     plog("  rollback: restoring PostgreSQL cot database…")
     try:
         _rb_s1 = _rb_tak_cfg.get('server_one', {})
         if _db_err:
             plog("  rollback: skipping pg_restore")
+        elif _ext_target:
+            _db_err = _tak_rollback_external_db(_ext_target, pg_dump_path, plog)
         elif _rb_two_server:
             plog("  rollback: two-server mode — streaming pg_restore to Server One via SSH")
             _rb_host = (_rb_s1.get('host') or '').strip()
@@ -127670,7 +130329,7 @@ def _tak_rollback(label, plog=None):
     # taken before a 5.8 upgrade (pre-58-*) carries the 5.7 schema; 5.8 must not run on it
     # (see _TAK58_MIN_SCHEMA_VERSION), so apply TAK's own schema update, as the 5.8
     # migration does.
-    if not _rb_two_server and not _db_err:
+    if _rb_local and not _db_err:
         _sv = _tak58_schema_version()
         _want_sv = _rb_meta.get('db_schema_version')
         _oid_after = _tak_cot_table_oid()
@@ -128185,6 +130844,102 @@ def console_stack_backup_status_api():
                     'result': j.get('ok'), 'error': j.get('error') or '', 'log': (j.get('log') or [])[-200:]})
 
 
+# ── Encrypted backup downloads (ops #2979) ─────────────────────────────────────────────────
+# The console keeps only a PUBLIC GPG key. A backup or TAK snapshot that leaves the box is
+# encrypted to it, so only the operator, who holds the secret key, can read the copy. Copies
+# that stay on the box (root-only, same disk as the live secrets) are not changed: the
+# pre-update backup, the OS-upgrade backup and same-box restore work as before.
+def _backup_encryption_prepare():
+    """(cfg, None): encrypt the download to cfg. (None, None): no key saved, download as before.
+    (None, message): refuse the download. There is no plain-text fallback once a key is saved."""
+    cfg = load_settings().get('backup_encryption') or {}
+    if not cfg.get('enabled'):
+        return None, None
+    try:
+        import backup_crypto
+        if not backup_crypto.ensure_gpg(lambda: _pkg_install(['gnupg2'] if _pkg_mgr() == 'dnf' else ['gnupg'],
+                                                             timeout=300)):
+            return None, backup_crypto.ERR_NO_GPG
+        ok, why = backup_crypto.check_encrypt(cfg.get('public_key') or '', cfg.get('fingerprint') or '')
+        if not ok:
+            return None, why + ' The download is refused so that no plain-text copy leaves the box.'
+    except Exception:
+        return None, 'The backup encryption check failed. The download is refused so that no plain-text copy leaves the box.'
+    return cfg, None
+
+
+@app.route('/api/console/backup-encryption', methods=['GET'])
+@login_required
+def console_backup_encryption_status_api():
+    cfg = load_settings().get('backup_encryption') or {}
+    try:
+        import backup_crypto
+        gpg_ok = backup_crypto.gpg_available()
+    except Exception:
+        gpg_ok = False
+    on = bool(cfg.get('enabled'))
+    return jsonify({'ok': True, 'enabled': on, 'gpg': gpg_ok,
+                    'fingerprint': cfg.get('fingerprint') or '' if on else '',
+                    'uid': cfg.get('uid') or '' if on else '',
+                    'set_at': cfg.get('set_at') or '' if on else ''})
+
+
+@app.route('/api/console/backup-encryption', methods=['POST'])
+@login_required
+def console_backup_encryption_set_api():
+    """Save the PUBLIC key that downloaded backups are encrypted to. Console password required.
+    A secret key, a revoked or expired key and a key that cannot encrypt are refused."""
+    data = request.get_json(silent=True) or {}
+    denied = _require_admin_password({'password': data.get('admin_password') or data.get('password') or ''})
+    if denied:
+        return denied
+    try:
+        import backup_crypto
+        if not backup_crypto.ensure_gpg(lambda: _pkg_install(['gnupg2'] if _pkg_mgr() == 'dnf' else ['gnupg'],
+                                                             timeout=300)):
+            return jsonify({'ok': False, 'error': backup_crypto.ERR_NO_GPG}), 503
+        armored = data.get('public_key')
+        if not isinstance(armored, str):
+            return jsonify({'ok': False, 'error': backup_crypto.ERR_NOT_ARMORED}), 400
+        v = backup_crypto.inspect_public_key(armored)
+        if not v.get('ok'):
+            return jsonify({'ok': False, 'error': v.get('error') or 'That key is refused.'}), 400
+        ok, why = backup_crypto.check_encrypt(armored.strip(), v['fingerprint'])
+        if not ok:
+            return jsonify({'ok': False, 'error': why}), 400
+    except Exception:
+        return jsonify({'ok': False, 'error': 'The key check failed. See the console log.'}), 500
+    s = load_settings()
+    s['backup_encryption'] = {'enabled': True, 'public_key': armored.strip() + '\n',
+                              'fingerprint': v['fingerprint'], 'uid': v.get('uid') or '',
+                              'set_at': datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}
+    save_settings(s)
+    try:
+        audit('backup-encryption:set', 'fingerprint=' + v['fingerprint'])
+    except Exception:
+        pass
+    return jsonify({'ok': True, 'fingerprint': v['fingerprint'], 'uid': v.get('uid') or ''})
+
+
+@app.route('/api/console/backup-encryption', methods=['DELETE'])
+@login_required
+def console_backup_encryption_remove_api():
+    """Stop encrypting downloads. Console password required: it lets plain-text copies leave the box."""
+    data = request.get_json(silent=True) or {}
+    denied = _require_admin_password({'password': data.get('admin_password') or data.get('password') or ''})
+    if denied:
+        return denied
+    s = load_settings()
+    old = s.get('backup_encryption') or {}
+    s.pop('backup_encryption', None)
+    save_settings(s)
+    try:
+        audit('backup-encryption:remove', 'fingerprint=' + (old.get('fingerprint') or ''))
+    except Exception:
+        pass
+    return jsonify({'ok': True})
+
+
 @app.route('/api/console/stack-backup/<label>/download', methods=['POST'])
 @login_required
 def console_stack_backup_download_api(label):
@@ -128200,6 +130955,15 @@ def console_stack_backup_download_api(label):
         return denied
     if not any(b.get('label') == label for b in (load_settings().get('stack_backups') or [])):
         return jsonify({'error': 'backup not found'}), 404
+    # ops #2979: with a backup key saved, the download is encrypted to it. Checked before the bundle is
+    # staged, so a broken gpg or key fails in a second and never ends as a plain-text download.
+    enc, enc_err = _backup_encryption_prepare()
+    if enc_err:
+        return jsonify({'error': enc_err}), 503
+    if request.form.get('check') == '1':
+        # The page asks this first (password and key are good), so a refusal shows on the page and the
+        # real form post, which the browser turns into the file download, never navigates away.
+        return jsonify({'ok': True, 'encrypted': True} if enc else {'ok': True})
     src = os.path.join(STACK_BACKUP_DIR, label)
     tak = os.path.join(SNAPSHOT_DIR, label)
     # '.dl-' cannot collide with a backup label (labels start alphanumeric), and the
@@ -128225,7 +130989,20 @@ def console_stack_backup_download_api(label):
             pass
         return jsonify({'error': f'could not stage the backup for download: {str(e)[:200]}'}), 500
 
+    def _drop_staging():
+        try:
+            subprocess.run(_sudo_wrap(['rm', '-rf', staging]), capture_output=True, timeout=120)
+        except Exception:
+            pass
+
     def _stream():
+        if enc:
+            # ops #2979: tar | gpg. A gpg failure raises, so the download ends broken, never as plain text.
+            import backup_crypto
+            yield from backup_crypto.encrypted_stream(staging, label,
+                                                      enc['public_key'], enc['fingerprint'],
+                                                      on_done=_drop_staging)
+            return
         proc = subprocess.Popen(['tar', '-czf', '-', '-C', staging, label],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
@@ -128243,10 +131020,13 @@ def console_stack_backup_download_api(label):
                 pass
 
     try:
-        audit('stack-backup:download', label)
+        audit('stack-backup:download', label + (' (encrypted to ' + enc['fingerprint'] + ')' if enc else ''))
     except Exception:
         pass
     from flask import Response
+    if enc:
+        return Response(_stream(), headers={'Content-Disposition': f'attachment; filename="{label}.tar.gz.gpg"',
+                                            'Content-Type': 'application/octet-stream'})
     return Response(_stream(), headers={'Content-Disposition': f'attachment; filename="{label}.tar.gz"',
                                         'Content-Type': 'application/gzip'})
 
@@ -128976,8 +131756,16 @@ def takserver_snapshot_run_api():
     if _snapshot_status.get('running'):
         return jsonify({'ok': False, 'error': 'Snapshot already running'}), 409
     data   = request.get_json(force=True) or {}
-    source = data.get('source', 'manual')
+    source = data.get('source') or 'manual'
+    # The snapshot name follows the same rule as restore, download and delete (ops #2970).
+    # It is checked before the status changes, so a refused name starts nothing.
+    if not isinstance(source, str) or not _SNAPSHOT_LABEL_RE.fullmatch(source):
+        return jsonify({'ok': False, 'error': 'source must match [A-Za-z0-9._-]+'}), 400
     label  = data.get('label') or f"{source}-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}"
+    ok, label_or_err = _validate_snapshot_label(label)
+    if not ok:
+        return jsonify({'ok': False, 'error': label_or_err}), 400
+    label = label_or_err
     _snapshot_log = []
     _snapshot_status = {'running': True, 'complete': False, 'error': False}
 
@@ -129046,10 +131834,14 @@ def takserver_snapshot_download_api(label):
     snap_path = os.path.join(SNAPSHOT_DIR, safe_label)
     if not os.path.isdir(snap_path):
         return jsonify({'error': 'Snapshot not found'}), 404
+    # ops #2979: with a backup key saved, the download is encrypted to it (see the stack-backup download).
+    enc, enc_err = _backup_encryption_prepare()
+    if enc_err:
+        return jsonify({'error': enc_err}), 503
     if request.form.get('check') == '1':
         # The page asks this first, so a wrong password shows in its dialog and the real
         # form post (which the browser turns into the file download) never navigates away.
-        return jsonify({'ok': True})
+        return jsonify({'ok': True, 'encrypted': True} if enc else {'ok': True})
 
     # v10.0.5 non-root: the snapshot tree under /opt/tak/snapshots is root-owned
     # (config/keystores often 0600). tar run as takwerx would SILENTLY skip the
@@ -129082,7 +131874,19 @@ def takserver_snapshot_download_api(label):
             return jsonify({'error': 'Could not stage snapshot for download. '
                                      'See the console log for the reason.'}), 500
 
+    def _drop_staging():
+        if staging:
+            try: subprocess.run(_sudo_wrap(['rm', '-rf', staging]), capture_output=True, timeout=60)
+            except Exception: pass
+
     def _stream():
+        if enc:
+            # ops #2979: tar | gpg. A gpg failure raises, so the download ends broken, never as plain text.
+            import backup_crypto
+            yield from backup_crypto.encrypted_stream(src_dir, safe_label,
+                                                      enc['public_key'], enc['fingerprint'],
+                                                      on_done=_drop_staging)
+            return
         # Stream tar directly from disk — no in-memory buffering.
         # ops #2610: '--' ends the options, so a snapshot named '-I...' is a folder name to
         # tar, never an option (the label rule allows a leading '-').
@@ -129105,10 +131909,13 @@ def takserver_snapshot_download_api(label):
                 except Exception: pass
 
     try:
-        audit('tak_snapshot_download', f'label={safe_label}')
+        audit('tak_snapshot_download', f'label={safe_label}' + (f' encrypted={enc["fingerprint"]}' if enc else ''))
     except Exception:
         pass
     from flask import Response
+    if enc:
+        return Response(_stream(), headers={'Content-Disposition': f'attachment; filename="{safe_label}.tar.gz.gpg"',
+                                            'Content-Type': 'application/octet-stream'})
     return Response(
         _stream(),
         headers={
@@ -129917,6 +132724,32 @@ def _tak_external_azure_extensions_note(external_db, host, say):
             f"extensions.")
 
 
+def _tak_external_db_tls_restamp(external_db, say):
+    """ops #3007: a TAK Server package can rewrite CoreConfig.xml and drop the database TLS URL options
+    (ops #2980 saw the same for other URL options). Put them back from the saved settings BEFORE
+    SchemaManager and the restart. None when there is nothing to do or the stamp is in place, else a
+    plain reason: with verify-full chosen, the update stops rather than start TAK unverified.
+    An empty sslmode changes nothing (only options pointing at our own CA file would be removed)."""
+    host = (external_db.get('host') or '').strip()
+    want = (external_db.get('sslmode') or '').strip().lower() == 'verify-full'
+    try:
+        cc = _read_coreconfig()
+        new = _coreconfig_external_db_tls(cc, {'external_db': external_db})
+        if new != cc:
+            _write_priv('/opt/tak/CoreConfig.xml', new)
+            say("\u2713 Database TLS settings (verify-full) put back in CoreConfig.xml" if want
+                else "\u2713 Database TLS settings removed from CoreConfig.xml (the option is off)")
+        if not want or _coreconfig_external_db_stamped(_read_coreconfig(), host):
+            return None
+    except Exception as e:
+        say(f"  External DB TLS: {str(e)[:150]}")
+        if not want:
+            return None  # the option is off: nothing to keep, so never stop an update for it
+    return ("The database certificate check (verify-full) could not be put back in CoreConfig.xml "
+            "after the package install, so the update stops before TAK Server starts with an unchecked "
+            "database link. Fix the cause above and run Update again.")
+
+
 def _tak_external_schema_update(external_db, pkg_name, say, log_lines):
     """ops #2895: apply this package's schema to the MANAGED database and read it back.
 
@@ -129932,6 +132765,9 @@ def _tak_external_schema_update(external_db, pkg_name, say, log_lines):
     if not os.path.exists('/opt/tak/db-utils/SchemaManager.jar'):
         return ("The package did not provide /opt/tak/db-utils/SchemaManager.jar, so the managed "
                 "database schema could not be updated.")
+    _tls_why = _tak_external_db_tls_restamp(external_db, say)  # ops #3007
+    if _tls_why:
+        return _tls_why
     say(f"External DB: running SchemaManager against the managed database ({host})...")
     try:
         sm = _tak_schema_upgrade_run(3600)   # ops #2612: the jar never runs as root
@@ -131033,7 +133869,7 @@ def _tak58_db_tls_expected():
 def _tak58_s1_carry_db_tls(s1, say):
     """Carry infra-TAK's database TLS from the OLD cluster onto the freshly upgraded one.
 
-    WHY THIS EXISTS (measured on test8 / Server One 190.102.110.222, 2026-09-27).
+    WHY THIS EXISTS (measured on a two-server test box, 2026-09-27).
     `_enable_server_one_db_tls()` puts four managed lines marked `# infra-TAK-dbtls` into
     Server One's postgresql.conf, keeps the cert/key INSIDE that cluster's data directory,
     and adds a `hostssl` rule to pg_hba.conf. `pg_upgradecluster` builds the new cluster with
@@ -131699,6 +134535,70 @@ def _tak_start_for_update(start_cmd, ulog, shell=False, timeout=240):
         ulog(f"\u26a0 The start command failed ({type(_e_start).__name__}). Checking TAK Server next.")
 
 
+def _tak_s1_db_install(s1_cfg, db_name, db_port, ulog):
+    """Two-server update: install the takserver-database package on Server One. The package type
+    says which package manager Server One has (ops #2940). False when the database is not there
+    and running after it."""
+    rpm = db_name.endswith('.rpm')
+    if rpm:
+        install_cmd = (f'cd /tmp && sudo dnf -y install ./{shlex.quote(db_name)} '
+                       '--setopt=clean_requirements_on_remove=false 2>&1; echo RC=$?')
+    else:
+        install_cmd = _s1_db_apt_install_cmd(db_name)   # GH #1639: past an apt hold, hold put back
+    ulog(f"Installing {db_name} on Server One{' (dnf)' if rpm else ''}...")
+    ok, install_out = _ssh_probe(s1_cfg, install_cmd, timeout=600)
+    lines = [l for l in (install_out or '').strip().split('\n') if l.strip() and 'NEEDRESTART' not in l]
+    for line in (lines[-12:] if rpm else lines):
+        upgrade_log.append("  " + line)
+    if rpm:
+        # dnf can exit non-zero on a re-install though the package is fine: ask PostgreSQL.
+        # ops #1685: join with '; '. The constant ends in "done; true", so a space made the shell run
+        # `true sudo -u postgres psql ...`: no output, no PG_OK, and a good upgrade was reported as failed.
+        verify_cmd = (_PG_REMOTE_PGSVC_SH + '; '
+                      'sudo -u postgres psql -lqt 2>/dev/null | grep -qw cot && systemctl is-active "$PGSVC" >/dev/null 2>&1 && echo PG_OK')
+        _, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=15)
+        good = 'PG_OK' in (vout or '')
+    elif ok:
+        return True
+    else:
+        # Verify PG is still running (SchemaManager may exit non-zero with warnings)
+        _ssh_probe(s1_cfg, _pg_ctl_cmd('start', db_port) + ' >/dev/null 2>&1; true', timeout=20)
+        verify_cmd = 'sudo -u postgres psql -lqt 2>/dev/null | grep -q cot && ' + _pg_isready_cmd(db_port) + ' && echo PG_OK'
+        vok, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=10)
+        good = bool(vok and 'PG_OK' in (vout or ''))
+        if good:
+            ulog("⚠ Install had warnings but PostgreSQL is running and cot database exists")
+    if not good:
+        ulog("✗ Database upgrade failed on Server One (PostgreSQL/cot check did not pass).")
+    return good
+
+
+def _tak_s1_schema_step(s1_cfg, db_port, db_password, ulog):
+    """The database .rpm does NOT build or upgrade the schema (rhel-split-schema-build), so run
+    SchemaManager on Server One after it. Without this the new core answers 500 on /oauth/token.
+    False means: leave TAK Server stopped."""
+    if not db_password:
+        ulog("⚠ No DB password available — cannot run SchemaManager on Server One. Schema NOT upgraded.")
+        return True
+    schema_cmd, schema_stdin = _schema_manager_upgrade_sh(db_port, db_password, tail=12)
+    _, scout = _ssh_probe(s1_cfg, schema_cmd, timeout=300, stdin_data=schema_stdin)
+    for line in (scout or '').strip().split('\n')[-12:]:
+        if line.strip(): upgrade_log.append("  " + line)
+    _why = _tak_schema_output_failure(scout)                        # 10.5.0 T2
+    if _why:
+        ulog("✗ Server One: " + _why)
+        ulog("  TAK Server is left STOPPED rather than starting a new core on an old schema. "
+             "Fix Java on Server One and run the update again, or roll back from the backup.")
+        return False
+    if 'up to date' in (scout or '') or 'Successfully applied' in (scout or ''):
+        ulog("✓ TAK schema applied on Server One (SchemaManager upgrade)")
+    elif 'NO_SCHEMA_MANAGER' in (scout or ''):
+        ulog("⚠ SchemaManager.jar not found on Server One — schema NOT upgraded; 8446 login may 500 on a breaking jump.")
+    else:
+        ulog("⚠ SchemaManager did not confirm — verify Server One cot tables; 8446 login may 500 on a breaking jump.")
+    return True
+
+
 def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg):
     """Two-server upgrade: core first (local), then database (SSH to Server One)."""
     def ulog(msg):
@@ -131799,9 +134699,8 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
             import re as _re
             try:
                 cc = _read_coreconfig()
-                jdbc_url = f'jdbc:postgresql://{db_host}:{db_port}/cot'
                 if '127.0.0.1' in cc and db_host not in cc:
-                    cc = _re.sub(r'jdbc:postgresql://[^"]*', jdbc_url, cc)
+                    cc = _coreconfig_set_jdbc_url(cc, db_host, db_port)
                     if db_password:
                         cc = _coreconfig_set_db_password(cc, db_password)   # ops #2255: XML form
                     cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: re-stamp ssl attrs the upgrade reset
@@ -131819,36 +134718,21 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
         ok, scp_out = _scp_to_host(s1_cfg, db_pkg_path, '/tmp/', timeout=300)
         if not ok:
             ulog(f"✗ SCP failed: {(scp_out or '')[:300]}")
-            ulog("Core was upgraded but database was NOT. You can manually install the database .deb on Server One.")
+            ulog("Core was upgraded but database was NOT. You can manually install the database package on Server One.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True})
             return
         ulog("✓ Package copied to Server One")
 
-        install_cmd = _s1_db_apt_install_cmd(db_name)   # GH #1639: past an apt hold, hold put back
-        ulog(f"Installing {db_name} on Server One...")
-        ok, install_out = _ssh_probe(s1_cfg, install_cmd, timeout=600)
-        if install_out:
-            for line in (install_out or '').strip().split('\n'):
-                if line.strip() and 'NEEDRESTART' not in line:
-                    upgrade_log.append("  " + line)
-        if not ok:
-            # Verify PG is still running (SchemaManager may exit non-zero with warnings)
-            _ssh_probe(s1_cfg, _pg_ctl_cmd('start', db_port) + ' >/dev/null 2>&1; true', timeout=20)
-            verify_cmd = 'sudo -u postgres psql -lqt 2>/dev/null | grep -q cot && ' + _pg_isready_cmd(db_port) + ' && echo PG_OK'
-            vok, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=10)
-            if vok and 'PG_OK' in (vout or ''):
-                ulog("⚠ Install had warnings but PostgreSQL is running and cot database exists")
-            else:
-                ulog(f"✗ Database upgrade failed on Server One")
-                ulog("Core was upgraded but database upgrade had issues. Check Server One manually.")
-                upgrade_status.update({'running': False, 'complete': False, 'error': True})
-                return
+        if not _tak_s1_db_install(s1_cfg, db_name, db_port, ulog):
+            ulog("Core was upgraded but database upgrade had issues. Check Server One manually.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True})
+            return
         _dm, _dw, _dh = _tak_remote_db_pkg_matches(s1_cfg, db_pkg_path)
         if _dm is False:
             ulog(f"✗ Server One still reports takserver-database {_tak_fmt_release(_dh)}, not "
                  f"{_tak_fmt_release(_dw)}. The core here is already upgraded, so TAK Server is "
                  "left STOPPED instead of starting a new core on an old database.")
-            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the apt lines "
+            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the install lines "
                  "above), then run the update again with the same two packages.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True})
             return
@@ -131881,6 +134765,13 @@ def run_takserver_upgrade_two_server(core_pkg_path, db_pkg_path, s1_cfg, tak_cfg
                 ulog("✓ DB credential verified after upgrade")
             else:
                 ulog(f"⚠ DB credential check failed after upgrade: {pw_msg}")
+
+        if db_name.endswith('.rpm'):   # ops #2940: Server One is Rocky/RHEL
+            ulog("")
+            ulog("Applying TAK schema on Server One (SchemaManager)...")
+            if not _tak_s1_schema_step(s1_cfg, db_port, db_password, ulog):
+                upgrade_status.update({'running': False, 'complete': False, 'error': True})
+                return
 
         # ops #1570: the database package rewrote postgresql.conf and pg_hba.conf on Server One
         # (TLS, keepalives, the hostssl rule). Put them back before TAK starts.
@@ -132091,9 +134982,8 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         if s1_host:
             try:
                 cc = _read_priv('/opt/tak/CoreConfig.xml')
-                jdbc_url = f'jdbc:postgresql://{s1_host}:{db_port}/cot'
                 if cc and '127.0.0.1' in cc and s1_host not in cc:
-                    cc = _re.sub(r'jdbc:postgresql://[^"]*', jdbc_url, cc)
+                    cc = _coreconfig_set_jdbc_url(cc, s1_host, db_port)
                     if db_password:
                         cc = _coreconfig_set_db_password(cc, db_password)   # ops #2255: XML form
                     cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: re-stamp ssl attrs the upgrade reset
@@ -132109,33 +134999,22 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
         ok, scp_out = _scp_to_host(s1_cfg, db_rpm_path, '/tmp/', timeout=300)
         if not ok:
             ulog(f"✗ SCP failed: {(scp_out or '')[:300]}")
-            ulog("Core was upgraded but database was NOT. You can manually `dnf install` the database .rpm on Server One.")
+            ulog("Core was upgraded but database was NOT. You can manually install the database package on Server One.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
         ulog("✓ Package copied to Server One")
-        install_cmd = f'cd /tmp && sudo dnf -y install ./{db_name} --setopt=clean_requirements_on_remove=false 2>&1; echo RC=$?'
-        ulog(f"Installing {db_name} on Server One (dnf)...")
-        ok, install_out = _ssh_probe(s1_cfg, install_cmd, timeout=600)
-        for line in (install_out or '').strip().split('\n')[-12:]:
-            if line.strip(): upgrade_log.append("  " + line)
-        # dnf can exit non-zero on a re-install though the pkg is fine — verify PG + cot on Server One.
-        # ops #1685: join with '; '. The constant ends in "done; true", so a space made the shell run
-        # `true sudo -u postgres psql ...`: no output, no PG_OK, and a good upgrade was reported as failed.
-        verify_cmd = (_PG_REMOTE_PGSVC_SH + '; '
-                      'sudo -u postgres psql -lqt 2>/dev/null | grep -qw cot && systemctl is-active "$PGSVC" >/dev/null 2>&1 && echo PG_OK')
-        vok, vout = _ssh_probe(s1_cfg, verify_cmd, timeout=15)
+        if not _tak_s1_db_install(s1_cfg, db_name, db_port, ulog):
+            ulog("Core was upgraded but database upgrade had issues. Check Server One manually.")
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
         _dm, _dw, _dh = _tak_remote_db_pkg_matches(s1_cfg, db_rpm_path)
         if _dm is False:
             ulog(f"✗ Server One still reports takserver-database {_tak_fmt_release(_dh)}, not "
                  f"{_tak_fmt_release(_dw)}. The core here is already upgraded, so TAK Server is "
                  "left STOPPED instead of starting a new core on an old database.")
-            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the dnf lines "
+            ulog(f"  Your database backup: {_backup} on Server One. Fix Server One (see the install lines "
                  "above), then run the update again with the same two packages.")
             upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
-        if 'PG_OK' in (vout or ''):
-            ulog("✓ Database package upgraded on Server One (PostgreSQL running, cot present)")
-        else:
-            ulog("✗ Database upgrade failed on Server One (PostgreSQL/cot check did not pass). Check Server One manually.")
-            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
+        ulog("✓ Database package upgraded on Server One"
+             + (" (PostgreSQL running, cot present)" if db_name.endswith('.rpm') else ""))
 
         # Re-fetch password from Server One — the DB rpm upgrade may have regenerated it.
         fresh_pw, _pw_err = _fetch_db_password_from_server_one(s1_cfg)
@@ -132160,29 +135039,12 @@ def run_takserver_upgrade_two_server_rhel(core_rpm_path, db_rpm_path, s1_cfg, ta
             ulog("✓ DB credential verified after upgrade" if pw_ok else f"⚠ DB credential check failed after upgrade: {pw_msg}")
 
         # ━━━ Step 4/5: Build schema on Server One (SchemaManager) ━━━
-        # The .noarch.rpm does NOT build/upgrade the schema (rhel-split-schema-build). Run it
-        # explicitly against the split DB so the new version's deltas land, else the upgraded
-        # core 500s on /oauth/token. Idempotent 'upgrade' (mirrors _setup_server_one_rhel Step 7).
+        # Idempotent 'upgrade' (mirrors _setup_server_one_rhel Step 7). A .deb builds it itself.
         ulog(""); ulog("━━━ Step 4/5: Applying TAK schema on Server One (SchemaManager) ━━━")
-        if db_password:
-            schema_cmd, schema_stdin = _schema_manager_upgrade_sh(db_port, db_password, tail=12)
-            _, scout = _ssh_probe(s1_cfg, schema_cmd, timeout=300, stdin_data=schema_stdin)
-            for line in (scout or '').strip().split('\n')[-12:]:
-                if line.strip(): upgrade_log.append("  " + line)
-            _why = _tak_schema_output_failure(scout)                        # 10.5.0 T2
-            if _why:
-                ulog("✗ Server One: " + _why)
-                ulog("  TAK Server is left STOPPED rather than starting a new core on an old schema. "
-                     "Fix Java on Server One and run the update again, or roll back from the backup.")
-                upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
-            if 'up to date' in (scout or '') or 'Successfully applied' in (scout or ''):
-                ulog("✓ TAK schema applied on Server One (SchemaManager upgrade)")
-            elif 'NO_SCHEMA_MANAGER' in (scout or ''):
-                ulog("⚠ SchemaManager.jar not found on Server One — schema NOT upgraded; 8446 login may 500 on a breaking jump.")
-            else:
-                ulog("⚠ SchemaManager did not confirm — verify Server One cot tables; 8446 login may 500 on a breaking jump.")
-        else:
-            ulog("⚠ No DB password available — cannot run SchemaManager on Server One. Schema NOT upgraded.")
+        if db_name.endswith('.deb'):   # ops #2940: Server One is Ubuntu/Debian
+            ulog("✓ The .deb database package applied the schema")
+        elif not _tak_s1_schema_step(s1_cfg, db_port, db_password, ulog):
+            upgrade_status.update({'running': False, 'complete': False, 'error': True}); return
 
         # ops #1570: the database package rewrote postgresql.conf and pg_hba.conf on Server One
         # (TLS, keepalives, the hostssl rule). Put them back before TAK starts.
@@ -132635,7 +135497,6 @@ def run_takserver_two_server_db_migrate(
             return
         mlog('✓ martiuser can connect to cot on new Server One')
 
-        jdbc_url = f'jdbc:postgresql://{new_host}:{db_port}/{db_name}'
         mlog('')
         mlog('━━━ Updating CoreConfig.xml (this host) ━━━')
         try:
@@ -132643,7 +135504,7 @@ def run_takserver_two_server_db_migrate(
             cc = r.stdout or ''
             if not cc.strip():
                 raise RuntimeError('empty CoreConfig')
-            cc = re.sub(r'jdbc:postgresql://[^"\']+', jdbc_url, cc, count=1)
+            cc = _coreconfig_set_jdbc_url(cc, new_host, db_port, db=db_name, count=1)
             cc = _coreconfig_set_db_password(cc, pw_verify, count=1)   # ops #2255: XML form
             _write_priv('/opt/tak/CoreConfig.xml', cc)   # v10.0.5 non-root: broker (was literal `sudo tee`)
             mlog(f'✓ JDBC → {new_host}:{db_port}')
@@ -132742,11 +135603,35 @@ def cancel_deploy():
     subprocess.run('pkill -P $$ 2>/dev/null; true', shell=True, capture_output=True)
     return jsonify({'success': True})
 
+# ops #3024: Step 7 removes certs/files, so a second Deploy makes a new CA and enrolled devices stop.
+_TAK_DEPLOY_UNFINISHED_KEY = 'takserver_deploy_unfinished'
+_TAK_ALREADY_INSTALLED_MSG = ('TAK Server is already installed. Deploy would make a new certificate '
+                              'authority and enrolled devices would stop working.')
+
+
+def _tak_deploy_would_replace_ca(settings):
+    """A CA left by a Deploy that did not finish does not count: that retry must work."""
+    if settings.get(_TAK_DEPLOY_UNFINISHED_KEY):
+        return False
+    return any(_exists_priv('/opt/tak/certs/files/' + name) for name in ('root-ca.pem', 'ca.pem'))
+
+
+def _tak_deploy_mark_unfinished(unfinished):
+    settings = load_settings()
+    if unfinished:
+        settings[_TAK_DEPLOY_UNFINISHED_KEY] = True
+    else:
+        settings.pop(_TAK_DEPLOY_UNFINISHED_KEY, None)
+    save_settings(settings)
+
+
 @app.route('/api/deploy/takserver', methods=['POST'])
 @login_required
 def deploy_takserver():
     if deploy_status['running']:
         return jsonify({'error': 'Deployment already in progress'}), 400
+    if _tak_deploy_would_replace_ca(load_settings()):
+        return jsonify({'error': _TAK_ALREADY_INSTALLED_MSG}), 400
     data = request.json
     if not data: return jsonify({'error': 'No configuration provided'}), 400
     # ops #1816: a 5.9 package staged before this release is refused here, before anything starts.
@@ -132770,6 +135655,9 @@ def deploy_takserver():
             return jsonify({'error': 'External DB: no database host configured. Fill in the host, save config, and run Provision Database (step 2) + Test Connection (step 3) before deploying.'}), 400
         if not (_edb_cfg.get('password') or '').strip():
             return jsonify({'error': 'External DB: Provision Database (step 2) has not been completed — no martiuser password stored. Run Provision Database (on Azure, set the azure.extensions server parameter first — the TAK Server page shows the exact value), then Test Connection (step 3), before deploying.'}), 400
+        _tls_err = _external_db_tls_error(_edb_cfg)  # ops #3007: verify-full needs a usable CA
+        if _tls_err:
+            return jsonify({'error': 'External DB: ' + _tls_err}), 400
     try:
         for field, key in [('Country', 'cert_country'), ('State', 'cert_state'),
                            ('City', 'cert_city'), ('Organization', 'cert_org'),
@@ -134263,6 +137151,7 @@ def _deploy_takserver_container(config):
     intentional so the first deploy gives a clean debug trace."""
     try:
         deploy_status['cancelled'] = False
+        _tak_deploy_mark_unfinished(True)
         s0 = load_settings()
         cert_pass = _get_tak_cert_password(s0)
         zip_path = config['package_path']
@@ -134449,11 +137338,9 @@ def _deploy_takserver_container(config):
                     stripped = line.lstrip()
                     if stripped.startswith(var + '='):
                         indent = line[:len(line) - len(stripped)]
-                        safe = str(val).replace('"', '\\"')
-                        if var in ('CAPASS', 'PASS'):   # ops #1528: the password is written as plain text
-                            lines[i] = f'{indent}{var}={_sh_single_quote(val)}\n'
-                        else:
-                            lines[i] = f'{indent}{var}="{safe}"\n'
+                        # ops #1528: the password is written as plain text. ops #3049: so is every
+                        # other value (a DN with $( or a backtick is data, not a command)
+                        lines[i] = f'{indent}{var}={_sh_single_quote(val)}\n'
                         break
             _write_priv(cm_path, ''.join(lines))
             # The hardened 5.8 image runs as tak:0 (uid 1001), not root, so a 0600
@@ -134755,6 +137642,7 @@ def _deploy_takserver_container(config):
         log_step(f"  Clients:   {settings.get('fqdn') or ip}:8089 (TLS/x509)")
         log_step("=" * 50)
         log_deploy_warning_summary()
+        _tak_deploy_mark_unfinished(False)
         deploy_status.update({'running': False, 'complete': True, 'error': False})
     except Exception as e:
         log_step(f"✗ Container deploy error: {str(e)[:300]}")
@@ -134987,6 +137875,7 @@ def run_takserver_deploy(config):
         return _deploy_takserver_container(config)
     try:
         deploy_status['cancelled'] = False
+        _tak_deploy_mark_unfinished(True)
         cert_pass = _get_tak_cert_password(load_settings())
         log_step("=" * 50); log_step("TAK Server Deployment Starting"); log_step("=" * 50)
         pkg = config['package_path']; pkg_name = os.path.basename(pkg)
@@ -135380,6 +138269,7 @@ def run_takserver_deploy(config):
 
         # For external_db: patch CoreConfig JDBC URL NOW, before first start,
         # so TAKServer's own SchemaManager (triggered by systemd) targets the right DB.
+        _edb_jdbc_opts = ''  # ops #2980: TAK's write-back on shutdown drops the operator's URL options
         if config.get('external_db') and config.get('tak_deploy_cfg'):
             _edb_early = config['tak_deploy_cfg'].get('external_db', {})
             _edb_host_early = (_edb_early.get('host') or '').strip()
@@ -135413,11 +138303,12 @@ def run_takserver_deploy(config):
                 try:
                     import re as _re_early
                     _cc = _read_coreconfig()
-                    _jdbc_early = f'jdbc:postgresql://{_edb_host_early}:{_edb_port_early}/cot'
-                    _cc = _re_early.sub(r'jdbc:postgresql://[^"]*', _jdbc_early, _cc)
+                    _edb_jdbc_opts = _coreconfig_jdbc_options(_cc)
+                    _cc = _coreconfig_set_jdbc_url(_cc, _edb_host_early, _edb_port_early)
                     _cc = _re_early.sub(r'(<connection[^>]*username=")[^"]*(")', lambda m: m.group(1) + _edb_user_early + m.group(2), _cc)
                     if _edb_pass_early:
                         _cc = _coreconfig_set_db_password(_cc, _edb_pass_early)
+                    _cc = _coreconfig_external_db_tls(_cc, {'external_db': _edb_early})  # ops #3007: first start verifies too
                     _write_priv('/opt/tak/CoreConfig.xml', _cc)
                     log_step(f"✓ CoreConfig JDBC pre-patched to {_edb_host_early}:{_edb_port_early}")
                 except Exception as _e:
@@ -135501,11 +138392,9 @@ def run_takserver_deploy(config):
                     stripped = line.lstrip()
                     if stripped.startswith(var + '='):
                         indent = line[:len(line) - len(stripped)]
-                        safe = str(val).replace('"', '\\"')
-                        if var in ('CAPASS', 'PASS'):   # ops #1528: the password is written as plain text
-                            lines[i] = f'{indent}{var}={_sh_single_quote(val)}\n'
-                        else:
-                            lines[i] = f'{indent}{var}="{safe}"\n'
+                        # ops #1528: the password is written as plain text. ops #3049: so is every
+                        # other value (a DN with $( or a backtick is data, not a command)
+                        lines[i] = f'{indent}{var}={_sh_single_quote(val)}\n'
                         break
             _write_priv(cm_path, ''.join(lines), perm=0o600)
             run_cmd('chown -h tak:tak /opt/tak/certs/cert-metadata.sh /opt/tak/certs/cert-metadata.sh.original', check=False)
@@ -135701,11 +138590,10 @@ def run_takserver_deploy(config):
                     if not db_pass:
                         log_step("⚠ Could not fetch DB password from Server One — TAK Server may not authenticate to PostgreSQL")
             if db_host:
-                jdbc_url = f'jdbc:postgresql://{db_host}:{db_port}/cot'
                 log_step(f"{mode_label}: ensuring JDBC points to {db_host}:{db_port}...")
                 try:
-                    r = subprocess.run(['cat', '/opt/tak/CoreConfig.xml'], capture_output=True, text=True, timeout=5)
-                    cc = r.stdout or ''
+                    # ops #2980: a plain `cat` of the 640 file returns nothing, and that was written back.
+                    cc = _read_coreconfig()
                     needs_patch = 'jdbc:postgresql://127.0.0.1' in cc or db_host not in cc
                     # Also patch if password in file is empty
                     if not needs_patch and db_pass:
@@ -135713,7 +138601,7 @@ def run_takserver_deploy(config):
                         if pw_match and not pw_match.group(1):
                             needs_patch = True
                     if needs_patch:
-                        cc = re.sub(r'jdbc:postgresql://[^"]*', jdbc_url, cc)
+                        cc = _coreconfig_set_jdbc_url(cc, db_host, db_port, options=_edb_jdbc_opts)
                         if db_pass:
                             cc = _coreconfig_set_db_password(cc, db_pass)
                         cc = _coreconfig_db_tls_converge(cc)  # v10.1.9 W1: stamp ssl attrs on the split link
@@ -135801,13 +138689,12 @@ def run_takserver_deploy(config):
             _pw_late = (_edb_late.get('password') or '').strip()
             if _h_late:
                 try:
-                    _cc_late = subprocess.run(['cat', '/opt/tak/CoreConfig.xml'],
-                                              capture_output=True, text=True, timeout=5).stdout or ''
+                    _cc_late = _read_coreconfig()
                     if _cc_late and f'//{_h_late}:{_p_late}/' not in _cc_late:
                         log_step(f"External DB: CoreConfig was rewritten by TAK on shutdown — "
                                  f"re-pointing JDBC at {_h_late}:{_p_late} with the server stopped...")
-                        _cc_late = re.sub(r'jdbc:postgresql://[^"]*',
-                                          f'jdbc:postgresql://{_h_late}:{_p_late}/cot', _cc_late)
+                        _cc_late = _coreconfig_set_jdbc_url(_cc_late, _h_late, _p_late,
+                                                            options=_edb_jdbc_opts)
                         if _pw_late:
                             _cc_late = _coreconfig_set_db_password(_cc_late, _pw_late)
                         _cc_late = _coreconfig_db_tls_converge(_cc_late)
@@ -135820,13 +138707,35 @@ def run_takserver_deploy(config):
         # points at the correct host. SchemaManager has no CLI JDBC flags — it reads
         # CoreConfig.xml from the working directory. Run from /opt/tak so it finds the
         # already-patched CoreConfig.xml there rather than falling back to example.xml.
+        # ops #3007: verify-full. TAK is stopped and the certificate step is done, so write the CA
+        # file and stamp CoreConfig now, then read it back. If the stamp is not there the deploy
+        # STOPS: it never starts a TAK Server that the operator asked to verify the database and
+        # that would connect unverified.
+        if config.get('external_db') and config.get('tak_deploy_cfg'):
+            _edb_tls = config['tak_deploy_cfg'].get('external_db', {})
+            if (_edb_tls.get('sslmode') or '').strip().lower() == 'verify-full':
+                _tls_done = False
+                try:
+                    _cc_tls = _read_coreconfig()
+                    _cc_tls2 = _coreconfig_external_db_tls(_cc_tls, {'external_db': _edb_tls})
+                    if _cc_tls2 != _cc_tls:
+                        _write_priv('/opt/tak/CoreConfig.xml', _cc_tls2)
+                    _tls_done = _coreconfig_external_db_stamped(_read_coreconfig(), (_edb_tls.get('host') or '').strip())
+                except Exception as _tle:
+                    log_step(f"  External DB TLS: {str(_tle)[:150]}")
+                if not _tls_done:
+                    log_step("✗ FATAL: you chose to check the database certificate (verify-full), but the CA file "
+                             "or the CoreConfig settings could not be written. The deploy stops here and will "
+                             "not start TAK Server with an unchecked database link.")
+                    deploy_status.update({'error': True, 'running': False}); return
+                log_step("✓ Database link: certificate and name are checked (verify-full) with the provider CA")
+
         if config.get('external_db') and os.path.exists('/opt/tak/db-utils/SchemaManager.jar'):
             log_step("External DB: running SchemaManager against RDS (ensuring schema is current)...")
             sm_r = _tak_schema_upgrade_run(300)
             sm_out = (sm_r.stdout or '') + (sm_r.stderr or '')
-            for line in sm_out.strip().split('\n')[:30]:
-                if line.strip():
-                    deploy_log.append(f"  {line.rstrip()}")
+            for line in _schema_manager_log_lines(sm_out, 30):
+                deploy_log.append(f"  {line}")
             # Do not trust the exit code, and do not settle for a warning. Measured on a
             # fresh RDS PostgreSQL 18 instance 2026-09-04: SchemaManager exited 2 with
             # "function addgeometrycolumn(...) does not exist" (PostGIS was never created
@@ -136070,6 +138979,7 @@ def run_takserver_deploy(config):
         log_step("  Certificate Password: shown on this page, under Certificates")
         log_step(f"  Admin cert: /opt/tak/certs/files/admin.p12")
         log_deploy_warning_summary()
+        _tak_deploy_mark_unfinished(False)
         deploy_status.update({'complete': True, 'running': False})
 
         # v10.1.9 W1: close the split-deploy cleartext window immediately.
@@ -143019,6 +145929,17 @@ def run_full_uninstall():
         settings = load_settings()
         pkg_mgr = settings.get('pkg_mgr', 'apt')
 
+        # 0. Guard Dog — ops #2997: it was never removed here. Its timers kept running with the services
+        # gone: takretentionguard.service failed every 15 minutes (no `cot` database), and the other
+        # guards would restart Authentik, PostgreSQL or TAK Server while they were being removed. So it
+        # goes FIRST. The next TAK Server deploy installs it again.
+        plog("━━━ Guard Dog ━━━")
+        try:
+            _guarddog_remove_all()
+            plog("✓ Guard Dog removed")
+        except Exception as e:
+            plog(f"⚠ Guard Dog removal error (non-fatal): {e}")
+
         # 1. MediaMTX
         plog("━━━ MediaMTX ━━━")
         subprocess.run(_sudo_wrap(['systemctl', 'stop', 'mediamtx', 'mediamtx-webeditor']), capture_output=True, timeout=90)
@@ -146340,6 +149261,17 @@ def _mediamtx_converge_cloudtak_read(log=None, cfg=None, probe=True):
             _cloudtak_media_allow_heal(plog=_log, wait=_ov_changed)
         except Exception as e:
             _log(f"  ⚠ CloudTAK video allow-list skipped (non-fatal): {e}")
+    elif (remote_mode and probe and cfg.get('deployed') and cfg.get('remote')
+          and os.path.exists('/usr/local/bin/mediamtx')
+          and not _hands_off_skip('cloudtak', 'the remote CloudTAK video allow-list')):
+        # ops #1523: a remote CloudTAK has no pin, but its media container still pulls
+        # rtsp://stream.<fqdn>:8554 from this MediaMTX, and the allow list needs that name
+        # (_cloudtak_stream_allow_name). A fresh install deploys the remote CloudTAK before
+        # MediaMTX, so the list is written again here. One ssh; nothing changes when current.
+        try:
+            _cloudtak_media_allow_heal(plog=_log, remote_cfg=cfg.get('remote'), wait=False)
+        except Exception as e:
+            _log(f"  ⚠ Remote CloudTAK video allow-list skipped (non-fatal): {e}")
     cfg_path = '/usr/local/etc/mediamtx.yml'
     if not os.path.exists('/usr/local/bin/mediamtx') or not os.path.exists(cfg_path):
         return False
@@ -146970,13 +149902,11 @@ def _startup_converge_mediamtx_moq():
         print('Startup migration: mediamtx MoQ converge warning (non-fatal): %s' % _e)
 
 
-# ops #2877: Caddy proxies `/hls-proxy/*` to MediaMTX's HLS server on 127.0.0.1:8888, so every outside
-# viewer reaches MediaMTX as 127.0.0.1. The stock user `any` (ips 127.0.0.1, ::1) may read, publish and
-# use the API without a password. Only `hlsTrustedProxies: ['127.0.0.1']` makes MediaMTX take the
-# viewer's address from Caddy's X-Forwarded-For (Caddy overwrites it) instead of the socket address.
+# ops #2877: Caddy proxies `/hls-proxy/*` to MediaMTX's HLS server on 127.0.0.1:8888, so Caddy's address
+# (127.0.0.1) is a trusted proxy. `hlsTrustedProxies: ['127.0.0.1']` makes MediaMTX take the client's
+# address from Caddy's X-Forwarded-For (Caddy overwrites it) instead of the socket address.
 # The templates have written the key since Feb 2026, but a file from before that, or from another
-# installer, has no key, and no update step added it: an outside request with no sign-in got 200 (read
-# only; box test Dec 28, 2026: no key = 200, key = 401).
+# installer, has no key, and no update step added it. Test results are in the private notes.
 _MTX_HLS_TRUSTED_KEY = 'hlsTrustedProxies'
 _MTX_HLS_TRUSTED_LINE = "hlsTrustedProxies: ['127.0.0.1']"
 
@@ -146990,8 +149920,7 @@ def _mediamtx_hls_trusted_proxy_patch(text):
         return text
     return (text.rstrip('\n') + '\n\n'
             '# infra-TAK (ops #2877): Caddy is the only thing that reaches this HLS server, so its\n'
-            "# address (127.0.0.1) is a trusted proxy. Without this line every outside viewer looks like\n"
-            '# localhost and the stock `any` user reads without a login.\n'
+            "# address (127.0.0.1) is a trusted proxy.\n"
             + _MTX_HLS_TRUSTED_LINE + '\n')
 
 
@@ -147016,7 +149945,7 @@ def _mediamtx_binary_knows_key(path, key):
 
 def _startup_converge_mediamtx_hls_trusted_proxy():
     """ops #2877: add `hlsTrustedProxies: ['127.0.0.1']` to an existing mediamtx.yml that has none, so
-    an outside request through Caddy is not taken for localhost (see the note above the patch).
+    Caddy's address is a trusted proxy (see the note above the patch).
     Skipped, with one log line, when the installed MediaMTX does not know the key. Restarts MediaMTX
     only when the file changed and the operator has not stopped it. Idempotent."""
     try:
@@ -147029,8 +149958,8 @@ def _startup_converge_mediamtx_hls_trusted_proxy():
         if patched == cur:
             return
         if not _mediamtx_binary_knows_key(binary, _MTX_HLS_TRUSTED_KEY):
-            print('Startup migration: ⚠ MediaMTX is too old to know hlsTrustedProxies, so an outside HLS '
-                  'viewer still looks like localhost. Update MediaMTX, then restart the console (ops #2877)')
+            print('Startup migration: ⚠ MediaMTX is too old to know hlsTrustedProxies, so the key was not '
+                  'added. Update MediaMTX, then restart the console (ops #2877)')
             return
         _write_priv(cfg_path, patched)
         st = subprocess.run(_sudo_wrap(['systemctl', 'is-active', 'mediamtx']),
@@ -147038,8 +149967,8 @@ def _startup_converge_mediamtx_hls_trusted_proxy():
         if (st.stdout or '').strip() != 'inactive':
             subprocess.run(_sudo_wrap(['systemctl', 'restart', 'mediamtx']),
                            capture_output=True, timeout=60)
-        print('Startup migration: ✓ MediaMTX: added hlsTrustedProxies 127.0.0.1, so an outside HLS viewer '
-              'through Caddy must sign in (ops #2877)')
+        print('Startup migration: ✓ MediaMTX: added hlsTrustedProxies 127.0.0.1 (Caddy is a trusted '
+              'proxy) (ops #2877)')
     except PermissionError:
         pass
     except Exception as _e:
@@ -149413,6 +152342,112 @@ def _cloudtak_recreate_and_heal(ct_dir, log, pull=False, wait_s=0, db_heal=False
     return 'ok'
 
 
+# ── ops #3103 (infra-TAK #1391): seams for the MeshRelay page's "Show MeshRelay inside CloudTAK" box ──
+# The module decides and asks; these four answer and act. None of them raises.
+
+def _mr_cloudtak_info(slow=False):
+    """What the MeshRelay module needs to know about CloudTAK: installed, remote, version, the public
+    host name (with its port when it is not 443) and why the console is busy. `slow` asks the running
+    container for the version (an action); the page reads the checkout's api/package.json instead."""
+    info = {'installed': False, 'remote': False, 'version': '', 'host': '', 'hostport': '', 'busy': ''}
+    try:
+        settings = load_settings()
+        ct_dir = os.path.expanduser('~/CloudTAK')
+        try:
+            info['remote'] = _get_cloudtak_deployment_config(settings).get('target_mode') == 'remote'
+        except Exception:
+            info['remote'] = False
+        tv = _cloudtak_tree_version(ct_dir)
+        info['installed'] = bool(os.path.isdir(os.path.join(ct_dir, 'api')) or info['remote'])
+        if slow:
+            info['version'] = _cloudtak_running_version(ct_dir, container_only=True) or (
+                '.'.join(str(x) for x in tv) if tv else '')
+        elif tv:
+            info['version'] = '.'.join(str(x) for x in tv)
+        host = (_get_service_domain(settings, 'cloudtak_map') or '').strip()   # the map host (map.<domain>), the page's own origin
+        info['host'] = host
+        info['hostport'] = _pub_hostport(host, settings) if host else ''
+        info['busy'] = _console_busy_reason() or ''
+    except Exception:
+        pass
+    return info
+
+
+_MR_CSP_CACHE = {'at': 0.0, 'val': None}
+
+
+def _mr_cloudtak_csp_value(max_age=0):
+    """The api's NGINX_CSP_CONNECT_SRC as Compose resolves it over every file (base, our override,
+    Portal's marketplace file, the operator's docker-compose.custom.yml). '' when none sets it, None
+    when it cannot be read. `max_age` (seconds) lets the page reuse a recent answer: the page asks on
+    every load, a switch click always asks fresh (max_age 0)."""
+    try:
+        now = time.monotonic()
+        if max_age and _MR_CSP_CACHE['val'] is not None and now - _MR_CSP_CACHE['at'] < max_age:
+            return _MR_CSP_CACHE['val']
+        rc, out = _cloudtak_compose_at(os.path.expanduser('~/CloudTAK'), ['config', '--format', 'json'],
+                                       timeout=20 if max_age else 60)
+        if rc != 0:
+            return None
+        # `out` is stdout and stderr joined: Compose warnings follow the JSON, so the module reads the first object only.
+        val = _mrct.csp_from_compose_output(out)
+        if val is not None:
+            _MR_CSP_CACHE.update(at=now, val=val)
+        return val
+    except Exception:
+        return None
+
+
+def _mr_cloudtak_override_has_csp():
+    """True when OUR docker-compose.override.yml carries an NGINX_CSP_CONNECT_SRC line. The module uses it
+    to tell a value infra-TAK wrote from one the operator's own file sets (ops #3103, Ryan, #1391)."""
+    try:
+        with open(os.path.join(os.path.expanduser('~/CloudTAK'), 'docker-compose.override.yml')) as f:
+            return 'NGINX_CSP_CONNECT_SRC' in f.read()
+    except Exception:
+        return False
+
+
+def _mr_cloudtak_served_connect_src(tries=18):
+    """The connect-src directive CloudTAK's api serves now. '' when it serves a page with no CSP header
+    (nothing is blocked), None when it does not answer. It waits for the api after a recreate."""
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen('http://127.0.0.1:5000/', timeout=8) as r:
+                hdr, code = r.headers.get('Content-Security-Policy') or '', r.status
+        except urllib.error.HTTPError as e:
+            hdr, code = e.headers.get('Content-Security-Policy') or '', e.code
+        except Exception:
+            hdr, code = None, 0
+        if hdr is not None and 0 < code < 500:
+            for part in hdr.split(';'):
+                part = part.strip()
+                if part.startswith('connect-src '):
+                    return part
+            return ''
+        time.sleep(5)
+    return None
+
+
+def _mr_cloudtak_csp_apply(log):
+    """Write CloudTAK's override from the current settings and recreate the stack so the api takes
+    it (the whole stack, with the heals, through the same path Guard Dog uses). Returns
+    (ok, served connect-src directive or None)."""
+    _MR_CSP_CACHE['val'] = None                 # the answer the page cached is old after this
+    try:
+        ct_dir = os.path.expanduser('~/CloudTAK')
+        _cloudtak_write_override_file(ct_dir)
+        _cloudtak_ensure_custom_compose(ct_dir, plog=log)
+        res = _cloudtak_recreate_and_heal(ct_dir, log, wait_s=600)
+        if res != 'ok':
+            log(f"  \u26a0 CloudTAK did not come back cleanly ({res})")
+            return False, None
+        return True, _mr_cloudtak_served_connect_src()
+    except Exception as e:
+        log(f"  \u26a0 CloudTAK could not be restarted: {str(e)[:120]}")
+        return False, None
+
+
 def _startup_harden_cloudtak_ports():
     if _cloudtak_standdown('the CloudTAK port hardening'):
         return
@@ -150383,6 +153418,29 @@ def _startup_coreconfig_remote_private():
     _coreconfig_remote_keep_private(lambda m: print(f"Startup migration: {m}", flush=True))
 
 threading.Thread(target=_startup_coreconfig_remote_private, daemon=True).start()
+
+
+def _startup_refresh_server_one_health_agent():
+    """On every console boot (Update Now restarts it), a two-server install's database server
+    gets this console's Guard Dog health agent and its sign-in token. Until then an agent from
+    an older version has no sign-in, and the page says so. Only an agent that is already
+    installed is touched; no firewall change. Daemon thread: an unreachable database server
+    never blocks boot."""
+    try:
+        if not os.path.isdir('/opt/tak-guarddog'):
+            return
+        cfg = _get_tak_deployment_config(load_settings())
+        s1 = cfg.get('server_one', {})
+        key = (s1.get('ssh_key_path') or '').strip()
+        if not (cfg.get('mode') == 'two_server' and (s1.get('host') or '').strip()
+                and key and os.path.exists(os.path.expanduser(key))):
+            return
+        _changed, msg = _refresh_health_agent_on_server_one(s1)
+        print(f"Startup migration: Server One health agent: {msg}", flush=True)
+    except Exception as _e:
+        print(f"Startup migration: Server One health agent error (non-fatal): {type(_e).__name__}", flush=True)
+
+threading.Thread(target=_startup_refresh_server_one_health_agent, daemon=True).start()
 
 
 def _startup_ensure_metrics_collector():
@@ -154824,9 +157882,8 @@ def _startup_migrations():
         except Exception as _mtx_moq_e:
             print(f"Startup migration: mediamtx MoQ converge error (non-fatal): {_mtx_moq_e}", flush=True)
 
-        # ops #2877 — an old mediamtx.yml with no hlsTrustedProxies lets an outside viewer through Caddy
-        # read without signing in (Caddy is localhost to MediaMTX). Right after the MoQ converge: both
-        # edit the file and both may restart mediamtx, before the SSL converge below judges the restart.
+        # ops #2877 — add hlsTrustedProxies (Caddy's address) to an older mediamtx.yml that lacks it.
+        # Right after the MoQ converge: both edit the file and both may restart mediamtx, before the SSL converge below judges the restart.
         try:
             _startup_converge_mediamtx_hls_trusted_proxy()
         except Exception as _mtx_hlstp_e:
@@ -155091,6 +158148,7 @@ def _startup_migrations():
 
             # Always regenerate Caddyfile when Fed Hub is deployed (port fixes, Fed Hub vhost, etc.)
             if fh_cfg.get('deployed') and (s.get('fqdn') or '').strip():
+                _fedhub_ui_tls_pin(fh_cfg, refresh=True)   # ops #3006: a changed hub certificate
                 generate_caddyfile(s)
                 _caddy_reload()
                 print("Startup migration: Caddyfile regenerated + Caddy reloaded")
@@ -156058,6 +159116,12 @@ def _startup_migrations():
             _ensure_access_hardening()
         except Exception as _ac_err:
             print(f"Startup migration: access hardening error (non-fatal): {_ac_err}")
+
+        # ops #2977 item 2: auditd on Hardened boxes.
+        try:
+            _ensure_auditd()
+        except Exception as _ad_err:
+            print(f"Startup migration: auditd error (non-fatal): {_ad_err}")
 
         # v0.9.24 Item 3 + v0.9.26-alpha hotfix #3: Bump PgBouncer pool sizing
         # on existing installs. v0.9.23 shipped 25/5 (30-conn ceiling); v0.9.24
@@ -160305,6 +163369,11 @@ _MODULE_CTX = {
     # meshrelay seams (ops #973): the `ptt` account (broker op), its Authentik proxy app, and
     # the firewall "closed to the outside" call (ufw deny / firewalld remove)
     '_ensure_meshrelay_account': _ensure_meshrelay_account,
+    # ops #3103: the "Show MeshRelay inside CloudTAK" box (see _mr_cloudtak_info)
+    'cloudtak_info': _mr_cloudtak_info,
+    'cloudtak_csp_value': _mr_cloudtak_csp_value,
+    'cloudtak_override_has_csp': _mr_cloudtak_override_has_csp,
+    'cloudtak_csp_apply': _mr_cloudtak_csp_apply,
     '_wazuh_agent_op': _wazuh_agent_op,     # ops #1421
     '_wazuh_server_op': _wazuh_server_op,   # ops #1421 phase 2a
     '_ensure_authentik_meshrelay_app': _ensure_authentik_meshrelay_app,
@@ -160714,6 +163783,8 @@ def meshrelay_page():
                            mr_pinned=mr.RELEASE['tag'], mr_pin_problem=mr.pin_problem(arch=_host_arch()),
                            mr_ptt_port=mr.PTT_PORT, mr_first_password=settings.get(mr.FIRST_PW_KEY, ''),
                            mr_directory=mr.directory_status(settings, _mr_installed),
+                           mr_guest=mr.guest_page_state(settings, _mr_installed),
+                           mr_cloudtak=mr.cloudtak_state(mod_registry.get_ctx(), settings, _mr_installed),
                            mr_notice=mr.NOTICE, mr_source=mr.NOTICE_SOURCE,
                            deploying=_job.get('running', False), version=VERSION)
 

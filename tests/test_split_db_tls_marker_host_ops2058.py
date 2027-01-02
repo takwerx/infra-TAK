@@ -26,6 +26,7 @@ runs again when the host the box uses differs from the host in the marker, or th
 Each test cuts the real functions out of app.py and runs them with the system calls faked.
 """
 
+import ipaddress
 import json
 import os
 import pathlib
@@ -132,7 +133,7 @@ class _Box:
         if 'echo SSH_OK' in cmd:
             return True, 'SSH_OK'
         if 'pg_stat_ssl' in cmd:
-            return True, 'true/2'
+            return True, '2/2/2'  # sessions/TLS/TAK on TLS
         return True, ''
 
     def enable_tls(self, s1, core_ip, db_password=None, remove_plaintext=False):
@@ -157,7 +158,9 @@ class _Box:
 
 def _pass(box):
     cfg = {'mode': 'two_server', 'server_one': {'host': box.host}, 'database': {'password': 'pw'}}
-    ns = _load(['_split_db_tls_marker_host', '_split_db_tls_complete', '_migrate_split_db_tls_run'], {
+    ns = _load(['_split_db_tls_marker_host', '_split_db_tls_complete', '_migrate_split_db_tls_run',
+                '_server_one_core_ips', '_valid_core_ip'], {
+        'ipaddress': ipaddress,
         'load_settings': lambda: {}, 'save_settings': lambda s: None,
         '_get_tak_deployment_config': lambda s: cfg,
         '_split_db_tls_state': box.state_fn,

@@ -51,7 +51,7 @@ Reached only through Caddy on 443 via the public FQDN. Raw ports are NOT reachab
 | CloudTAK | 5002 | CloudTAK tiles |
 | CloudTAK | 18888 | CloudTAK media HLS |
 | CloudTAK | 9997 | CloudTAK media admin API (the container's own publish; the public side is Caddy's listener in Tier 1) |
-| TAK UAS Log *(when deployed)* | 8790 and up | One port per deployment (Caddy proxies `https://uaslog.example.com` with forward_auth; only the two device upload calls, which carry an upload key, skip it) |
+| TAK UAS Log *(when deployed)* | 8790 and up | One port per deployment (Caddy proxies `https://uaslog.example.com` with forward_auth; only the three device calls (send a log, status, pilot list), which carry an upload key, skip it) |
 | CloudTAK | 9002 | MinIO web console (operator SSH-tunnels for bucket management) |
 
 ## Tier 4 — Docker-internal (no host port, **service reachable only on the Docker network**)
@@ -69,7 +69,7 @@ Reached only through Caddy on 443 via the public FQDN. Raw ports are NOT reachab
 | Service | Port | Source | Description |
 |---------|------|--------|-------------|
 | Server One PostgreSQL | 5432 (default) | Server Two IP | Two-server TAK Server DB (was unconditional `allow 5432/tcp` pre-v0.9.12) |
-| Guard Dog health agent | 8080 | Console IP (`settings.server_ip`) | Two-server DB health endpoint on Server One |
+| Guard Dog health agent | 8080 | Console IP (`settings.server_ip`) | Two-server DB health endpoint on Server One. A caller from the network must send the console's token (`X-Guarddog-Token`); plain HTTP, use a private network between the two servers |
 | LDAP Outpost | 389/636 | Console IP | Reachable only when Authentik is deployed remotely; consumed by TAK Server's LDAP auth block. Plain LDAP on 389: not encrypted, use a private network between the two servers |
 | Authentik (remote host) | 9090 | Console IP | Caddy's upstream and the console's API calls when Authentik is deployed remotely. Plain HTTP: not encrypted, use a private network between the two servers |
 | Email Relay | 25 | localhost | Local Postfix relay (apps send here) |

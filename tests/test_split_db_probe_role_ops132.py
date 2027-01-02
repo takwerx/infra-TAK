@@ -193,49 +193,61 @@ def test_health_agent_runs_pg_isready_as_postgres(monkeypatch):
 
 # ─── delivery: Guard Dog Update refreshes an installed agent ─────────────────
 
-def _refresh_fn(remote_sha, scp_ok=True):
-    src = re.search(r'^def _refresh_health_agent_on_server_one\(.*?(?=^def )', APP, re.S | re.M).group(0)
+def _refresh_fn(remote_sha, config_dir, scp_ok=True):
+    """The agent's sign-in file is part of "current" since the agent has a sign-in: the state
+    check also reports a checksum of that file, and the Update loads the functions that make
+    it. Here Server One always holds the file this console would write, so only the agent's
+    own checksum decides (the sign-in cases have their own test file)."""
     cmds, scps = [], []
+    ns = {}
 
-    def probe(cfg, cmd, timeout=15):
+    def probe(cfg, cmd, timeout=15, stdin_data=None):
         cmds.append(cmd)
         if cmd.startswith('sha256sum'):
             if remote_sha is None:
-                return True, 'NOT_INSTALLED'
-            return True, f'{remote_sha}  /opt/tak-guarddog/tak-db-health-agent.py'
+                return True, 'NOT_INSTALLED\nCONF_SHA=\nS1_ADDR='
+            conf = ns['_gd_agent_conf_for'](cfg, {'address': ''}, ns['_gd_agent_token'](create=True)) + '\n'
+            return True, (f'{remote_sha}  /opt/tak-guarddog/tak-db-health-agent.py\n'
+                          f'CONF_SHA={hashlib.sha256(conf.encode()).hexdigest()}\nS1_ADDR=')
         return True, 'AGENT_OK'
 
     def scp(cfg, local, remote, timeout=120):
         scps.append((local, remote))
         return scp_ok, ''
-    stage_src = re.search(r'^def _s1_stage_health_agent\(.*?(?=^def )', APP, re.S | re.M).group(0)
-    ns = {'os': os, 'hashlib': hashlib, 'BASE_DIR': str(REPO), '_ssh_probe': probe, '_scp_to_host': scp,
-          '_module_stage_dir': lambda cfg, log=None: '/tmp/infratak-stg.AbCd1234',      # ops #1882
-          '_module_stage_release': lambda cfg: None}
-    exec(compile(stage_src, 'app.py:stage', 'exec'), ns)
-    exec(compile(src, 'app.py:refresh', 'exec'), ns)
+    ns.update({'os': os, 'hashlib': hashlib, 're': re, 'json': __import__('json'),
+               'secrets': __import__('secrets'), 'threading': __import__('threading'),
+               'ipaddress': __import__('ipaddress'),
+               'BASE_DIR': str(REPO), 'CONFIG_DIR': str(config_dir),
+               '_ssh_probe': probe, '_scp_to_host': scp,
+               '_module_stage_dir': lambda cfg, log=None: '/tmp/infratak-stg.AbCd1234',      # ops #1882
+               '_module_stage_release': lambda cfg: None})
+    # _s1_stage_health_agent's text runs up to the next `def`, so it brings the sign-in constants along.
+    for name in ('_s1_stage_health_agent', '_gd_agent_token', '_gd_agent_conf_text', '_gd_agent_conf_install_sh',
+                 '_s1_health_agent_state', '_gd_agent_conf_for', '_refresh_health_agent_on_server_one'):
+        src = re.search(r'^def %s\(.*?(?=^def )' % name, APP, re.S | re.M).group(0)
+        exec(compile(src, 'app.py:' + name, 'exec'), ns)
     return ns['_refresh_health_agent_on_server_one'], cmds, scps
 
 
 CURRENT = hashlib.sha256((GD / 'tak-db-health-agent.py').read_bytes()).hexdigest()
 
 
-def test_update_replaces_an_out_of_date_agent_and_restarts_it():
-    fn, cmds, scps = _refresh_fn('0' * 64)
+def test_update_replaces_an_out_of_date_agent_and_restarts_it(tmp_path):
+    fn, cmds, scps = _refresh_fn('0' * 64, tmp_path)
     changed, _ = fn({'host': 'db1'})
     assert changed and len(scps) == 1
     assert 'systemctl restart tak-db-health.service' in cmds[-1]
     assert not any(('ufw' in c or 'firewall-cmd' in c) for c in cmds)   # no firewall churn
 
 
-def test_update_leaves_a_current_agent_alone():
-    fn, cmds, scps = _refresh_fn(CURRENT)
+def test_update_leaves_a_current_agent_alone(tmp_path):
+    fn, cmds, scps = _refresh_fn(CURRENT, tmp_path)
     changed, msg = fn({'host': 'db1'})
     assert not changed and scps == [] and len(cmds) == 1 and msg == 'already current'
 
 
-def test_update_does_not_install_an_agent_that_was_never_deployed():
-    fn, _, scps = _refresh_fn(None)
+def test_update_does_not_install_an_agent_that_was_never_deployed(tmp_path):
+    fn, _, scps = _refresh_fn(None, tmp_path)
     changed, _ = fn({'host': 'db1'})
     assert not changed and scps == []
 

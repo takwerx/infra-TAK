@@ -59,7 +59,7 @@ def test_guarddog_section_lists_restarts_and_alerts_not_fail2ban_bans(tmp_path, 
     log = tmp_path / 'restarts.log'
     log.write_text(
         'Thu Oct  1 01:39:47 PM UTC 2026: RETENTION-GUARD: batched delete complete\n'
-        '2026-10-01T13:44:53Z | fail2ban: Banned 77.239.124.71 (Authentik brute-force)\n'
+        '2026-10-01T13:44:53Z | fail2ban: Banned 203.0.113.71 (Authentik brute-force)\n'
         '2026-10-01T13:50:00Z | restart | Node-RED unhealthy (HTTP 502) — restarting container\n'
         'Thu Oct  1 02:00:00 PM UTC 2026: TAK Server missing processes: api (3 failures) - restarting\n')
     src = _cut('_diag_section_guarddog').replace("'/opt/tak-guarddog'", repr(str(gd))) \

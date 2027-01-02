@@ -272,7 +272,7 @@ def test_hosts_include_this_boxs_stream_name_when_the_media_container_pins_it():
     rtsp://stream.<fqdn>:8554/... needs the name on the list, not only the address (ops #1523)."""
     for pin, want in (('stream.example.org:10.10.10.206', ['10.10.10.206', '127.0.0.1', 'stream.example.org']),
                       ('Stream.Example.ORG:10.10.10.206', ['10.10.10.206', '127.0.0.1', 'stream.example.org']),
-                      ('', ['10.10.10.206', '127.0.0.1']),                      # no local MediaMTX / remote CloudTAK
+                      ('', ['10.10.10.206', '127.0.0.1']),                      # no pin, and no remote name
                       ('bad host;rm:10.10.10.206', ['10.10.10.206', '127.0.0.1']),   # not a host name: left out
                       ('nodots:10.10.10.206', ['10.10.10.206', '127.0.0.1'])):
         ns = {'_cloudtak_caddy_bind_ip': lambda s: '10.10.10.206', 'load_settings': lambda: {},
@@ -286,6 +286,63 @@ def test_hosts_include_this_boxs_stream_name_when_the_media_container_pins_it():
           '_cloudtak_stream_host_pin': boom}
     exec(_func('_cloudtak_media_allow_hosts'), ns)
     assert ns['_cloudtak_media_allow_hosts']({}) == ['10.10.10.206', '127.0.0.1']
+
+
+def _stream_name_ns(mode='remote', mediamtx=True, domain='stream.example.org', fqdn='example.org', pin=''):
+    """The remote stream-name helper and the hosts function, with the box facts faked."""
+    class _Os:
+        class path:
+            @staticmethod
+            def exists(p):
+                return mediamtx and p == '/usr/local/bin/mediamtx'
+    ns = {'os': _Os, '_get_cloudtak_deployment_config': lambda s: {'target_mode': mode},
+          '_get_service_domain': lambda s, key: domain if key == 'mediamtx' else '',
+          '_cloudtak_caddy_bind_ip': lambda s: '10.10.10.204',
+          'load_settings': lambda: {'fqdn': fqdn},
+          '_cloudtak_stream_host_pin': lambda s: pin}
+    exec(_func('_cloudtak_stream_allow_name'), ns)
+    exec(_func('_cloudtak_media_allow_hosts'), ns)
+    return ns
+
+
+def test_remote_cloudtak_allows_the_consoles_stream_name():
+    """ops #1523, run fi-20261228-201510 (`--extra remote --remote-cloudtak`): the remote media container pulls
+    rtsp://stream.<fqdn>:8554 and the name resolves to the console's private address. media-infra v9.19.0
+    compares the NAME with the list, so the list needs the name, not only the console address."""
+    ns = _stream_name_ns()
+    s = {'fqdn': 'example.org'}
+    assert ns['_cloudtak_stream_allow_name'](s) == 'stream.example.org'
+    assert ns['_cloudtak_media_allow_hosts'](s) == ['10.10.10.204', '127.0.0.1', 'stream.example.org']
+    # a custom stream domain and capitals: the list holds the lower-case name
+    ns = _stream_name_ns(domain='Video.Example.ORG')
+    assert ns['_cloudtak_media_allow_hosts']({'fqdn': 'example.org'})[-1] == 'video.example.org'
+
+
+def test_stream_name_is_left_out_when_there_is_nothing_to_name():
+    s = {'fqdn': 'example.org'}
+    # a local CloudTAK: the pin gives the name, the remote helper must stay out of the way
+    ns = _stream_name_ns(mode='local')
+    assert ns['_cloudtak_stream_allow_name'](s) == ''
+    assert ns['_cloudtak_media_allow_hosts'](s) == ['10.10.10.204', '127.0.0.1']
+    ns = _stream_name_ns(mode='local', pin='stream.example.org:10.10.10.204')
+    assert ns['_cloudtak_media_allow_hosts'](s) == ['10.10.10.204', '127.0.0.1', 'stream.example.org']
+    # no MediaMTX on the console: no name to pull from
+    assert _stream_name_ns(mediamtx=False)['_cloudtak_stream_allow_name'](s) == ''
+    # no domain
+    assert _stream_name_ns(domain='')['_cloudtak_stream_allow_name'](s) == ''
+    assert _stream_name_ns()['_cloudtak_stream_allow_name']({}) == ''
+    # a name that is not a host name is dropped by the hosts function
+    ns = _stream_name_ns(domain='bad host;rm.example.org')
+    assert ns['_cloudtak_media_allow_hosts'](s) == ['10.10.10.204', '127.0.0.1']
+
+
+def test_a_settings_error_on_the_remote_name_never_stops_the_list():
+    def boom(s):
+        raise RuntimeError('settings unreadable')
+    ns = _stream_name_ns()
+    ns['_get_cloudtak_deployment_config'] = boom
+    assert ns['_cloudtak_stream_allow_name']({'fqdn': 'example.org'}) == ''
+    assert ns['_cloudtak_media_allow_hosts']({'fqdn': 'example.org'}) == ['10.10.10.204', '127.0.0.1']
 
 
 def test_heal_holds_a_lock():
@@ -327,6 +384,19 @@ def test_runs_after_the_stream_name_pin_is_made_by_the_mediamtx_link():
     assert guard < refresh and '_hands_off_skip' in body[guard:refresh]
     # a failure of the heal never stops the MediaMTX link
     assert 'allow-list skipped (non-fatal)' in body
+
+
+def test_a_remote_cloudtak_gets_the_allow_list_again_when_the_mediamtx_link_converges():
+    """ops #1523: on a fresh install the remote CloudTAK is deployed before MediaMTX exists, so its first
+    list has no stream name. The MediaMTX link converge writes it again once MediaMTX is installed."""
+    body = _func('_mediamtx_converge_cloudtak_read')
+    assert 'elif (remote_mode and probe' in body, 'no remote-mode branch that writes the allow list'
+    start = body.index('elif (remote_mode and probe')
+    branch = body[start:body.index("cfg_path = '/usr/local/etc/mediamtx.yml'")]
+    assert "os.path.exists('/usr/local/bin/mediamtx')" in branch
+    assert "_hands_off_skip('cloudtak'" in branch
+    assert "_cloudtak_media_allow_heal(plog=_log, remote_cfg=cfg.get('remote'), wait=False)" in branch
+    assert 'Remote CloudTAK video allow-list skipped (non-fatal)' in branch
 
 
 def test_the_setting_is_written_through_the_config_api_with_only_this_key():
