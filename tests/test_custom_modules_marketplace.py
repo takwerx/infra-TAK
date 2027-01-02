@@ -26,6 +26,8 @@ import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / 'tests'))
+import app_ns  # noqa: E402
 from modules import custom_modules as cm  # noqa: E402
 
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
@@ -712,6 +714,7 @@ def console(tmp_path, monkeypatch):
           '_caddy_reload_checked': lambda **k: (True, ''),
           '_require_admin_password': lambda data=None: None if (data or flask.request.get_json() or {}).get(
               'password') == 'pw' else (flask.jsonify({'success': False, 'error': 'Invalid admin password'}), 403)}
+    app_ns.load(ns=ns)      # a helper the block calls is found in app.py; the stubs above win (ops #2816)
     exec(compile(_block(), 'app.py:custom-modules', 'exec'), ns)
     ns['_cm_listening_ports'] = lambda: {}
     ns.update({'_seen': seen, '_client': app.test_client(), '_sha1': sha1, '_sha2': sha2, '_cfg': cfg})
