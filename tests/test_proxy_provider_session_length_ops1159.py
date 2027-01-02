@@ -64,7 +64,22 @@ def test_every_provider_write_names_the_real_field():
             bodies += 1
             assert "'access_token_validity'" in window, (
                 'a provider body near offset %d has no access_token_validity' % m.start())
-    assert bodies >= 11, f'expected the known provider write sites, found {bodies}'
+    # ops #2925: the Node-RED, WebODM, TVR and Fed Hub bodies now go through
+    # _ak_ensure_forward_auth_app, so the POST is no longer within 1500 characters of
+    # the body and they drop out of this count. Each still carries the field (see the
+    # next test). 13 on dev, 11 after #2924, 7 now.
+    assert bodies >= 7, f'expected the known provider write sites, found {bodies}'
+
+
+def test_forward_auth_module_bodies_carry_the_real_field():
+    """ops #2925: the four module functions that hand their provider body to
+    _ak_ensure_forward_auth_app each name access_token_validity in that body."""
+    for fn in ('_ensure_authentik_nodered_app', '_ensure_authentik_webodm_app',
+               '_ensure_authentik_tvr_app', '_ensure_authentik_fedhub_proxy_app'):
+        start = APP.index('def %s(' % fn)
+        end = APP.index('\ndef ', start + 1)
+        body = APP[start:end]
+        assert "'mode': 'forward_single'" in body and "'access_token_validity'" in body, fn
 
 
 def test_the_sign_in_length_is_24_hours():

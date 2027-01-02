@@ -301,8 +301,8 @@ LEGIT = [
     ['chmod', '600', '/opt/tak/certs/cert-metadata.sh'],
     ['chmod', '750', '/var/log/takwerx-broker'],
     ['chmod', '0644', '/var/log/caddy/takportal-access.log'],
-    ['chmod', 'g+rwX', '/opt/tak/x'],
-    ['chmod', '1777', '/opt/tak/x'],
+    ['chmod', 'g+rwX', '/opt/tak/certs/files/x'],
+    ['chmod', '1777', '/opt/tak/certs/files/x'],
     ['install', '-m', '644', '/tmp/nr_ctx_global.json', '/opt/tak/nodered-ctx-backup.json'],
     # ops #2548: the snapshot holds the Skydio token: installed 600, read back through the broker
     ['install', '-m', '600', '/tmp/nr_ctx_global.json', '/opt/tak/nodered-ctx-backup.json'],
@@ -310,7 +310,7 @@ LEGIT = [
     ['install', '-o', 'tak', '-g', 'tak', '-m', '640', '/tmp/takserver-le.jks',
      '/opt/tak/certs/files/takserver-le.jks'],
     ['cp', '-p', '/opt/tak/certs/files/ca.pem', '/opt/tak/certs/files/ca.pem.w1hold'],
-    ['cp', '--preserve=mode,ownership', '/opt/tak/a', '/opt/tak/b'],
+    ['cp', '--preserve=mode,ownership', '/opt/tak/certs/files/a', '/opt/tak/certs/files/b'],
     ['mkdir', '-p', '/var/lib/takguard'],
 ]
 
@@ -598,7 +598,7 @@ def test_coreutils_flag_escape_is_denied(argv):
     ['rm', '-rf', '/var/lib/takguard/x'],
     ['mv', '-f', '/var/log/a', '/var/log/b'],
     ['cp', '-p', '/opt/tak/certs/files/a.p12', '/opt/tak/certs/files/b.p12'],
-    ['cp', '-rp', '/opt/tak/certs/files', '/opt/tak/certs/files2'],
+    ['cp', '-rp', '/opt/tak/certs/files', '/opt/tak/snapshots/x/files'],
     ['cp', '-a', '/var/lib/caddy/x', '/var/lib/caddy/y'],
     ['install', '-D', '-m', '0644', '/tmp/x', '/usr/local/etc/mediamtx.yml'],
     ['install', '-o', 'root', '-g', 'root', '-m', '0644', '/tmp/x', '/etc/caddy/Caddyfile'],

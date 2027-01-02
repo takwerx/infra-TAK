@@ -18,7 +18,7 @@
 {% block content %}<div class="main">
 
 <div style="display:flex;align-items:center;gap:16px;margin-bottom:28px;padding-bottom:20px;border-bottom:1px solid var(--border)">
-  <span style="font-size:34px">&#128251;</span>
+  <img src="/static/logos/meshrelay-logo.png" alt="" style="width:44px;height:44px;object-fit:contain">
   <div>
     <div class="mono" style="font-size:20px;font-weight:700;color:var(--text-primary);letter-spacing:.04em">MESHRELAY</div>
     <div style="font-size:12px;color:var(--text-dim);margin-top:4px">Push-to-talk relay for the MeshRelay phone app</div>
@@ -54,7 +54,7 @@
     {% if mr_channel.state == 'testing' %}<br><span style="color:var(--text-dim)">Available:</span> <b class="mono" id="mrAvailable">{{ mr_channel.available_tag }}</b> <span style="color:var(--yellow)">&mdash; not tested yet. takwerx has not tested this release.</span>{% endif %}
     {% if mr_channel.on_unvetted %}<br><span style="color:var(--yellow)">This server runs a version newer than the one takwerx tested. Update keeps it and will not move it back.</span>{% endif %}
   </p>
-  {% if mr_url %}<div class="url-box" style="margin-top:14px">{{ mr_url }}/</div>{% endif %}
+  {% if mr_url %}<div class="url-box" style="margin-top:14px">{% if mr_url.startswith(('https://', 'http://')) %}<a href="{{ mr_url|e }}/" target="_blank" rel="noopener noreferrer" style="color:var(--cyan);text-decoration:none">{{ mr_url|e }}/</a>{% else %}{{ mr_url|e }}/{% endif %}</div>{% endif %}
   <p style="font-size:12px;color:var(--text-dim);margin-top:10px">Phones connect to this server's address on UDP {{ mr_ptt_port }}.</p>
   {% if mr_directory %}<p style="font-size:12px;color:var(--text-dim);margin-top:6px" id="mrDirectory">Directory connection: {{ mr_directory }}</p>{% endif %}
   <div class="row">
@@ -66,6 +66,30 @@
     <button class="btn btn-secondary" onclick="act('rollback')">Roll back</button>
   </div>
 </div>
+
+{% if mr_guest %}
+<div class="card" id="mrGuestCard">
+  <div class="card-title">Web guests</div>
+  <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);cursor:pointer">
+    <input type="checkbox" id="mrGuest" onchange="setGuest(this)" {% if mr_guest.on %}checked{% endif %} {% if not mr_guest.can_change %}disabled{% endif %}>
+    <span>Open the guest page</span>
+  </label>
+  <p style="font-size:12px;color:var(--text-dim);line-height:1.6;margin-top:8px">Lets people with a guest event's code open the guest page without the sign-on. Off: the page stays behind the sign-on.</p>
+  <p style="font-size:12px;color:var(--text-secondary);line-height:1.6;margin-top:6px" id="mrGuestMsg">{{ mr_guest.line }}</p>
+</div>
+{% endif %}
+
+{% if mr_cloudtak %}
+<div class="card" id="mrCloudtakCard">
+  <div class="card-title">CloudTAK</div>
+  <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);cursor:pointer">
+    <input type="checkbox" id="mrCloudtak" onchange="setCloudtak(this)" {% if mr_cloudtak.on %}checked{% endif %} {% if not mr_cloudtak.can_change %}disabled{% endif %}>
+    <span>Show MeshRelay inside CloudTAK</span>
+  </label>
+  <p style="font-size:12px;color:var(--text-dim);line-height:1.6;margin-top:8px">For the MeshRelay plugin for CloudTAK (RyanR3's MeshRelayCloudTAK, uploaded in CloudTAK Admin). This lets CloudTAK open a connection to MeshRelay, and lets MeshRelay answer a page that CloudTAK shows. CloudTAK restarts for about a minute. MeshRelay restarts for a few seconds, and radio stops for that time. Off: nothing is shared.</p>
+  <p style="font-size:12px;color:var(--text-secondary);line-height:1.6;margin-top:6px" id="mrCloudtakMsg">{{ mr_cloudtak.line }}</p>
+</div>
+{% endif %}
 
 {% if mr_first_password %}
 <div class="card">
@@ -125,6 +149,26 @@ async function installUnvetted(){
   const d = await (await fetch('/api/meshrelay/install-unvetted', {method:'POST', headers:J, body:JSON.stringify({tag: MR_AVAILABLE, password: pw})})).json().catch(()=>({}));
   if(d && d.error) alert(d.error);
   setTimeout(()=>location.reload(), 800);
+}
+async function setGuest(box){
+  const want = box.checked, msg = document.getElementById('mrGuestMsg');
+  box.disabled = true; msg.style.color = ''; msg.textContent = 'Saving…';
+  let d = {};
+  try { d = await (await fetch('/api/meshrelay/guest-page', {method:'POST', headers:J, body:JSON.stringify({on: want})})).json(); } catch(e) {}
+  if(d.success){ location.reload(); return; }
+  box.checked = typeof d.on === 'boolean' ? d.on : !want;
+  box.disabled = false;
+  msg.style.color = 'var(--red)'; msg.textContent = d.error || 'No answer from the console. Reload this page to see the setting.';
+}
+async function setCloudtak(box){
+  const want = box.checked, msg = document.getElementById('mrCloudtakMsg');
+  box.disabled = true; msg.style.color = ''; msg.textContent = 'Working. CloudTAK restarts. This takes about a minute. Do not close this page.';
+  let d = {};
+  try { d = await (await fetch('/api/meshrelay/cloudtak', {method:'POST', headers:J, body:JSON.stringify({on: want})})).json(); } catch(e) {}
+  if(d.success){ location.reload(); return; }
+  box.checked = typeof d.on === 'boolean' ? d.on : !want;
+  box.disabled = false;
+  msg.style.color = 'var(--red)'; msg.textContent = d.error || 'No answer from the console. Reload this page to see the setting.';
 }
 async function forgetPw(){
   await fetch('/api/meshrelay/forget-password', {method:'POST', headers:J, body:'{}'});

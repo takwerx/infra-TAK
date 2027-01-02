@@ -41,7 +41,7 @@ NORMAL = {'subscriptionUid': 'tls:2', 'username': 'admin', 'clientUid': '', 'ipA
 
 def _client(uid, **kw):
     r = {'subscriptionUid': 'tls:9', 'username': 'u1', 'clientUid': uid, 'takClient': 'ATAK-CIV',
-         'takVersion': '5.4.0.1', 'ipAddress': '47.153.3.83',
+         'takVersion': '5.4.0.1', 'ipAddress': '203.0.113.83',
          'groups': [{'name': 'OPS', 'direction': 'IN'}]}
     r.update(kw)
     return r
@@ -63,7 +63,7 @@ def box(tmp_path):
     (stubs / 'ss').write_text(
         '#!/bin/sh\ncase "$*" in\n'
         '  *-ltn*) echo "State Recv-Q Send-Q Local Peer"; echo "LISTEN 0 4096 *:8089 *:*" ;;\n'
-        '  *) echo "Recv-Q Send-Q Local Peer"; echo "0 0 10.0.0.5:8089 47.153.3.83:49844" ;;\nesac\n')
+        '  *) echo "Recv-Q Send-Q Local Peer"; echo "0 0 10.0.0.5:8089 203.0.113.83:49844" ;;\nesac\n')
     (stubs / 'systemctl').write_text('#!/bin/sh\necho 1000000\n')
     (stubs / 'logger').write_text('#!/bin/sh\nexit 0\n')
     for f in stubs.iterdir():
@@ -115,7 +115,7 @@ def test_takclient_with_tabs_stays_one_field(box):
     box([NORMAL, _client('ANDROID-1', takClient='c\tv\t1\t999\ta[$(>marker2)]')])
     assert not (box.tmp / 'marker2').exists()
     line = _check_line(box.log())
-    assert 'top_uid=ANDROID-1/1 ' in line and 'top_ip=47.153.3.83/1 sockets/1 uids' in line
+    assert 'top_uid=ANDROID-1/1 ' in line and 'top_ip=203.0.113.83/1 sockets/1 uids' in line
 
 
 def test_shell_side_fails_closed_on_a_non_number_from_the_helper(box):

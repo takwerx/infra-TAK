@@ -83,7 +83,8 @@ def _ns(disk, cfg):
          'load_settings': lambda: {}, '_get_tak_deployment_config': lambda s: cfg,
          '_read_priv': disk.read, '_write_priv': disk.write, '_makedirs_priv': disk.makedirs,
          '_sudo_wrap': lambda a: a, 'print': lambda *a, **k: None,
-         'subprocess': types.SimpleNamespace(run=disk.run)}
+         'subprocess': types.SimpleNamespace(run=disk.run),
+         'CONFIG_DIR': str(REPO / 'tests' / 'no-such-config')}  # ops #2976: no saved link choice
     for fn in ('_ensure_db_tls_rootcert', '_coreconfig_db_tls_converge'):
         src = _cut(fn)
         assert src, fn

@@ -1707,6 +1707,9 @@ function initTakDeployModeUI(rootEl){
       '</div>',
       '</details>',
       '<div class="form-field" style="margin-bottom:12px"><label>App User Password</label><div style="position:relative"><input type="password" id="edb_password" placeholder="DB user password (leave blank to auto-generate)" autocomplete="off" style="width:100%;padding:8px 48px 8px 12px;background:#0a0e1a;border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-family:\'JetBrains Mono\',monospace;font-size:12px"><button type="button" id="edb-password-toggle" onclick="toggleSinglePassword(\'edb_password\',\'edb-password-toggle\')" style="position:absolute;right:10px;top:50%;transform:translateY(-50%);background:none;border:none;color:var(--text-dim);cursor:pointer;font-size:12px;font-family:JetBrains Mono,monospace">show</button></div></div>',
+      '<div class="form-field" style="margin-bottom:12px"><label>Database TLS</label><select id="edb_sslmode" onchange="var b=document.getElementById(\'edb_ca_box\');if(b)b.style.display=this.value===\'verify-full\'?\'block\':\'none\'" style="width:100%;padding:8px 12px;background:#0a0e1a;border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-size:12px"><option value="">Provider default (encrypted if the server offers it)</option><option value="verify-full">Check certificate and name (verify-full)</option></select></div>',
+      '<div id="edb_ca_box" style="display:none;margin-bottom:12px"><div class="form-field"><label>Provider CA certificate (PEM)</label><textarea id="edb_ssl_root_cert_pem" rows="5" placeholder="-----BEGIN CERTIFICATE-----" spellcheck="false" autocomplete="off" style="width:100%;padding:8px 12px;background:#0a0e1a;border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-family:\'JetBrains Mono\',monospace;font-size:11px"></textarea></div>',
+      '<p style="margin:4px 0 0;font-size:11px;color:var(--text-dim)">Paste the CA bundle of your provider. AWS RDS: the global bundle (truststore.pki.rds.amazonaws.com/global/global-bundle.pem). Azure: the DigiCert and Microsoft root CAs listed in the Azure Database TLS guide. Certificates only, never a private key. The endpoint must be the name on the server certificate: an IP address works only if the certificate has that IP. Test Connection checks this before Deploy. The setting applies at the next Deploy or TAK Server update.</p></div>',
       '<div style="margin:14px 0 10px;padding:12px;background:rgba(99,102,241,0.06);border:1px solid rgba(99,102,241,0.2);border-radius:8px">',
       '<div style="font-size:11px;color:var(--text-dim);margin-bottom:8px;text-transform:uppercase;letter-spacing:0.5px;font-weight:600">Provision Database — Admin Credentials</div>',
       '<div style="font-size:11px;color:var(--text-dim);margin-bottom:10px">Used once to create the app user and grant permissions. Not stored.</div>',
@@ -1777,7 +1780,8 @@ function validateUploadsForMode(){
   }
   // single_server and external_db both require the full combined package
   if(hasOnlySplitPackages()||pkg.some(function(p){return packageHasCore(p.filename)||packageHasDatabase(p.filename);})){
-    var modeLabel=(mode==='external_db')?'External DB':'One Server';
+    var modeLabel=(mode==='external_db')?'External DB':'One Server',archEl=document.getElementById('upload-area');
+    if(archEl&&archEl.getAttribute('data-arch')==='arm64')return{ok:false,message:'Upload the takserver-docker .zip from tak.gov. Core and database packages do not work on ARM64.'};
     return{ok:false,message:'You chose '+modeLabel+' but uploaded split packages (core and/or database). Upload the single combined takserver .deb/.rpm instead. Or switch to Split Server.'};
   }
   return{ok:true};
@@ -1797,7 +1801,7 @@ function updateUploadHint(){
     var html;
     if(isArm){
       // arm64 has no native TAK package — always the official Docker bundle.
-      html='<strong style="color:var(--text-secondary)">arm64 — container deploy:</strong><br>Required: <span style="color:var(--cyan)">takserver-docker-X.X-RELEASE-XX.zip</span> (official Docker bundle from tak.gov)<br><span style="color:var(--text-dim);font-size:11px">arm64 runs TAK Server in a container — .deb/.rpm are amd64-only. One Server only.</span>'+line2;
+      html='<strong style="color:var(--text-secondary)">Single server. Upload the takserver-docker .zip from tak.gov.</strong><br>Required: <span style="color:var(--cyan)">takserver-docker-X.X-RELEASE-XX.zip</span><br><span style="color:var(--text-dim);font-size:11px">Optional: .key</span>'+line2;
     }else if(mode==='two_server'){
       if(ubuntu)html='<strong style="color:var(--text-secondary)">Split server (Ubuntu) — from tak.gov:</strong><br>Required: <span style="color:var(--cyan)">takserver-database_X.X_all.deb</span> and <span style="color:var(--cyan)">takserver-core_X.X_all.deb</span><br>Optional: <span style="color:var(--text-secondary)">deb_policy.pol</span> + <span style="color:var(--text-secondary)">takserver-public-gpg.key</span>'+line2;
       else if(rocky)html='<strong style="color:var(--text-secondary)">Split server (Rocky/RHEL) — from tak.gov:</strong><br>Required: <span style="color:var(--cyan)">takserver-database</span> and <span style="color:var(--cyan)">takserver-core</span> .rpm<br>Optional: <span style="color:var(--text-secondary)">takserver-public-gpg.key</span>'+line2;
@@ -1887,7 +1891,9 @@ function collectTakDeploymentConfigFromForm(){
         port:parseInt((document.getElementById('edb_port')||{}).value||'5432',10),
         name:(document.getElementById('edb_name')||{}).value||'cot',
         user:(document.getElementById('edb_user')||{}).value||'martiuser',
-        password:(document.getElementById('edb_password')||{}).value||''
+        password:(document.getElementById('edb_password')||{}).value||'',
+        sslmode:(document.getElementById('edb_sslmode')||{}).value||'',
+        ssl_root_cert_pem:(document.getElementById('edb_ssl_root_cert_pem')||{}).value||''
       }
     };
 }
@@ -1931,6 +1937,10 @@ function populateTakDeploymentConfigForm(cfg){
     set('edb_name',edb.name||'cot');
     set('edb_user',edb.user||'martiuser');
     set('edb_password',edb.password);
+    set('edb_sslmode',edb.sslmode||'');
+    set('edb_ssl_root_cert_pem',edb.ssl_root_cert_pem||'');
+    var caBox=document.getElementById('edb_ca_box');
+    if(caBox){caBox.style.display=(edb.sslmode==='verify-full')?'block':'none';}
     toggleTwoServerAuthInputs('one');
     toggleTwoServerAuthInputs('two');
     toggleServerTwoLocal();
@@ -2042,6 +2052,7 @@ async function openTakDbFirewall(){
       var cfg=collectTakDeploymentConfigFromForm();
       var r=await fetch('/api/takserver/two-server/open-db-firewall',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config:cfg})});
       var d=await r.json();
+      if(window.linksReload)window.linksReload();
       if(!d.success)throw new Error(d.error||'Failed');
       if(msg){msg.textContent='✓ '+(d.message||'Server One ready');msg.style.color='var(--green)';}
       return d;
@@ -2135,6 +2146,7 @@ async function deployTakServerOne(){
       var cfg=collectTakDeploymentConfigFromForm();
       var r=await fetch('/api/takserver/two-server/deploy-server-one',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config:cfg})});
       var d=await r.json();
+      if(window.linksReload)window.linksReload();
       if(!d.success)throw new Error(d.error||'Deploy failed');
       if(d.db_password_captured){
         if(msg){msg.textContent='✓ Server One ready. DB password captured automatically. Move to step 5 (Deploy Server Two).';msg.style.color='var(--green)';}
@@ -2248,6 +2260,12 @@ function isUpgradeTwoServerMode(){
   var input=document.getElementById('upgrade-file-input');
   return input&&input.hasAttribute('multiple');
 }
+// Split pair: the database package follows the OS of Server One, which can differ from this server.
+function isUpgradeFileTypeOk(name,ext){
+  var n=(name||'').toLowerCase();
+  if(n.endsWith(ext))return true;
+  return ext!=='.zip'&&isUpgradeTwoServerMode()&&n.indexOf('database')!==-1&&(n.endsWith('.deb')||n.endsWith('.rpm'));
+}
 function updateUpgradeFileReady(){
   var twoServer=isUpgradeTwoServerMode();
   if(twoServer){
@@ -2288,7 +2306,7 @@ function uploadUpgradeDeb(file){
   var _isCtr=document.body&&document.body.getAttribute('data-tak-container')==='true';
   var _nativeExt=(document.body&&document.body.getAttribute('data-tak-native-ext'))||'.deb';
   var _ext=_isCtr?'.zip':_nativeExt;
-  if(!file||!file.name.toLowerCase().endsWith(_ext)){var m=document.getElementById('tak-update-msg');if(m){m.textContent=_isCtr?'Select the takserver-docker-*.zip bundle.':('Select a '+_ext+' file.');m.style.color='var(--red)';}return;}
+  if(!file||!isUpgradeFileTypeOk(file.name,_ext)){var m=document.getElementById('tak-update-msg');if(m){m.textContent=_isCtr?'Select the takserver-docker-*.zip bundle.':('Select a '+_ext+' file.');m.style.color='var(--red)';}return;}
   var n=file.name.toLowerCase();
   if(_isCtr){
     if(n.indexOf('docker')===-1){var m=document.getElementById('tak-update-msg');if(m){m.textContent='Upload the official takserver-docker-*.zip bundle (container upgrade).';m.style.color='var(--red)';}return;}
@@ -2366,7 +2384,7 @@ function loadExistingUpgradeFiles(){
     var twoServer=isUpgradeTwoServerMode();
     var _rIsCtr=document.body&&document.body.getAttribute('data-tak-container')==='true';
     var _rExt=_rIsCtr?'.zip':((document.body&&document.body.getAttribute('data-tak-native-ext'))||'.deb');
-    var pkgs=(d.packages||[]).filter(function(p){var n=(p.filename||'').toLowerCase();if(!n.endsWith(_rExt))return false;if(twoServer)return n.indexOf('core')!==-1||n.indexOf('database')!==-1;return n.indexOf('core')===-1&&n.indexOf('database')===-1;});
+    var pkgs=(d.packages||[]).filter(function(p){var n=(p.filename||'').toLowerCase();if(!isUpgradeFileTypeOk(n,_rExt))return false;if(twoServer)return n.indexOf('core')!==-1||n.indexOf('database')!==-1;return n.indexOf('core')===-1&&n.indexOf('database')===-1;});
     if(pkgs.length===0)return;
     upgradeUploadedPackages=pkgs.slice();
     var ua=document.getElementById('upgrade-upload-area');if(ua){ua.style.maxHeight='80px';ua.style.padding='16px';}

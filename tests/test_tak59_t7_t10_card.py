@@ -208,6 +208,23 @@ def test_a_rhel_two_server_pair_reads_its_rpm_files(tmp_path):
     assert _state(tmp_path / 'old', '5.8-RELEASE104', [], mode='two_server', family='rhel') is None
 
 
+@pytest.mark.parametrize('family,core_ext,db_name', [
+    ('debian', 'deb', 'takserver-database-5.9-RELEASE24.noarch.rpm'),
+    ('rhel', 'rpm', DB59),
+])
+def test_a_mixed_os_pair_gets_its_card(tmp_path, family, core_ext, db_name):
+    # ops #2940: Server One runs the other OS, so the database file is the other package type.
+    core = {'deb': CORE59, 'rpm': 'takserver-core-5.9-RELEASE24.noarch.rpm'}[core_ext]
+    _stamp(tmp_path, [(core, 2000), (db_name, 2100)])
+    st = _state(tmp_path, '5.8-RELEASE104', [], mode='two_server', family=family)
+    assert st and st['kind'] == 'upgrade' and st['staged'] == core
+
+
+def test_a_mixed_os_pair_is_not_offered_59_on_a_58_database_file(tmp_path):
+    _stamp(tmp_path, [('takserver-database-5.8-RELEASE104.noarch.rpm', 1000), (CORE59, 2000)])
+    assert _state(tmp_path, '5.8-RELEASE104', [], mode='two_server') is None
+
+
 def test_update_now_never_offers_59_by_itself():
     # the card is only data; nothing in it starts a run, and the upgrade route asks the admin password
     body = _seg('takserver_59_upgrade')
@@ -365,11 +382,14 @@ def test_rollback_order_is_java_17_then_stop_then_older_package_then_pin_then_th
     rl = []
     ns = _ns(VER + ['run_takserver_59_rollback'], _TAK59=(5, 9), UPLOAD_DIR=str(tmp_path), _rollback_log=rl,
              _rollback_status={}, datetime=__import__('datetime').datetime, print=lambda *a, **k: None,
+             _tak_precheck_coreconfig=lambda *a, **k: True,   # ops #2776: has its own tests
              _tak_ensure_java_major=lambda m, say: (calls.append('java%d' % m) or True),
              _tak59_systemctl=lambda a: calls.append(a) or types.SimpleNamespace(returncode=0),
              _tak59_install_older_package=lambda p, plog: (calls.append('install') or True),
              _pin_takserver_jvm=lambda plog, version=None: calls.append('pin:' + str(version)),
-             _tak_rollback=lambda label, plog: (calls.append('restore:' + label) or (True, None)))
+             _tak_rollback=lambda label, plog: (calls.append('restore:' + label) or (True, None)),
+             _validate_snapshot_label=lambda l: (True, l), SNAPSHOT_DIR=str(tmp_path),
+             _tak_rollback_external_precheck=lambda path, plog: (None, None))
     ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(join=os.path.join, isfile=os.path.isfile,
                                                                   basename=os.path.basename))
     ns['run_takserver_59_rollback']('snap-1', PKG58)
@@ -387,6 +407,23 @@ def test_rollback_touches_nothing_when_the_older_package_is_missing(tmp_path):
                                                                   basename=os.path.basename))
     ns['run_takserver_59_rollback']('snap-1', PKG58)
     assert calls == [] and ns['_rollback_status']['error'] is True
+
+
+def test_rollback_keeps_the_newer_package_when_the_managed_database_cannot_take_the_snapshot(tmp_path):
+    calls, rl = [], []
+    (tmp_path / PKG58).write_bytes(b'x')
+    ns = _ns(VER + ['run_takserver_59_rollback'], _TAK59=(5, 9), UPLOAD_DIR=str(tmp_path), _rollback_log=rl,
+             _rollback_status={}, datetime=__import__('datetime').datetime, print=lambda *a, **k: None,
+             _tak_ensure_java_major=lambda m, say: (calls.append('java') or True),
+             _tak59_systemctl=lambda a: calls.append(a),
+             _validate_snapshot_label=lambda l: (True, l), SNAPSHOT_DIR=str(tmp_path),
+             _tak_precheck_coreconfig=lambda *a, **k: True,   # ops #2776: has its own tests
+             _tak_rollback_external_precheck=lambda path, plog: (None, 'The managed database did not answer.'))
+    ns['os'] = types.SimpleNamespace(path=types.SimpleNamespace(join=os.path.join, isfile=os.path.isfile,
+                                                                  basename=os.path.basename))
+    ns['run_takserver_59_rollback']('snap-1', PKG58)
+    assert calls == [] and ns['_rollback_status']['error'] is True
+    assert any('Nothing was changed' in line for line in rl)
 
 
 def test_the_older_package_is_installed_with_the_downgrade_flag_on_each_family():

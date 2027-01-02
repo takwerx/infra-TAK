@@ -227,6 +227,7 @@ def test_the_migration_reaches_the_real_removal_script_on_server_one():
             '_resolve_core_ip': lambda s, c: '10.0.0.5',
             '_valid_core_ip': lambda ip: bool(re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', ip or '')),
             '_ssh_probe': ssh, '_redact_db_secret': lambda o, p: o,
+            '_split_db_link_encrypted': lambda *a: None,
         })
     n['run_takserver_58_two_server_migration'](
         '/tmp/takserver-core_5.8-RELEASE105_all.deb',

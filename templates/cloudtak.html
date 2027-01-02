@@ -76,6 +76,10 @@
     <p>Browser-based TAK client — in-browser map and situational awareness via TAK Server · <a id="ct-docs-link" href="https://docs.cloudtak.io/" target="_blank" rel="noopener noreferrer" style="color:var(--cyan);text-decoration:none">CloudTAK documentation ↗</a></p>
   </div>
 
+  {% if cloudtak_guard_note %}
+  <div id="ct-tak105-note" style="background:rgba(245,158,11,0.10);border:1px solid var(--yellow,#f59e0b);border-radius:12px;padding:12px 18px;margin-bottom:20px;font-size:13px;color:var(--text)">{{ cloudtak_guard_note }}</div>
+  {% endif %}
+
   {% if sec_compromised %}
   <div style="background:rgba(239,68,68,0.10);border:2px solid var(--red);border-radius:12px;padding:18px 22px;margin-bottom:20px;color:var(--red)">
     <div style="display:flex;align-items:flex-start;gap:12px">

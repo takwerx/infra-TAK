@@ -96,7 +96,7 @@ def _override(stream_pin, video_pin=''):
         '_cloudtak_takserver_host_pin': lambda s: None,   # infra-TAK #439: has its own tests
     }
     exec(compile(ast.get_source_segment(APP, _fn('_cloudtak_build_override_yml')), 'app.py', 'exec'), ns)
-    socket.gethostbyname, real = (lambda h: '3.145.217.175'), socket.gethostbyname
+    socket.gethostbyname, real = (lambda h: '203.0.113.217'), socket.gethostbyname
     try:
         return ns['_cloudtak_build_override_yml']({'fqdn': 'cloud.example.com', 'server_ip': NIC})
     finally:
@@ -107,7 +107,7 @@ def test_override_pins_the_stream_name_in_the_media_container_only():
     doc = yaml.safe_load(_override(f'stream.cloud.example.com:{NIC}', video_pin=f'video.cloud.example.com:{NIC}'))
     media = doc['services']['media']['extra_hosts']
     assert f'stream.cloud.example.com:{NIC}' in media
-    assert 'takserver.cloud.example.com:3.145.217.175' in media          # TAK Server name resolves as before
+    assert 'takserver.cloud.example.com:203.0.113.217' in media          # TAK Server name resolves as before
     for svc in ('api', 'events'):
         assert not any(h.startswith('stream.') for h in doc['services'][svc]['extra_hosts'])
     # the video pin (ops #471) stays in api only

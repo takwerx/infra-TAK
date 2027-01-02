@@ -49,9 +49,9 @@ HAS_OPENSSL = shutil.which('openssl') is not None
 
 # What Docker Hub's manifest lists said on Dec 1, 2026. A pin that moves must be a reviewed change.
 DIGESTS = {
-    'manager': 'sha256:3d0e5752ea98cb3b036530074cd9851dce6ab1fa01122e0d939226b766389a6d',
-    'indexer': 'sha256:6855bea0a883fda201cba1b9969a744d01559bb4ee05aa4703b937edee0c11e5',
-    'dashboard': 'sha256:38ad3289540e4c5d42a4e434c82299f092ae8aeb1e10bc28a472fdc268ffb752',
+    'manager': 'sha256:f7886406c49da4aa4fe3636f3e9e2d564c8b97c45e72c28d6c73f011114a2290',
+    'indexer': 'sha256:0f2510adb97bd9fb7032138728c4cb71bc296824f6f399a7fd3412ff37b5dfcf',
+    'dashboard': 'sha256:c4e3395ac49013d4d948ddbe90614927e6753462a6796c7deda393af94c3caf8',
 }
 DEFAULTS = ('admin', 'SecretPassword', 'kibanaserver', 'wazuh', 'wazuh-wui', 'MyS3cr37P450r.*-')
 
@@ -59,9 +59,9 @@ DEFAULTS = ('admin', 'SecretPassword', 'kibanaserver', 'wazuh', 'wazuh-wui', 'My
 # ── fixed constants: images, ports, no privileges ────────────────────────────────
 
 def test_the_three_images_are_pinned_by_version_and_digest():
-    assert B.WSRV_VERSION == '4.14.11'
+    assert B.WSRV_VERSION == '4.14.12'
     for k, d in DIGESTS.items():
-        assert B.WSRV_IMAGES[k].endswith(f':4.14.11@{d}')
+        assert B.WSRV_IMAGES[k].endswith(f':4.14.12@{d}')
 
 
 def _compose():
@@ -335,6 +335,11 @@ def tree(tmp_path, monkeypatch):
             else:
                 pair = argv[argv.index('-u') + 1]
                 out = '200' if pair in state['login_ok'] else '401'
+        elif argv[:2] == ['docker', 'exec'] and argv[3:] == ['cat', '/var/ossec/etc/client.keys']:
+            out = state.get('client_keys', '')                  # the manager's agent list
+        elif argv[:2] == ['docker', 'exec'] and argv[3:5] == ['/var/ossec/bin/manage_agents', '-r']:
+            state.setdefault('removed', []).append(argv[5])
+            rc = 1 if state.get('remove_fail') else 0
         elif argv[0] == 'docker' and argv[1] == 'ps':
             out = state['containers']
         elif argv[0] == 'docker' and argv[1] == 'run':          # the hash tool
@@ -513,6 +518,56 @@ def test_enrollment_opens_for_named_addresses_and_closes_with_a_new_unknown_pass
     assert 'WAZUHENR -s' not in g and '-A INFRATAK-WAZUHENR -j DROP' in g
     assert not (tree.home / 'secrets' / 'enroll-window').exists()
     assert B._do_wazuh_server({'op': 'wazuh_server', 'action': 'status'})['enroll_open'] is False
+
+
+KEYS = ('001 infratak-box 10.0.0.5 a1b2\n002 infratak-box2 any c3d4\n003 other-box 10.0.0.9 e5f6\n'
+        '004 infratak-box 10.0.0.6 0a0b\n')
+
+
+def _open_with(tree, keys=KEYS, **extra):
+    tree.state['containers'] = RUNNING
+    tree.state['client_keys'] = keys
+    req = {'op': 'wazuh_server', 'action': 'enroll_open', 'addresses': ['10.0.0.5'], **extra}
+    B._check_wazuh_server(req)
+    return B._do_wazuh_server(req)
+
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
+def test_enroll_open_removes_only_the_agent_with_that_exact_name_ops2822(tree, monkeypatch):
+    assert _install()['ok']
+    monkeypatch.setattr(B, '_wsrv_restart_manager', lambda: (True, ''))
+    r = _open_with(tree, replace_agent='infratak-box')
+    assert r['ok'] and r['old_agent'] == 'removed 2'
+    assert tree.state['removed'] == ['001', '004']              # not 002 (name starts the same), not 003
+
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
+def test_enroll_open_with_no_old_agent_or_no_name_removes_nothing_ops2822(tree, monkeypatch):
+    assert _install()['ok']
+    monkeypatch.setattr(B, '_wsrv_restart_manager', lambda: (True, ''))
+    r = _open_with(tree, replace_agent='infratak-new')
+    assert r['ok'] and r['old_agent'] == 'none' and 'removed' not in tree.state
+    r = _open_with(tree)                                          # an old module sends no name
+    assert r['ok'] and 'old_agent' not in r and 'removed' not in tree.state
+    assert _open_with(tree, keys='', replace_agent='infratak-box')['old_agent'] == 'none'   # empty list
+
+
+@pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')
+def test_enroll_open_says_so_when_the_old_agent_cannot_be_removed_ops2822(tree, monkeypatch):
+    assert _install()['ok']
+    monkeypatch.setattr(B, '_wsrv_restart_manager', lambda: (True, ''))
+    tree.state['remove_fail'] = True
+    r = _open_with(tree, replace_agent='infratak-box')
+    assert r['ok'] is False and 'infratak-box' in r['error'] and 'password' not in r
+
+
+@pytest.mark.parametrize('bad', ['', '*', 'a b', '-x', 'a;b', '../x', 'a' * 64, 5, ['x'], None, '001\n002'])
+def test_replace_agent_takes_one_plain_name_and_nothing_else_ops2822(bad):
+    with pytest.raises(B.Denied):
+        B._check_wazuh_server({'op': 'wazuh_server', 'action': 'enroll_open', 'addresses': ['10.0.0.5'],
+                               'replace_agent': bad})
+    B._check_wazuh_server({'op': 'wazuh_server', 'action': 'enroll_open', 'addresses': ['10.0.0.5'],
+                           'replace_agent': 'infratak-box_1.a'})
 
 
 @pytest.mark.skipif(not HAS_OPENSSL, reason='openssl needed')

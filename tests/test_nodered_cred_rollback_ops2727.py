@@ -44,7 +44,10 @@ import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
-APP = (REPO / 'app.py').read_text(encoding='utf-8')
+sys.path.insert(0, str(REPO / 'tests'))
+import app_ns  # noqa: E402
+
+APP =(REPO / 'app.py').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
 BROKER_PY = REPO / 'broker' / 'takwerx_broker.py'
 SCRIPT = REPO / 'scripts' / 'nodered-cred-restore.sh'
@@ -64,8 +67,7 @@ def _ns(*names, **extra):
     g = {'os': os, 're': re, 'json': json, 'subprocess': subprocess, 'time': time,
          'BASE_DIR': str(REPO)}
     g.update(extra)
-    exec('\n\n'.join(_src(n) for n in names), g)
-    return g
+    return app_ns.load(*names, ns=g)
 
 
 _CONSTS = ['_NR_CRED_RB_UNIT', '_NR_CRED_RB_SCRIPT', '_NR_CRED_RB_DIR', '_NR_CRED_RB_COPY',
@@ -649,8 +651,7 @@ def _route(prep=None, start_result='', editor_ref='', unhash=None, prep_raises=F
         '_nodered_cred_rollback_prepare': _prepare,
         '_nodered_cred_rollback_start': _start,
     }
-    parts = [_src(n) for n in _ROUTE_FUNCS + _ROUTE_ASSIGNS if n not in g]
-    exec('\n\n'.join(parts), g)
+    app_ns.load(*_ROUTE_FUNCS, *_ROUTE_ASSIGNS, ns=g)
     app = flask.Flask(__name__)
     app.add_url_rule('/api/console/rollback', view_func=g['console_rollback_api'], methods=['POST'])
     state['client'] = app.test_client()
