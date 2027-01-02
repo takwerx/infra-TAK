@@ -70893,6 +70893,7 @@ def cloudtak_deploy_api():
         cfg = _normalize_cloudtak_deployment_config(_deep_merge_dict(cfg, data.get('config')))
         settings['cloudtak_deployment'] = cfg
         save_settings(settings)
+    _cloudtak_plugin_guard_wait_watch()   # ops #3179
     with _cloudtak_deploy_lock:
         if cloudtak_deploy_status.get('running'):
             return jsonify({'error': 'Deployment already in progress'}), 409
@@ -70922,6 +70923,7 @@ def cloudtak_redeploy_api():
     if cfg != saved:
         settings['cloudtak_deployment'] = cfg
         save_settings(settings)
+    _cloudtak_plugin_guard_wait_watch()   # ops #3179
     with _cloudtak_deploy_lock:
         if cloudtak_deploy_status.get('running'):
             return jsonify({'error': 'Another operation is in progress'}), 409
@@ -70937,6 +70939,7 @@ def cloudtak_redeploy_api():
 @login_required
 def cloudtak_update_api():
     """Pull latest stable release, rebuild images, and restart. Preserves config/data."""
+    _cloudtak_plugin_guard_wait_watch()   # ops #3179
     with _cloudtak_deploy_lock:
         if cloudtak_deploy_status.get('running'):
             return jsonify({'error': 'Another operation is in progress'}), 409
@@ -72086,6 +72089,7 @@ def cloudtak_plugin_action():
     with _cloudtak_plugin_lock:
         if cloudtak_plugin_status.get('running'):
             return jsonify({'error': 'Another plugin action is already running'}), 409
+    _cloudtak_plugin_guard_wait_watch()   # ops #3179
     if _cloudtak_plugin_guard_busy():   # ops #2797
         return jsonify({'error': _cloudtak_plugin_guard_busy()}), 409
     data = request.get_json() or {}
@@ -81021,7 +81025,7 @@ _CT_PLUGIN_GUARD_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')
 # moved" and "api rebuilt". (2) An Update, Deploy, Redeploy or plugin action could start a second build while
 # the guard rebuilt. So the guard now reports itself as a running `*_status` (the restart gate reads those),
 # one guard runs at a time, and the four buttons answer 409 while it runs.
-cloudtak_plugin_guard_status = {'running': False}
+cloudtak_plugin_guard_status = {'running': False, 'phase': ''}   # phase: 'watch' (read-only) or 'repair' (ops #3179)
 _cloudtak_plugin_guard_lock = threading.Lock()
 _CT_PLUGIN_GUARD_CONTAINER_RE = re.compile(r'cloudtak-[A-Za-z0-9_.-]+')
 
@@ -81309,13 +81313,31 @@ def _cloudtak_plugin_guard_note(line):
 
 
 def _cloudtak_plugin_guard_busy():
-    """'' when no plugin guard runs, else one plain sentence for the person who pressed a button (ops #2797)."""
+    """'' when no plugin guard runs, else one plain sentence for the person who pressed a button (ops #2797).
+    ops #3179: the guard starts with a read-only watch (`phase` 'watch'). It changes nothing there, so it must not
+    say 'rebuilding'. Only `phase` 'repair' (the watch failed) may. A guard record with no phase counts as repair."""
     if not cloudtak_plugin_guard_status.get('running'):
         return ''
     since = cloudtak_plugin_guard_status.get('started')
     mins = f" (started {max(int(time.time() - since) // 60, 0)} min ago)" if since else ''
+    if cloudtak_plugin_guard_status.get('phase') == 'watch':
+        return ("The CloudTAK plugin guard is checking that the API holds" + mins + ". "
+                "It changes nothing and ends within a minute. Try again in a minute.")
     return ("The CloudTAK plugin guard is rebuilding the API" + mins + ". It can take up to 90 minutes. "
             "Wait until it ends, then try again.")
+
+
+def _cloudtak_plugin_guard_wait_watch(max_s=None, sleep=None):
+    """ops #3179: a button pressed while the guard only WATCHES (about 45 s, right after every TAK Portal job)
+    waits for the watch to end instead of being refused. Returns at once when no guard runs or when the guard
+    is in its repair phase (the button then gets the honest 'rebuilding' answer). Never waits longer than max_s.
+    Call it BEFORE taking _cloudtak_deploy_lock. Request threads only: it sleeps."""
+    max_s = CLOUDTAK_PLUGIN_GUARD_WATCH_S + 10 if max_s is None else max_s   # under the 60 s of a curl or browser call
+    sleep = time.sleep if sleep is None else sleep
+    end = time.time() + max_s
+    while (cloudtak_plugin_guard_status.get('running') and cloudtak_plugin_guard_status.get('phase') == 'watch'
+           and time.time() < end):
+        sleep(1)
 
 
 def _cloudtak_plugin_guard_run(ct_dir, plog, watch_s=None, sleep=None):
@@ -81326,10 +81348,10 @@ def _cloudtak_plugin_guard_run(ct_dir, plog, watch_s=None, sleep=None):
     if not _cloudtak_plugin_guard_lock.acquire(blocking=False):
         return {'state': 'skipped', 'plugins': [], 'detail': 'another plugin guard run is in progress'}
     try:
-        cloudtak_plugin_guard_status.update({'running': True, 'started': time.time()})
+        cloudtak_plugin_guard_status.update({'running': True, 'started': time.time(), 'phase': 'watch'})
         return _cloudtak_plugin_guard_work(ct_dir, plog, watch_s=watch_s, sleep=sleep)
     finally:
-        cloudtak_plugin_guard_status.update({'running': False, 'started': None})
+        cloudtak_plugin_guard_status.update({'running': False, 'started': None, 'phase': ''})
         _cloudtak_plugin_guard_lock.release()
 
 
@@ -81351,6 +81373,7 @@ def _cloudtak_plugin_guard_work(ct_dir, plog, watch_s=None, sleep=None):
         if ok:
             return out
         out['detail'] = why
+        cloudtak_plugin_guard_status['phase'] = 'repair'   # ops #3179: from here the guard may change things
         # Another job may still be changing the stack (and the plugin tree): let it end, then look again.
         _cloudtak_plugin_guard_wait_quiet(plog, sleep=sleep)
         rc, cid_out = _cloudtak_compose_at(ct_dir, ['ps', '-q', 'api'], timeout=60)

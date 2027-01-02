@@ -429,8 +429,12 @@ def _routes(guard_running):
     stubs['time'] = time
     if '_cloudtak_plugin_guard_busy' in app_ns.default_index().names:
         names.append('_cloudtak_plugin_guard_busy')
+    if '_cloudtak_plugin_guard_wait_watch' in app_ns.default_index().names:    # ops #3179
+        names.append('_cloudtak_plugin_guard_wait_watch')
+        stubs['CLOUDTAK_PLUGIN_GUARD_WATCH_S'] = 45
     ns = app_ns.load(*names, **stubs)
     ns.setdefault('_cloudtak_plugin_guard_busy', lambda: '')       # before the fix there is no such check
+    ns.setdefault('_cloudtak_plugin_guard_wait_watch', lambda *a, **k: None)
     return ns, started
 
 
