@@ -152,7 +152,7 @@ def _run(monkeypatch, fake, mod):
                      _get_service_domain=lambda s, n: f'{n}.{FQDN}',
                      _PROXY_SESSION_VALIDITY='hours=24', outpost=[], policies=[])
     ns['_outpost_add_providers_safe'] = lambda ak, h, pks, plog=None: ns['outpost'].append(list(pks))
-    ns['_ensure_app_access_policies'] = lambda ak, h, plog=None: ns['policies'].append(True)
+    ns['_ensure_app_access_policies'] = lambda ak, h, plog=None, only_slugs=None: ns['policies'].append(only_slugs)
     monkeypatch.setattr(urllib.request, 'urlopen', fake.urlopen)
     lines = []
     # settings=None: the functions then build the host from the fqdn and skip the WebODM OIDC part.
@@ -270,7 +270,8 @@ def test_application_on_another_provider_is_repointed_by_the_deploy(monkeypatch,
 def test_nodered_gets_its_admin_policy_only_with_an_application(monkeypatch):
     fake = FakeAuthentik()
     out, lines, ns = _run(monkeypatch, fake, 'nodered')
-    assert out is True and ns['policies'] == [True]
+    # its own application at once (ops #3130), then the all-apps pass
+    assert out is True and ns['policies'] == [('node-red',), None]
 
 
 # ── the helper keeps the TAK Portal behaviour of #2924 ───────────────────────
