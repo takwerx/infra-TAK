@@ -7441,10 +7441,17 @@ def login_required(f):
 # ---------------------------------------------------------------------------------------
 PORTAL_HOLD_SECONDS = SSO_UNCONFIRMED_MAX_SECONDS   # how long a stored portal role may stand in for a silent Authentik
 _portal_lock = threading.Lock()
-_portal_verdict_cache = {}     # username -> (verdict, [agencies], time checked)
+_portal_verdict_cache = {}     # username -> (verdict, [administered], member agency, time checked)
 _portal_store_cache = {'sig': None, 'store': None}
+_portal_directory_cache = {'rows': None, 'at': 0.0}
 _portal_write_lock = threading.Lock()
-_PORTAL_SESSION_KEYS = ('portal_user', 'portal_role', 'portal_agencies', 'portal_ok_at')
+_PORTAL_SESSION_KEYS = ('portal_user', 'portal_role', 'portal_agencies', 'portal_member',
+                        'portal_ok_at')
+# to_jsonb: a TAK Portal without one of these columns still answers.
+_PORTAL_AGENCIES_SQL = (
+    "SELECT coalesce(json_agg(json_build_object('suffix', j->>'suffix', 'name', j->>'name', "
+    "'groupPrefix', j->>'group_prefix', 'countyAbbrev', j->>'county_abbrev')), '[]'::json) "
+    "FROM (SELECT to_jsonb(a) AS j FROM agencies a) t")
 
 
 def _portal_path():
@@ -7477,14 +7484,35 @@ def _portal_enabled():
         return False
 
 
+def _portal_agency_directory():
+    """TAK Portal's agency list (read only), or None when it cannot be read. With None,
+    nobody gets an agency from their attributes and only one-word admin groups count."""
+    now = time.time()
+    with _portal_lock:
+        rows, at = _portal_directory_cache['rows'], _portal_directory_cache['at']
+    ttl = SSO_UNKNOWN_RETRY_SECONDS if rows is None else SSO_RECHECK_SECONDS
+    if 0 <= now - at < ttl:
+        return rows
+    try:
+        raw = _idp_bridge_portal_db(_PORTAL_AGENCIES_SQL)
+        if raw is None:   # a TAK Portal from before its database
+            raw = _idp_bridge_portal_file('/usr/src/app/data/agencies.json')
+        rows = _portal.clean_directory(raw)
+    except Exception:
+        rows = None
+    with _portal_lock:
+        _portal_directory_cache.update(rows=rows, at=time.time())
+    return rows
+
+
 def _sso_portal_lookup(uname):
-    """(verdict, agencies) for one Authentik user: 'admin' | 'agency_admin' | 'user' |
-    'denied' | 'unknown'. Same API and same exact-name rule as _sso_directory_lookup.
-    Never raises; no usable answer is 'unknown', which opens nothing."""
+    """(verdict, administered agencies, member agency) for one Authentik user. The verdict is
+    'admin' | 'agency_admin' | 'user' | 'denied' | 'unknown'. Same API and same exact-name rule
+    as _sso_directory_lookup. Never raises; no usable answer is 'unknown', which opens nothing."""
     try:
         ak_url, ak_headers = _sso_directory_ctx()
         if not ak_url:
-            return ('unknown', [])
+            return ('unknown', [], '')
 
         def _get(path):
             r = urllib.request.Request(f'{ak_url}/api/v3/{path}', headers=ak_headers)
@@ -7495,42 +7523,47 @@ def _sso_portal_lookup(uname):
                     % urllib.parse.quote(uname, safe=''))
         results = data.get('results') if isinstance(data, dict) else None
         if not isinstance(results, list):
-            return ('unknown', [])
+            return ('unknown', [], '')
         user = next((u for u in results
                      if isinstance(u, dict) and u.get('username') == uname), None)
         if user is None:
-            return ('denied', [])
+            return ('denied', [], '')
         if not isinstance(user.get('groups_obj'), list) and user.get('pk') is not None:
             full = _get('core/users/%s/' % int(user['pk']))
             if isinstance(full, dict) and isinstance(full.get('groups_obj'), list):
                 user = dict(user, groups_obj=full['groups_obj'])
-        return _portal.role_from_user(user)
+        verdict, agencies = _portal.role_from_user(user)
+        if verdict not in ('user', 'agency_admin'):
+            return (verdict, [], '')
+        directory = _portal_agency_directory()
+        verdict, agencies = _portal.role_from_user(user, directory)
+        return (verdict, agencies, _portal.member_agency(user.get('attributes'), directory))
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             _sso_directory_ctx(drop=True)
-        return ('unknown', [])
+        return ('unknown', [], '')
     except Exception:
-        return ('unknown', [])
+        return ('unknown', [], '')
 
 
 def _sso_portal_verdict(uname):
     """Cached _sso_portal_lookup(): a clear answer for SSO_RECHECK_SECONDS, 'unknown' for
     SSO_UNKNOWN_RETRY_SECONDS."""
     if not uname or not isinstance(uname, str):
-        return ('denied', [])
+        return ('denied', [], '')
     now = time.time()
     with _portal_lock:
         hit = _portal_verdict_cache.get(uname)
     if hit:
         ttl = SSO_UNKNOWN_RETRY_SECONDS if hit[0] == 'unknown' else SSO_RECHECK_SECONDS
-        if 0 <= now - hit[2] < ttl:
-            return (hit[0], list(hit[1]))
-    verdict, agencies = _sso_portal_lookup(uname)
+        if 0 <= now - hit[3] < ttl:
+            return (hit[0], list(hit[1]), hit[2])
+    verdict, agencies, member = _sso_portal_lookup(uname)
     with _portal_lock:
         if len(_portal_verdict_cache) > 512:
             _portal_verdict_cache.clear()
-        _portal_verdict_cache[uname] = (verdict, list(agencies), time.time())
-    return (verdict, list(agencies))
+        _portal_verdict_cache[uname] = (verdict, list(agencies), member, time.time())
+    return (verdict, list(agencies), member)
 
 
 def _portal_clear_session():
@@ -7540,7 +7573,7 @@ def _portal_clear_session():
 
 def _portal_admin_ctx():
     _portal_clear_session()
-    return {'role': 'admin', 'agencies': [], 'via': 'admin', 'fresh': True,
+    return {'role': 'admin', 'agencies': [], 'reads': [], 'via': 'admin', 'fresh': True,
             'username': session.get('authentik_username') or ''}
 
 
@@ -7548,13 +7581,21 @@ def _portal_stored_agencies():
     ag = session.get('portal_agencies')
     if not isinstance(ag, list):
         return []
-    return sorted({a for a in ag if isinstance(a, str) and _portal.AGENCY_RE.fullmatch(a)})
+    return sorted({a for a in ag if _portal.is_agency(a)})
+
+
+def _portal_user_ctx(uname, role, agencies, member, fresh):
+    """`agencies` is what the person may write to. `reads` adds the agency they belong to,
+    which never gives write access."""
+    reads = sorted(set(agencies) | ({member} if _portal.is_agency(member) else set()))
+    return {'role': role, 'agencies': list(agencies), 'reads': reads, 'username': uname,
+            'via': 'portal', 'fresh': fresh}
 
 
 def _portal_ctx_for(uname, header_seen):
     """Portal context for a person who is NOT a console admin: ask Authentik, or hold the
     stored role for up to PORTAL_HOLD_SECONDS when Authentik says nothing. None = closed."""
-    verdict, agencies = _sso_portal_verdict(uname)
+    verdict, agencies, member = _sso_portal_verdict(uname)
     now = int(time.time())
     if verdict in ('user', 'agency_admin'):
         if session.get('authenticated') and _session_made_by_sso():
@@ -7562,9 +7603,9 @@ def _portal_ctx_for(uname, header_seen):
         session['portal_user'] = uname
         session['portal_role'] = verdict
         session['portal_agencies'] = list(agencies)
+        session['portal_member'] = member
         session['portal_ok_at'] = now
-        return {'role': verdict, 'agencies': list(agencies), 'username': uname,
-                'via': 'portal', 'fresh': True}
+        return _portal_user_ctx(uname, verdict, agencies, member, True)
     if verdict == 'unknown' and session.get('portal_user') == uname:
         try:
             seen = int(session.get('portal_ok_at') or 0)
@@ -7572,8 +7613,8 @@ def _portal_ctx_for(uname, header_seen):
             seen = 0
         role = session.get('portal_role')
         if role in ('user', 'agency_admin') and 0 <= now - seen <= PORTAL_HOLD_SECONDS:
-            return {'role': role, 'agencies': _portal_stored_agencies(), 'username': uname,
-                    'via': 'portal', 'fresh': False}
+            return _portal_user_ctx(uname, role, _portal_stored_agencies(),
+                                    session.get('portal_member'), False)
     # denied, an administrator Authentik did not confirm to the console, or no answer
     _portal_clear_session()
     if header_seen:
@@ -7736,7 +7777,7 @@ def api_portal_links():
 def api_portal_announcements():
     ctx = g.portal_ctx
     return jsonify({'announcements': _portal.visible_announcements(
-        _portal_store(), ctx['agencies'], int(time.time()))})
+        _portal_store(), ctx['reads'], int(time.time()))})
 
 
 @app.route('/api/announcements', methods=['GET'])

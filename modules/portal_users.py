@@ -23,6 +23,7 @@ Authentik call, the session and the routes. This file holds:
   * which Authentik groups mean which portal role (admin / agency_admin / user),
   * the write-scope rule (who may write to which agency; the agency is NEVER taken from the
     request, only from the groups Authentik reported for the signed-in person),
+  * which agency a person belongs to (TAK Portal's user attributes; read access only),
   * the announcement checker and the text renderer (escape first; links https only;
     video links only for a short list of hosts),
   * the list of links a regular user may see (a whitelist: label, address, icon).
@@ -42,11 +43,14 @@ import urllib.parse
 
 PORTAL_VERSION = 1
 
-# Authentik names (TAK Portal's group model): authentik-<ABBR>-AgencyAdmin.
+# Authentik names (TAK Portal's group model): authentik-<ABBR>-AgencyAdmin, or
+# authentik-<COUNTY>-<ABBR>-AgencyAdmin. Only the one-word short form can be read without
+# TAK Portal's agency list; every other form is matched against that list.
 # ✅ Authentik's own admin group is "authentik Admins" (app.py: CONSOLE_SSO_ADMIN_GROUP).
 ADMIN_GROUP = 'authentik Admins'
 AGENCY_ADMIN_RE = re.compile(r'authentik-([A-Za-z0-9_]{1,24})-AgencyAdmin')
-AGENCY_RE = re.compile(r'[A-Za-z0-9_]{1,24}')
+# TAK Portal's abbreviation characters (letters, numbers, space, dash, underscore), trimmed.
+AGENCY_RE = re.compile(r'[A-Za-z0-9_-](?:[A-Za-z0-9 _-]{0,62}[A-Za-z0-9_-])?')
 
 MAX_TITLE = 120
 MAX_BODY = 4000
@@ -91,7 +95,7 @@ def _clean_store(raw):
     ag = raw.get('agencies')
     if isinstance(ag, dict):
         for abbr, blk in ag.items():
-            if (isinstance(abbr, str) and AGENCY_RE.fullmatch(abbr) and isinstance(blk, dict)
+            if (is_agency(abbr) and isinstance(blk, dict)
                     and isinstance(blk.get('announcements'), list)):
                 st['agencies'][abbr] = {'announcements': [a for a in blk['announcements']
                                                           if isinstance(a, dict)]}
@@ -130,10 +134,87 @@ def is_enabled(store):
     return isinstance(store, dict) and store.get('enabled') is True
 
 
+# ------------------------------------------------------------- agencies ----
+
+def is_agency(abbr):
+    """A usable agency abbreviation. 'global' is the everyone list, never an agency."""
+    return (isinstance(abbr, str) and AGENCY_RE.fullmatch(abbr) is not None
+            and abbr.lower() != 'global')
+
+
+def clean_directory(rows):
+    """TAK Portal's agency rows -> [{suffix, name, abbr, county}], or None when not read."""
+    if not isinstance(rows, list):
+        return None
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        suffix = str(r.get('suffix') or '').strip().lower()
+        abbr = str(r.get('groupPrefix') or '').strip() or suffix
+        if is_agency(abbr):
+            out.append({'suffix': suffix, 'name': str(r.get('name') or '').strip().lower(),
+                        'abbr': abbr, 'county': str(r.get('countyAbbrev') or '').strip()})
+    return out
+
+
+def admin_agencies(group_names, directory=None):
+    """The agencies these groups administer. This is the only source of write access.
+
+    A group name that fits two agencies (county X + abbreviation Y, and abbreviation X-Y)
+    gives neither."""
+    forms, known = {}, {}
+    for a in directory or []:
+        known[a['abbr'].lower()] = a['abbr']
+        names = ['authentik-%s-agencyadmin' % a['abbr']]
+        if a['county']:
+            names.append('authentik-%s-%s-agencyadmin' % (a['county'], a['abbr']))
+        for n in names:
+            forms.setdefault(n.lower(), set()).add(a['abbr'])
+    out = set()
+    for n in group_names:
+        hits = forms.get(n.lower())
+        if hits:
+            if len(hits) == 1:
+                out.update(hits)
+            continue
+        m = AGENCY_ADMIN_RE.fullmatch(n)
+        if m and is_agency(m.group(1)):
+            out.add(known.get(m.group(1).lower(), m.group(1)))
+    return sorted(out)
+
+
+def member_agency(attributes, directory):
+    """The abbreviation of the agency a person belongs to, or ''. Read access only.
+
+    Same order as TAK Portal's resolveAgencySuffixFromUser: attribute `agency`, then
+    `agency_name`, then `agency_abbreviation`. Its last step, a guess from the username, is
+    left out: a wrong guess would show another agency's announcements."""
+    if not isinstance(attributes, dict) or not directory:
+        return ''
+
+    def text(*keys):
+        for k in keys:
+            v = attributes.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip().lower()
+        return ''
+
+    for field, want in (('suffix', text('agency')), ('name', text('agency_name')),
+                        ('abbr', text('agency_abbreviation', 'agencyAbbreviation',
+                                      'agencyAbbr', 'agencyabbr'))):
+        if want:
+            hits = {a['abbr'] for a in directory if a[field].lower() == want}
+            if len(hits) == 1:      # two agencies with one name: neither
+                return hits.pop()
+    return ''
+
+
 # ---------------------------------------------------------------- roles ----
 
-def role_from_user(user):
+def role_from_user(user, directory=None):
     """(verdict, agencies) from one Authentik user object (core/users/ with include_groups).
+    `agencies` are the ones the person administers; `directory` is clean_directory().
 
     verdict: 'admin' | 'agency_admin' | 'user' | 'denied' | 'unknown'.
     'denied' is a clear no (not a user, deactivated, service account). 'unknown' means the
@@ -150,7 +231,7 @@ def role_from_user(user):
     names = [g.get('name') for g in groups if isinstance(g, dict) and isinstance(g.get('name'), str)]
     if ADMIN_GROUP in names:
         return 'admin', []
-    agencies = sorted({m.group(1) for m in (AGENCY_ADMIN_RE.fullmatch(n) for n in names) if m})
+    agencies = admin_agencies(names, directory)
     return ('agency_admin' if agencies else 'user'), agencies
 
 
@@ -163,11 +244,11 @@ def scope_for_write(role, agencies, requested):
     if role == 'admin':
         if requested in ('', 'global'):
             return 'global'
-        if AGENCY_RE.fullmatch(requested):
+        if is_agency(requested):
             return requested
         raise PermissionError('bad scope')
     if role == 'agency_admin':
-        owned = list(agencies or [])
+        owned = [a for a in agencies or [] if is_agency(a)]
         if requested == '' and len(owned) == 1:
             return owned[0]
         if requested in owned:
@@ -291,7 +372,7 @@ def clean_announcement(raw, now=None):
 def _block(store, scope, create=False):
     if scope == 'global':
         return store['global']
-    if not AGENCY_RE.fullmatch(scope or ''):
+    if not is_agency(scope):
         raise PortalInputError('bad_scope')
     if create:
         return store['agencies'].setdefault(scope, {'announcements': []})
@@ -357,13 +438,14 @@ def public_view(a, scope, now=None):
 
 
 def visible_announcements(store, agencies, now, include_unpublished=False):
-    """Global announcements plus those of the agencies in `agencies` (read from Authentik),
-    live now, pinned first, then newest first."""
+    """Global announcements plus those of the agencies in `agencies` (the ones the person
+    belongs to or administers), live now, pinned first, then newest first. TAK Portal treats
+    abbreviations without regard to case, so this does too."""
     out = []
     scopes = [('global', store['global'])]
-    for abbr in sorted(set(agencies or [])):
-        if abbr in store['agencies']:
-            scopes.append((abbr, store['agencies'][abbr]))
+    wanted = {a.lower() for a in agencies or [] if is_agency(a)}
+    scopes += [(abbr, blk) for abbr, blk in sorted(store['agencies'].items())
+               if abbr.lower() in wanted]
     for scope, blk in scopes:
         for a in blk.get('announcements', []):
             if include_unpublished or _live(a, now):
