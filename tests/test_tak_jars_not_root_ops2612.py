@@ -51,7 +51,7 @@ CONTAINER = 'takserver'
 
 def _ns(uid, container, run=None):
     fake_os = types.SimpleNamespace(getuid=lambda: uid, path=os.path)
-    return app_ns.load('_tak_jar_argv', '_tak_schema_upgrade_run', '_schema_manager_upgrade_sh',
+    return app_ns.load('_tak_jar_argv', '_tak_jar_prefix', '_tak_schema_upgrade_run', '_schema_manager_upgrade_sh',
                        os=fake_os, shlex=shlex, re=re, TAK_CONTAINER=CONTAINER,
                        _tak_is_container=lambda: container,
                        _sudo_wrap=lambda argv: ['broker', '--'] + argv, _broker_env_for=lambda timeout: {},
@@ -85,6 +85,21 @@ def test_a_word_stays_one_word():
     assert got[4:] == argv
     inner = _ns(0, True)['_tak_jar_argv'](argv)[-1]
     assert shlex.split(inner) == argv
+
+
+@pytest.mark.parametrize('uid', [0, 1001])
+def test_the_prefix_form_runs_the_same_native_argv(uid):
+    ns = _ns(uid, False)
+    assert ns['_tak_jar_prefix']() + UM == ns['_tak_jar_argv'](UM)
+
+
+def test_the_prefix_form_keeps_every_word_one_word_in_the_container():
+    # Real bash: the words reach the program as they are, and no word is part of the shell text.
+    head = _ns(0, True)['_tak_jar_prefix']()
+    assert head == ['docker', 'exec', CONTAINER, 'bash', '-c', 'exec "$0" "$@"']
+    words = ["a'; id #", '$(id)', 'two words', '*', '']
+    r = subprocess.run([BASH, *head[4:], 'printf', '%s\\n', *words], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and r.stdout.split('\n')[:-1] == words
 
 
 @pytest.mark.parametrize('uid,container,head', [
@@ -123,10 +138,11 @@ def test_no_bare_sudo_java():
 
 def test_every_local_tak_jar_argv_goes_through_the_helper():
     # An argv list that starts `'java', '-jar', '/opt/tak/(utils|db-utils)/...` must sit in a
-    # _tak_jar_argv(...) call (the same line), or be built as `argv = [...]` and handed to it.
+    # _tak_jar_argv(...) call or follow *_tak_jar_prefix() (the same line), or be built as
+    # `argv = [...]` and handed to the helper.
     bad = []
     for n, line in _code_lines_with(r"'java', '-jar', '/opt/tak/(utils|db-utils)/"):
-        if '_tak_jar_argv(' in line:
+        if '_tak_jar_argv(' in line or '[*_tak_jar_prefix(), ' in line:
             continue
         if re.match(r"argv = \['java', '-jar', '/opt/tak/utils/UserManager\.jar', 'certmod'\]", line):
             continue
