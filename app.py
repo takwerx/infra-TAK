@@ -3066,7 +3066,7 @@ AUTHENTIK_VETTED_RELEASE = "2026.11.1"   # ops #1742: PENDING gated T&E (do not 
 # 2026-08-14).  There is deliberately NO startup converge that moves existing boxes:
 # MediaMTX exits hard on a bad cert/config, so an unattended version move on a live
 # streaming box is a crash-loop, not a warning.
-MEDIAMTX_VETTED_RELEASE = "1.22.1"      # ops #1743: 1.22.0 → 1.22.1 (WebRTC audio reorder buffer 5 → 4, a power of two: a publisher or viewer whose audio packets arrive out of order or are lost no longer panics the server; no other change). Previous 1.22.0 — ops #1643: 1.21.4 → 1.22.0 (Location header drops control characters, open redirect #6520; HTTP requests with no Origin allowed when all origins are allowed; stricter config checks; apiAllowOrigins/metricsAllowOrigins/pprofAllowOrigins deprecated but still read, our apiAllowOrigins: [] is unchanged and silent; `readers` in /v3/paths is deprecated, still returned). Previous 1.21.4 — ops #817: 1.21.3 → 1.21.4 (RTSP-over-WebSocket messages capped at 1 MiB and an idle timeout during tunnel detection, both pre-login; passwords/tokens no longer in the debug log; API hides more secrets; exits on a fatal UDP listener error). Component check on ops #818: fresh install + editor Upgrade/Rollback on Ubuntu 22.04 and Rocky 9 SELinux, RTSP/HLS/SRT+KLV, video in CloudTAK. Previous 1.21.3 — ops #428: 1.21.1 → 1.21.3 (recording/JWT/camera fixes, Go net/quic-go advisories; now exits on a fatal listen error such as a taken port). Previous 1.21.1 — v10.2.8 W7: SECURITY — GHSA-w334-5mp5-h897 (CRITICAL, 2026-10-08): CSRF on the Control API → runOnInit command execution, fixed in 1.21.1 (plus RTMP publisher panics GHSA-7498/-5jgv, fixed 1.21.0). FRESH installs only — existing boxes are told by the upstream badge and update in the web editor. Previous 1.20.0 — v10.1.34: pinned. Validated on test6 + test12 (Ubuntu x86) in the 10.1.33 fleet check with `moq: no` neutralising the fatal QUIC listener. Rocky/ARM coverage is a 10.1.34 T&E item — nuc ran 1.19.3 and aws-arm 1.19.2 at pin time.
+MEDIAMTX_VETTED_RELEASE = "1.23.0"      # ops #2586: 1.22.1 → 1.23.0 (tested standalone on Ubuntu 22.04/24.04, Rocky 9, ARM64 and in CloudTAK video; new ui* keys default off, authHTTPExclude deprecated = warning only; needs the MediaMTX editor pin at v2.1.28 or newer so Rollback works on Rocky). Previous 1.22.1 — ops #1743: 1.22.0 → 1.22.1 (WebRTC audio reorder buffer 5 → 4, a power of two: a publisher or viewer whose audio packets arrive out of order or are lost no longer panics the server; no other change). Previous 1.22.0 — ops #1643: 1.21.4 → 1.22.0 (Location header drops control characters, open redirect #6520; HTTP requests with no Origin allowed when all origins are allowed; stricter config checks; apiAllowOrigins/metricsAllowOrigins/pprofAllowOrigins deprecated but still read, our apiAllowOrigins: [] is unchanged and silent; `readers` in /v3/paths is deprecated, still returned). Previous 1.21.4 — ops #817: 1.21.3 → 1.21.4 (RTSP-over-WebSocket messages capped at 1 MiB and an idle timeout during tunnel detection, both pre-login; passwords/tokens no longer in the debug log; API hides more secrets; exits on a fatal UDP listener error). Component check on ops #818: fresh install + editor Upgrade/Rollback on Ubuntu 22.04 and Rocky 9 SELinux, RTSP/HLS/SRT+KLV, video in CloudTAK. Previous 1.21.3 — ops #428: 1.21.1 → 1.21.3 (recording/JWT/camera fixes, Go net/quic-go advisories; now exits on a fatal listen error such as a taken port). Previous 1.21.1 — v10.2.8 W7: SECURITY — GHSA-w334-5mp5-h897 (CRITICAL, 2026-10-08): CSRF on the Control API → runOnInit command execution, fixed in 1.21.1 (plus RTMP publisher panics GHSA-7498/-5jgv, fixed 1.21.0). FRESH installs only — existing boxes are told by the upstream badge and update in the web editor. Previous 1.20.0 — v10.1.34: pinned. Validated on test6 + test12 (Ubuntu x86) in the 10.1.33 fleet check with `moq: no` neutralising the fatal QUIC listener. Rocky/ARM coverage is a 10.1.34 T&E item — nuc ran 1.19.3 and aws-arm 1.19.2 at pin time.
 # Authentik 2026.8+ refuses to start on a database more than one release family behind it
 # (upstream lifecycle/migrate.py ensure_allowed_version: "Major version skips are not
 # allowed") — server and worker crash-loop before migrations, and TAK's LDAP goes with
@@ -3334,8 +3334,8 @@ MEDIAMTX_EDITOR_PATH = "config-editor"  # subdir containing mediamtx_config_edit
 # The tag picks the release; MEDIAMTX_EDITOR_SHA is what every fetch is checked against.
 # Bump both together, only after the editor release is box-tested. tests/test_pinned_third_party_ops637.py
 # fails if either goes back to a branch name.
-MEDIAMTX_EDITOR_REF = "v2.1.26"
-MEDIAMTX_EDITOR_SHA = "f85f07827e018b9ca0b158ea7c0eb46d360483fe"  # COMMIT of tag v2.1.26 (git rev-parse v2.1.26^{commit}; v2.1.26 is an annotated tag, so rev-parse v2.1.26 gives the tag object 95508a9 and raw.githubusercontent answers 404 for it). v2.1.26 (pin ops #2199) is the latest of three: v2.1.25 tightens the editor's role checks and fixes an empty listener line and SRT passphrase saves, and v2.1.26 fixes the SRT passphrase in the test tools, checks Write Queue Size (MediaMTX refuses anything but a power of two from 64 to 4096) and moves idna to 3.21. Earlier: v2.1.24 (git rev-parse v2.1.24^{commit}; v2.1.24 is an annotated tag, so rev-parse v2.1.24 gives the tag object 1a61c58 and raw.githubusercontent answers 404 for it). v2.1.24 (T&E mediamtx-installer ops #1697, pin ops #1866) brings viewer counts that follow MediaMTX 1.22 (readerCount, with the old list as fallback; ops #1648), a quiet start after a Rollback (ops #1601), warnings for a sourceRedirect or fallback that MediaMTX 1.22 refuses, and charset-normalizer 3.5.3 (the editor rebuilds its library folder once). Earlier: v2.1.22 (git rev-parse v2.1.22^{commit}; v2.1.22 is an annotated tag, so rev-parse v2.1.22 gives the tag object 1592cd8 and raw.githubusercontent answers 404 for it). v2.1.22 (T&E mediamtx-installer ops #1429) brings the share-link viewer limits and 24 hour cap (v2.1.21), the settings file for editor address and port (ops #1501), safer rollback and a version check that survives GitHub rate limits; v2.1.17 added the share-link player start fix (ops #900/#940); v2.1.15 added hashed passwords + a random first login (ops #877)
+MEDIAMTX_EDITOR_REF = "v2.1.28"
+MEDIAMTX_EDITOR_SHA = "51e5ccc2b73e4bc15d7f667e6a2f84d422efab0e"  # COMMIT of tag v2.1.28 (ops #2586; v2.1.28 is an annotated tag, so the tag object 5fea34e gives 404 on raw.githubusercontent). v2.1.28 makes Rollback wait up to 30 tries for MediaMTX 1.22.1 to start on Rocky 9 after a fresh 1.23.0 config (mediamtx-installer#150); needed for the 1.23.0 pin. Earlier: v2.1.26 COMMIT f85f07827e018b9ca0b158ea7c0eb46d360483fe (git rev-parse v2.1.26^{commit}; v2.1.26 is an annotated tag, so rev-parse v2.1.26 gives the tag object 95508a9 and raw.githubusercontent answers 404 for it). v2.1.26 (pin ops #2199) is the latest of three: v2.1.25 tightens the editor's role checks and fixes an empty listener line and SRT passphrase saves, and v2.1.26 fixes the SRT passphrase in the test tools, checks Write Queue Size (MediaMTX refuses anything but a power of two from 64 to 4096) and moves idna to 3.21. Earlier: v2.1.24 (git rev-parse v2.1.24^{commit}; v2.1.24 is an annotated tag, so rev-parse v2.1.24 gives the tag object 1a61c58 and raw.githubusercontent answers 404 for it). v2.1.24 (T&E mediamtx-installer ops #1697, pin ops #1866) brings viewer counts that follow MediaMTX 1.22 (readerCount, with the old list as fallback; ops #1648), a quiet start after a Rollback (ops #1601), warnings for a sourceRedirect or fallback that MediaMTX 1.22 refuses, and charset-normalizer 3.5.3 (the editor rebuilds its library folder once). Earlier: v2.1.22 (git rev-parse v2.1.22^{commit}; v2.1.22 is an annotated tag, so rev-parse v2.1.22 gives the tag object 1592cd8 and raw.githubusercontent answers 404 for it). v2.1.22 (T&E mediamtx-installer ops #1429) brings the share-link viewer limits and 24 hour cap (v2.1.21), the settings file for editor address and port (ops #1501), safer rollback and a version check that survives GitHub rate limits; v2.1.17 added the share-link player start fix (ops #900/#940); v2.1.15 added hashed passwords + a random first login (ops #877)
 MEDIAMTX_EDITOR_LDAP_BRANCH = None  # LDAP behavior comes from mediamtx_ldap_overlay.py in this repo; use repo default branch
 # The local editor unit's pre-start line that runs the script below (dash: best-effort).
 _MEDIAMTX_EDITOR_PRESTART = 'ExecStartPre=-/usr/bin/python3 /opt/mediamtx-webeditor/ensure_overlay.py'
@@ -72232,6 +72232,68 @@ MEDIA_PORT_SRT=18890
 # base image is unchanged, so this upgrade does not close that scan finding.
 MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.21.0'
 MEDIA_INFRA_MULTIARCH = True
+# ops #3156: Update Now does not move CloudTAK, so a CloudTAK without that route keeps the previous
+# image until its own Update button moves it.
+MEDIA_INFRA_IMAGE_OLD_CLOUDTAK = 'ghcr.io/dfpc-coe/media-infra:v9.16.0'
+MEDIA_INFRA_MIN_CLOUDTAK = (14, 21, 12)
+CLOUDTAK_REMOTE_VERSION_KEY = 'cloudtak_remote_version'
+_CT_MEDIA_IMAGE_LINE_RE = r'(image: )ghcr\.io/dfpc-coe/media-infra:v[0-9.]+'
+
+
+def _cloudtak_media_image(settings, cloudtak_dir=None):
+    """The media-infra image for the CloudTAK checkout the override is written for: MEDIA_INFRA_IMAGE
+    only when the version is known to be new enough, since the old image works with every CloudTAK."""
+    if _get_cloudtak_deployment_config(settings).get('target_mode') == 'remote':
+        m = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', str(settings.get(CLOUDTAK_REMOTE_VERSION_KEY) or ''))
+        ver = tuple(int(x) for x in m.groups()) if m else None
+    else:
+        ver = _cloudtak_tree_version(cloudtak_dir)
+    return MEDIA_INFRA_IMAGE if ver and ver >= MEDIA_INFRA_MIN_CLOUDTAK else MEDIA_INFRA_IMAGE_OLD_CLOUDTAK
+
+
+def _cloudtak_remote_version_sync(settings, remote_cfg, plog=None):
+    """Save the CloudTAK version of the remote host's checkout, for _cloudtak_media_image. An ssh failure
+    keeps the saved one. `settings` is updated in place. Never raises."""
+    _log = plog or (lambda m: None)
+    try:
+        ok, out = _ssh_probe(remote_cfg, "grep -m1 '\"version\"' ~/CloudTAK/api/package.json", timeout=30)
+        m = re.search(r'"version":\s*"(\d+\.\d+\.\d+)', out or '') if ok else None
+        if not m:
+            _log("  ⚠ Could not read the CloudTAK version on the remote host; keeping the saved one")
+        elif settings.get(CLOUDTAK_REMOTE_VERSION_KEY) != m.group(1):
+            settings[CLOUDTAK_REMOTE_VERSION_KEY] = m.group(1)
+            fresh = load_settings()
+            fresh[CLOUDTAK_REMOTE_VERSION_KEY] = m.group(1)
+            save_settings(fresh)
+    except Exception as e:
+        _log(f"  ⚠ CloudTAK version check on the remote host did not finish (non-fatal): {str(e)[:150]}")
+
+
+def _cloudtak_repin_media_image(plog, cloudtak_dir=None, remote_cfg=None):
+    """ops #3156: the override is untracked, so reverting a failed CloudTAK Update leaves it naming the
+    new tag's media image. Put the image line back in step with the tree. Never raises."""
+    try:
+        settings = load_settings()
+        if remote_cfg is not None:
+            _cloudtak_remote_version_sync(settings, remote_cfg, plog)
+            image = _cloudtak_media_image(settings)
+            ok, out = _ssh_probe(remote_cfg, f"cd ~/CloudTAK && sed -i -E 's#{_CT_MEDIA_IMAGE_LINE_RE}#\\1{image}#' "
+                                             "docker-compose.override.yml", timeout=30)
+            if not ok:
+                plog(f"  ⚠ Could not set the media server image back on the remote host: {str(out)[:150]}")
+            return
+        path = os.path.join(cloudtak_dir, 'docker-compose.override.yml')
+        if not os.path.exists(path):
+            return
+        with open(path) as f:
+            text = f.read()
+        new = re.sub(_CT_MEDIA_IMAGE_LINE_RE, r'\g<1>' + _cloudtak_media_image(settings, cloudtak_dir), text)
+        if new != text:
+            with open(path, 'w') as f:
+                f.write(new)
+    except Exception as e:
+        plog(f"  ⚠ Could not set the media server image back (non-fatal): {str(e)[:150]}")
+
 
 # ops #110: the postgis image the CloudTAK override pins (wins over CloudTAK's own pin).
 # Upstream's docker-compose.yml pins postgis/postgis:17-3.4-alpine, a tag Docker Hub stopped
@@ -72563,7 +72625,7 @@ def _cloudtak_build_override_yml(settings):
 
     # media-infra pin — one fleet constant for both architectures since v10.2.8 W2; see the
     # comment in the template below and MEDIA_INFRA_IMAGE.
-    media_image = MEDIA_INFRA_IMAGE
+    media_image = _cloudtak_media_image(settings)
     # ops #110: postgis pin. Arch is only known for a CloudTAK on this box; a remote host gets
     # the amd64 tag, the same single-arch repo upstream's own pin already pointed it at.
     postgis_image = POSTGIS_IMAGE_ARM64 if (not _ct_is_remote and _host_arch() == 'arm64') else POSTGIS_IMAGE
@@ -78522,6 +78584,7 @@ def run_cloudtak_deploy(cfg=None):
             env_content = _cloudtak_env_preserve_unknown(env_content, _rem_env)
             # ops #2122: Go Live on the remote host (14.6.0 and newer): read the version there first, the
             # override and the port lock below follow the answer.
+            _cloudtak_remote_version_sync(settings, remote_cfg, plog)
             _cloudtak_webrtc_remote_sync(settings, remote_cfg, plog)
             override_yml = _cloudtak_build_override_yml(settings)
             tmp_dir = tempfile.mkdtemp(prefix='cloudtak-remote-')
@@ -79624,6 +79687,7 @@ def run_cloudtak_redeploy(cfg=None):
                 env_content = _merged
             # ops #2122: Go Live on the remote host (14.6.0 and newer): read the version there first. The
             # port lock below runs before the containers are recreated; it drops the answer if it fails.
+            _cloudtak_remote_version_sync(settings, remote_cfg, plog)
             _cloudtak_webrtc_remote_sync(settings, remote_cfg, plog)
             override_yml = _cloudtak_build_override_yml(settings)
             tmp_dir = tempfile.mkdtemp(prefix='cloudtak-reremote-')
@@ -80343,6 +80407,7 @@ def _cloudtak_revert_checkout(prev_sha, plog, cloudtak_dir=None, remote_cfg=None
                     plog(f"  ⚠ Port-hardening re-apply after revert failed (non-fatal): {_pe}")
         if ok:
             plog(f"↩ Reverted the checkout to {prev_sha[:10]} — the tree matches the images that are still running")
+            _cloudtak_repin_media_image(plog, cloudtak_dir=cloudtak_dir, remote_cfg=remote_cfg)
             if remote_cfg is None and run_hooks:
                 _cloudtak_revert_hooks(cloudtak_dir, prev_sha, plog)
         else:
@@ -82282,6 +82347,7 @@ def run_cloudtak_update():
                  if ok_sed else "  ⚠ Could not check the video port 9997 publish (non-fatal)")
             # ops #2122: the checkout just changed the CloudTAK version. Read it, then lock Go Live's
             # signalling port to the console BEFORE the media container publishes it.
+            _cloudtak_remote_version_sync(settings, remote_cfg, plog)
             _cloudtak_webrtc_remote_sync(settings, remote_cfg, plog)
             if not _remote_cloudtak_port_guard(cfg, settings, log_fn=plog)[0]:
                 plog("  ⚠ Could not re-apply the CloudTAK port lock (the rules from the last Deploy stay in place)")
@@ -96499,6 +96565,7 @@ AUTHENTIK_BOOTSTRAP_LDAPSERVICE_PASSWORD={ldap_svc_pass}
 AUTHENTIK_BOOTSTRAP_LDAP_BASEDN=DC=takldap
 AUTHENTIK_BOOTSTRAP_LDAP_AUTHENTIK_HOST=http://authentik-server-1:9000/
 AUTHENTIK_HOST={ak_base}
+AUTHENTIK_WEB__BASE_URL={ak_base}
 AUTHENTIK_TOKEN={bootstrap_token}
 AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS={_trusted_cidrs}{cookie_line}
 """
@@ -111631,6 +111698,8 @@ AUTHENTIK_BOOTSTRAP_LDAP_BASEDN=DC=takldap
 AUTHENTIK_BOOTSTRAP_LDAP_AUTHENTIK_HOST=http://authentik-server-1:9000/
 # Embedded outpost host — prevents 0.0.0.0:9000 redirect issue
 AUTHENTIK_HOST={_get_authentik_base_url(settings)}
+# 2026.11+ does not start a bootstrapped install without it; read only while the database has none
+AUTHENTIK_WEB__BASE_URL={_get_authentik_base_url(settings)}
 # v0.8.9 fix baked in (v0.9.30): trust Caddy → record real client IPs in audit log,
 # Reputation policy, and fail2ban — instead of the Docker bridge gateway (172.18.0.1).
 # 172.16.0.0/12 covers every Docker bridge subnet infra-TAK uses (172.17–172.21).
@@ -160634,6 +160703,7 @@ def _post_update_auto_deploy():
                             # Update). Lock the signalling port to the console BEFORE it is published.
                             _wr_log = lambda m: print(f"Post-update:{m}")
                             _wr_had = bool(settings.get(CLOUDTAK_REMOTE_GOLIVE_KEY))
+                            _cloudtak_remote_version_sync(settings, remote_cfg, _wr_log)
                             _cloudtak_webrtc_remote_sync(settings, remote_cfg, _wr_log)
                             if settings.get(CLOUDTAK_REMOTE_GOLIVE_KEY) and \
                                     not _remote_cloudtak_port_guard(ct_cfg, settings, log_fn=_wr_log)[0]:
@@ -163622,6 +163692,7 @@ def meshrelay_page():
                            mr_pinned=mr.RELEASE['tag'], mr_pin_problem=mr.pin_problem(arch=_host_arch()),
                            mr_ptt_port=mr.PTT_PORT, mr_first_password=settings.get(mr.FIRST_PW_KEY, ''),
                            mr_directory=mr.directory_status(settings, _mr_installed),
+                           mr_saved=mr.saved_copy(settings),
                            mr_guest=mr.guest_page_state(settings, _mr_installed),
                            mr_cloudtak=mr.cloudtak_state(mod_registry.get_ctx(), settings, _mr_installed),
                            mr_notice=mr.NOTICE, mr_source=mr.NOTICE_SOURCE,

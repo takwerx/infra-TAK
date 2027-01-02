@@ -54,7 +54,7 @@ def test_single_multiarch_pin():
     assert "MEDIA_INFRA_IMAGE = 'ghcr.io/dfpc-coe/media-infra:v9.21.0'" in APP
     assert 'MEDIA_INFRA_MULTIARCH = True' in APP
     body = _func('_cloudtak_build_override_yml')
-    assert 'media_image = MEDIA_INFRA_IMAGE' in body
+    assert 'media_image = _cloudtak_media_image(settings)' in body
     assert "'arm64', 'aarch64'" not in re.sub(r'#.*', '', body.split('media_image =')[1][:200])
     assert 'image: {media_image}' in body
 

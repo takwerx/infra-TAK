@@ -71,6 +71,44 @@ def test_mediamtx_fresh_install_pin_is_1_22_1_ops1743():
     assert _v(pin) >= (1, 22, 1)
 
 
+def test_mediamtx_fresh_install_pin_is_1_23_0_ops2586():
+    # ops #2586: MediaMTX 1.23.0 passed on Ubuntu 22.04, 24.04, Rocky 9 and ARM64 (fresh install, update from
+    # v2.1.27, rollback and forward, stream plays) and in CloudTAK video on an infra-TAK box. It adds `ui*` keys
+    # (off by default) and deprecates authHTTPExclude (a warning only). The pin must be exactly the tested release.
+    pin = re.search(r'^MEDIAMTX_VETTED_RELEASE = "([^"]+)"', APP, re.M).group(1)
+    assert pin == "1.23.0"
+
+
+def test_mediamtx_1_23_pin_needs_editor_2_1_28_or_newer_ops2586():
+    # ops #2586: a fresh 1.23.0 config on Rocky 9 holds nine `ui*` keys that 1.22.1 refuses. The editor's Rollback
+    # gave up after 5 tries until mediamtx-installer#150 (v2.1.28: 30 tries). A 1.23.0 pin with an older editor pin
+    # would ship a Rollback that fails on Rocky, so the editor pin must be v2.1.28 or newer (tag commit, not a branch).
+    pin = re.search(r'^MEDIAMTX_VETTED_RELEASE = "([^"]+)"', APP, re.M).group(1)
+    ref = re.search(r'^MEDIAMTX_EDITOR_REF = "v([0-9.]+)"', APP, re.M).group(1)
+    sha = re.search(r'^MEDIAMTX_EDITOR_SHA = "([0-9a-f]{40})"', APP, re.M)
+    if _v(pin) >= (1, 23, 0):
+        assert _v(ref) >= (2, 1, 28)
+        assert sha is not None
+
+
+def test_pinned_editor_rollback_waits_30_tries_for_a_1_23_config_ops2586():
+    # ops #2586: the editor's Rollback to 1.22.1 removes the nine `ui*` keys one restart at a time. v2.1.26 gave up
+    # after 5 tries (red: the fresh 1.23.0 config on Rocky 9 left MediaMTX down); v2.1.28 allows 30 (mediamtx-installer#150).
+    # Read the file the pin points at, so a pin that names v2.1.28 but fetches something else still fails.
+    import urllib.error
+    import urllib.request
+    import pytest
+    sha = re.search(r'^MEDIAMTX_EDITOR_SHA = "([0-9a-f]{40})"', APP, re.M).group(1)
+    url = f'https://raw.githubusercontent.com/takwerx/mediamtx-installer/{sha}/config-editor/mediamtx_config_editor.py'
+    try:
+        with urllib.request.urlopen(url, timeout=30) as r:
+            src = r.read().decode('utf-8')
+    except (urllib.error.URLError, OSError) as e:
+        pytest.skip(f'cannot reach raw.githubusercontent.com: {e}')
+    assert 'max_fix_attempts = 30' in src
+    assert 'max_fix_attempts = 5\n' not in src
+
+
 def test_mediamtx_checksum_grep_matches_upstream_line_format_ops428():
     # The remote deploy greps checksums.sha256 for `<64 hex> [ *]<tarball>` and fails closed;
     # upstream writes the binary-mode `<hash> *<file>` form (seen in the real 1.21.3 file).

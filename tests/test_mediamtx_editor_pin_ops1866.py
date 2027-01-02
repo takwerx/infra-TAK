@@ -250,10 +250,13 @@ def _pin_fns():
     ('v2.1.23', False),
     ('v2.1.24', False),        # the pin before ops #2199: Patch moves it up to the pin
     ('v2.1.25', False),        # an editor between the old pin and the new one: Patch moves it up to the pin
-    ('v2.1.26', False),        # at the pin: not newer
-    ('v2.1.27', True),         # the operator used the editor's own Update: Patch leaves it alone
+    ('v2.1.26', False),        # the pin before ops #2586: Patch moves it up to the pin
+    ('v2.1.27', False),        # the pin before v2.1.28 (ops #2586): Patch moves it up to the pin
+    ('v2.1.28', False),        # at the pin: not newer
+    ('v2.1.29', True),         # the operator used the editor's own Update: Patch leaves it alone
     ('v2.2.0', True),
-    ('v2.1.27-dev', True),
+    ('v2.1.29-dev', True),
+    ('v2.1.28-dev', False),
     ('v2.1.26-dev', False),
     ('main', False), ('', False), ('unknown', False),   # unreadable: Patch refreshes as it always did
 ])

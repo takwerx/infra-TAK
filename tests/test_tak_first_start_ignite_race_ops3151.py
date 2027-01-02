@@ -23,7 +23,7 @@ The config process lost the race and ended with
 that never came up, the unit stayed `active (exited)`, and the deploy stopped at Step 5. "Run Deploy
 again" failed the same way, because `systemctl start` does nothing on an active unit.
 
-app.py cannot be imported in a test, so the helpers are cut out of it and run against stubs.
+app.py cannot be imported in a test, so the helpers are loaded from it with tests/app_ns.py and run against stubs.
 """
 
 import ast
@@ -31,6 +31,8 @@ import os as _real_os
 import pathlib
 import subprocess
 import types
+
+import app_ns
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
@@ -48,19 +50,14 @@ def _segment(name):
     raise AssertionError(f'{name} not found at module level in app.py')
 
 
-def _load(names, ns):
-    exec(compile('\n\n'.join(_segment(n) for n in names), 'app.py', 'exec'), ns)
-    return ns
-
-
 def _ns(**extra):
-    ns = {'os': _real_os, 'time': types.SimpleNamespace(sleep=lambda s: None, time=lambda: 0),
-          'subprocess': subprocess, 're': __import__('re')}
-    ns.update(extra)
-    return _load(['_TAK_FIRST_START_EXTRA_WAIT_S', '_TAK_CONFIG_CONSOLE_LOG', '_TAK_IGNITE_RACE_MARK',
-                  '_DIAG_TAIL_BYTES', '_diag_tail', '_diag_unreadable',
-                  '_tak_first_start_lost_ignite_race', '_tak_first_start_ok',
-                  '_tak_first_start_facts', '_tak_wait_first_start'], ns)
+    stubs = {'os': _real_os, 'time': types.SimpleNamespace(sleep=lambda s: None, time=lambda: 0),
+             'subprocess': subprocess, 're': __import__('re')}
+    stubs.update(extra)
+    return app_ns.load('_TAK_FIRST_START_EXTRA_WAIT_S', '_TAK_CONFIG_CONSOLE_LOG', '_TAK_IGNITE_RACE_MARK',
+                       '_DIAG_TAIL_BYTES', '_diag_tail', '_diag_unreadable',
+                       '_tak_first_start_lost_ignite_race', '_tak_first_start_ok',
+                       '_tak_first_start_facts', '_tak_wait_first_start', **stubs)
 
 
 class _Clock:

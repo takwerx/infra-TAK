@@ -145,7 +145,7 @@ def _override(tmp_path, wanted, ice=8189):
         '_cloudtak_webrtc_wanted': lambda s, d=None: wanted,
         '_cloudtak_webrtc_ice_port': lambda: ice,
         'CLOUDTAK_WEBRTC_LOOPBACK_PORT': 18889, 'CLOUDTAK_WEBRTC_ICE_PORT': 8189,
-        'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.15.1',
+        'MEDIA_INFRA_IMAGE': 'ghcr.io/dfpc-coe/media-infra:v9.15.1', '_cloudtak_media_image': lambda *a, **k: 'ghcr.io/dfpc-coe/media-infra:v9.15.1',
         'POSTGIS_IMAGE': 'postgis/postgis:17-3.4', 'POSTGIS_IMAGE_ARM64': 'imresamu/postgis:17-3.4',
         'INFRATAK_DOCKER_NETWORK': 'infratak',
         '_ensure_infratak_docker_network': lambda: None,

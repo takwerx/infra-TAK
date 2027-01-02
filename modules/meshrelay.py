@@ -72,6 +72,7 @@ DATA_BACKUP = BACKUP_DIR + '/data'
 # adhoc_groups.json (v4.26.0 and later) holds the groups made in the app. Its members are accounts of
 # users.json, so the two are saved and put back together. Older releases have no such file and ignore it.
 DATA_BACKUP_FILES = ('users.json', 'web_admins.json', 'agencies.json', 'adhoc_groups.json')
+BEFORE_ROLLBACK = INSTALL_DIR + '/before-rollback'   # kept by Rollback; an Update removes BACKUP_DIR, not this
 DATA_DIR = '/var/lib/meshrelay'           # `ptt`-owned: config, users, recordings
 # The dashboard's static files are root-owned, next to the binary, and linked into the data folder
 # (the app serves ./web from its working directory). Root then never copies into the `ptt`
@@ -267,6 +268,7 @@ DEPLOY_NEWER_REPLY = ('This server already runs {have}, which is newer than {wan
 UPDATE_FAILED_REPLY = 'The update failed. The old version was put back where possible. The console log has the details.'
 ROLLBACK_FAILED_REPLY = 'The rollback failed. The console log has the details.'
 NO_BACKUP_REPLY = 'There is no backup to roll back to.'
+NOT_KEPT_REPLY = 'Roll back did not run, nothing changed: the current account files were not copied. See the console log.'
 # The web guest setting (GUEST_KEY): the line on the page, and what the switch answers.
 GUEST_ON = 'The setting is on.'
 GUEST_OFF = 'The setting is off.'
@@ -283,6 +285,10 @@ _LOG = logging.getLogger('takwerx.meshrelay')
 
 class NoBackup(RuntimeError):
     """rollback() was asked to restore a backup that does not exist."""
+
+
+class CurrentNotKept(RuntimeError):
+    """rollback() could not copy the current account files, so it changed nothing."""
 
 
 # ── pin, config, unit: pure functions (tested without a box) ─────────────────
@@ -2450,17 +2456,18 @@ def _file_kind(ctx, path):
     return (r.stdout or '').strip()
 
 
-def _snapshot_data(ctx, plog):
+def _snapshot_data(ctx, plog, dest=None, saved='Account files saved for a rollback'):
     """Copy the account files next to the binary backup (root-only). The service is stopped.
     `ptt` owns the data folder and can leave a link there, so a file that is not a plain file is
     refused (root never copies through a link, Security review, ops #1737). A file that does not
     exist yet (a fresh install with no accounts) is skipped; any other failure stops the update
     before anything is replaced."""
-    _priv(ctx, ['mkdir', '-p', DATA_BACKUP])
-    _priv(ctx, ['chmod', '700', DATA_BACKUP])
+    dest = dest or DATA_BACKUP
+    _priv(ctx, ['mkdir', '-p', dest])
+    _priv(ctx, ['chmod', '700', dest])
     kept = []
     for name in DATA_BACKUP_FILES:
-        src, dst = f'{DATA_DIR}/{name}', f'{DATA_BACKUP}/{name}'
+        src, dst = f'{DATA_DIR}/{name}', f'{dest}/{name}'
         kind = _file_kind(ctx, src)
         if not kind:
             continue
@@ -2469,7 +2476,14 @@ def _snapshot_data(ctx, plog):
         _priv(ctx, ['cp', '-P', src, dst])
         _priv(ctx, ['chmod', '600', dst])
         kept.append(name)
-    plog("💾 Account files saved for a rollback: %s" % (', '.join(kept) if kept else 'none yet'))
+    plog("💾 %s: %s" % (saved, ', '.join(kept) if kept else 'none yet'))
+
+
+def _keep_current_data(ctx, plog):
+    dest = f"{BEFORE_ROLLBACK}/{_clock.strftime('%Y%m%d-%H%M%S', _clock.gmtime())}"
+    _priv(ctx, ['mkdir', '-p', BEFORE_ROLLBACK])
+    _priv(ctx, ['chmod', '700', BEFORE_ROLLBACK])
+    _snapshot_data(ctx, plog, dest, f'Current account files kept in {dest}')
 
 
 def _restore_data(ctx, plog):
@@ -2712,13 +2726,35 @@ def _have_web_backup():
     return os.path.isdir(BACKUP_DIR + '/web')
 
 
-def rollback(ctx, plog=None):
+def saved_copy(settings):
+    """What Roll back puts back, for the card and the question asked before it. None: nothing saved."""
+    if not _have_backup():
+        return None
+    accounts = os.path.isdir(DATA_BACKUP)     # root-only folder: its date is readable, its files are not
+    try:
+        at = os.path.getmtime(DATA_BACKUP if accounts else BACKUP_DIR + '/ptt-server')
+    except OSError:
+        return None                           # an Update is replacing the copy right now
+    days = max(0, int((_clock.time() - at) // 86400))
+    tag = (settings.get('meshrelay') or {}).get('previous') or ''
+    return {'epoch': int(at), 'accounts': accounts, 'tag': '' if tag == UNKNOWN_TAG else tag,
+            'utc': _clock.strftime('%Y-%m-%d %H:%M UTC', _clock.gmtime(at)),
+            'age': 'less than 1 day old' if not days else '1 day old' if days == 1 else f'{days} days old'}
+
+
+def rollback(ctx, plog=None, keep_current=False):
     """Put the backed-up binary, web files and account files back and restart. config.json is
     never touched."""
     plog = plog or _plog
     if not _have_backup():
         raise NoBackup('no backup to roll back to')
     _stop_service(ctx)
+    if keep_current:     # a person asked; the rollback after a failed update has only just saved them
+        try:
+            _keep_current_data(ctx, plog)
+        except Exception as e:
+            _priv(ctx, ['systemctl', 'start', UNIT], check=False)
+            raise CurrentNotKept(str(e)) from e
     _priv(ctx, ['cp', BACKUP_DIR + '/ptt-server', BIN_PATH])
     _priv(ctx, ['chmod', '755', BIN_PATH])
     if _have_web_backup():
@@ -2817,10 +2853,13 @@ def register(ctx):
         if refused:
             return refused
         try:
-            rollback(ctx)
+            rollback(ctx, keep_current=True)
             return jsonify({'success': True})
         except NoBackup:
             return jsonify({'success': False, 'error': NO_BACKUP_REPLY}), 500
+        except CurrentNotKept as e:
+            _LOG.error('MeshRelay rollback did not run, current account files not copied: %s', e, exc_info=True)
+            return jsonify({'success': False, 'error': NOT_KEPT_REPLY}), 500
         except Exception as e:
             _LOG.error('MeshRelay rollback failed: %s', e, exc_info=True)
             return jsonify({'success': False, 'error': ROLLBACK_FAILED_REPLY}), 500

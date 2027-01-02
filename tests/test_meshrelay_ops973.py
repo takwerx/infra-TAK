@@ -592,7 +592,7 @@ def test_rollback_reply_has_no_exception_text_and_the_console_log_has_it(box, mo
     app, routes = _views(monkeypatch, box)
     monkeypatch.setattr(M, 'job_state', lambda k: {'running': False})
 
-    def bad_rollback(ctx, plog=None):
+    def bad_rollback(ctx, plog=None, keep_current=False):
         raise RuntimeError(SECRET_TEXT)
     monkeypatch.setattr(M, 'rollback', bad_rollback)
     with app.test_request_context(), caplog.at_level('ERROR', logger='takwerx.meshrelay'):
