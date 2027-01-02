@@ -96400,6 +96400,7 @@ AUTHENTIK_BOOTSTRAP_LDAPSERVICE_PASSWORD={ldap_svc_pass}
 AUTHENTIK_BOOTSTRAP_LDAP_BASEDN=DC=takldap
 AUTHENTIK_BOOTSTRAP_LDAP_AUTHENTIK_HOST=http://authentik-server-1:9000/
 AUTHENTIK_HOST={ak_base}
+AUTHENTIK_WEB__BASE_URL={ak_base}
 AUTHENTIK_TOKEN={bootstrap_token}
 AUTHENTIK_LISTEN__TRUSTED_PROXY_CIDRS={_trusted_cidrs}{cookie_line}
 """
@@ -111532,6 +111533,8 @@ AUTHENTIK_BOOTSTRAP_LDAP_BASEDN=DC=takldap
 AUTHENTIK_BOOTSTRAP_LDAP_AUTHENTIK_HOST=http://authentik-server-1:9000/
 # Embedded outpost host — prevents 0.0.0.0:9000 redirect issue
 AUTHENTIK_HOST={_get_authentik_base_url(settings)}
+# 2026.11+ does not start a bootstrapped install without it; read only while the database has none
+AUTHENTIK_WEB__BASE_URL={_get_authentik_base_url(settings)}
 # v0.8.9 fix baked in (v0.9.30): trust Caddy → record real client IPs in audit log,
 # Reputation policy, and fail2ban — instead of the Docker bridge gateway (172.18.0.1).
 # 172.16.0.0/12 covers every Docker bridge subnet infra-TAK uses (172.17–172.21).

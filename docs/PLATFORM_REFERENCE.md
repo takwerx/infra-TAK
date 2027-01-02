@@ -50,6 +50,13 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 
 - ✅ verified 2026-12-31 on nuc (Authentik 2026.8.7): the `expression` field of a SCIM source property mapping has `trim_whitespace=True`. Text sent with a final new line is stored without it. Code that compares stored text with sent text must strip both, or it writes on every run, and each write is a `model_updated` audit event.
 
+## Authentik 2026.11: a bootstrapped install needs a base URL on the first start
+
+**Source (official):** https://docs.goauthentik.io/docs/releases/2026.11 and the upstream source at tag `version/2026.11.1`.
+
+- With the `AUTHENTIK_BOOTSTRAP_*` settings, 2026.11 does not start on a fresh database with an empty base URL (`No base URL is configured`). Set `AUTHENTIK_WEB__BASE_URL` in `.env` before the first start (ops #3136).
+- ✅ verified 2027-01-01 on fresh-install boxes (a remote Authentik host on ubuntu-22.04, a local deploy on rocky-9): with the variable set, a fresh 2026.11.1 deploy passes sign-in and the LDAP outpost.
+
 ## Authentik: updates across release families (the upgrade step)
 
 **Source (official):** upstream `lifecycle/migrate.py` (`ensure_allowed_version`, `VERSION_FAMILY_PREVIOUS`): 2026.8 starts only on a database from 2026.8 or 2026.5. Release notes per patch: https://docs.goauthentik.io/releases/2026.5#fixed-in-202659 (the 2026.5.9 release is a same-minor patch). A box on 2026.2.x or older therefore stops at `AUTHENTIK_UPGRADE_STEPS` first and takes the pin on its second Update press.
