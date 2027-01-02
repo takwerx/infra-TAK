@@ -72,7 +72,7 @@ DATA_BACKUP = BACKUP_DIR + '/data'
 # adhoc_groups.json (v4.26.0 and later) holds the groups made in the app. Its members are accounts of
 # users.json, so the two are saved and put back together. Older releases have no such file and ignore it.
 DATA_BACKUP_FILES = ('users.json', 'web_admins.json', 'agencies.json', 'adhoc_groups.json')
-BEFORE_ROLLBACK = INSTALL_DIR + '/before-rollback'   # account files as they were before a Rollback
+BEFORE_ROLLBACK = INSTALL_DIR + '/before-rollback'   # kept by Rollback; an Update removes BACKUP_DIR, not this
 DATA_DIR = '/var/lib/meshrelay'           # `ptt`-owned: config, users, recordings
 # The dashboard's static files are root-owned, next to the binary, and linked into the data folder
 # (the app serves ./web from its working directory). Root then never copies into the `ptt`
@@ -268,8 +268,7 @@ DEPLOY_NEWER_REPLY = ('This server already runs {have}, which is newer than {wan
 UPDATE_FAILED_REPLY = 'The update failed. The old version was put back where possible. The console log has the details.'
 ROLLBACK_FAILED_REPLY = 'The rollback failed. The console log has the details.'
 NO_BACKUP_REPLY = 'There is no backup to roll back to.'
-NOT_KEPT_REPLY = ('Roll back did not run: the current account files could not be copied first. Nothing was changed. '
-                  'The console log has the details.')
+NOT_KEPT_REPLY = 'Roll back did not run, nothing changed: the current account files were not copied. See the console log.'
 # The web guest setting (GUEST_KEY): the line on the page, and what the switch answers.
 GUEST_ON = 'The setting is on.'
 GUEST_OFF = 'The setting is off.'
@@ -2481,9 +2480,6 @@ def _snapshot_data(ctx, plog, dest=None, saved='Account files saved for a rollba
 
 
 def _keep_current_data(ctx, plog):
-    """Copy the account files as they are now, before a Rollback replaces them: one folder per
-    Rollback, so a second one does not overwrite the first. Not inside BACKUP_DIR, which the next
-    Update removes. The service is stopped."""
     dest = f"{BEFORE_ROLLBACK}/{_clock.strftime('%Y%m%d-%H%M%S', _clock.gmtime())}"
     _priv(ctx, ['mkdir', '-p', BEFORE_ROLLBACK])
     _priv(ctx, ['chmod', '700', BEFORE_ROLLBACK])
@@ -2748,13 +2744,12 @@ def saved_copy(settings):
 
 def rollback(ctx, plog=None, keep_current=False):
     """Put the backed-up binary, web files and account files back and restart. config.json is
-    never touched. keep_current (a person asked for the Rollback): first copy the account files
-    as they are now. The rollback after a failed update does not need it, that update just saved them."""
+    never touched."""
     plog = plog or _plog
     if not _have_backup():
         raise NoBackup('no backup to roll back to')
     _stop_service(ctx)
-    if keep_current:
+    if keep_current:     # a person asked; the rollback after a failed update has only just saved them
         try:
             _keep_current_data(ctx, plog)
         except Exception as e:
