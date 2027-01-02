@@ -21,7 +21,6 @@ application that is not admin-only (or not confirmed), a host written before the
 that leaves the host or the application behind, and a CA read that follows a link.
 """
 
-import ast
 import base64
 import importlib.util
 import json
@@ -33,6 +32,10 @@ import types
 import urllib.request
 
 import pytest
+
+import sys  # noqa: E402
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import app_ns  # noqa: E402
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
@@ -393,8 +396,6 @@ def test_a_caddy_reload_that_fails_is_not_reported_as_the_host_removed(tmp_path)
 
 
 def test_the_authentik_removal_returns_the_true_result(monkeypatch):
-    tree = ast.parse(APP)
-    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_deregister_authentik_proxy_app')
     state = {'fail': set()}
     sent = []
 
@@ -408,9 +409,9 @@ def test_the_authentik_removal_returns_the_true_result(monkeypatch):
                 raise _Err(500)
         return _Resp({})
     monkeypatch.setattr(urllib.request, 'urlopen', urlopen)
-    ns = {'json': json, '_get_authentik_env_value': lambda s, k: 'tok', '_get_authentik_api_url': lambda s: 'http://ak',
-          '_outpost_remove_providers_safe': lambda *a, **k: None}
-    exec(compile(ast.Module([fn], []), 'app.py', 'exec'), ns)
+    ns = app_ns.load('_deregister_authentik_proxy_app', json=json,
+                     _get_authentik_env_value=lambda s, k: 'tok', _get_authentik_api_url=lambda s: 'http://ak',
+                     _outpost_remove_providers_safe=lambda *a, **k: None)
     dereg = ns['_deregister_authentik_proxy_app']
     assert dereg({}, 'wazuh', 'Wazuh Proxy') is True
     state['fail'] = {'core/applications/wazuh/'}
@@ -489,21 +490,11 @@ class FakeAuthentik:
 
 
 def _ensure_func(monkeypatch, fake, logs):
-    tree = ast.parse(APP)
-    ns = {'json': json, 'urllib': urllib,
-          '_get_authentik_api_url': lambda s: 'http://ak.test', '_pub_hostport': lambda h: h,
-          '_get_service_domain': lambda s, k: 'wazuh.example.org',
-          '_outpost_add_providers_safe': lambda *a, **k: logs.append('outpost'),
-          'mod_registry': types.SimpleNamespace(wazuh_server=S)}
-    for n in tree.body:
-        name = n.name if isinstance(n, ast.FunctionDef) else None
-        if isinstance(n, ast.Assign):
-            name = next((t.id for t in n.targets if isinstance(t, ast.Name)), None)
-        if name in ('_PROXY_SESSION_VALIDITY', '_AUTHENTIK_DEFAULT_ACCESS_TOKEN_VALIDITY',
-                    '_proxy_session_validity_to_write'):
-            exec(compile(ast.Module([n], []), 'app.py', 'exec'), ns)
-    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_ensure_authentik_wazuh_app')
-    exec(compile(ast.Module([fn], []), 'app.py', 'exec'), ns)
+    ns = app_ns.load('_ensure_authentik_wazuh_app', json=json, urllib=urllib,
+                     _get_authentik_api_url=lambda s: 'http://ak.test', _pub_hostport=lambda h: h,
+                     _get_service_domain=lambda s, k: 'wazuh.example.org',
+                     _outpost_add_providers_safe=lambda *a, **k: logs.append('outpost'),
+                     mod_registry=types.SimpleNamespace(wazuh_server=S))
     monkeypatch.setattr(urllib.request, 'urlopen', fake.urlopen)
     return ns['_ensure_authentik_wazuh_app']
 
@@ -573,16 +564,13 @@ def test_the_caddyfile_writes_the_host_only_when_published_and_the_ca_file_is_st
 
 
 def test_staging_writes_a_public_file_only_when_it_differs_and_gives_nothing_on_failure(monkeypatch):
-    tree = ast.parse(APP)
-    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_wazuh_stage_dashboard_ca')
     files, writes = {}, []
 
     def write(path, content, perm=None, **k):
         writes.append((path, perm))
         files[path] = content
-    ns = {'mod_registry': types.SimpleNamespace(wazuh_server=S), '_read_priv': lambda p: files.get(p, ''),
-          '_write_priv': write}
-    exec(compile(ast.Module([fn], []), 'app.py', 'exec'), ns)
+    ns = app_ns.load('_wazuh_stage_dashboard_ca', mod_registry=types.SimpleNamespace(wazuh_server=S),
+                     _read_priv=lambda p: files.get(p, ''), _write_priv=write)
     stage = ns['_wazuh_stage_dashboard_ca']
     st = {S.SETTINGS_KEY: {'dashboard_ca': DER_B64, 'published': True}}
     assert stage(st) == S.CA_FILE and writes == [(S.CA_FILE, 0o644)] and files[S.CA_FILE] == pem_of()

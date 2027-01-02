@@ -18,7 +18,6 @@
 modules/wazuh_server.py). Each test fails on the base branch, where modules/wazuh_mail.py does not exist.
 """
 
-import ast
 import email
 import json
 import os
@@ -28,6 +27,10 @@ import stat
 from email.mime.text import MIMEText
 
 import pytest
+
+import sys  # noqa: E402
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import app_ns  # noqa: E402
 
 import modules.wazuh_alerts as W   # noqa: E402
 import modules.wazuh_mail as M     # noqa: E402
@@ -530,18 +533,15 @@ def test_item6_the_seam_makes_no_hold_record_for_a_repeat():
 
 
 def test_item6_a_repeat_in_a_hold_window_makes_no_second_hold_record_and_a_first_offer_does():
-    tree = ast.parse(APP)
-    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_wazuh_alert_mail')
     st = {'paused': True, 'quiet': False, 'sent': []}
 
     def relay(to, subj, body):
         st['sent'].append(subj)                  # in the real app this is where the hold record is made
         return not (st['paused'] or st['quiet'])
-    ns = {'load_settings': lambda: {'guarddog_alert_email': 'ops@example.org'},
-          '_safe_alert_emails': lambda v: bool(v),
-          '_gd_alerts_pause_state': lambda: (st['paused'], ''), '_gd_quiet_state': lambda: (st['quiet'], ''),
-          '_guarddog_send_alert_email_via_relay': relay}
-    exec(compile(ast.Module([fn], []), 'app.py', 'exec'), ns)
+    ns = app_ns.load('_wazuh_alert_mail', load_settings=lambda: {'guarddog_alert_email': 'ops@example.org'},
+                     _safe_alert_emails=lambda v: bool(v),
+                     _gd_alerts_pause_state=lambda: (st['paused'], ''), _gd_quiet_state=lambda: (st['quiet'], ''),
+                     _guarddog_send_alert_email_via_relay=relay)
     mail = ns['_wazuh_alert_mail']
     assert mail('s', 'b') == 'held' and st['sent'] == ['s'], 'the first offer goes to Guard Dog, which holds it'
     for _ in range(3):
