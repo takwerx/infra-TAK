@@ -5,36 +5,22 @@ Update Now moves the console and rewrites the override, but not CloudTAK. Media-
 CloudTAK for `GET /api/video/proxy`, which only 14.21.12 and later serve, so on an older CloudTAK the new image
 plays no video from a private address."""
 
-import ast
 import json
 import os
-import pathlib
 import re
 import subprocess
 
-APP = (pathlib.Path(__file__).resolve().parent.parent / 'app.py').read_text(encoding='utf-8')
-TREE = ast.parse(APP)
+import app_ns
+
+APP = app_ns.APP_PATH.read_text(encoding='utf-8')
 NEW = 'ghcr.io/dfpc-coe/media-infra:v9.21.0'
 OLD = 'ghcr.io/dfpc-coe/media-infra:v9.16.0'
-NAMES = ('MEDIA_INFRA_IMAGE', 'MEDIA_INFRA_IMAGE_OLD_CLOUDTAK', 'MEDIA_INFRA_MIN_CLOUDTAK',
-         'CLOUDTAK_REMOTE_VERSION_KEY', '_CT_MEDIA_IMAGE_LINE_RE', '_cloudtak_tree_version',
-         '_cloudtak_media_image', '_cloudtak_remote_version_sync', '_cloudtak_repin_media_image')
 
 
-def _load(saved, remote=False, **extra):
-    parts = []
-    for name in NAMES:
-        node = next(n for n in TREE.body
-                    if (isinstance(n, ast.FunctionDef) and n.name == name)
-                    or (isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', None) == name))
-        parts.append(ast.get_source_segment(APP, node))
-    ns = {'os': os, 're': re, 'json': json,
-          '_get_cloudtak_deployment_config': lambda s: {'target_mode': 'remote' if remote else 'local'},
-          'load_settings': lambda: dict(saved),
-          'save_settings': lambda s: saved.update(s)}
-    ns.update(extra)
-    exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
-    return ns
+def _load(saved, remote=False, **stubs):
+    return app_ns.load('_cloudtak_media_image', '_cloudtak_remote_version_sync', '_cloudtak_repin_media_image',
+                       _get_cloudtak_deployment_config=lambda s: {'target_mode': 'remote' if remote else 'local'},
+                       load_settings=lambda: dict(saved), save_settings=lambda s: saved.update(s), **stubs)
 
 
 def _tree(tmp_path, version):
