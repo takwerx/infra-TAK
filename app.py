@@ -133265,13 +133265,26 @@ def run_takserver_deploy(config):
         changed, resync_msg = _resync_ldap_credential_to_coreconfig()
         if changed:
             log_step(f"LDAP resync: {resync_msg}")
-        run_cmd('systemctl start takserver', "Starting TAK Server...")
+        # ops #3151: after a first start that failed, the service stays `active (exited)` and
+        # `systemctl start` does nothing on it, so "run Deploy again" never started TAK. When it
+        # is active but TAK has written no CoreConfig.xml, stop it first and start it for real.
+        _tak_step5_t0 = time.time()
+        if not _tak_is_container() and not os.path.exists('/opt/tak/CoreConfig.xml') \
+                and _takserver_running_local():
+            log_step("TAK Server shows active but has not written CoreConfig.xml: an earlier start "
+                     "failed. Stopping it first, so the start below is a real start.")
+            run_cmd('systemctl restart takserver', "Starting TAK Server...")
+        else:
+            run_cmd('systemctl start takserver', "Starting TAK Server...")
         run_cmd('systemctl enable takserver > /dev/null 2>&1')
         log_step("Waiting 30 seconds...")
         for remaining in range(20, -1, -10):
             time.sleep(10)
             deploy_log.append(f"  \u23f3 {remaining//60:02d}:{remaining%60:02d} remaining")
-        if not _tak_wait_first_start(log_step):
+        if not _tak_wait_first_start(
+                log_step, since=_tak_step5_t0,
+                recover_fn=None if _tak_is_container() else
+                (lambda: run_cmd('systemctl restart takserver', "Restarting TAK Server...", check=False))):
             log_step("✗ FATAL: TAK Server did not start, so the deploy stops here instead of "
                      "going on to configure a server that is not running. Fix what is named "
                      "above and run Deploy again.")
@@ -142041,6 +142054,25 @@ def _tak_stop_and_reap(plog=None, timeout=90):
 # ops #1824: how long, after the first 30 s, the deploy waits for TAK Server's first start.
 _TAK_FIRST_START_EXTRA_WAIT_S = 300
 
+# ops #3151: at a first start, TAK Server's processes start about 1 second apart and each one
+# writes /opt/tak/TAKIgniteConfig.xml when it is absent. When the config process loses that race
+# it ends with this line, and the other processes then wait for a service that never comes up.
+_TAK_CONFIG_CONSOLE_LOG = '/opt/tak/logs/takserver-config-console.log'
+_TAK_IGNITE_RACE_MARK = 'FileAlreadyExistsException: TAKIgniteConfig.xml'
+
+
+def _tak_first_start_lost_ignite_race(since=None):
+    """True when takserver-config-console.log shows the config process lost the
+    TAKIgniteConfig.xml race (ops #3151) in the start that began at `since` (epoch seconds).
+    A line left in the log by an older start does not count. False when the log cannot be read."""
+    try:
+        if since is not None and os.path.getmtime(_TAK_CONFIG_CONSOLE_LOG) < since - 5:
+            return False
+    except OSError:
+        return False
+    lines = _diag_tail(_TAK_CONFIG_CONSOLE_LOG, 65536) or []
+    return any(_TAK_IGNITE_RACE_MARK in ln for ln in lines)
+
 
 def _tak_first_start_state():
     """What a native TAK Server shows once it has really started: CoreConfig.xml written by
@@ -142090,22 +142122,53 @@ def _tak_first_start_facts(st):
         out.extend('    ' + ln[:200] for ln in lines[-8:])
     else:
         out.append('takserver-messaging.log: ' + ('empty' if lines == [] else _diag_unreadable('/opt/tak/logs/takserver-messaging.log')))
+    # ops #3151: the config process has its own log, and the messaging log may not exist yet.
+    lines = _diag_tail(_TAK_CONFIG_CONSOLE_LOG, 8192)
+    if lines:
+        out.append('Last lines of takserver-config-console.log:')
+        out.extend('    ' + ln[:200] for ln in lines[-8:])
+    else:
+        out.append('takserver-config-console.log: ' + ('empty' if lines == [] else _diag_unreadable(_TAK_CONFIG_CONSOLE_LOG)))
     return out
 
 
-def _tak_wait_first_start(say, wait_s=None, step_s=10, state_fn=None, sleep=None, clock=None):
+def _tak_wait_first_start(say, wait_s=None, step_s=10, state_fn=None, sleep=None, clock=None,
+                          recover_fn=None, since=None, race_fn=None):
     """Step 5 of the native deploy: True once TAK Server has really started, else False after
     printing why. Before ops #1824 the deploy waited 30 s and printed "TAK Server started"
-    whatever happened, so a TAK on the wrong Java looked fine until Step 8."""
+    whatever happened, so a TAK on the wrong Java looked fine until Step 8.
+
+    ops #3151: when `recover_fn` is given and the config process log shows it lost the
+    TAKIgniteConfig.xml race in this start (`since`), call `recover_fn` one time (a clean TAK
+    restart) and wait again. Without this the customer sees a failed deploy, and a second deploy
+    fails the same way. `race_fn(since)` is a test seam."""
     wait_s = _TAK_FIRST_START_EXTRA_WAIT_S if wait_s is None else wait_s
     state_fn = state_fn or _tak_first_start_state
+    race_fn = race_fn or _tak_first_start_lost_ignite_race
     sleep = sleep or time.sleep
     clock = clock or time.time
     t0 = clock()
     told = False
+    recovered = False
     while True:
+        # The race check comes first: a config file that exists (the rpm ships one) and a
+        # running JVM do not show that the services behind it came up.
+        if recover_fn is not None and not recovered and race_fn(since):
+            recovered = True
+            say("  TAK Server's config process lost a start-up race (TAKIgniteConfig.xml was "
+                "made by another process at the same moment). Restarting TAK Server one time.")
+            try:
+                recover_fn()
+            except Exception as e:
+                say("  \u26a0 The restart did not run: %s" % str(e)[:160])
+            t0 = clock()
+            told = False
+            sleep(step_s)
+            continue
         st = state_fn()
         if _tak_first_start_ok(st):
+            if recovered:
+                say("\u2713 TAK Server came up after one automatic restart.")
             return True
         if clock() - t0 >= wait_s:
             break
@@ -142114,6 +142177,8 @@ def _tak_wait_first_start(say, wait_s=None, step_s=10, state_fn=None, sleep=None
             told = True
         sleep(step_s)
     say("\u2717 TAK Server did not start (%d seconds after the start command)." % (wait_s + 30))
+    if recovered:
+        say("  TAK Server was already restarted one time by the deploy.")
     for ln in _tak_first_start_facts(st):
         say("  " + ln)
     return False
