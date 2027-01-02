@@ -163523,6 +163523,7 @@ def meshrelay_page():
                            mr_pinned=mr.RELEASE['tag'], mr_pin_problem=mr.pin_problem(arch=_host_arch()),
                            mr_ptt_port=mr.PTT_PORT, mr_first_password=settings.get(mr.FIRST_PW_KEY, ''),
                            mr_directory=mr.directory_status(settings, _mr_installed),
+                           mr_saved=mr.saved_copy(settings),
                            mr_guest=mr.guest_page_state(settings, _mr_installed),
                            mr_cloudtak=mr.cloudtak_state(mod_registry.get_ctx(), settings, _mr_installed),
                            mr_notice=mr.NOTICE, mr_source=mr.NOTICE_SOURCE,
