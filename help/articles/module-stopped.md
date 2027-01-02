@@ -12,6 +12,10 @@ phrasings:
   - authentik is stopped
   - caddy is installed but not running
   - one of my modules stopped working
+  - the portal is unavailable
+  - the api is not answering
+  - a module keeps restarting
+  - 502 bad gateway from a module
 checks: [module-down, guarddog-red]
 source: templates/authentik.html and templates/caddy.html status lines
 ---

@@ -49,6 +49,13 @@ REQUIRED_SECTIONS = ('What you see', 'Why', 'Fix', 'Still broken?')
 # tests/test_help_ask_ops2557.py. S6's eval set (60+ questions) replaces it before un-hide.
 HELP_MATCH_MIN_SCORE = 3.0
 HELP_MATCH_TOP_N = 3
+# An article needs at least this many different words from the question, not one strong word
+# alone. One shared word (update, cloudtak, fail2ban) matched 15 of 33 questions that have no
+# article; with 2 it is 9 (ops #2557, eval set of 65 questions).
+HELP_MATCH_MIN_WORDS = 2
+# Product words that nearly every question holds. They can add to the score but never count
+# as one of the shared words above.
+_GENERIC = frozenset(('tak', 'infra', 'server'))
 
 _STOP = frozenset('a an the i my me we our is are was were am be do does did how what why when where can cant '
                   'cannot could to of in on at for it its this that and or but with from get got not no '
@@ -218,11 +225,25 @@ class Index:
                 s += self.idf.get(t, 0.0) * f * (k1 + 1) / (f + k1 * (1 - b + b * len(d) / self.avg))
         return s
 
+    def shared_words(self, text, aid):
+        """How many different words the person typed that the article also holds. "disk" and
+        "full" are two words even though both fold to one token. Product words do not count."""
+        d = set(self.docs[aid])
+        seen = set()
+        for w in re.findall(r"[a-z0-9]+", (text or '').lower()):
+            if w in _STOP or len(w) < 2 or w in _GENERIC:
+                continue
+            if _stem(SYNONYMS.get(w, w)) in d:
+                seen.add(w)
+        return len(seen)
 
-def match(index, question, installed_modules, min_score=HELP_MATCH_MIN_SCORE, top_n=HELP_MATCH_TOP_N):
+
+def match(index, question, installed_modules, min_score=HELP_MATCH_MIN_SCORE, top_n=HELP_MATCH_TOP_N,
+          min_words=HELP_MATCH_MIN_WORDS):
     """{'none': bool, 'matches': [{'id','title','score'}]}. Articles for a module that is not
     installed on this box, and articles for a non-admin audience, never appear."""
-    q = tokens((question or '')[:QUESTION_MAX])
+    question = (question or '')[:QUESTION_MAX]
+    q = tokens(question)
     scored = []
     for aid, a in index.articles.items():
         if a['audience'] == 'user':
@@ -230,7 +251,7 @@ def match(index, question, installed_modules, min_score=HELP_MATCH_MIN_SCORE, to
         if any(m not in installed_modules for m in a['modules']):
             continue
         s = index.score(q, aid) if q else 0.0
-        if s >= min_score:
+        if s >= min_score and index.shared_words(question, aid) >= min_words:
             scored.append((s, aid))
     scored.sort(key=lambda x: (-x[0], x[1]))
     top = [{'id': aid, 'title': index.articles[aid]['title'], 'score': round(s, 2)}

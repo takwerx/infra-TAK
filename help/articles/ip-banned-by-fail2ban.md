@@ -6,7 +6,7 @@ reviewed: false
 modules: [fail2ban]
 keywords: [fail2ban, banned, blocked, locked, connection, refused, timeout, unban]
 phrasings:
-  - i am blocked from the server
+  - i am blocked from the console
   - connection times out after wrong passwords
   - my ip address is banned
   - fail2ban blocked me
