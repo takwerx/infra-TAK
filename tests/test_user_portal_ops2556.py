@@ -86,6 +86,8 @@ class Console:
         self.hardening = {}
         self.audit = []
         self.installed = {'takportal': True, 'cloudtak': True, 'mediamtx': False}
+        self.agencies = None          # TAK Portal's agency list; None = no TAK Portal to read
+        self.agency_reads = 0
         app = flask.Flask('console_under_test')
         self.app = app
         ns = {
@@ -118,6 +120,8 @@ class Console:
             '_console_log_failed_login': lambda path: None,
             '_console_log_login_ok': lambda: None,
             '_safe_next_path': lambda: '', 'stored_hash_unusable': lambda h: None,
+            '_idp_bridge_portal_db': self._agency_db,
+            '_idp_bridge_portal_file': lambda path: None,
         }
         self.ns = ns
         exec(compile(_cookie_setup_region(), 'app.py:cookie-setup', 'exec'), ns)
@@ -128,7 +132,9 @@ class Console:
                      'SSO_LOOKUP_TIMEOUT_SECONDS', 'SSO_LOOKUP_WAIT_SECONDS', '_sso_dir_lock',
                      '_sso_dir_cache', '_sso_dir_inflight', '_sso_dir_last_admin', '_sso_dir_ctx',
                      'PORTAL_HOLD_SECONDS', '_portal_lock', '_portal_verdict_cache',
-                     '_portal_store_cache', '_portal_write_lock', '_PORTAL_SESSION_KEYS'):
+                     '_portal_store_cache', '_portal_write_lock', '_PORTAL_SESSION_KEYS',
+                     '_portal_directory_cache', '_PORTAL_AGENCIES_SQL',
+                     '_IDP_PORTAL_AGENCIES_SQL', '_IDP_PORTAL_TEMPLATES_SQL'):
             src = _assign(name)
             if src:
                 exec(src, ns)
@@ -148,7 +154,8 @@ class Console:
                      '_sso_portal_verdict', '_portal_clear_session', '_portal_admin_ctx',
                      '_portal_stored_agencies', '_portal_ctx_for', '_portal_context',
                      '_portal_context_uncached', '_portal_landing_redirect', 'portal_login_required',
-                     '_portal_links', 'render_portal_sidebar', '_portal_scope_or_403'):
+                     '_portal_links', 'render_portal_sidebar', '_portal_scope_or_403',
+                     '_idp_bridge_portal_lists', '_portal_agency_directory', '_portal_user_ctx'):
             src = _func(name)
             assert src, name
             exec(src, ns)
@@ -201,6 +208,12 @@ class Console:
         def forward_auth():
             return 'allowed', 200
         self.app.add_url_rule('/api/forward-auth', 'forward_auth', forward_auth)
+
+    def _agency_db(self, sql):
+        if 'FROM agency_templates' in sql:
+            return [] if self.agencies is not None else None
+        self.agency_reads += 1
+        return self.agencies
 
     def set_portal(self, on, **extra):
         data = {'portal_version': 1, 'enabled': on}
@@ -798,3 +811,160 @@ def test_portal_routes_never_return_the_text_of_a_caught_exception():
         body = src[i:src.index('\n\n\n', i)]   # a route ends at the next blank-line gap
         assert "str(e)" not in body, name
         assert 'PortalInputError' in body, name
+
+
+# --- 6. which agency a person belongs to (TAK Portal's model) --------------------------------
+
+AGENCIES = [
+    {'suffix': 'acme', 'name': 'Acme Fire', 'groupPrefix': 'ACME', 'countyAbbrev': None},
+    {'suffix': 'beta', 'name': 'Beta SAR', 'groupPrefix': 'BETA', 'countyAbbrev': ''},
+    {'suffix': 'rcfd', 'name': 'River Fire', 'groupPrefix': 'RC FD', 'countyAbbrev': 'RVR'},
+]
+
+
+def _seed(console):
+    console.agencies = AGENCIES
+    adm = console.browser()
+    through_authentik(adm, '/portal', 'alice', ALICE_GROUPS)
+    for scope, title in (('global', 'for all'), ('ACME', 'acme news'), ('BETA', 'beta news')):
+        assert _post(adm, scope, title).status_code == 200
+    return adm
+
+
+def _reads(b):
+    rows = b.get('/api/portal/announcements').get_json()['announcements']
+    return {r['title'] for r in rows}
+
+
+def _sign_in(console, authentik, name, groups, attributes=None):
+    authentik.add(name, groups, attributes=attributes)
+    b = console.browser()
+    assert through_authentik(b, '/portal', name, groups).status_code == 200
+    return b
+
+
+@pytest.mark.parametrize('attributes', [
+    {'agency': 'acme'},
+    {'agency': ' ACME '},
+    {'agency_name': 'Acme Fire'},
+    {'agency_abbreviation': 'acme'},
+    {'agencyAbbr': 'ACME'},
+    {'agency': 'no such agency', 'agency_name': 'acme fire'},
+])
+def test_user_sees_own_agency_announcements(console, authentik, attributes):
+    _seed(console)
+    b = _sign_in(console, authentik, 'frank', USER_GROUPS, attributes)
+    assert _reads(b) == {'for all', 'acme news'}
+
+
+@pytest.mark.parametrize('name,attributes', [
+    ('gina', None),
+    ('jdoe.acme', {}),                                    # no guess from the username
+    ('hank', {'agency': 'nowhere'}),
+    ('ivy', {'mutual_aid': True, 'mutual_aid_agency': 'acme'}),
+    ('jay', {'agency': ['acme']}),
+])
+def test_user_without_a_known_agency_sees_global_only(console, authentik, name, attributes):
+    _seed(console)
+    b = _sign_in(console, authentik, name, USER_GROUPS, attributes)
+    assert _reads(b) == {'for all'}
+
+
+def test_belonging_to_an_agency_never_gives_write_access(console, authentik):
+    adm = _seed(console)
+    acme_id = _post(adm, 'ACME', 'acme two').get_json()['announcement']['id']
+    b = _sign_in(console, authentik, 'frank', USER_GROUPS, {'agency': 'acme'})
+    page = through_authentik(b, '/portal', 'frank', USER_GROUPS).get_data(as_text=True)
+    assert 'role=user agencies=[] manage=False' in page
+    assert _post(b, 'ACME').status_code == 403
+    assert _post(b, 'global').status_code == 403
+    assert b.get('/api/announcements').status_code == 403
+    assert b.delete('/api/announcements/%s?scope=ACME' % acme_id,
+                    headers=api_headers()).status_code == 403
+
+
+def test_agency_admin_of_one_and_member_of_another(console, authentik):
+    _seed(console)
+    b = _sign_in(console, authentik, 'kim', BOB_GROUPS, {'agency': 'beta'})
+    assert _reads(b) == {'for all', 'acme news', 'beta news'}
+    assert _post(b, 'ACME', 'mine').status_code == 200
+    assert _post(b, 'BETA', 'theirs').status_code == 403
+    managed = b.get('/api/announcements').get_json()
+    assert managed['agencies'] == ['ACME']
+    assert {r['scope'] for r in managed['announcements']} == {'ACME'}
+
+
+@pytest.mark.parametrize('group', [
+    'authentik-RVR-RC FD-AgencyAdmin',
+    'authentik-RC FD-AgencyAdmin',
+    'authentik-rvr-rc fd-agencyadmin',
+])
+def test_county_and_spaced_admin_groups_are_recognized(console, authentik, group):
+    console.agencies = AGENCIES
+    b = _sign_in(console, authentik, 'lee', ['tak_Users', group])
+    assert _post(b, 'RC FD', 'county').status_code == 200
+    assert _reads(b) == {'county'}
+    assert _post(b, 'ACME').status_code == 403
+    assert _post(b, 'global').status_code == 403
+
+
+def test_group_that_fits_two_agencies_gives_neither():
+    directory = pu.clean_directory([
+        {'suffix': 'a', 'name': 'A', 'groupPrefix': 'Y', 'countyAbbrev': 'X'},
+        {'suffix': 'b', 'name': 'B', 'groupPrefix': 'X-Y'},
+    ])
+    assert pu.admin_agencies(['authentik-X-Y-AgencyAdmin'], directory) == []
+    assert pu.admin_agencies(['authentik-Z-Y-AgencyAdmin', 'authentik-Y'], directory) == []
+
+
+def test_two_agencies_with_one_name_give_no_membership():
+    directory = pu.clean_directory([
+        {'suffix': 'a', 'name': 'Same', 'groupPrefix': 'AA'},
+        {'suffix': 'b', 'name': 'Same', 'groupPrefix': 'BB'},
+    ])
+    assert pu.member_agency({'agency_name': 'same'}, directory) == ''
+    assert pu.member_agency({'agency': 'b'}, directory) == 'BB'
+
+
+@pytest.mark.parametrize('name', ['global', 'Global'])
+def test_an_agency_named_global_never_writes_to_everyone(console, authentik, name):
+    console.agencies = [{'suffix': 'g', 'name': 'G', 'groupPrefix': name, 'countyAbbrev': ''}]
+    groups = ['tak_Users', 'authentik-%s-AgencyAdmin' % name]
+    b = _sign_in(console, authentik, 'mo', groups, {'agency': 'g'})
+    assert _post(b, 'global', 'everyone').status_code == 403
+    assert _post(b, name, 'everyone').status_code == 403
+    with pytest.raises(PermissionError):
+        pu.scope_for_write('agency_admin', [name], name)
+
+
+def test_agency_case_does_not_hide_announcements(console, authentik):
+    console.agencies = AGENCIES
+    adm = console.browser()
+    through_authentik(adm, '/portal', 'alice', ALICE_GROUPS)
+    assert _post(adm, 'Acme', 'typed by hand').status_code == 200
+    b = _sign_in(console, authentik, 'frank', USER_GROUPS, {'agency': 'acme'})
+    assert _reads(b) == {'typed by hand'}
+
+
+def test_without_tak_portal_the_simple_admin_group_still_works(console, authentik):
+    b = _sign_in(console, authentik, 'nia', BOB_GROUPS, {'agency': 'beta'})
+    assert _post(b, 'ACME', 'mine').status_code == 200
+    assert _reads(b) == {'mine'}
+
+
+def test_held_session_still_reads_own_agency(console, authentik, clock):
+    _seed(console)
+    b = _sign_in(console, authentik, 'frank', USER_GROUPS, {'agency': 'acme'})
+    authentik.mode = 'error'
+    clock.forward(120)
+    assert _reads(b) == {'for all', 'acme news'}
+
+
+def test_agency_list_is_read_only_for_a_portal_person(off_console, authentik):
+    off_console.agencies = AGENCIES
+    for who, groups in (('carol', USER_GROUPS), ('bob', BOB_GROUPS)):
+        through_authentik(off_console.browser(), '/portal', who, groups)
+    assert off_console.agency_reads == 0
+    off_console.set_portal(True)
+    through_authentik(off_console.browser(), '/portal', 'alice', ALICE_GROUPS)
+    assert off_console.agency_reads == 0

@@ -118,15 +118,15 @@ class FakeAuthentik:
     @staticmethod
     def _row(u, with_groups):
         row = {'pk': u['pk'], 'username': u['username'], 'is_active': u['is_active'],
-               'is_superuser': u['is_superuser']}
+               'is_superuser': u['is_superuser'], 'attributes': u.get('attributes') or {}}
         if with_groups:
             row['groups_obj'] = [{'pk': 'g-%d' % i, 'name': g} for i, g in enumerate(u['groups'])]
         return row
 
-    def add(self, username, groups=(), is_active=True, is_superuser=False):
+    def add(self, username, groups=(), is_active=True, is_superuser=False, attributes=None):
         self.users[username] = {'pk': len(self.users) + 1, 'username': username,
                                 'groups': list(groups), 'is_active': is_active,
-                                'is_superuser': is_superuser}
+                                'is_superuser': is_superuser, 'attributes': attributes}
 
     def stop(self):
         self.server.shutdown()
