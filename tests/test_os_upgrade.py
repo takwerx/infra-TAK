@@ -64,6 +64,8 @@ def _ns(**extra):
     ns.update(extra)
     from _vendor_ns import load_vendor_helpers  # ops #1872: the install snippets use the shared key helpers
     load_vendor_helpers(ns)
+    from _rollback_ns import load_rollback_helpers  # ops #2461: the preflights / probe text use the rollback helpers
+    load_rollback_helpers(ns)
     exec(compile(CONSTS, 'app.py:W4-consts', 'exec'), ns)
     for name in ('_os_upgrade_tak_version_tuple', '_os_upgrade_script', '_os_upgrade_job_state'):
         exec(compile(_fn(name), f'app.py:{name}', 'exec'), ns)
@@ -860,7 +862,10 @@ def test_console_card_only_offers_the_button_on_2204():
     assert 'id="os-upgrade-card"' in html and 'id="osup-modal"' in html
     # W4.e parameterized the modal by target; the core's phrase is unchanged
     assert "var _OSUP_ACK={core:'I have a snapshot'," in html
-    assert "ack.trim()!==_OSUP_ACK[_osupTarget]" in html
+    # ops #2461 W2: the typed phrase is one of the server's ack_options for this machine;
+    # with no options (older server) it falls back to the target's phrase above
+    assert "_osupAckList().indexOf(ack.trim())<0" in html
+    assert "[_OSUP_ACK[_osupTarget]]" in html
     assert "admin_password:pw,acknowledge:ack.trim()" in html
     # the button is rendered only when the server says the box can start (22.04, idle)
     assert "_osupShow(d.can_start?'osup-idle':null)" in html
