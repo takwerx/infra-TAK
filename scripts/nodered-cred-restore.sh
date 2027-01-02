@@ -14,7 +14,8 @@
 #   2. wait for the nodered container to run and stay up;
 #   3. if the live file is SMALLER than the saved copy (or cannot be read), put the saved copy back
 #      with the same private form the fixed deploy.sh uses, check its size, restart nodered once;
-#   4. delete the saved copy. On a failure the copy stays and its path is logged.
+#   4. delete the saved copy. On a failure, or when no finished deploy was seen, the copy stays and
+#      its path is logged.
 # It never makes the live file smaller. It touches one file in one container and nothing else.
 #
 # No argument, no input from the network. The only environment it reads is the NRCR_* test hooks
@@ -30,8 +31,10 @@ LIVE="/data/flows_cred.json"
 LOCK_STATE="${ROOT}/var/lib/takwerx-console/post-update.lock"
 LOCK_TMP_GLOB="${ROOT}/tmp/takwerx-post-update*.lock"
 INITIAL_DELAY="${NRCR_INITIAL_DELAY:-30}"   # let the console restart begin
-PHASE_A_MAX="${NRCR_PHASE_A_MAX:-300}"      # wait this long for the deploy lock to appear
-DEADLINE="${NRCR_DEADLINE:-1500}"           # give up waiting for the deploy to end after this
+# ops #3162: on RHEL the old console takes its deploy lock only after a SELinux policy hold (6 min
+# on a rollback) and its startup migrations. Rocky 9 took 8.5 min, so the old 5 min wait gave up.
+PHASE_A_MAX="${NRCR_PHASE_A_MAX:-1800}"     # wait this long for the deploy lock to appear
+DEADLINE="${NRCR_DEADLINE:-3600}"           # give up waiting for the deploy to end after this
 STABLE="${NRCR_STABLE:-15}"                 # nodered must stay up this long
 MIN_WAIT="${NRCR_MIN_WAIT:-60}"             # nodered gets at least this long, even at the deadline
 POLL="${NRCR_POLL:-5}"
@@ -124,8 +127,13 @@ fi
 LIVE_SIZE=$(live_size)
 log "live file $LIVE_SIZE bytes, saved copy $SAVED_SIZE bytes"
 if [ "$LIVE_SIZE" -ge "$SAVED_SIZE" ]; then
-  log "the live file is not smaller than the saved copy; nothing to restore"
-  rm -f "$COPY"
+  # An intact file proves nothing when the deploy has not run yet: it can still lose the passwords.
+  if [ "$seen" = 1 ] && ! lock_live; then
+    log "the live file is not smaller than the saved copy; nothing to restore"
+    rm -f "$COPY"
+  else
+    log "nothing to restore now, but no finished deploy was seen; the saved copy stays at $COPY"
+  fi
   exit 0
 fi
 

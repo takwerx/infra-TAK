@@ -320,7 +320,6 @@ def test_never_makes_the_live_file_smaller(box):
     assert r.returncode == 0, r.stdout + r.stderr
     assert box.live.read_text() == bigger
     assert 'write' not in box.calls() and 'restart' not in box.calls()
-    assert not box.copy.exists()
     box.save()
     box.set_live(SAVED)                                # exactly the same size: also left alone
     assert box.run().returncode == 0
@@ -435,6 +434,85 @@ def test_still_checks_the_file_at_the_deadline_when_the_lock_never_ends(box):
         r = box.run(NRCR_DEADLINE='2', NRCR_PHASE_A_MAX='5')
         assert 'still held at the deadline' in r.stdout
         assert r.returncode == 0 and box.live.read_text() == SAVED
+    finally:
+        holder.kill()
+
+
+# --------------------------------------------------------------------------- #
+# ops #3162: on RHEL the old console takes its deploy lock many minutes after it starts
+# --------------------------------------------------------------------------- #
+
+
+def _default(name):
+    m = re.search(r'\$\{NRCR_%s:-(\d+)\}' % name, SCRIPT.read_text())
+    return int(m.group(1))
+
+
+def test_the_wait_outlasts_the_old_consoles_selinux_hold():
+    # Before it takes the lock, the console may hold startup for the policy canary, then run its
+    # startup migrations (15 minutes allowed here). The deploy itself then needs its own time.
+    hold = sum(int(n) for n in re.findall(r'_wait\((\d+)\)', _src('_startup_selinux_policy_canary')))
+    assert hold >= 360
+    assert _default('PHASE_A_MAX') >= hold + 900
+    assert _default('DEADLINE') >= _default('PHASE_A_MAX') + 1500
+
+
+def test_rocky9_timing_the_lock_comes_after_the_selinux_hold(box):
+    # fi-20270102-025416 rocky-9 at 1/100 of real time, with the script's own default waits: job
+    # start 04:38:42, deploy lock 04:47:09 (507 s later), deploy done 04:49:30.
+    scale = 100
+    waits = {f'NRCR_{n}': str(_default(n) // scale) for n in ('INITIAL_DELAY', 'PHASE_A_MAX', 'DEADLINE')}
+    box.save()
+    box.set_live(SAVED)                                # intact until the old deploy runs
+    p = subprocess.Popen(['bash', str(SCRIPT)], env=box.env(**waits), stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True)
+    holder = None
+    try:
+        time.sleep((507 - _default('INITIAL_DELAY')) / scale)
+        holder = subprocess.Popen(['sleep', '60'])
+        box.lock.parent.mkdir(parents=True)
+        box.lock.write_text(f'{holder.pid} 10.5.1')
+        box.set_live(TLS_ONLY)                         # what the old deploy.sh leaves
+        time.sleep(141 / scale)
+        holder.kill()
+        holder.wait()
+        box.lock.unlink()
+        out, _ = p.communicate(timeout=60)
+        assert box.live.read_text() == SAVED, out
+        assert p.returncode == 0 and box.calls().count('restart') == 1, out
+        assert not box.copy.exists()
+    finally:
+        p.kill()
+        if holder:
+            holder.kill()
+
+
+def test_with_no_deploy_seen_the_saved_copy_stays(box):
+    box.save()
+    box.set_live(SAVED)
+    r = box.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert box.copy.read_text() == SAVED
+    assert str(box.copy) in r.stdout
+    assert 'write' not in box.calls() and 'restart' not in box.calls()
+
+
+def test_after_a_seen_deploy_that_left_the_file_intact_the_copy_is_removed(box):
+    box.save()
+    box.set_live(SAVED)
+    holder = subprocess.Popen(['sleep', '60'])
+    try:
+        box.lock.parent.mkdir(parents=True)
+        box.lock.write_text(f'{holder.pid} 10.5.1')
+        p = subprocess.Popen(['bash', str(SCRIPT)], env=box.env(NRCR_PHASE_A_MAX='5'),
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(1.0)
+        holder.kill()
+        holder.wait()
+        box.lock.unlink()
+        out, _ = p.communicate(timeout=30)
+        assert p.returncode == 0, out
+        assert not box.copy.exists() and 'write' not in box.calls()
     finally:
         holder.kill()
 
