@@ -106140,7 +106140,8 @@ def _ak_directory_watch_tick(plog):
 # changes (NewSessionBinder keeps the old cache when the old binder is a SessionBinder), so the
 # console saves the LDAP provider with bind_mode direct and then cached again: no restart, no
 # dropped connection, a few seconds of direct (slower) binds. Proven on nuc: stuck 49 before, 0 after.
-# The watch reads every user's active flag and password_change_date from Authentik's database
+# The watch reads every user's active flag and password change date from Authentik's database
+# (the date moved to the password device table in 2026.11: ops #3175)
 # every tick; a user that was inactive and is active now, or whose password changed, queues a flush.
 _AK_LDAP_CACHE_FLUSH_MIN_GAP_S = 60
 _AK_LDAP_CACHE_APPLY_WAIT_S = 30
@@ -106153,8 +106154,22 @@ def _ak_user_credential_snapshot():
     Authentik's database (one query). None when it can't be read (no Authentik here,
     container down, the second server unreachable). Authentik on a second server (ops #2600):
     the read runs there over SSH."""
-    sql = ("SELECT coalesce(json_object_agg(username, json_build_array(is_active, password_change_date::text)), "
-           "'{}') FROM authentik_core_user;")
+    # ops #3175: Authentik 2026.11 moved the password date. authentik_core_user.password_change_date is
+    # empty there (and may go); the date lives in authentik_stages_password_passworddevice, one row per
+    # user (user_id). The old read saw no password change on 2026.11.1, so the flush never ran and the
+    # OLD password kept signing in. One query reads both layouts: the device table is read only when
+    # it exists (query_to_xml runs the text it is given, so a missing table is not a parse error on
+    # 2026.8.x), and the user column is read through to_jsonb so a dropped column is not one either.
+    # A user with no device row (no password set yet) keeps the value of the old column.
+    sql = ("WITH dev AS (SELECT (xpath('/row/uid/text()', r))[1]::text AS uid, "
+           "(xpath('/row/d/text()', r))[1]::text AS d FROM unnest(xpath('/table/row', query_to_xml("
+           "CASE WHEN to_regclass('authentik_stages_password_passworddevice') IS NULL "
+           "THEN 'SELECT NULL::integer AS uid, NULL::text AS d WHERE false' "
+           "ELSE 'SELECT user_id AS uid, password_change_date::text AS d "
+           "FROM authentik_stages_password_passworddevice' END, false, false, ''))) AS r) "
+           "SELECT coalesce(json_object_agg(u.username, json_build_array(u.is_active, "
+           "coalesce(dev.d, to_jsonb(u)->>'password_change_date', 'None'))), '{}') "
+           "FROM authentik_core_user u LEFT JOIN dev ON dev.uid = u.id::text;")
     ak_cfg = _remote_authentik_cfg()
     if ak_cfg:
         # ops #2600: Authentik on a SECOND server has no authentik-postgresql-1 on this box, so the

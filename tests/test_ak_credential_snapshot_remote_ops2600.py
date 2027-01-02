@@ -135,7 +135,9 @@ def test_the_remote_credential_command_is_quoted_so_the_sql_stays_one_argument()
     [(_, cmd)] = box.remote_calls
     argv = shlex.split(cmd)
     assert argv[4:9] == ['-U', 'authentik', '-d', 'authentik', '-tA'] and argv[9] == '-c'
-    assert len(argv) == 11 and 'password_change_date::text' in argv[10] and argv[10].endswith('authentik_core_user;')
+    # ops #3175: the date is read from the password device table (2026.11) or the user column (2026.8)
+    assert len(argv) == 11 and 'authentik_stages_password_passworddevice' in argv[10] and 'password_change_date' in argv[10]
+    assert argv[10].rstrip().endswith(';') and argv[10].count(';') == 1
 
 
 def test_a_shell_banner_before_the_json_does_not_break_the_credential_read():
