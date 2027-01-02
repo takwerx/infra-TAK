@@ -781,6 +781,12 @@ def test_console_check_install_update_remove(console):
     new = r.get_json()['login']['password']
     assert new != login['password'] and new not in c.get('/api/marketplace/custom-modules').get_data(as_text=True)
     assert c.post('/api/marketplace/custom-modules/demo/login-hide').status_code in (404, 405)
+    # a box with no Caddy cannot make a login: the error says what to do, the old login stays
+    make_hash, console['_caddy_hash_password'] = console['_caddy_hash_password'], lambda pw: ''
+    r = c.post('/api/marketplace/custom-modules/demo/login', json={'password': 'pw'})
+    assert r.status_code == 500 and 'Install Caddy' in r.get_json()['error']
+    assert c.get('/api/marketplace/custom-modules').get_json()['modules'][0]['has_login']
+    console['_caddy_hash_password'] = make_hash
     # a second check of the same module says use update
     assert c.post('/api/marketplace/custom-modules/check', json=body).status_code == 400
     # update: no token saved, so it asks for one; then it shows both commits

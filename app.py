@@ -13700,8 +13700,8 @@ def _cm_install_job(entry, token, sha, remember):
         if not res.get('listening'):
             _cm_step(f"Note: nothing listens on 127.0.0.1:{manifest['port']} yet; check the log below")
         if not _cm_has_login(mod_id):
-            _cm_step('Note: there is no login (caddy hash-password failed); the route answers 503 '
-                     'until you press New login')
+            _cm_step('Note: there is no login yet (Caddy makes it); the route stays closed. Install Caddy '
+                     'on the Caddy page if it is not installed, then press New login')
         with _CM_LOCK:
             registry, _tok = _cm_load()
             e = dict(registry.get(mod_id) or {})
@@ -14017,7 +14017,8 @@ def custom_modules_login_api(mod_id):
         return jsonify({'success': False, 'error': 'No such custom module.'}), 404
     login = _cm_new_login(mod_id)
     if not login:
-        return jsonify({'success': False, 'error': 'caddy hash-password failed; the login is unchanged.'}), 500
+        return jsonify({'success': False, 'error': 'Caddy could not make the login, so it is unchanged. Install '
+                        'Caddy on the Caddy page if it is not installed, then press New login.'}), 500
     ok, detail = _cm_publish()
     resp = jsonify({'success': True, 'message': 'New login made.' + ('' if ok else f' {detail}'),
                     'login': login})

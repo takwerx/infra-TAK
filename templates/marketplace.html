@@ -196,7 +196,7 @@ function showPreview(d,mode,id,token){
   $('cm-remember').checked=false;$('cm-pw').value='';$('cm-preview').style.display='';
 }
 function showLogin(id,login){const box=$('cm-login-box');box.replaceChildren();
-  if(!login||!login.password){box.appendChild(el('span',null,'No login could be made for '+id+'. Press New login on its row.'));box.style.display='';return;}
+  if(!login||!login.password){box.appendChild(el('span',null,'No login could be made for '+id+'. Install Caddy on the Caddy page if it is not installed, then press New login on its row.'));box.style.display='';return;}
   box.appendChild(el('span',null,'Login for '+id+': '+login.user+' / '+login.password+'. Save it now: it is not shown again (New login makes another). '));
   const b=el('button','cm-btn-sm','I saved it');b.onclick=()=>{box.replaceChildren();box.style.display='none';};box.appendChild(b);box.style.display='';}
 function hidePreview(){pending=null;$('cm-preview').style.display='none';$('cm-pw').value='';}
@@ -215,7 +215,7 @@ function render(d){
     if(m.description)left.appendChild(el('div','cm-row-meta',m.description));
     left.appendChild(el('div','cm-row-meta',m.repo_url+(m.ref?' ('+m.ref+')':'')+' @ '+String(m.commit||'?').slice(0,12)+' · runs as '+m.user+' in '+m.folder+' · 127.0.0.1:'+m.port+(m.last_result&&m.last_result!=='ok'?' · '+m.last_result:'')+' · token '+(m.token_saved?'saved':'not saved')));
     if(m.url){const a=el('a','cm-row-meta',m.url);a.href=m.url;a.target='_blank';a.rel='noopener';left.appendChild(a);}
-    if(!m.has_login)left.appendChild(el('div','cm-row-meta','No login: the address answers 503 until you press New login.'));
+    if(!m.has_login)left.appendChild(el('div','cm-row-meta','No login: the address stays closed until you press New login (needs Caddy).'));
     const btns=el('div','cm-row-btns');
     const up=el('button','cm-btn-sm','Check for update');up.onclick=async()=>{let tok;if(!m.token_saved){tok=window.prompt('No token is saved for '+m.id+'. Paste a GitHub token:');if(!tok)return;}msg('Asking GitHub…');try{const d=await post('/api/marketplace/custom-modules/'+encodeURIComponent(m.id)+'/check-update',{token:tok});msg('');showPreview(d,'update',m.id,tok);}catch(e){msg(e.message,true);}};
     btns.appendChild(up);
