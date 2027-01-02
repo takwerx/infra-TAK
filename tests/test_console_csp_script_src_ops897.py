@@ -31,7 +31,7 @@ def _csp():
     assert len(fn) == 1
     fn = copy.copy(fn[0])  # ast.parse of app.py is shared by every test (conftest.py): never edit it
     fn.decorator_list = []
-    ns = {'request': types.SimpleNamespace(headers={}, is_secure=False),
+    ns = {'request': types.SimpleNamespace(path='/console', headers={}, is_secure=False),
           'g': {'_rendered_templates': ['console.html']}, '_CSP_STRICT_TEMPLATES': frozenset({'login.html'})}
     exec(compile(ast.Module(body=[fn], type_ignores=[]), 'app.py', 'exec'), ns)
     response = ns['apply_security_headers'](types.SimpleNamespace(headers={}))

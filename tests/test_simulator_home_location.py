@@ -154,7 +154,7 @@ def test_orbit_center_aim_points_the_cone_at_the_center():
     unit = types.SimpleNamespace(
         spec={'sensor': {'aim': 'orbit_center'},
               'path': {'kind': 'orbit', 'center': [0.0, 0.0], 'radius_m': 1000.0}},
-        pos=(1000.0, 0.0), heading=180.0, orbit_entry=None)
+        pos=(1000.0, 0.0), heading=180.0, orbit_entry=None, video_t=None)
     assert round(sim.Run._sensor_base(unit)) == 270          # east of center -> looks west
     unit.orbit_entry = (900.0, 0.0)                          # still flying in to the ring
     assert sim.Run._sensor_base(unit) == 180.0

@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D viewer — infra-TAK</title>
+<link rel="stylesheet" href="/static/fonts/fonts.css">
+<link rel="stylesheet" href="/static/cesium_viewer.css?v={{ version }}">
+</head><body>
+<div id="globe"></div>
+<div id="credits"></div>
+
+<header id="bar">
+  <a class="btn" href="/cesium-tiles">← Back</a>
+  <strong>3D viewer</strong>
+  <span id="where"></span>
+  <span id="loading"></span>
+  <button class="btn" id="panel-toggle" type="button" aria-expanded="true">Panel</button>
+  <button class="btn" id="full" type="button">Full screen</button>
+</header>
+<div id="note" role="status" hidden></div>
+
+<section id="setup" hidden>
+  <h1>Set up the 3D viewer</h1>
+  <p>The viewer uses CesiumJS <span class="v"></span>, which is open source (Apache 2.0). It needs no Cesium ion account.</p>
+  <button class="btn primary" id="setup-go" type="button">Download and set up</button>
+  <p class="dim">This box gets one file of about 24 MB from registry.npmjs.org and checks it.</p>
+  <h2>No internet on this box?</h2>
+  <p>Download <a id="setup-url" rel="noopener" target="_blank"></a> on another computer. Then choose the file here.</p>
+  <input type="file" id="setup-file" accept=".tgz,.gz" aria-label="CesiumJS file">
+</section>
+
+<aside id="panel" hidden>
+  <fieldset><legend>Ground</legend>
+    <label>Picture <select id="imagery"></select></label>
+    <label class="line"><input type="checkbox" id="imagery-on" checked> Show the picture</label>
+    <label>Heights <select id="terrain"></select></label>
+    <p class="dim" id="naip-note" hidden>Your browser gets these pictures from imagery.nationalmap.gov (USGS). They need internet, cover the
+      United States only, and can be slow.</p>
+  </fieldset>
+  <fieldset><legend>3D Tiles</legend><div id="tiles"></div></fieldset>
+  <fieldset><legend>Camera</legend>
+    <div class="grid">
+      <button class="btn" type="button" data-cam="in">Zoom in</button><button class="btn" type="button" data-cam="out">Zoom out</button>
+      <button class="btn" type="button" data-cam="north">North up</button><button class="btn" type="button" data-cam="top">Top down</button>
+      <button class="btn" type="button" data-cam="oblique">Oblique</button><button class="btn" type="button" data-cam="home">Home</button>
+    </div>
+    <form id="goto"><input id="goto-at" placeholder="39.3280, -120.1833" aria-label="Latitude, longitude" autocomplete="off">
+      <button class="btn">Go</button></form>
+  </fieldset>
+  <fieldset><legend>Offline maps</legend>
+    <div id="maps"></div>
+    <details><summary>New map of the place in view</summary>
+      <form id="new-map">
+        <label>Name <input id="new-name" pattern="[a-z0-9][a-z0-9\-]{0,39}" maxlength="40" required placeholder="truckee" autocomplete="off"
+          title="Lowercase letters, digits and hyphens"></label>
+        <label>Width <select id="new-km"><option value="2">2 km</option><option value="3">3 km</option><option value="5" selected>5 km</option><option value="10">10 km</option></select></label>
+        <button class="btn primary" id="new-go">Make the map</button>
+        <p class="dim">This box gets the pictures and heights from USGS (nationalmap.gov) and the sea level from NOAA. United States only. It
+          can take a few minutes.</p>
+      </form></details>
+    <details><summary>Import a map (.zip)</summary>
+      <form id="import-map"><input type="file" id="import-file" accept=".zip" required aria-label="Map zip file">
+        <button class="btn" id="import-go">Import</button></form></details>
+  </fieldset>
+  <fieldset><legend>Viewer</legend>
+    <p class="dim">CesiumJS <span class="v"></span></p>
+    <details><summary>Remove the viewer</summary>
+      <form id="remove"><p class="dim" id="remove-text"></p>
+        <input type="password" id="remove-password" placeholder="Admin password" aria-label="Admin password" autocomplete="current-password" required>
+        <button class="btn danger">Remove</button></form></details>
+  </fieldset>
+</aside>
+<script src="/cesium-tiles/viewer/ground.js?v={{ version }}"></script>
+<script src="/static/cesium_viewer.js?v={{ version }}"></script>
+</body></html>
