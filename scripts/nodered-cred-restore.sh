@@ -10,12 +10,15 @@
 # WHAT: this script runs as root in the fixed transient unit infratak-nodered-cred-restore. The
 # console (new code, before the restart) writes this script and ONE root-only copy of the live
 # /data/flows_cred.json, then starts the unit. The unit outlives the console restart.
-#   1. wait for the old console's post-update deploy to start and to end (its lock file);
+#   1. wait for the old console's post-update deploy to start and to end (its lock file), and keep
+#      flows.json readable while it waits (ops #3162);
 #   2. wait for the nodered container to run and stay up;
 #   3. if the live file is SMALLER than the saved copy (or cannot be read), put the saved copy back
 #      with the same private form the fixed deploy.sh uses, check its size, restart nodered once;
-#   4. delete the saved copy. On a failure the copy stays and its path is logged.
-# It never makes the live file smaller. It touches one file in one container and nothing else.
+#   4. delete the saved copy. On a failure, or when no finished deploy was seen, the copy stays and
+#      its path is logged.
+# It never makes the live file smaller. It touches one container: flows_cred.json, and the mode of
+# flows.json.
 #
 # No argument, no input from the network. The only environment it reads is the NRCR_* test hooks
 # below; the transient unit sets none of them (the broker pins --setenv to PATH only).
@@ -30,8 +33,10 @@ LIVE="/data/flows_cred.json"
 LOCK_STATE="${ROOT}/var/lib/takwerx-console/post-update.lock"
 LOCK_TMP_GLOB="${ROOT}/tmp/takwerx-post-update*.lock"
 INITIAL_DELAY="${NRCR_INITIAL_DELAY:-30}"   # let the console restart begin
-PHASE_A_MAX="${NRCR_PHASE_A_MAX:-300}"      # wait this long for the deploy lock to appear
-DEADLINE="${NRCR_DEADLINE:-1500}"           # give up waiting for the deploy to end after this
+# ops #3162: on RHEL the old console takes its deploy lock only after a SELinux policy hold (6 min
+# on a rollback) and its startup migrations. Rocky 9 took 8.5 min, so the old 5 min wait gave up.
+PHASE_A_MAX="${NRCR_PHASE_A_MAX:-1800}"     # wait this long for the deploy lock to appear
+DEADLINE="${NRCR_DEADLINE:-3600}"           # give up waiting for the deploy to end after this
 STABLE="${NRCR_STABLE:-15}"                 # nodered must stay up this long
 MIN_WAIT="${NRCR_MIN_WAIT:-60}"             # nodered gets at least this long, even at the deadline
 POLL="${NRCR_POLL:-5}"
@@ -78,6 +83,11 @@ wait_nodered_stable() {
   return 1
 }
 
+# ops #3162: an editor Deploy sets flows.json to 600, and the old deploy.sh then keeps no user flow.
+flows_readable() {
+  "$DOCKER" exec "$CONTAINER" sh -c '[ ! -O "$1" ] || chmod 644 "$1"' sh /data/flows.json >/dev/null 2>&1
+}
+
 log "started"
 if [ ! -s "$COPY" ]; then
   log "no saved copy at $COPY; nothing to do"
@@ -98,6 +108,7 @@ sleep "$INITIAL_DELAY"
 A_END=$((SECONDS + PHASE_A_MAX))
 seen=0
 while [ "$SECONDS" -lt "$A_END" ]; do
+  flows_readable
   if lock_live; then seen=1; break; fi
   sleep "$POLL"
 done
@@ -113,6 +124,7 @@ while [ "$seen" = 1 ] && lock_live; do
     log "the deploy lock is still held at the deadline; checking the file anyway"
     break
   fi
+  flows_readable
   sleep "$POLL"
 done
 
@@ -124,8 +136,13 @@ fi
 LIVE_SIZE=$(live_size)
 log "live file $LIVE_SIZE bytes, saved copy $SAVED_SIZE bytes"
 if [ "$LIVE_SIZE" -ge "$SAVED_SIZE" ]; then
-  log "the live file is not smaller than the saved copy; nothing to restore"
-  rm -f "$COPY"
+  # An intact file proves nothing when the deploy has not run yet: it can still lose the passwords.
+  if [ "$seen" = 1 ] && ! lock_live; then
+    log "the live file is not smaller than the saved copy; nothing to restore"
+    rm -f "$COPY"
+  else
+    log "nothing to restore now, but no finished deploy was seen; the saved copy stays at $COPY"
+  fi
   exit 0
 fi
 

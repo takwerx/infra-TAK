@@ -205,6 +205,13 @@ case "$1" in
       if [ -n "${FAKE_WRITE_SHORT:-}" ]; then head -c 3 > "$D/live"; else cat > "$D/live"; fi
       exit 0
     fi
+    # ops #3162: the mode step, run for real on a local flows file
+    case "$*" in
+      *chmod*)
+        echo "mode" >> "$D/calls"
+        [ -f "$D/flows.json" ] && sh -c "$4" sh "$D/flows.json"
+        exit 0 ;;
+    esac
     # size query
     lk=free
     if [ -f "$FAKE_LOCK" ]; then
@@ -320,7 +327,6 @@ def test_never_makes_the_live_file_smaller(box):
     assert r.returncode == 0, r.stdout + r.stderr
     assert box.live.read_text() == bigger
     assert 'write' not in box.calls() and 'restart' not in box.calls()
-    assert not box.copy.exists()
     box.save()
     box.set_live(SAVED)                                # exactly the same size: also left alone
     assert box.run().returncode == 0
@@ -435,6 +441,85 @@ def test_still_checks_the_file_at_the_deadline_when_the_lock_never_ends(box):
         r = box.run(NRCR_DEADLINE='2', NRCR_PHASE_A_MAX='5')
         assert 'still held at the deadline' in r.stdout
         assert r.returncode == 0 and box.live.read_text() == SAVED
+    finally:
+        holder.kill()
+
+
+# --------------------------------------------------------------------------- #
+# ops #3162: on RHEL the old console takes its deploy lock many minutes after it starts
+# --------------------------------------------------------------------------- #
+
+
+def _default(name):
+    m = re.search(r'\$\{NRCR_%s:-(\d+)\}' % name, SCRIPT.read_text())
+    return int(m.group(1))
+
+
+def test_the_wait_outlasts_the_old_consoles_selinux_hold():
+    # Before it takes the lock, the console may hold startup for the policy canary, then run its
+    # startup migrations (15 minutes allowed here). The deploy itself then needs its own time.
+    hold = sum(int(n) for n in re.findall(r'_wait\((\d+)\)', _src('_startup_selinux_policy_canary')))
+    assert hold >= 360
+    assert _default('PHASE_A_MAX') >= hold + 900
+    assert _default('DEADLINE') >= _default('PHASE_A_MAX') + 1500
+
+
+def test_rocky9_timing_the_lock_comes_after_the_selinux_hold(box):
+    # fi-20270102-025416 rocky-9 at 1/100 of real time, with the script's own default waits: job
+    # start 04:38:42, deploy lock 04:47:09 (507 s later), deploy done 04:49:30.
+    scale = 100
+    waits = {f'NRCR_{n}': str(_default(n) // scale) for n in ('INITIAL_DELAY', 'PHASE_A_MAX', 'DEADLINE')}
+    box.save()
+    box.set_live(SAVED)                                # intact until the old deploy runs
+    p = subprocess.Popen(['bash', str(SCRIPT)], env=box.env(**waits), stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True)
+    holder = None
+    try:
+        time.sleep((507 - _default('INITIAL_DELAY')) / scale)
+        holder = subprocess.Popen(['sleep', '60'])
+        box.lock.parent.mkdir(parents=True)
+        box.lock.write_text(f'{holder.pid} 10.5.1')
+        box.set_live(TLS_ONLY)                         # what the old deploy.sh leaves
+        time.sleep(141 / scale)
+        holder.kill()
+        holder.wait()
+        box.lock.unlink()
+        out, _ = p.communicate(timeout=60)
+        assert box.live.read_text() == SAVED, out
+        assert p.returncode == 0 and box.calls().count('restart') == 1, out
+        assert not box.copy.exists()
+    finally:
+        p.kill()
+        if holder:
+            holder.kill()
+
+
+def test_with_no_deploy_seen_the_saved_copy_stays(box):
+    box.save()
+    box.set_live(SAVED)
+    r = box.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert box.copy.read_text() == SAVED
+    assert str(box.copy) in r.stdout
+    assert 'write' not in box.calls() and 'restart' not in box.calls()
+
+
+def test_after_a_seen_deploy_that_left_the_file_intact_the_copy_is_removed(box):
+    box.save()
+    box.set_live(SAVED)
+    holder = subprocess.Popen(['sleep', '60'])
+    try:
+        box.lock.parent.mkdir(parents=True)
+        box.lock.write_text(f'{holder.pid} 10.5.1')
+        p = subprocess.Popen(['bash', str(SCRIPT)], env=box.env(NRCR_PHASE_A_MAX='5'),
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(1.0)
+        holder.kill()
+        holder.wait()
+        box.lock.unlink()
+        out, _ = p.communicate(timeout=30)
+        assert p.returncode == 0, out
+        assert not box.copy.exists() and 'write' not in box.calls()
     finally:
         holder.kill()
 
@@ -723,3 +808,74 @@ def test_the_real_route_calls_start_after_the_last_step_and_before_the_restart()
     i_rst = route.index('_detached_console_restart()')
     assert i_prep < i_co < i_start < i_rst
     assert route.index('pin_note =') < i_start               # after everything that can still stop it
+
+
+# --------------------------------------------------------------------------- #
+# ops #3162: an editor Deploy leaves flows.json 600; the old deploy.sh then keeps no user flow
+# --------------------------------------------------------------------------- #
+
+MODE_CMD = ['docker', 'exec', 'nodered', 'sh', '-c', '[ ! -O "$1" ] || chmod 644 "$1"',
+            'sh', '/data/flows.json']
+
+
+def _mode_ns(run):
+    sp = type('subprocess', (), {'run': staticmethod(run), 'TimeoutExpired': subprocess.TimeoutExpired})
+    return _ns(*_CONSTS, '_rollback_git', '_nodered_flows_rollback_readable', subprocess=sp,
+               _sudo_wrap=lambda c: list(c))
+
+
+def test_console_makes_the_flows_file_readable_only_for_a_release_without_the_fix(two_releases):
+    repo, old, new = two_releases
+    for target, want in ((old, [MODE_CMD]), (new, []), ('no-such-release', [])):
+        run, calls = _runner(lambda argv: _CP(0))
+        _mode_ns(run)['_nodered_flows_rollback_readable'](repo, target)
+        assert [c for c in calls if c[0] != 'git'] == want
+
+
+def test_console_mode_step_never_raises(two_releases):
+    repo, old, new = two_releases
+
+    def boom(argv, **kw):
+        raise OSError('boom')
+    _mode_ns(boom)['_nodered_flows_rollback_readable'](repo, old)
+
+
+def test_the_mode_command_passes_the_broker():
+    sys.path.insert(0, str(REPO / 'broker'))
+    import takwerx_broker
+    takwerx_broker.check_exec(list(MODE_CMD))
+
+
+def test_the_route_sets_the_mode_before_the_restart_and_after_the_last_stop():
+    route = _src('console_rollback_api')
+    i_mode = route.index('_nodered_flows_rollback_readable(')
+    assert route.index('pin_note =') < i_mode < route.index('_detached_console_restart()')
+
+
+def test_the_job_keeps_the_flows_file_readable_while_it_waits(box):
+    # A Deploy in the editor after the rollback click sets 600 again, before the old deploy runs.
+    flows = box.fake / 'flows.json'
+    flows.write_text('[]')
+    flows.chmod(0o600)
+    box.save()
+    box.set_live(SAVED)
+    holder = subprocess.Popen(['sleep', '60'])
+    p = subprocess.Popen(['bash', str(SCRIPT)], env=box.env(NRCR_PHASE_A_MAX='5'),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        time.sleep(1.0)
+        assert flows.stat().st_mode & 0o777 == 0o644       # before the deploy lock
+        box.lock.parent.mkdir(parents=True)
+        box.lock.write_text(f'{holder.pid} 10.5.1')
+        time.sleep(0.6)
+        flows.chmod(0o600)
+        time.sleep(1.0)
+        assert flows.stat().st_mode & 0o777 == 0o644       # while the deploy runs
+        holder.kill()
+        holder.wait()
+        box.lock.unlink()
+        out, _ = p.communicate(timeout=30)
+        assert p.returncode == 0, out
+    finally:
+        holder.kill()
+        p.kill()
