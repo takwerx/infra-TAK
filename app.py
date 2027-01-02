@@ -30157,7 +30157,7 @@ def _s1_stage_health_agent(s1_cfg, agent_src):
     """Copy the Guard Dog health agent to a private folder on Server One (ops #1882).
 
     The agent (and the unit written next to it) used to land at the fixed names
-    /tmp/tak-db-health-agent.py and /tmp/tak-db-health.service and were then `sudo mv`d into
+    /tmp/tak-db-health-agent.py and /tmp/tak-db-health.service and were then moved into
     place as root. Another account on Server One could take those names first. Now:
     `mktemp -d` there (mode 700, random name), the agent inside it. Returns
     (stage_cfg, stage, error): `stage` is the folder, or None with `error` set (then the folder
@@ -30236,18 +30236,52 @@ def _gd_agent_conf_install_sh():
             'chown 0:0 ' + conf + '.new && mv -f ' + conf + '.new ' + conf + '\' && ')
 
 
+_GD_AGENT_DIR = '/opt/tak-guarddog'
+_GD_AGENT_PY = '/opt/tak-guarddog/tak-db-health-agent.py'
+_GD_AGENT_UNIT = '/etc/systemd/system/tak-db-health.service'
+
+
+def _s1_root_file_sh(src, dest):
+    """Shell for Server One: install `src` as `dest`, owned by root and writable by root only.
+    A plain `mv` keeps the owner of the staged file (the console's SSH account). The copy is a
+    new file, and it takes the name `dest` in one step, so a full disk leaves the old file."""
+    return (f'sudo install -o root -g root -m 644 {src} {dest}.new && '
+            f'sudo mv -f {dest}.new {dest} && ')
+
+
+def _gd_agent_wrong_owner(out):
+    """The paths in the `OWN=<uid> <mode in hex> <path>` lines of _s1_health_agent_state that
+    another account than root can change. Only plain files and folders count: a masked unit is a
+    link to /dev/null, and there is nothing to repair. No such line = nothing wrong."""
+    wrong = []
+    for line in (out or '').splitlines():
+        m = re.match(r'^OWN=(\d+) ([0-9a-fA-F]+) (/\S+)$', line.strip())
+        if not m:
+            continue
+        mode = int(m.group(2), 16)
+        if not (_stat.S_ISREG(mode) or _stat.S_ISDIR(mode)):
+            continue
+        if int(m.group(1)) != 0 or mode & 0o022:
+            wrong.append(m.group(3))
+    return wrong
+
+
 def _s1_health_agent_state(s1_cfg):
     """One SSH call: what Server One holds now. Returns (ok, state, output). state has
-    'installed', 'agent_sha', 'conf_sha' (a checksum; the token itself is never printed) and
-    'address' (the address of Server One that this SSH session arrived at)."""
-    dest = '/opt/tak-guarddog/tak-db-health-agent.py'
+    'installed', 'agent_sha', 'conf_sha' (a checksum; the token itself is never printed),
+    'address' (the address of Server One that this SSH session arrived at) and 'wrong_owner'
+    (the folder, agent or unit that another account than root can change)."""
+    dest = _GD_AGENT_PY
     conf = '/opt/tak-guarddog/db-health-agent.conf'
     ok, out = _ssh_probe(s1_cfg, (
         'sha256sum ' + dest + ' 2>/dev/null || echo NOT_INSTALLED; '
         'echo "CONF_SHA=$(sudo sha256sum ' + conf + ' 2>/dev/null | awk \'{print $1}\')"; '
-        'echo "S1_ADDR=$(echo "$SSH_CONNECTION" | awk \'{print $3}\')"'), timeout=15)
+        'echo "S1_ADDR=$(echo "$SSH_CONNECTION" | awk \'{print $3}\')"; '
+        # a missing file is normal here, so this step never fails the call
+        "stat -c 'OWN=%u %f %n' " + ' '.join((_GD_AGENT_DIR, dest, _GD_AGENT_UNIT)) + ' 2>/dev/null || true'),
+        timeout=15)
     out = (out or '').strip()
-    state = {'installed': False, 'agent_sha': '', 'conf_sha': '', 'address': ''}
+    state = {'installed': False, 'agent_sha': '', 'conf_sha': '', 'address': '', 'wrong_owner': []}
     if not ok:
         return False, state, out
     for line in out.splitlines():
@@ -30260,6 +30294,7 @@ def _s1_health_agent_state(s1_cfg):
         elif not state['agent_sha'] and len(first) == 64:
             state['agent_sha'] = first
     state['installed'] = 'NOT_INSTALLED' not in out
+    state['wrong_owner'] = _gd_agent_wrong_owner(out)
     return True, state, out
 
 
@@ -30288,7 +30323,7 @@ def _deploy_health_agent_to_server_one(s1_cfg):
         return False, f'could not save the health agent token on the console ({type(e).__name__})'
     # v10.0.5: land in /tmp, not /opt — Server One's SSH user (e.g. rocky) is NOT root and
     # scp can't sudo, so a direct scp to the root-owned /opt failed with "Permission denied".
-    # setup_cmd then `sudo mv`s it from /tmp into /opt/tak-guarddog.
+    # setup_cmd then installs it from there into /opt/tak-guarddog, owned by root.
     # ops #1882: the copy goes to a private folder made with mktemp -d (below), not the fixed
     # names /tmp/tak-db-health-agent.py and /tmp/tak-db-health.service (installed as root).
     # v0.9.46: scope 8080 to the source IP Server One ACTUALLY sees from the console
@@ -30316,8 +30351,7 @@ def _deploy_health_agent_to_server_one(s1_cfg):
             'SRC=$(echo "$SSH_CLIENT" | awk \'{print $1}\'); '
             'sudo mkdir -p /opt/tak-guarddog && '
             + _gd_agent_conf_install_sh() +
-            'sudo mv ' + stage + '/tak-db-health-agent.py /opt/tak-guarddog/tak-db-health-agent.py && '
-            'sudo chmod 644 /opt/tak-guarddog/tak-db-health-agent.py && '
+            _s1_root_file_sh(stage + '/tak-db-health-agent.py', _GD_AGENT_PY) +
             'cat > ' + stage + "/tak-db-health.service << 'UNIT'\n"
             '[Unit]\n'
             'Description=TAK Database Health Endpoint\n'
@@ -30330,8 +30364,8 @@ def _deploy_health_agent_to_server_one(s1_cfg):
             '[Install]\n'
             'WantedBy=multi-user.target\n'
             "UNIT\n"
-            'sudo mv ' + stage + '/tak-db-health.service /etc/systemd/system/tak-db-health.service && '
-            # RHEL/SELinux: a unit mv'd in from /tmp keeps the tmp context → systemd (init_t) gets
+            + _s1_root_file_sh(stage + '/tak-db-health.service', _GD_AGENT_UNIT) +
+            # RHEL/SELinux: a unit brought in from /tmp can keep the tmp context → systemd (init_t) gets
             # "Failed to open …: Permission denied" and the service never starts. restorecon fixes the
             # unit + agent dir contexts; no-op on Ubuntu (no restorecon). `; true` keeps the && chain.
             '{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog /etc/systemd/system/tak-db-health.service 2>/dev/null; true; } && '
@@ -30369,13 +30403,15 @@ def _refresh_health_agent_on_server_one(s1_cfg):
     deploy already scoped 8080, and an Update click is not the place to re-converge it.
 
     The agent's sign-in file is part of "current". An agent whose code is current but whose
-    file is missing, or holds another token or address, gets the file and a restart."""
+    file is missing, or holds another token or address, gets the file and a restart.
+
+    The owner is part of "current" too. Older versions left the agent and its unit owned by the
+    console's SSH account, and root runs them: they become root's files here."""
     agent_src = os.path.join(BASE_DIR, 'scripts', 'guarddog', 'tak-db-health-agent.py')
     if not os.path.isfile(agent_src):
         return False, 'tak-db-health-agent.py not found'
     with open(agent_src, 'rb') as f:
         want = hashlib.sha256(f.read()).hexdigest()
-    dest = '/opt/tak-guarddog/tak-db-health-agent.py'
     with _gd_agent_install_lock:
         ok, state, out = _s1_health_agent_state(s1_cfg)
         if not ok:
@@ -30386,19 +30422,29 @@ def _refresh_health_agent_on_server_one(s1_cfg):
             conf = _gd_agent_conf_for(s1_cfg, state, _gd_agent_token(create=True))
         except OSError as e:
             return False, f'could not save the health agent token on the console ({type(e).__name__})'
-        agent_stale = state['agent_sha'] != want
+        wrong_owner = state['wrong_owner']
+        agent_stale = state['agent_sha'] != want or _GD_AGENT_PY in wrong_owner
         conf_stale = state['conf_sha'] != hashlib.sha256((conf + '\n').encode('utf-8')).hexdigest()
-        if not agent_stale and not conf_stale:
+        if not agent_stale and not conf_stale and not wrong_owner:
             return False, 'already current'
-        cmd = 'IFS= read -r GDCONF; ' + _gd_agent_conf_install_sh()
+        cmd = 'IFS= read -r GDCONF; '
+        relabel = _GD_AGENT_DIR
+        if _GD_AGENT_DIR in wrong_owner:
+            # first: nothing goes into the folder while another account can write there
+            cmd += f'sudo chown root:root {_GD_AGENT_DIR} && sudo chmod go-w {_GD_AGENT_DIR} && '
+        cmd += _gd_agent_conf_install_sh()
+        if _GD_AGENT_UNIT in wrong_owner:
+            # the text of the unit stays as it is; only the owner and mode change
+            cmd += _s1_root_file_sh(_GD_AGENT_UNIT, _GD_AGENT_UNIT) + 'sudo systemctl daemon-reload && '
+            relabel += ' ' + _GD_AGENT_UNIT
         _stage_cfg = None
         if agent_stale:
             # ops #1882: a private folder made with mktemp -d, not the fixed name /tmp/tak-db-health-agent.py
             _stage_cfg, stage, _stage_err = _s1_stage_health_agent(s1_cfg, agent_src)
             if not stage:
                 return False, _stage_err
-            cmd += f'sudo mv {stage}/tak-db-health-agent.py {dest} && sudo chmod 644 {dest} && '
-        cmd += ('{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF /opt/tak-guarddog 2>/dev/null; true; } && '
+            cmd += _s1_root_file_sh(stage + '/tak-db-health-agent.py', _GD_AGENT_PY)
+        cmd += ('{ command -v restorecon >/dev/null 2>&1 && sudo restorecon -RF ' + relabel + ' 2>/dev/null; true; } && '
                 'sudo systemctl restart tak-db-health.service && echo AGENT_OK')
         try:
             ok, out = _ssh_probe(s1_cfg, cmd, timeout=30, stdin_data=conf + '\n')
@@ -30407,6 +30453,8 @@ def _refresh_health_agent_on_server_one(s1_cfg):
                 _module_stage_release(_stage_cfg)
     if not ok or 'AGENT_OK' not in (out or ''):
         return False, f'restart failed: {(out or "")[:150]}'
+    if not agent_stale and not conf_stale:
+        return True, 'health agent file owner corrected on Server One'
     if not agent_stale:
         return True, 'health agent sign-in updated on Server One'
     return True, 'health agent updated on Server One'

@@ -36,6 +36,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import types
 import urllib.error
@@ -550,10 +551,56 @@ def test_update_says_so_when_server_one_does_not_answer(tmp_path):
 
 # the same commands in a real shell
 
+# chown, install and stat for a test that does not run as root. The owner has to follow the file
+# through a real `mv`, so a file that root owns carries the time stamp ROOT_TIME; every other file
+# belongs to account 1000. A folder is root's unless its path is in the list `folders-of-1000`.
+ROOT_TIME = 946684800
+_OWNER_TOOL = r'''#!%(python)s
+import os, shutil, sys
+LOG, FOLDERS, ROOT_TIME = %(log)r, %(folders)r, %(root_time)d
+tool, args = os.path.basename(sys.argv[0]), sys.argv[1:]
+held = open(FOLDERS).read().split() if os.path.exists(FOLDERS) else []
+if tool != 'stat':
+    with open(LOG, 'a') as f:
+        f.write(' '.join([tool] + args) + '\n')
+
+def give_to_root(path):
+    if os.path.isdir(path):
+        with open(FOLDERS, 'w') as f:
+            f.write('\n'.join(h for h in held if h != path))
+    else:
+        os.utime(path, (ROOT_TIME, ROOT_TIME))
+
+if tool == 'chown':
+    assert args[0] in ('0:0', 'root:root') and len(args) == 2, args
+    give_to_root(args[1])
+elif tool == 'install':
+    assert args[:6] == ['-o', 'root', '-g', 'root', '-m', '644'] and len(args) == 8, args
+    src, dest = args[6:]
+    if os.path.lexists(dest):
+        os.unlink(dest)
+    shutil.copyfile(src, dest)
+    os.chmod(dest, 0o644)
+    give_to_root(dest)
+else:
+    assert args[0] == '-c', args
+    rc = 0
+    for path in args[2:]:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            rc = 1
+            continue
+        root = path not in held if os.path.isdir(path) else int(st.st_mtime) == ROOT_TIME
+        print(args[1].replace('%%u', '0' if root else '1000').replace('%%f', '%%x' %% st.st_mode).replace('%%n', path))
+    sys.exit(rc)
+'''
+
+
 class ShellServerOne:
     """Server One as a folder: the console's SSH command text runs here in a real shell.
-    /opt/tak-guarddog and /etc/systemd/system are moved under the folder; sudo, chown and
-    systemctl are small stand-ins that write down how they were called."""
+    /opt/tak-guarddog and /etc/systemd/system are moved under the folder; sudo, systemctl,
+    chown, install and stat are small stand-ins (the first four write down how they were called)."""
 
     def __init__(self, root):
         self.root = root
@@ -566,9 +613,13 @@ class ShellServerOne:
             d.mkdir(parents=True)
         for name, text in (
                 ('sudo', '#!/bin/bash\nprintf "sudo %%s\\n" "$*" >> "%s"\nexec "$@"\n' % self.log),
-                ('chown', '#!/bin/bash\nprintf "chown %%s\\n" "$*" >> "%s"\n' % self.log),
                 ('systemctl', '#!/bin/bash\nprintf "systemctl %%s\\n" "$*" >> "%s"\n' % self.log)):
             (bin_dir / name).write_text(text)
+            (bin_dir / name).chmod(0o755)
+        for name in ('chown', 'install', 'stat'):
+            (bin_dir / name).write_text(_OWNER_TOOL % {
+                'python': sys.executable, 'log': str(self.log), 'folders': str(root / 'folders-of-1000'),
+                'root_time': ROOT_TIME})
             (bin_dir / name).chmod(0o755)
         self.env = {'PATH': '%s:/usr/bin:/bin:/usr/sbin:/sbin' % bin_dir,
                     'SSH_CONNECTION': '10.0.0.2 50022 10.0.0.5 22', 'SSH_CLIENT': '10.0.0.2 50022 22'}
@@ -582,7 +633,8 @@ class ShellServerOne:
         r = subprocess.run(['bash', '-c', local], input=stdin_data or '', capture_output=True, text=True,
                            timeout=30, env=self.env)
         if r.returncode == 0:
-            return True, r.stdout.strip()
+            return True, r.stdout.strip().replace(str(self.opt), '/opt/tak-guarddog').replace(
+                str(self.units), '/etc/systemd/system')
         return False, (r.stderr + r.stdout).strip()
 
     def scp(self, local, remote):
@@ -592,6 +644,12 @@ class ShellServerOne:
     @property
     def conf(self):
         return self.opt / 'db-health-agent.conf'
+
+    def owner(self, path):
+        """'root' or 'login' (the console's account there), for a file or folder of this Server One."""
+        out = subprocess.run([str(self.root / 'bin' / 'stat'), '-c', '%u', str(path)],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        return {'0': 'root', '1000': 'login'}[out]
 
     def console(self, tmp_path, **kw):
         return Console(tmp_path, self.probe, stage=str(self.stage), scp=self.scp, **kw)
@@ -671,12 +729,14 @@ def test_in_a_real_shell_no_token_on_standard_input_installs_nothing(shell_s1, t
 def test_in_a_real_shell_the_state_command_reads_what_is_there(shell_s1, tmp_path):
     c = shell_s1.console(tmp_path)
     state = c.ns['_s1_health_agent_state']
-    assert state({})[1] == {'installed': False, 'agent_sha': '', 'conf_sha': '', 'address': '10.0.0.5'}
+    assert state({})[1] == {'installed': False, 'agent_sha': '', 'conf_sha': '', 'address': '10.0.0.5',
+                            'wrong_owner': []}
     shell_s1.opt.mkdir()
     shutil.copy(AGENT, shell_s1.opt / 'tak-db-health-agent.py')
     shell_s1.conf.write_text('{"token":"%s"}\n' % TOKEN)
     ok, got, out = state({})
     assert ok and got == {'installed': True, 'agent_sha': CURRENT, 'address': '10.0.0.5',
+                          'wrong_owner': ['/opt/tak-guarddog/tak-db-health-agent.py'],
                           'conf_sha': hashlib.sha256(shell_s1.conf.read_bytes()).hexdigest()}
     assert TOKEN not in out                       # a checksum of the file, never its text
 
