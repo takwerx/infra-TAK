@@ -12,6 +12,9 @@ phrasings:
   - services fail because the disk is full
   - the server is out of storage
   - docker is using too much space
+  - how do i free up space on the server
+  - updates fail because there is no free space
+  - df shows the disk is 100 percent used
 checks: [disk-full]
 source: app.py _diag_section_box (disk lines)
 ---

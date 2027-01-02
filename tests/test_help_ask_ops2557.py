@@ -227,9 +227,11 @@ def test_malformed_article_is_skipped_not_fatal(tmp_path):
     (tmp_path / 'disk-almost-full.md').write_text(good, encoding='utf-8')
     (tmp_path / 'broken.md').write_text('no front matter here', encoding='utf-8')
     (tmp_path / 'wrong-name.md').write_text(good, encoding='utf-8')          # id does not match file name
-    (tmp_path / 'few.md').write_text(good.replace('id: disk-almost-full', 'id: few').replace(
-        '  - the server is out of storage\n', '').replace('  - docker is using too much space\n', '')
-        .replace('  - services fail because the disk is full\n', ''), encoding='utf-8')
+    head, rest = good.split('phrasings:\n', 1)
+    lines = rest.split('\n')
+    few = head.replace('id: disk-almost-full', 'id: few') + 'phrasings:\n' + '\n'.join(
+        [ln for ln in lines if ln.startswith('  - ')][:3] + [ln for ln in lines if not ln.startswith('  - ')])
+    (tmp_path / 'few.md').write_text(few, encoding='utf-8')
     logged = []
     arts, skipped = help_ask.load_articles(str(tmp_path), log=logged.append)
     assert list(arts) == ['disk-almost-full']
@@ -257,6 +259,47 @@ def test_a2_known_question_finds_its_article(index):
 def test_a3_out_of_scope_is_no_match(index, q):
     r = help_ask.match(index, q, ALL_MODULES)
     assert r['none'] is True and r['matches'] == []
+
+
+@pytest.mark.parametrize('q', [
+    'Cloudtak not updating',                                   # one shared word (cloudtak)
+    'CloudTAK External Video Issue',                           # one shared word (cloudtak)
+    'Uploading snapping.pmtiles to cloudtak',                  # one shared word (cloudtak)
+    'how do i add a second admin to authentik',                # one shared word (admin)
+    'why is video lagging in cloudtak',                        # one shared word (cloudtak)
+    'how do i add a new user to tak server',                   # "tak" and "server" are product words
+])
+def test_s3_one_shared_word_is_not_a_match(index, q):
+    """ops #2557 S3: 15 of 33 questions with no article got a related article on one shared word."""
+    assert help_ask.HELP_MATCH_MIN_WORDS == 2
+    r = help_ask.match(index, q, ALL_MODULES)
+    assert r['none'] is True and r['matches'] == [], r
+
+
+def test_s3_product_words_never_count_as_shared_words(index):
+    assert all(index.shared_words('tak server infra tak', aid) == 0 for aid in index.articles)
+    # two different words count as two, even when both fold to one token (disk, full)
+    assert index.shared_words('tak server disk full', 'disk-almost-full') == 2
+    assert index.shared_words('disk disk disk', 'disk-almost-full') == 1
+
+
+@pytest.mark.parametrize('q,aid', [
+    ('updates fail and df shows 100 percent', 'disk-almost-full'),
+    ('how do i free up disk space on the box', 'disk-almost-full'),
+    ('CloudTAK API not answering (HTTP 502).', 'module-stopped'),
+    ('TAK Portal is Unavailable', 'module-stopped'),
+    ('TAK Portal keeps restarting', 'module-stopped'),
+    ('i cant get to the admin section in cloudtak', 'cloudtak-admin-bootstrap-user'),
+])
+def test_s3_two_words_still_find_the_article(index, q, aid):
+    r = help_ask.match(index, q, ALL_MODULES)
+    assert r['matches'] and r['matches'][0]['id'] == aid, r
+
+
+def test_s3_every_phrasing_passes_the_two_word_rule(index):
+    for aid, a in index.articles.items():
+        for p in a['phrasings']:
+            assert index.shared_words(p, aid) >= help_ask.HELP_MATCH_MIN_WORDS, (aid, p)
 
 
 def test_every_phrasing_finds_its_own_article_first(index):
@@ -441,7 +484,7 @@ def test_rate_limit_per_session(box):
 
 
 def test_route_log_has_no_question_text(box):
-    box.post('/api/help/ask', {'question': 'secret-question-text about the disk being full'})
+    box.post('/api/help/ask', {'question': 'secret-question-text about the disk being full, no space left'})
     line = (box.config / 'help-ask.log').read_text()
     assert 'secret-question-text' not in line and 'disk-almost-full' in line
 

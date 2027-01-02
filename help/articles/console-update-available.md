@@ -6,7 +6,7 @@ reviewed: false
 modules: []
 keywords: [update, upgrade, version, newest, release, behind, outdated, update now]
 phrasings:
-  - how do i update infra-tak
+  - how do i update infra-tak to the newest version
   - there is a new version of the console
   - am i on the latest version
   - where is the update button
