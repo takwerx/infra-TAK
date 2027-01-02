@@ -101,6 +101,7 @@ def _ns(settings, body):
         'cloudtak_uninstall_status': {'running': False},
         'run_cloudtak_redeploy': lambda cfg=None: None,
         '_cloudtak_plugin_guard_busy': lambda: '',   # ops #2797, tested on its own
+        '_cloudtak_plugin_guard_wait_watch': lambda: None,   # ops #3179, tested on its own
         'datetime': __import__('datetime').datetime,
     }
     exec(compile(src, 'app.py', 'exec'), ns)
