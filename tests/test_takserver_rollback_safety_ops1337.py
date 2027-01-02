@@ -208,9 +208,10 @@ def _rollback_ns(tmp_path, *, meta=None, major_here=15, sub=None, oids=(10, 20),
         'TAK_GATE_BLOCK_FROM': (5, 8, 0), '_TAK58_MIN_SCHEMA_VERSION': 100,
         '_broker_should_route': lambda: False, '_broker_available': lambda: False,
         '_tak_rollback_package_note': lambda label: 'note',
-        'TAK_DB_CONTAINER': 'takserver-db',
+        'TAK_DB_CONTAINER': 'takserver-db', 'CORECONFIG_PATH': '/opt/tak/CoreConfig.xml',
     }
-    _load(ns, ['_tak_swap_certs', '_tak_pg_restore_refused', '_tak_rollback_dump_too_new', '_tak_rollback'],
+    _load(ns, ['_tak_swap_certs', '_tak_pg_restore_refused', '_tak_rollback_dump_too_new',
+               '_tak_coreconfig_give_to_tak', '_tak_rollback'],
           globs=['_PG_RESTORE_REFUSED_RE'],
           optional=('_tak_swap_certs', '_tak_pg_restore_refused', '_tak_rollback_dump_too_new',
                     '_PG_RESTORE_REFUSED_RE'))

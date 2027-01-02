@@ -170,8 +170,9 @@ def test_snapshot_label_is_text_and_each_button_gets_the_exact_label(label):
     _only_these_attributes(page, {'style', 'class', 'onclick'})
     assert label in page.text
     got = _run_handlers(_clicks(page), ['restoreSnapshot', 'downloadSnapshot', 'deleteSnapshot'])
-    assert got == [{'calls': [[fn, label]], 'pwned': 0, 'err': None}
-                   for fn in ('restoreSnapshot', 'downloadSnapshot', 'deleteSnapshot')], got
+    assert got == [{'calls': [call], 'pwned': 0, 'err': None}
+                   for call in (['restoreSnapshot', label], ['restoreSnapshot', label, True],  # ops #2888
+                                ['downloadSnapshot', label], ['deleteSnapshot', label])], got
 
 
 @pytest.mark.parametrize('field', ['taken_at', 'source', 'tak_version', 'size_mb'])

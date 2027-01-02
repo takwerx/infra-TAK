@@ -59408,10 +59408,10 @@ WantedBy=timers.target
     return True
 
 
-def _tak_coreconfig_give_to_tak():
-    """chown tak:tak /opt/tak/CoreConfig.xml. True on success. Never raises."""
+def _tak_coreconfig_give_to_tak(owner='tak:tak'):
+    """chown CoreConfig.xml to `owner` (a container TAK runs as a uid). True on success. Never raises."""
     try:
-        r = subprocess.run(_sudo_wrap(['chown', '-h', 'tak:tak', CORECONFIG_PATH]),
+        r = subprocess.run(_sudo_wrap(['chown', '-h', owner, CORECONFIG_PATH]),
                            capture_output=True, text=True, timeout=15)
         return r.returncode == 0
     except Exception:
@@ -118940,6 +118940,8 @@ def _cotdb_managed_refusal(action):
                           'retention guard stands down there. Set the retention period in TAK '
                           "Server's Web Admin (:8443 > Data Retention Policies)."),
     }.get(action, 'This action is not available on a managed database.')
+    if action == 'cleanup':          # ops #2888
+        why = _COT_CLEANUP_MANAGED_WHY
     return jsonify({'success': False, 'managed_db': True, 'verdict': 'managed_db',
                     'error': 'This server uses a managed database. ' + why}), 400
 
@@ -128493,6 +128495,10 @@ def _tak_cot_table_oid():
         return None
 
 
+TAK_DB_ONLY_EXTERNAL_MSG = ('This server uses a managed or external database. Database-only '
+                            'restore is not available for it. Nothing was changed.')
+
+
 _PG_RESTORE_REFUSED_RE = re.compile(
     r'unsupported version|archive was made by a newer|input file is too short|'
     r'does not appear to be a valid archive|not a valid archive', re.I)
@@ -129753,7 +129759,7 @@ def _tak_rollback_external_db(target, dump_path, plog):
     return None
 
 
-def _tak_rollback(label, plog=None):
+def _tak_rollback(label, plog=None, db_only=False):
     """Restore TAK Server from snapshot at /opt/tak/snapshots/<label>/.
 
     Steps:
@@ -129766,6 +129772,10 @@ def _tak_rollback(label, plog=None):
          (External / Managed DB: 4 and 5 are _tak_rollback_external_db, over TCP, and
          what it needs is checked before step 2)
       6. systemctl start takserver
+
+    db_only=True (ops #2888) restores the database and nothing else: step 3 is skipped. It
+    does not go ahead unless the current database is saved first, and refuses a managed or
+    external database (ops #2958).
 
     Returns (True, None) on success, (False, error_str) on failure — including a database
     that did not come back, even though the files did.
@@ -129805,6 +129815,9 @@ def _tak_rollback(label, plog=None):
         _rb_meta = {}
     _rb_cfg0 = _get_tak_deployment_config(load_settings())
     _rb_local_db = _rb_cfg0.get('mode') not in ('two_server', 'external_db')
+    if db_only and (_rb_cfg0.get('mode') == 'external_db' or _cotdb_managed(_rb_cfg0)):
+        plog(f"  rollback [{label}]: refused — {TAK_DB_ONLY_EXTERNAL_MSG}")
+        return False, TAK_DB_ONLY_EXTERNAL_MSG
     if _rb_local_db and _rb_meta.get('db_pg_major'):
         _too_new = _tak_rollback_dump_too_new(_rb_meta, _tak_pg_major_local())
         if _too_new:
@@ -129817,29 +129830,60 @@ def _tak_rollback(label, plog=None):
             plog(f"  rollback [{label}]: refused — {_ext_why}")
             return False, f"{_ext_why} Nothing was changed."
 
+    # ops #2888: on a non-root console the broker restores only a database file it signed. Ask
+    # before anything changes: a refusal after the certs and CoreConfig are in leaves the files
+    # of one server with the database of another.
+    if _rb_local_db and _broker_should_route() and _broker_available():
+        try:
+            _sig = _broker_request({'op': 'pg_restore', 'path': pg_dump_path, 'db': 'cot',
+                                    'list_only': True, 'timeout': 600}, timeout=660)
+        except Exception as _se:
+            return False, f"Could not check the snapshot database ({str(_se)[:160]}). Nothing was changed."
+        if _sig.get('code') == 'DENIED':
+            _why = ('This console cannot restore the database of this snapshot: the file was not '
+                    'made on this server, or it is older than v10.0.8. Nothing was changed.')
+            plog(f"  rollback [{label}]: refused — {_why}")
+            return False, _why
+
     # ops #1337: a rollback is the one action that deletes the current state. Take a snapshot of
     # it first, so a bad rollback can itself be undone. Best effort: a database that cannot be
     # dumped (the reason for many rollbacks) must not stop the rollback, so a failure only warns.
     _safety = 'pre-rollback-' + datetime.utcnow().strftime('%Y%m%d-%H%M%S')
     plog(f"  rollback: saving the current state first [{_safety}]…")
+    _sf_dumped = False
     try:
         _sf_ok, _sf_res = _tak_snapshot(_safety, plog)
         if _sf_ok:
+            _sf_dumped = bool(isinstance(_sf_res, dict) and _sf_res.get('db_dump'))
+            # ops #2888: a copy that a database-only restore is about to refuse must not push an
+            # older good copy out. It gets its own source and is removed.
+            _sf_useless = db_only and not _sf_dumped
+            _sf_source = 'pre-rollback-unusable' if _sf_useless else 'pre-rollback'
             try:
                 _ss = load_settings()
                 for sn in (_ss.get('tak_snapshots') or []):
                     if sn.get('label') == _safety:
-                        sn['source'] = 'pre-rollback'
+                        sn['source'] = _sf_source
                 save_settings(_ss)
             except Exception:
                 pass
-            _tak_prune_snapshots('pre-rollback', 2)
-            if not (isinstance(_sf_res, dict) and _sf_res.get('db_dump')):
+            # ops #2888: restoring the older pre-rollback snapshot must not prune it first.
+            _tak_prune_snapshots(_sf_source, 0 if _sf_useless else
+                                 3 if _rb_meta.get('source') == 'pre-rollback' else 2)
+            if not _sf_dumped:
                 plog("  ⚠ rollback: the saved current state has NO database dump — the database cannot be undone")
         else:
             plog(f"  ⚠ rollback: could not save the current state first ({str(_sf_res)[:160]}) — going on")
     except Exception as _sf_e:
         plog(f"  ⚠ rollback: could not save the current state first ({str(_sf_e)[:160]}) — going on")
+
+    # ops #2888: a database-only restore replaces nothing but the database, so without a copy of
+    # the current one there is no way back.
+    if db_only and not _sf_dumped:
+        _why = ('The current database could not be saved first, so nothing was changed. If the '
+                'database is damaged, use Restore (it goes on without that copy).')
+        plog(f"  rollback [{label}]: refused — {_why}")
+        return False, _why
 
     # ops #839: the container's user ids are read while it is still running. A stopped
     # container cannot be asked with `docker exec`; the restore used to chown the whole
@@ -129868,9 +129912,20 @@ def _tak_rollback(label, plog=None):
 
     # 3. Restore CoreConfig.xml
     cc_src = os.path.join(snap_path, 'CoreConfig.xml')
-    if os.path.exists(cc_src):
+    if not db_only and os.path.exists(cc_src):
         try:
+            _cc_owner = 'tak:tak'
+            if _tak_is_container():
+                try:
+                    _cc_st = os.stat('/opt/tak/CoreConfig.xml')
+                    _cc_owner = f'{_cc_st.st_uid}:{_cc_st.st_gid}'
+                except OSError:
+                    _cc_owner = None
             subprocess.run(_sudo_wrap(['cp','-p',cc_src,'/opt/tak/CoreConfig.xml']), capture_output=True, check=True)
+            # ops #2888: cp -p keeps the owner of the snapshot file. In an uploaded snapshot
+            # that is not the account TAK runs as, and TAK could not read its config.
+            if _cc_owner and not _tak_coreconfig_give_to_tak(_cc_owner):
+                raise RuntimeError('could not set the owner of CoreConfig.xml')
             plog("  rollback: CoreConfig.xml restored")
         except Exception as e:
             plog(f"  rollback: CoreConfig restore failed: {e}")
@@ -129879,7 +129934,7 @@ def _tak_rollback(label, plog=None):
     # 3b. Restore UserAuthenticationFile.xml (flat-file users incl. optional Phase 1A nodered).
     uaf_src = os.path.join(snap_path, 'UserAuthenticationFile.xml')
     uaf_dst = '/opt/tak/UserAuthenticationFile.xml'
-    if os.path.exists(uaf_src):
+    if not db_only and os.path.exists(uaf_src):
         try:
             subprocess.run(_sudo_wrap(['cp','-p',uaf_src,uaf_dst]), capture_output=True, check=True)
             # Match the ownership convention used elsewhere for /opt/tak files.
@@ -129896,14 +129951,14 @@ def _tak_rollback(label, plog=None):
         except Exception as e:
             plog(f"  rollback: UserAuthenticationFile.xml restore failed: {e}")
             _file_errs.append('UserAuthenticationFile.xml')
-    else:
+    elif not db_only:
         plog("  rollback: snapshot has no UserAuthenticationFile.xml — leaving current file in place")
 
     # 4. Restore JVM heap settings
     # ops #2612: only the heap numbers go back (_takserver_heap_restore_text). The snapshot
     # copy is read with no link followed and is never copied over the root-owned file.
     heap_src = os.path.join(snap_path, 'takserver.default')
-    if os.path.lexists(heap_src):
+    if not db_only and os.path.lexists(heap_src):
         try:
             _heap_live = '/etc/default/takserver'
             _heap_now = (_read_own_or_priv(_heap_live) if _exists_priv(_heap_live) else '') or ''
@@ -129925,7 +129980,7 @@ def _tak_rollback(label, plog=None):
     # 5. Restore certs
     certs_src = os.path.join(snap_path, 'certs')
     certs_dst = '/opt/tak/certs/files'
-    if os.path.isdir(certs_src):
+    if not db_only and os.path.isdir(certs_src):
         try:
             # ops #1337: copy beside the live folder and swap; a failed copy keeps the old certs.
             _sw_ok, _sw_err = _tak_swap_certs(certs_src, certs_dst)
@@ -130009,9 +130064,17 @@ def _tak_rollback(label, plog=None):
             if _rb_key:
                 _rb_ssh += ['-i', _rb_key]
             _rb_remote_cmd = 'sudo -u postgres pg_restore --clean -d cot'
-            _rb_ssh += [f'{_rb_user}@{_rb_host}', _rb_remote_cmd]
+            _rb_ssh += [f'{_rb_user}@{_rb_host}']
+            # ops #2888: exit 1 is also what a restore that did nothing returns. A database-only
+            # restore reads one table id on Server One before and after (see _tak_cot_table_oid).
+            _rb_oid_cmd = _rb_ssh + [
+                'sudo -u postgres psql -tAX -d cot -c "select oid from pg_class where relname = '
+                "'schema_version' and relkind = 'r' and relnamespace = 'public'::regnamespace\""]
+            _rb_oid = lambda: (subprocess.run(_rb_oid_cmd, capture_output=True, text=True,
+                                              timeout=60).stdout or '').strip()
+            _rb_remote_before = _rb_oid() if db_only else ''
             with open(_staged_dump, 'rb') as _f:
-                r2 = subprocess.run(_rb_ssh, stdin=_f, capture_output=True, timeout=300)
+                r2 = subprocess.run(_rb_ssh + [_rb_remote_cmd], stdin=_f, capture_output=True, timeout=300)
             if r2.returncode in (0, 1):
                 stderr = (r2.stderr or b'').decode()[:200]
                 if _tak_pg_restore_refused(stderr):
@@ -130023,6 +130086,10 @@ def _tak_rollback(label, plog=None):
             else:
                 plog(f"  rollback: remote pg_restore failed (exit {r2.returncode}): {(r2.stderr or b'').decode()[:200]}")
                 _db_err = 'pg_restore on Server One failed (see above)'
+            if db_only and not _db_err:
+                _rb_remote_after = _rb_oid()
+                if not _rb_remote_after or _rb_remote_after == _rb_remote_before:
+                    _db_err = 'the cot database on Server One did not change, so it was not restored'
         elif _broker_should_route() and _broker_available():
             # v10.0.8 non-root single-server: broker pg_restore op — the broker
             # opens the dump as root and feeds pg_restore/docker-exec itself, so
@@ -130092,7 +130159,7 @@ def _tak_rollback(label, plog=None):
                 _db_err = 'pg_restore failed (see above)'
     except Exception as e:
         plog(f"  rollback: pg_restore exception: {e}")
-        if not _rb_two_server:
+        if db_only or not _rb_two_server:
             _db_err = f'pg_restore raised: {str(e)[:200]}'
     finally:
         # Remove the staged dump copy (broker-owned by the console uid now).
@@ -130161,8 +130228,14 @@ def _tak_rollback(label, plog=None):
         plog(f"  ✗ rollback [{label}]: database restored, but these files were NOT restored: {_fe}. {_pkg_note}")
         return False, f"these files were not restored: {_fe} (see the log above)"
     if _db_err:
-        plog(f"  ✗ rollback [{label}]: config files and certs restored, database NOT restored. {_pkg_note}")
+        _done = ('Configuration and certificates were not changed; database NOT restored.' if db_only
+                 else 'config files and certs restored, database NOT restored.')
+        plog(f"  ✗ rollback [{label}]: {_done} {_pkg_note}")
         return False, _db_err
+    if db_only:
+        plog(f"  ✓ rollback [{label}]: database restored. Configuration, certificates and user file "
+             f"not changed. {_pkg_note}")
+        return True, None
     # ops #1218: the Snapshots screen shows only this LAST line. It used to say just "complete",
     # and a customer who rolled back after a bad update believed the old TAK Server was back
     # while dpkg still held the new package. Say what came back and what did not.
@@ -131778,8 +131851,28 @@ def _tak_snapshot_member_ids(member, cache):
     return ids[0], ids[1]
 
 
-def _tak_snapshot_unpack(archive_path):
+def _tak_snapshot_space_check(need, folders):
+    """ops #2888: ValueError when a disk cannot take `need` bytes once for each folder on it."""
+    disks = {}
+    for folder in folders:
+        try:
+            dev = os.stat(folder).st_dev
+        except OSError:
+            continue
+        disks[dev] = (folder, disks.get(dev, (folder, 0))[1] + need)
+    for folder, total in disks.values():
+        free = shutil.disk_usage(folder).free
+        if free < total + 100 * 1024 * 1024:
+            raise ValueError(f'Not enough free disk space for this snapshot: it needs '
+                             f'{total // (1024 * 1024) + 100} MB and {free // (1024 * 1024)} MB '
+                             f'is free on the disk that holds {folder}.')
+
+
+def _tak_snapshot_unpack(archive_path, stage_dir=None):
     """ops #2610: unpack an uploaded snapshot archive into a NEW folder below SNAPSHOT_DIR.
+
+    ops #2888: with `stage_dir` (an empty folder of this console) the new folder is made there
+    instead, for _tak_snapshot_install_brokered.
 
     A snapshot archive holds one top folder (its name is the snapshot label) with plain
     files and folders in it. Anything else is refused with ValueError before a byte is
@@ -131848,6 +131941,10 @@ def _tak_snapshot_unpack(archive_path):
             raise ValueError(f'Unsafe archive: the snapshot folder name {top!r} is not a '
                              f'valid label (letters, digits, dot, dash and underscore only).')
 
+        tak_folder = os.path.dirname(SNAPSHOT_DIR)
+        _tak_snapshot_space_check(sum(m.size for m, _rel in plan if m.isreg()),
+                                  [stage_dir, tak_folder] if stage_dir else [tak_folder])
+
         dflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
         fflags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                   | getattr(os, 'O_CLOEXEC', 0))
@@ -131882,7 +131979,7 @@ def _tak_snapshot_unpack(archive_path):
                 raise
             return fd
 
-        sfd = _tak_snapshot_dir_fd()
+        sfd = os.open(stage_dir, dflags) if stage_dir else _tak_snapshot_dir_fd()
         try:
             label = top
             try:
@@ -131933,12 +132030,15 @@ def _tak_snapshot_unpack(archive_path):
                     dfd = _open_dir(tfd, rel, False)
                     try:
                         dm = dir_members.get(rel)
-                        _attrs(dfd, dm, (dm.mode & 0o777) if dm is not None else 0o755)
+                        # ops #2888: a staged folder stays removable by this console
+                        _attrs(dfd, dm, ((dm.mode & 0o777) if dm is not None else 0o755)
+                               | (0o700 if stage_dir else 0))
                     finally:
                         os.close(dfd)
                 # The new folder itself stays this console's own (an on-box snapshot folder
                 # is root's too), with no write bit for group or others.
-                os.fchmod(tfd, (top_member.mode & 0o755) if top_member is not None else 0o755)
+                os.fchmod(tfd, ((top_member.mode & 0o755) if top_member is not None else 0o755)
+                          | (0o700 if stage_dir else 0))
             except BaseException:
                 # Nothing half-made stays. The new folder is emptied through the fd this
                 # function holds, then its (now empty) name is removed.
@@ -131957,10 +132057,76 @@ def _tak_snapshot_unpack(archive_path):
     return label, total
 
 
+def _tak_snapshot_install_brokered(staged, label):
+    """ops #2888: copy an unpacked upload from `staged` into a NEW folder below SNAPSHOT_DIR
+    on a non-root console. Each step goes through the broker. Returns the label used.
+
+    The new folder is root's and mode 700 until every file is in it. A failed step removes it.
+    Folders end up 755, as in an on-box snapshot, so this console can look inside; files keep
+    their modes. All are root-owned: a restore sets the owners that TAK Server needs."""
+    def _run(args):
+        r = subprocess.run(_sudo_wrap(args), capture_output=True, text=True, timeout=600)
+        if r.returncode != 0:
+            raise OSError(f'{args[0]} failed: {(r.stderr or "").strip()[-200:]}')
+
+    def _batches(paths):
+        return (paths[i:i + 200] for i in range(0, len(paths), 200))
+
+    def _stop(err):
+        raise err
+
+    # mkdir -p would make the TAK Server folder itself
+    if not os.path.isdir(os.path.dirname(SNAPSHOT_DIR)):
+        raise ValueError('TAK Server is not installed on this server.')
+    _run(['mkdir', '-p', SNAPSHOT_DIR])
+    name = label
+    if os.path.lexists(os.path.join(SNAPSHOT_DIR, name)):
+        name = label + '_' + str(int(time.time()))[-6:]
+    dst = os.path.join(SNAPSHOT_DIR, name)
+    _run(['mkdir', dst])                        # fails when the name is in use: never merged
+    try:
+        _run(['chmod', '700', dst])
+        src = os.path.join(staged, label)
+        folders, copies, modes = [], {}, {}
+        for root, subdirs, files in os.walk(src, onerror=_stop):
+            rel = os.path.relpath(root, src)
+            into = dst if rel == '.' else os.path.join(dst, rel)
+            folders.extend(os.path.join(into, d) for d in subdirs)
+            for f in files:
+                copies.setdefault(into, []).append(os.path.join(root, f))
+                # no write bit for group or others: the folder ends up readable by all
+                modes.setdefault(os.stat(os.path.join(root, f)).st_mode & 0o755,
+                                 []).append(os.path.join(into, f))
+        for batch in _batches(folders):         # os.walk is top down: parents come first
+            _run(['mkdir'] + batch)
+        for into, sources in copies.items():
+            for batch in _batches(sources):
+                _run(['cp'] + batch + [into])
+        for mode, paths in modes.items():
+            for batch in _batches(paths):
+                _run(['chmod', format(mode, 'o')] + batch)
+        for batch in _batches(folders + [dst]):  # last: until here only root can enter
+            _run(['chmod', '755'] + batch)
+    except BaseException:
+        try:
+            subprocess.run(_sudo_wrap(['rm', '-rf', dst]), capture_output=True, timeout=600)
+        except Exception:
+            pass
+        raise
+    return name
+
+
 @app.route('/api/takserver/snapshot/upload', methods=['POST'])
 @login_required
 def takserver_snapshot_upload_api():
     """Accept a snapshot .tar.gz, validate its structure, extract to SNAPSHOT_DIR, and register it."""
+    # ops #2888: an uploaded snapshot can replace certs, users and the database on restore.
+    denied = _require_admin_password({'password': request.form.get('admin_password') or ''})
+    if denied:
+        return denied
+    if request.form.get('check'):
+        return jsonify({'ok': True})            # password check before the file is sent
+
     uploaded = request.files.get('file')
     if not uploaded or not uploaded.filename:
         return jsonify({'ok': False, 'error': 'No file provided'}), 400
@@ -131969,28 +132135,24 @@ def takserver_snapshot_upload_api():
     if not filename.endswith('.tar.gz'):
         return jsonify({'ok': False, 'error': 'File must be a .tar.gz archive'}), 400
 
-    # v10.0.5 non-root: snapshot UPLOAD is PARKED (non-blocking). Doing it safely
-    # under the non-root console means extracting an operator-supplied archive on
-    # the console side, which needs a traversal-hardened extractor (new attack
-    # surface). Until that lands, refuse cleanly instead of throwing an EPERM 500
-    # when writing into the root-owned /opt/tak/snapshots. On-box snapshots (the
-    # rollback safety net) and download are unaffected; restore an uploaded archive
-    # on a root console, or use download→rollback on the same box.
-    if _broker_should_route() and _broker_available():
-        return jsonify({'ok': False, 'error':
-            'Snapshot upload is not yet supported on the non-root (least-privilege) '
-            'console. On-box snapshots and download still work — use those, or import '
-            'the archive on a root console.'}), 501
-
     # ops #2610: the upload is saved in a folder only this console can enter, outside
     # the TAK Server folder. _tak_snapshot_unpack then checks the archive and writes it
     # into a new folder itself: no `tar -x` runs in a folder another account can change.
+    # ops #2888: a non-root console cannot write below SNAPSHOT_DIR, so it unpacks next to
+    # the upload and has the broker copy the files in.
+    brokered = _broker_should_route() and _broker_available()
     tmp_dir = tempfile.mkdtemp(prefix='infratak-snapshot-upload-')
     tmp_path = os.path.join(tmp_dir, 'upload.tar.gz')
     try:
         uploaded.save(tmp_path)
         try:
-            extracted_label, total = _tak_snapshot_unpack(tmp_path)
+            if brokered:
+                staged = os.path.join(tmp_dir, 'staged')
+                os.mkdir(staged, 0o700)
+                extracted_label, total = _tak_snapshot_unpack(tmp_path, staged)
+                extracted_label = _tak_snapshot_install_brokered(staged, extracted_label)
+            else:
+                extracted_label, total = _tak_snapshot_unpack(tmp_path)
         except ValueError as e:
             return jsonify({'ok': False, 'error': str(e)[:300]}), 400
         extracted_path = os.path.join(SNAPSHOT_DIR, extracted_label)
@@ -132075,6 +132237,230 @@ def takserver_snapshot_delete_api(label):
     return jsonify({'ok': True})
 
 
+# ops #2888: cleanup by data type. The type keys are fixed, every statement is
+# console-authored, and the only values put into SQL are integers this process
+# read from the database itself.
+_COT_CLEANUP_TYPES = ('positions', 'chat', 'markers', 'other')
+_COT_CLEANUP_NAMES = {'positions': 'Positions', 'chat': 'Chat',
+                      'markers': 'Markers, routes and drawings', 'other': 'Other'}
+_COT_CLEANUP_TABLES = ('cot_router', 'mission_uid', 'cot_router_chat', 'cot_image',
+                       'cot_link', 'cot_thumbnail', 'data_feed_cot')
+_COT_CLEANUP_BATCH = 10000
+_COT_CLEANUP_PREVIEW_SECONDS = 900
+_COT_CLEANUP_MANAGED_WHY = (
+    'The console cannot take a safety snapshot of this database, so it does not delete there. '
+    "Set data retention in TAK Server's Web Admin (:8443 > Data Retention Policies).")
+_cot_cleanup_lock = threading.Lock()
+_cot_cleanup_log = []
+_cot_cleanup_status = {'running': False, 'complete': False, 'error': False, 'preview': None}
+
+
+def _cot_cleanup_where(kind):
+    """SQL condition on alias cr for one data type. A row matches exactly one type."""
+    cot_type = "COALESCE(cr.cot_type,'')"
+    chat = f"{cot_type} LIKE 'b-t-f%'"
+    # A position is reported by a device: a machine-made fix, or an event naming its TAK client.
+    position = (f"({cot_type} LIKE 'a-%' AND (COALESCE(cr.how,'') LIKE 'm-%' "
+                "OR COALESCE(cr.detail,'') LIKE '%<takv%'))")
+    marker = (f"(({cot_type} LIKE 'a-%' AND NOT {position}) "
+              f"OR {cot_type} LIKE 'b-m-%' OR {cot_type} LIKE 'u-%')")
+    return {'chat': chat, 'positions': position, 'markers': marker,
+            'other': f'NOT ({chat} OR {position} OR {marker})'}[kind]
+
+
+def _cot_cleanup_query(tak_cfg, sql, timeout):
+    """The last output line of one statement; raises when the database refuses it."""
+    ok, out = _cotdb_psql(tak_cfg, sql, timeout=timeout)
+    if not ok:
+        raise RuntimeError((out or 'the database did not answer')[:200])
+    lines = [ln.strip() for ln in (out or '').splitlines() if ln.strip()]
+    return lines[-1] if lines else ''
+
+
+def _cot_cleanup_ints(tak_cfg, sql, count, timeout):
+    parts = _cot_cleanup_query(tak_cfg, sql, timeout).split('|')
+    if len(parts) != count or not all(p.isdigit() for p in parts):
+        raise RuntimeError('unexpected answer from the database')
+    return [int(p) for p in parts]
+
+
+def _cot_cleanup_count(tak_cfg):
+    """What a cleanup would delete now, per type, and the highest row ids it may touch."""
+    names = ', '.join(f"to_regclass('{t}')" for t in _COT_CLEANUP_TABLES)
+    found = _cot_cleanup_query(tak_cfg, f"SELECT concat_ws(',', {names})", 30)
+    tables = {n.strip().split('.')[-1] for n in found.split(',')}
+    if not {'cot_router', 'mission_uid'} <= tables:
+        return None                     # mission items could not be protected
+    missions = 'LEFT JOIN (SELECT DISTINCT uid FROM mission_uid) m ON m.uid = cr.uid'
+    cols = ', '.join(f'count(*) FILTER (WHERE m.uid IS NULL AND {_cot_cleanup_where(k)})'
+                     for k in _COT_CLEANUP_TYPES)
+    row = _cot_cleanup_ints(
+        tak_cfg, f'SELECT {cols}, count(m.uid), COALESCE(max(cr.id),0) FROM cot_router cr {missions}',
+        len(_COT_CLEANUP_TYPES) + 2, 120)
+    counts = dict(zip(_COT_CLEANUP_TYPES, row))
+    kept, upto, chat_upto = row[-2], row[-1], 0
+    if 'cot_router_chat' in tables:
+        chat, chat_kept, chat_upto = _cot_cleanup_ints(
+            tak_cfg, 'SELECT count(*) FILTER (WHERE m.uid IS NULL), count(m.uid), '
+                     f'COALESCE(max(cr.id),0) FROM cot_router_chat cr {missions}', 3, 120)
+        counts['chat'] += chat
+        kept += chat_kept
+    return {'counts': counts, 'kept': kept, 'upto': upto, 'chat_upto': chat_upto, 'tables': tables}
+
+
+def _cot_cleanup_batch_sql(table, where, tables, after, upto):
+    """One batch: the next rows of `table`, and the rows that hang from them, in one statement."""
+    ids = '(SELECT id FROM doomed)'
+    parts = [f'doomed AS (SELECT cr.id FROM {table} cr WHERE cr.id > {int(after)} '
+             f'AND cr.id <= {int(upto)} AND ({where}) AND NOT EXISTS '
+             '(SELECT 1 FROM mission_uid mu WHERE mu.uid = cr.uid) '
+             f'ORDER BY cr.id LIMIT {_COT_CLEANUP_BATCH})']
+    if table == 'cot_router':
+        images = f'(SELECT id FROM cot_image WHERE cot_id IN {ids})'
+        if 'cot_thumbnail' in tables:
+            also = f' OR cot_image_id IN {images}' if 'cot_image' in tables else ''
+            parts.append(f'd_thumb AS (DELETE FROM cot_thumbnail WHERE cot_id IN {ids}{also})')
+        if 'cot_image' in tables:
+            parts.append(f'd_image AS (DELETE FROM cot_image WHERE cot_id IN {ids})')
+        if 'cot_link' in tables:
+            parts.append(f'd_link AS (DELETE FROM cot_link WHERE containing_event IN {ids})')
+        if 'data_feed_cot' in tables:
+            parts.append(f'd_feed AS (DELETE FROM data_feed_cot WHERE cot_router_id IN {ids})')
+    parts.append(f'gone AS (DELETE FROM {table} WHERE id IN {ids} RETURNING id)')
+    return (f"WITH {', '.join(parts)} SELECT (SELECT count(*) FROM gone), count(*), "
+            'COALESCE(max(id),0) FROM doomed')
+
+
+def _cot_cleanup_run(types, preview, tak_cfg, plog):
+    """Take a safety snapshot, then delete the previewed rows of `types`. True when done."""
+    label = 'pre-cleanup-' + datetime.utcnow().strftime('%Y%m%d-%H%M%S')
+    plog(f'Saving a safety snapshot first [{label}]...')
+    ok, meta = _tak_snapshot(label, plog)
+    if not ok or not (isinstance(meta, dict) and meta.get('db_dump')):
+        why = '' if ok else f' ({str(meta)[:160]})'
+        plog(f'Nothing was deleted: the safety snapshot has no database in it{why}.')
+        return False
+    try:
+        s = load_settings()
+        for sn in (s.get('tak_snapshots') or []):
+            if sn.get('label') == label:
+                sn['source'] = 'pre-cleanup'
+        save_settings(s)
+        _tak_prune_snapshots('pre-cleanup', 2)
+    except Exception:
+        pass
+    undo = (f'To undo, use "Database only" on snapshot {label}. That also removes data that '
+            'arrived after it.')
+    total = 0
+    try:
+        for kind in types:
+            jobs = [('cot_router', _cot_cleanup_where(kind), preview['upto'])]
+            if kind == 'chat' and 'cot_router_chat' in preview['tables']:
+                jobs.append(('cot_router_chat', 'TRUE', preview['chat_upto']))
+            done = 0
+            for table, where, upto in jobs:
+                after = 0
+                while True:
+                    gone, picked, after_next = _cot_cleanup_ints(
+                        tak_cfg, _cot_cleanup_batch_sql(table, where, preview['tables'], after, upto),
+                        3, 600)
+                    if not picked:
+                        break
+                    after = after_next
+                    done += gone
+                    total += gone
+                    plog(f'  {_COT_CLEANUP_NAMES[kind]}: {done} deleted')
+    except Exception as e:
+        plog(f'Stopped: {str(e)[:200]}')
+        plog(f'{total} items were already deleted. {undo}')
+        return False
+    plog(f'Done: {total} items deleted. The database uses the free space again; its files on '
+         f'disk do not get smaller. {undo}')
+    return True
+
+
+@app.route('/api/takserver/cot-cleanup/preview', methods=['POST'])
+@login_required
+def takserver_cot_cleanup_preview_api():
+    """Count what a cleanup by data type would delete. Changes nothing."""
+    if not os.path.exists('/opt/tak'):
+        return jsonify({'success': False, 'error': 'TAK Server not installed'}), 400
+    if _cot_cleanup_status.get('running'):
+        return jsonify({'success': False, 'error': 'A cleanup is running.'}), 409
+    tak_cfg = _get_tak_deployment_config(load_settings())
+    try:
+        preview = _cot_cleanup_count(tak_cfg)
+    except Exception as e:
+        print(f'cot cleanup preview failed: {str(e)[:200]}', flush=True)
+        return jsonify({'success': False, 'error': 'Could not count the data. Check that the database '
+                        'is running. The console log has the reason.'}), 500
+    if preview is None:
+        return jsonify({'success': False, 'error': 'The CoT tables were not found, so mission items '
+                        'cannot be protected.'}), 500
+    preview.update(id=secrets.token_hex(8), at=time.time())
+    _cot_cleanup_status['preview'] = preview
+    managed = tak_cfg.get('mode') == 'external_db' or _cotdb_managed(tak_cfg)
+    return jsonify({'success': True, 'preview_id': preview['id'], 'counts': preview['counts'],
+                    'kept_in_missions': preview['kept'], 'can_delete': not managed,
+                    'blocked_reason': _COT_CLEANUP_MANAGED_WHY if managed else ''})
+
+
+@app.route('/api/takserver/cot-cleanup/delete', methods=['POST'])
+@login_required
+def takserver_cot_cleanup_delete_api():
+    """Delete the previewed data of the chosen types. Asks for the console password."""
+    if not os.path.exists('/opt/tak'):
+        return jsonify({'success': False, 'error': 'TAK Server not installed'}), 400
+    data = request.get_json(silent=True) or {}
+    refused = _require_admin_password(data)
+    if refused:
+        return refused
+    asked = data.get('types')
+    if not isinstance(asked, list) or not asked or any(k not in _COT_CLEANUP_TYPES for k in asked):
+        return jsonify({'success': False, 'error': 'Select at least one data type.'}), 400
+    types = [k for k in _COT_CLEANUP_TYPES if k in asked]
+    tak_cfg = _get_tak_deployment_config(load_settings())
+    if tak_cfg.get('mode') == 'external_db' or _cotdb_managed(tak_cfg):
+        return _cotdb_managed_refusal('cleanup')
+    with _cot_cleanup_lock:
+        if _cot_cleanup_status.get('running'):
+            return jsonify({'success': False, 'error': 'A cleanup is running.'}), 409
+        if _rollback_status.get('running') or _snapshot_status.get('running'):
+            return jsonify({'success': False,
+                            'error': 'A snapshot or a restore is running. Try again after it ends.'}), 409
+        preview = _cot_cleanup_status.get('preview')
+        if (not preview or data.get('preview_id') != preview['id']
+                or time.time() - preview['at'] > _COT_CLEANUP_PREVIEW_SECONDS):
+            return jsonify({'success': False, 'error': 'Run Preview again before you delete.'}), 409
+        _cot_cleanup_log.clear()
+        _cot_cleanup_status.update(running=True, complete=False, error=False, preview=None)
+
+    def _run():
+        def plog(m):
+            entry = f"[{datetime.now().strftime('%H:%M:%S')}] {m}"
+            _cot_cleanup_log.append(entry)
+            print(entry, flush=True)
+        ok = False
+        try:
+            ok = _cot_cleanup_run(types, preview, tak_cfg, plog)
+        except Exception as e:
+            plog(f'Cleanup failed: {str(e)[:200]}')
+        finally:
+            _cot_cleanup_status.update(running=False, complete=ok, error=not ok)
+
+    threading.Thread(target=_run, daemon=True).start()
+    return jsonify({'success': True})
+
+
+@app.route('/api/takserver/cot-cleanup/status')
+@login_required
+def takserver_cot_cleanup_status_api():
+    return jsonify({'running': _cot_cleanup_status.get('running', False),
+                    'complete': _cot_cleanup_status.get('complete', False),
+                    'error': _cot_cleanup_status.get('error', False),
+                    'log': _cot_cleanup_log[-100:]})
+
+
 # Rollback log stream
 _rollback_log    = []
 _rollback_status = {'running': False, 'complete': False, 'error': False}
@@ -132092,9 +132478,21 @@ def takserver_rollback_api():
     if not ok:
         return jsonify({'ok': False, 'error': label_or_err}), 400
     label = label_or_err
-
-    _rollback_log    = []
-    _rollback_status = {'running': True, 'complete': False, 'error': False}
+    db_only = bool(data.get('db_only'))     # ops #2888
+    if db_only:
+        _cfg = _get_tak_deployment_config(load_settings())
+        if _cfg.get('mode') == 'external_db' or _cotdb_managed(_cfg):
+            return jsonify({'ok': False, 'error': TAK_DB_ONLY_EXTERNAL_MSG}), 400
+    # ops #2888: a running cleanup would go on deleting from the restored database. The lock
+    # is the one the cleanup takes to start, so the two cannot start together.
+    with _cot_cleanup_lock:
+        if _rollback_status.get('running'):
+            return jsonify({'ok': False, 'error': 'Rollback already running'}), 409
+        if _cot_cleanup_status.get('running'):
+            return jsonify({'ok': False, 'error': 'A data cleanup is running. Restore after it ends.'}), 409
+        _cot_cleanup_status['preview'] = None
+        _rollback_log    = []
+        _rollback_status = {'running': True, 'complete': False, 'error': False}
 
     def _run():
         global _rollback_status
@@ -132102,7 +132500,7 @@ def takserver_rollback_api():
             entry = f"[{datetime.now().strftime('%H:%M:%S')}] {m}"
             _rollback_log.append(entry)
             print(entry, flush=True)
-        ok, err = _tak_rollback(label, plog)
+        ok, err = _tak_rollback(label, plog, db_only=db_only)
         if ok:
             _rollback_status = {'running': False, 'complete': True, 'error': False}
         else:

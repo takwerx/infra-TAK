@@ -1,6 +1,6 @@
 """ops #2610: TAK Server folder, tighter file handling for the snapshot upload.
 
-The upload route runs on a root console only. It saves the upload in a folder of its own
+Root console path (the non-root path is in test_snapshot_upload_nonroot_ops2888.py). It saves the upload in a folder of its own
 outside the TAK Server folder, checks the archive, and writes it into a NEW snapshot
 folder itself, one name at a time, with no link followed:
 
@@ -105,6 +105,9 @@ class _Box:
             'shutil': shutil, 'tempfile': tf_mod, 'subprocess': self.run,
             'datetime': datetime, 'app': _App, 'login_required': lambda f: f,
             'jsonify': lambda d: d, 'request': None,
+            '_require_admin_password': lambda data=None: (
+                None if (data or {}).get('password') == 'pw'
+                else ({'ok': False, 'error': 'Invalid admin password'}, 403)),
             '_broker_should_route': lambda: routed, '_broker_available': lambda: routed,
             'load_settings': lambda: self.settings,
             'save_settings': lambda s: self.settings.update(s),
@@ -121,7 +124,8 @@ class _Box:
 
     def upload(self, data, filename='snap.tar.gz'):
         self.up = _Upload(data, filename)
-        self.ns['request'] = type('R', (), {'files': {'file': self.up}})
+        self.ns['request'] = type('R', (), {'files': {'file': self.up},
+                                            'form': {'admin_password': 'pw'}})
         out = self.ns['takserver_snapshot_upload_api']()
         return out if isinstance(out, tuple) else (out, 200)
 
@@ -357,13 +361,6 @@ def test_a_failure_in_the_middle_leaves_no_half_made_snapshot(tmp_path):
     assert os.listdir(str(box.snaps)) == []
     assert not box.settings
     assert os.listdir(str(box.tmp)) == []
-
-
-def test_the_non_root_console_still_answers_501_and_saves_nothing(tmp_path):
-    box = _Box(tmp_path, routed=True)
-    out, code = box.upload(_archive(_GOOD))
-    assert code == 501 and out.get('ok') is False
-    assert box.up.saved == [] and not box.snaps.exists()
 
 
 # ── the source keeps the shape ────────────────────────────────────────────────────────

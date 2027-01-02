@@ -188,6 +188,7 @@ def _rollback_ns(tmp_path, docker, ids_stub=None):
         '_get_tak_deployment_config': _cfg,
         '_tak_snapshot': lambda label, plog=None: (True, {'db_dump': True}),
         '_tak_prune_snapshots': lambda source, keep: None,
+        '_broker_should_route': lambda: False, '_broker_available': lambda: False,
         'datetime': __import__('datetime').datetime,
     }
     _load(ns, ['_tak_container_ids', '_tak_swap_certs', '_tak_rollback'])

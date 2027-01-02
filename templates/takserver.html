@@ -962,6 +962,25 @@ window.takDbRefreshStart=function(){
 </div>
 {% endif %}
 
+<!-- Data Cleanup (ops #2888) -->
+{% if tak_installed %}
+<div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;margin-bottom:24px">
+<div style="display:flex;align-items:center;justify-content:space-between;padding:16px 24px;cursor:pointer" onclick="takToggleSection('data-cleanup')">
+<span class="section-title" style="margin-bottom:0">Data Cleanup</span>
+<span id="data-cleanup-toggle-icon" style="font-size:18px;color:var(--text-dim);transition:transform 0.2s ease">&#9662;</span>
+</div>
+<div id="data-cleanup-body" style="display:none;padding:0 24px 24px 24px;border-top:1px solid var(--border)">
+<div style="padding-top:16px">
+<div style="font-size:12px;color:var(--text-dim);margin-bottom:12px">Delete saved map data by type. Preview shows the counts first. Items that belong to a mission stay. The console takes a safety snapshot before it deletes.</div>
+<button type="button" class="control-btn" id="cleanup-preview-btn" onclick="previewCleanup()">Preview</button>
+<div id="cleanup-counts" style="margin-top:12px;font-size:12px;color:var(--text-secondary)"></div>
+<button type="button" class="control-btn btn-stop" id="cleanup-delete-btn" style="display:none;margin-top:12px" onclick="askCleanup()">Delete selected</button>
+<div id="cleanup-progress" style="display:none;font-family:JetBrains Mono,monospace;font-size:11px;white-space:pre-wrap;margin-top:12px" aria-live="polite"></div>
+</div>
+</div>
+</div>
+{% endif %}
+
 </div>
 <div class="modal-overlay" id="tak-uninstall-modal">
 <div class="modal">
@@ -990,6 +1009,32 @@ window.takDbRefreshStart=function(){
 <div id="snap-dl-msg" style="margin-top:10px;font-size:12px;color:var(--red)"></div>
 </div>
 </div>
+<div class="modal-overlay" id="snap-ul-modal">
+<div class="modal">
+<h3>⬆ Upload snapshot</h3>
+<p>A restore from <span id="snap-ul-name" style="font-family:JetBrains Mono,monospace"></span> replaces certificates, users and the database. Upload only a file that you trust. Enter the console password to upload it.</p>
+<label class="form-label">Admin Password</label>
+<input class="form-input" id="snap-ul-password" type="password" placeholder="Confirm your password" autocomplete="current-password" onkeydown="if(event.key==='Enter')doUploadSnapshot()">
+<div class="modal-actions">
+<button type="button" class="control-btn" onclick="cancelUploadSnapshot()">Cancel</button>
+<button type="button" class="control-btn" onclick="doUploadSnapshot()">Upload</button>
+</div>
+<div id="snap-ul-err" style="margin-top:10px;font-size:12px;color:var(--red)"></div>
+</div>
+</div>
+<div class="modal-overlay" id="cleanup-modal">
+<div class="modal">
+<h3>Delete data?</h3>
+<p>This deletes <span id="cleanup-modal-types"></span> from the TAK Server database. Items that belong to a mission stay. Enter the console password to delete.</p>
+<label class="form-label">Admin Password</label>
+<input class="form-input" id="cleanup-password" type="password" placeholder="Confirm your password" autocomplete="current-password" onkeydown="if(event.key==='Enter')doCleanup()">
+<div class="modal-actions">
+<button type="button" class="control-btn" onclick="document.getElementById('cleanup-modal').classList.remove('open')">Cancel</button>
+<button type="button" class="control-btn btn-stop" onclick="doCleanup()">Delete</button>
+</div>
+<div id="cleanup-err" style="margin-top:10px;font-size:12px;color:var(--red)"></div>
+</div>
+</div>
 <footer class="footer"></footer>
 <script src="/log-tools.js?v={{ version }}"></script>
 <script>
@@ -1008,7 +1053,81 @@ window.takToggleSection = function(id) {
     loadSnapshots();
     if (typeof loadSchedule === 'function') loadSchedule();
   }
+  if (show && id === 'data-cleanup' && typeof pollCleanup === 'function') pollCleanup();
 };
+
+// ops #2888: cleanup by data type
+var _cleanupPreviewId='',_cleanupTimer=null;
+var _cleanupTypes=[['positions','Positions'],['chat','Chat'],['markers','Markers, routes and drawings'],['other','Other']];
+function cleanupSay(text,color){
+  var p=document.getElementById('cleanup-progress');
+  if(!p)return;
+  p.style.display=text?'':'none';
+  p.style.color=color||'var(--cyan)';
+  p.textContent=text||'';
+}
+function cleanupPicked(){
+  return Array.prototype.map.call(document.querySelectorAll('.cleanup-type:checked'),function(c){return c.value;});
+}
+function previewCleanup(){
+  var btn=document.getElementById('cleanup-preview-btn'),box=document.getElementById('cleanup-counts'),del=document.getElementById('cleanup-delete-btn');
+  btn.disabled=true;del.style.display='none';_cleanupPreviewId='';box.textContent='Counting…';cleanupSay('');
+  function fail(msg){btn.disabled=false;box.textContent='';cleanupSay(msg||'Preview failed','var(--red)');}
+  fetch('/api/takserver/cot-cleanup/preview',{method:'POST',credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){
+    if(!d.success){fail(d.error);return;}
+    btn.disabled=false;
+    _cleanupPreviewId=d.preview_id;
+    box.innerHTML=_cleanupTypes.map(function(t){
+      var n=Number(d.counts[t[0]]||0);
+      return '<label style="display:flex;align-items:center;gap:8px;padding:3px 0"><input type="checkbox" class="cleanup-type" value="'+t[0]+'"'+(n?'':' disabled')+'> '+escapeHtml(t[1])+': '+escapeHtml(n.toLocaleString())+'</label>';
+    }).join('')+'<div style="color:var(--text-dim);margin-top:6px">Kept because they belong to a mission: '+escapeHtml(Number(d.kept_in_missions||0).toLocaleString())+'</div>';
+    if(d.can_delete)del.style.display='';
+    else cleanupSay(d.blocked_reason,'var(--yellow)');
+  }).catch(function(){fail('Network error');});
+}
+function askCleanup(){
+  var picked=cleanupPicked();
+  if(!picked.length){cleanupSay('Select at least one data type.','var(--yellow)');return;}
+  cleanupSay('');
+  document.getElementById('cleanup-modal-types').textContent=_cleanupTypes.filter(function(t){return picked.indexOf(t[0])>=0;}).map(function(t){return t[1];}).join(', ');
+  document.getElementById('cleanup-err').textContent='';
+  var p=document.getElementById('cleanup-password');
+  p.value='';
+  document.getElementById('cleanup-modal').classList.add('open');
+  p.focus();
+}
+function doCleanup(){
+  var p=document.getElementById('cleanup-password'),e=document.getElementById('cleanup-err');
+  if(!p.value){e.textContent='Enter the console password';p.focus();return;}
+  fetch('/api/takserver/cot-cleanup/delete',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+         body:JSON.stringify({types:cleanupPicked(),preview_id:_cleanupPreviewId,password:p.value})})
+    .then(function(r){return r.json();}).then(function(d){
+      p.value='';
+      if(!d.success){e.textContent=d.error||'Delete failed';return;}
+      document.getElementById('cleanup-modal').classList.remove('open');
+      document.getElementById('cleanup-delete-btn').style.display='none';
+      document.getElementById('cleanup-counts').textContent='';
+      _cleanupPreviewId='';
+      cleanupSay('Starting…');
+      pollCleanup();
+    }).catch(function(){e.textContent='Network error';});
+}
+function pollCleanup(){
+  if(_cleanupTimer){clearTimeout(_cleanupTimer);_cleanupTimer=null;}
+  var btn=document.getElementById('cleanup-preview-btn');
+  if(!btn)return;
+  fetch('/api/takserver/cot-cleanup/status',{credentials:'same-origin',cache:'no-store'}).then(function(r){return r.json();}).then(function(s){
+    var log=s.log||[];
+    btn.disabled=!!s.running;
+    if(s.running){
+      cleanupSay(log.length?log[log.length-1]:'Running…');
+      _cleanupTimer=setTimeout(pollCleanup,1500);
+    }else if(s.complete||s.error){
+      cleanupSay(log.slice(-2).join('\n'),s.error?'var(--red)':'var(--green)');
+      if(typeof loadSnapshots==='function')loadSnapshots();
+    }
+  }).catch(function(){_cleanupTimer=setTimeout(pollCleanup,5000);});
+}
 
 // Snapshots & Recovery
 var _snapPollTimer = null;
@@ -1033,6 +1152,7 @@ function loadSnapshots(fromBtn){
         +'<td style="padding:6px 8px;font-size:11px;color:var(--text-dim)">'+escapeHtml(s.size_mb||0)+' MB'+(s.db_dump===false?'<div style="color:var(--yellow);margin-top:2px" title="'+escapeHtml(s.db_dump_error||'The database dump was not captured.')+'">no database in this snapshot</div>':'')+'</td>'
         +'<td style="padding:6px 8px;white-space:nowrap">'
 +'<button onclick="restoreSnapshot('+jsArg(s.label)+')" style="padding:4px 10px;background:rgba(16,185,129,0.1);color:var(--green);border:1px solid rgba(16,185,129,0.4);border-radius:5px;font-size:11px;cursor:pointer;margin-right:4px">↩ Restore</button>'
++'<button onclick="restoreSnapshot('+jsArg(s.label)+',true)" style="padding:4px 10px;background:transparent;color:var(--green);border:1px solid rgba(16,185,129,0.4);border-radius:5px;font-size:11px;cursor:pointer;margin-right:4px">↩ Database only</button>'
 +'<button onclick="downloadSnapshot('+jsArg(s.label)+')" style="padding:4px 10px;background:rgba(6,182,212,0.08);color:var(--cyan);border:1px solid rgba(6,182,212,0.3);border-radius:5px;font-size:11px;cursor:pointer;margin-right:4px">⬇ Download</button>'
 +'<button onclick="deleteSnapshot('+jsArg(s.label)+')" style="padding:4px 10px;background:rgba(239,68,68,0.1);color:var(--red);border:1px solid rgba(239,68,68,0.4);border-radius:5px;font-size:11px;cursor:pointer">Delete</button>'
         +'</td></tr>';
@@ -1086,11 +1206,11 @@ function takeSnapshot(){
     }).catch(function(){if(btn)btn.disabled=false;if(prog)prog.textContent='Network error';});
 }
 
-function restoreSnapshot(label){
-  if(!confirm('Restore TAK Server from snapshot "'+label+'"?\n\nThis will:\n• Stop TAK Server\n• Restore CoreConfig.xml, UserAuthenticationFile.xml, certs, and database\n• Restart TAK Server\n\nThe TAK Server package stays as it is now. To go back to an older package, use Update with that package.\n\nCurrent data will be overwritten.'))return;
+function restoreSnapshot(label,dbOnly){
+  if(!confirm(dbOnly?'Restore only the database from snapshot "'+label+'"?\n\nThis will:\n• Save the current state first\n• Stop TAK Server\n• Replace the database with the one in the snapshot\n• Restart TAK Server\n\nCoreConfig.xml, certificates and the users file stay as they are.\n\nData added after the snapshot will be lost.':'Restore TAK Server from snapshot "'+label+'"?\n\nThis will:\n• Stop TAK Server\n• Restore CoreConfig.xml, UserAuthenticationFile.xml, certs, and database\n• Restart TAK Server\n\nThe TAK Server package stays as it is now. To go back to an older package, use Update with that package.\n\nCurrent data will be overwritten.'))return;
   var prog=document.getElementById('snap-progress');
   if(prog){prog.style.display='';prog.style.color='var(--yellow)';prog.textContent='Restoring snapshot…';}
-  fetch('/api/takserver/rollback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label:label})})
+  fetch('/api/takserver/rollback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label:label,db_only:!!dbOnly})})
     .then(function(r){return r.json();}).then(function(d){
       if(d.ok){
         var poll=setInterval(function(){
@@ -1163,6 +1283,47 @@ function uploadSnapshot(input){
     if(msg){msg.style.color='var(--red)';msg.textContent='File must be a .tar.gz archive';}
     input.value='';return;
   }
+  var m=document.getElementById('snap-ul-modal'),p=document.getElementById('snap-ul-password'),e=document.getElementById('snap-ul-err'),n=document.getElementById('snap-ul-name');
+  if(n)n.textContent=file.name;
+  if(e)e.textContent='';
+  if(p)p.value='';
+  if(m)m.classList.add('open');
+  if(p)p.focus();
+}
+var _snapUlBusy=false;
+function cancelUploadSnapshot(){
+  var i=document.getElementById('snap-upload-input'),m=document.getElementById('snap-ul-modal'),p=document.getElementById('snap-ul-password');
+  if(i)i.value='';
+  if(p)p.value='';
+  if(m)m.classList.remove('open');
+}
+// ops #2888: the upload asks for the console password. It is checked first with check=1,
+// so that a wrong password does not cost a large upload.
+function doUploadSnapshot(){
+  var p=document.getElementById('snap-ul-password'),e=document.getElementById('snap-ul-err'),pw=p?p.value:'';
+  var input=document.getElementById('snap-upload-input'),file=input&&input.files&&input.files[0];
+  if(!file){cancelUploadSnapshot();return;}
+  if(!pw){if(e)e.textContent='Enter the console password';if(p)p.focus();return;}
+  if(_snapUlBusy)return;
+  _snapUlBusy=true;
+  if(e){e.style.color='var(--text-dim)';e.textContent='Checking…';}
+  function fail(msg){_snapUlBusy=false;if(e){e.style.color='var(--red)';e.textContent=String(msg||'Upload refused').slice(0,200);}}
+  var fd=new FormData();
+  fd.append('check','1');
+  fd.append('admin_password',pw);
+  fetch('/api/takserver/snapshot/upload',{method:'POST',credentials:'same-origin',body:fd})
+    .then(function(r){return r.json().then(function(d){return {ok:r.ok,d:d};},function(){return {ok:false,d:{error:'Upload refused ('+r.status+')'}};});})
+    .then(function(x){
+      if(!x.ok||!x.d.ok){fail(x.d.error);if(p){p.value='';p.focus();}return;}
+      _snapUlBusy=false;
+      if(p)p.value='';
+      var m=document.getElementById('snap-ul-modal');if(m)m.classList.remove('open');
+      _sendSnapshot(input,file,pw);
+    }).catch(function(){fail('Network error');});
+}
+function _sendSnapshot(input,file,pw){
+  var msg=document.getElementById('snap-upload-msg');
+  var lbl=document.getElementById('snap-upload-label');
   function _fmtBytes(b){
     if(b>=1073741824)return (b/1073741824).toFixed(1)+' GB';
     if(b>=1048576)return (b/1048576).toFixed(1)+' MB';
@@ -1177,11 +1338,13 @@ function uploadSnapshot(input){
       +'<span style="display:inline-block;width:120px;height:6px;background:rgba(255,255,255,0.08);border-radius:3px;overflow:hidden;vertical-align:middle">'
       +'<span id="snap-ul-bar" style="display:block;height:100%;width:0%;background:var(--cyan);border-radius:3px;transition:width .1s linear"></span>'
       +'</span>'
-      +'<span id="snap-ul-bytes" style="color:var(--text-dim)">0 B / '+_fmtBytes(totalSize)+'</span>'
+      +'<span id="snap-ul-bytes" style="color:var(--text-dim)"></span>'
       +'</span>';
+    document.getElementById('snap-ul-bytes').textContent='0 B / '+_fmtBytes(totalSize);
   }
   if(lbl)lbl.style.opacity='0.5';
   var fd=new FormData();
+  fd.append('admin_password',pw);
   fd.append('file',file);
   var xhr=new XMLHttpRequest();
   xhr.open('POST','/api/takserver/snapshot/upload',true);
