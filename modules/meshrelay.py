@@ -36,6 +36,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -48,6 +49,13 @@ import urllib.request
 
 from . import register_module, job_log, job_state, _check_admin_password
 from . import takportal_verified as _tpv      # Vetted vs Available words and version compare (ops #1739)
+from .meshrelay_cloudtak import (     # the pure checks and edits live there (meshrelay.py is at its size limit)
+    CLOUDTAK_KEY, ORIGINS_ENV, ORIGINS_MARK, MAX_ORIGINS, _HOSTPORT_RE, _ORIGIN_RE, _SLD_LABELS, _SHARED_DOMAINS,
+    _version_at_least, registered_domain, _split_hostport, cloudtak_addresses, cloudtak_on,
+    cloudtak_csp_source, config_console_origins, merged_origins, console_origins_env_lines,
+    _has_origins_env, unit_origins_state, unit_with_console_origins, csp_from_compose_output,
+    CLOUDTAK_FILE_ORIGIN, CLOUDTAK_ON_NOT_LISTED, CSP_STATE_MAX_AGE, clean_line as _clean_line,
+    served_has as _served_has, csp_is_ours as _csp_is_ours, csp_conflict_text as _csp_conflict_text)
 
 KEY = 'meshrelay'
 _BUSY = threading.Lock()        # one update or rollback at a time
@@ -61,7 +69,9 @@ BACKUP_DIR = INSTALL_DIR + '/backup'
 # first start and says an older server cannot read the converted file ("no downgrade", ops #1737),
 # so a Rollback that put only the old binary back would leave every phone unable to sign in.
 DATA_BACKUP = BACKUP_DIR + '/data'
-DATA_BACKUP_FILES = ('users.json', 'web_admins.json', 'agencies.json')
+# adhoc_groups.json (v4.26.0 and later) holds the groups made in the app. Its members are accounts of
+# users.json, so the two are saved and put back together. Older releases have no such file and ignore it.
+DATA_BACKUP_FILES = ('users.json', 'web_admins.json', 'agencies.json', 'adhoc_groups.json')
 DATA_DIR = '/var/lib/meshrelay'           # `ptt`-owned: config, users, recordings
 # The dashboard's static files are root-owned, next to the binary, and linked into the data folder
 # (the app serves ./web from its working directory). Root then never copies into the `ptt`
@@ -157,22 +167,70 @@ _OIDC_ISSUER_RE = re.compile(r'https://[A-Za-z0-9.-]+(:\d{1,5})?/application/o/'
 _OIDC_REDIRECT_RE = re.compile(r'https://[A-Za-z0-9.-]+(:\d{1,5})?' + re.escape(OIDC_CALLBACK))
 _OIDC_CLIENT_ID_RE = re.compile(r'[A-Za-z0-9._~-]{1,255}')
 
-# The pinned release: Ryan's public v4.16.0 (RyanR3/MeshRelayServer, AGPL-3.0, published
-# Sat Dec 5, 2026, 7:42 PM PT; tag commit caf8e04a43d9f0c7fa7ea8a68dda7652b5f9e92e, not signed).
+# Who gets past Authentik to the dashboard: a policy on the forward-auth application 'meshrelay'.
+# The console's default-deny gives every such application "Allow authentik Admins", which also turns
+# away the people MeshRelay itself lets sign in. This policy, beside the admins one, admits them. It
+# grants no role: MeshRelay decides that at its own sign-in, and shows an account that has none a
+# "No dashboard access" page with no data.
+#   * MeshRelay v4.23.0 and later: every active person in Authentik. An agency admin picks the
+#     dispatchers on MeshRelay's own Users page, with no Authentik group to match on. Service
+#     accounts, outposts and external users are not `internal` and stay out.
+#   * Older versions: only the groups they take a role from, TAK Portal's agency admins
+#     (authentik-<COUNTY>-<ABBR>-AgencyAdmin) and MeshRelay's own (meshrelay-*). An unknown version
+#     counts as older. The match is by name, so whoever can create a group can make one that passes.
+# Two bindings mean "either" only under policy_engine_mode=any. The Hardened posture sets `all` (so
+# that MFA is required too), where they would mean "both" and turn away everyone who is not in both.
+# There the policy names the administrators itself and takes the place of the admins one, as for
+# ATLAS and TAK UAS Log. It names them for the wide rule too, so that an administrator whose account
+# is not `internal` keeps the access the admins policy gave. The engine mode is never written here:
+# `any` on a Hardened box would switch MFA off.
+# A policy an operator made by hand under this name is taken over, not made twice: the policy object
+# and its bindings stay, but its expression is REWRITTEN to one of the four below whenever it is not
+# the right one for the installed version, also when an operator edits it later. An operator's own
+# rule belongs in a policy with another name, with ACCESS_AUTO_KEY off to keep this one away.
+ACCESS_APP_SLUG = 'meshrelay'
+ACCESS_POLICY = 'Allow MeshRelay roles'
+ACCESS_ADMINS_POLICY = 'Allow authentik Admins'  # the console's own (app.py _ensure_app_access_policies)
+ACCESS_BINDING_ORDER = 10
+ACCESS_EVERYONE_MIN_VERSION = 'v4.23.0'          # the first MeshRelay with dispatchers chosen on its Users page
+ACCESS_EXPRESSION = 'return request.user.is_active and request.user.type == "internal"'
+ACCESS_EXPRESSION_HARDENED = (
+    'return (\n'
+    '    ak_is_group_member(request.user, name="authentik Admins")\n'
+    '    or (request.user.is_active and request.user.type == "internal")\n'
+    ')')
+ACCESS_EXPRESSION_GROUPS = (
+    'return (\n'
+    '    ak_is_group_member(request.user, name__endswith="-AgencyAdmin")\n'
+    '    or ak_is_group_member(request.user, name__startswith="meshrelay-")\n'
+    ')')
+ACCESS_EXPRESSION_GROUPS_HARDENED = (
+    'return (\n'
+    '    ak_is_group_member(request.user, name="authentik Admins")\n'
+    '    or ak_is_group_member(request.user, name__endswith="-AgencyAdmin")\n'
+    '    or ak_is_group_member(request.user, name__startswith="meshrelay-")\n'
+    ')')
+# On unless settings.json says `"meshrelay_access_auto": false`: then the dashboard is for authentik
+# Admins only again, from the next Deploy, Update or console start.
+ACCESS_AUTO_KEY = 'meshrelay_access_auto'
+
+# The pinned release: Ryan's public v4.26.0 (RyanR3/MeshRelayServer, AGPL-3.0, published
+# Thu Dec 31, 2026, 1:04 PM PT; tag commit 605f4940f82acd564cbde5b56fbe98517c0fc294, not signed).
+# Never pin v4.25.0: it can lock up inside while a group made in the app is on.
 # The SHA-256 values below were computed from files downloaded from the public release
-# (ops #1864) and match the release's SHA256SUMS and GitHub's own asset digests. Raise the
-# pin only in a PR, with every value re-checked the same way. An empty or wrong value
-# makes the install refuse (pin_problem).
+# (v4.20.0 was ops #2484, v4.16.0 ops #1864) and match the release's SHA256SUMS and GitHub's own asset
+# digests. Raise the pin only in a PR, with every value re-checked the same way. An empty or
+# wrong value makes the install refuse (pin_problem).
 RELEASE = {
-    'tag': 'v4.16.0',
+    'tag': 'v4.26.0',
     'assets': {
         # arch -> (file name in the release, sha256)
         'amd64': ('ptt-server-linux',
-                  'e508f472995b585887426fce9acb62067c4451c74024ade213e7be50ac8f79aa'),
+                  'ccbc7ad5e19e47e0ceb2095ee7ae1dead235ba98f01ffbc0b9e85bd847e0489c'),
         'arm64': ('ptt-server-linux-arm64',
-                  '1bf2447aebc613a4135c2e7d4ad82e55406a5d9184f6c8800eb4018094b14d0c'),
+                  '766236a2f7d9c9c79cbac2a9f67ee9571df75270af7a903aab7d216bdb7dfbaf'),
     },
-    'web': ('web.tar.gz', '8f6310f0b402855ab1bf56e33bcf0eb90b3123cd8be237b3bec078a054eb1f72'),
+    'web': ('web.tar.gz', '953d57d5bdb58405efa1d9a65e768d4a0d1f1f1e00d98950dbd00be3598ed584'),
 }
 
 # Vetted vs Available (ops #1739), the same two words TAK Portal shows. Vetted is RELEASE above: the
@@ -209,6 +267,16 @@ DEPLOY_NEWER_REPLY = ('This server already runs {have}, which is newer than {wan
 UPDATE_FAILED_REPLY = 'The update failed. The old version was put back where possible. The console log has the details.'
 ROLLBACK_FAILED_REPLY = 'The rollback failed. The console log has the details.'
 NO_BACKUP_REPLY = 'There is no backup to roll back to.'
+# The web guest setting (GUEST_KEY): the line on the page, and what the switch answers.
+GUEST_ON = 'The setting is on.'
+GUEST_OFF = 'The setting is off.'
+GUEST_OLD = 'The guest page needs MeshRelay {want} or later. The installed version is {have}.'
+GUEST_ON_FAILED = ('Not switched on: Caddy did not take the change. The guest page stays behind the sign-on. '
+                   'The console log has the details.')
+GUEST_MAYBE_OPEN = ('The setting is off, but Caddy did not take the change, so the guest page may still be open '
+                    'without the sign-on. On the Caddy page, click Save & Reload Caddy. '
+                    'The console log has the details.')
+GUEST_FAILED_REPLY = 'The setting could not be changed. The console log has the details.'
 
 _LOG = logging.getLogger('takwerx.meshrelay')
 
@@ -417,7 +485,7 @@ def enroll_page_ok(settings, tag):
 
 # Self-service phone setup (MeshRelay v4.16.0 and later, the server's self_enroll.go). An ordinary
 # user opens /enroll, signs in at Authentik through the server's own OIDC client, and is shown only
-# their own one-time phone code. The page cannot sit behind the admins-only forward_auth, so these
+# their own one-time phone code. The page cannot sit behind the restricted forward_auth, so these
 # two paths, and nothing else, go straight to the loopback dashboard port. Why path tricks do not
 # widen it:
 #   * Caddy's `path` matcher compares the decoded path after cleaning it (dot segments resolved,
@@ -466,7 +534,7 @@ def _enroll_lines():
 
 # The enrolment sign-in comes back through the dashboard sign-on's one registered redirect,
 # GET /api/oidc/callback (the server keeps what each sign-in is for in its own record, never in the
-# request). Behind the admins-only forward_auth an ordinary user would be stopped there, so this one
+# request). Behind the restricted forward_auth an ordinary user would be stopped there, so this one
 # exact path, GET only, also goes straight to the server. Kept apart from ENROLL_MATCHER: it is a
 # dashboard path, opened only because the enrolment page needs it. It finishes only a sign-in this
 # browser started (the state must be in the server's record and in this browser's state cookie). A
@@ -486,8 +554,450 @@ def _oidc_callback_lines():
             "        }"]
 
 
+# Setup invites (MeshRelay v4.19.0 and later, the server's setup_invites.go). An admin makes a
+# one-use phone setup code and link on the Users page. The link opens /setup on the dashboard
+# host. A phone user has no session, so /setup and /setup/* skip forward_auth (ops #2484; the
+# release notes say a proxy must let these two paths through). Why this is safe:
+#   * /setup is a static page. The server answers exactly five files (the page, setup.js,
+#     setup.css, qrcode.js, logo.png), GET and HEAD only, and 404s every other /setup path. The
+#     page reads no session, no user file and no setting. Its script makes no network call, and the
+#     server sends connect-src 'none'.
+#   * The setup details (server, port, user, agency, code) travel in the part of the link after #.
+#     A browser never sends that part to the server or to Caddy, so it is in no log.
+#   * The code is checked only when a phone signs in on UDP 5000, never through Caddy.
+#   * GET and HEAD only here, so a POST to /setup is not matched and stays behind forward_auth.
+#   * Same path rules as /enroll: Caddy's `path` matcher compares the cleaned, decoded path
+#     (/setup/../api/users is /api/users; /setupx matches nothing). It is case-insensitive, so
+#     /SETUP passes; the server's routes are case-sensitive and answer it with its sign-in redirect.
+#   * The web guest paths (v4.17.0) are not part of this: see GUEST_PATHS below.
+SETUP_MIN_VERSION = 'v4.19.0'
+SETUP_MATCHER = '@meshrelay_setup'
+SETUP_PATHS = ('/setup', '/setup/*')
+
+
+def setup_page_ok(settings, tag):
+    """True when MeshRelay `tag` has the setup invite page (/setup, v4.19.0 and later). Older
+    installs get no /setup block, byte for byte. The caller hands the answer to append_caddy_vhost."""
+    t, want = _tpv.version_tuple(tag), _tpv.version_tuple(SETUP_MIN_VERSION)
+    return bool(t and t >= want)
+
+
+def _setup_lines():
+    return ["        # MeshRelay setup invite page: a static page, GET and HEAD only (ops #2484)",
+            f"        {SETUP_MATCHER} {{",
+            "            method GET HEAD",
+            f"            path {' '.join(SETUP_PATHS)}",
+            "        }",
+            f"        handle {SETUP_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }"]
+
+
+# Web guests (MeshRelay v4.17.0 and later, the server's web_guest.go and docs/WEB_GUESTS.md). An admin
+# makes a guest event and hands out its QR code. Somebody with no app and no account opens the link
+# on a phone, types a name, and talks on the event's channels from the browser. A guest is by
+# definition not in Authentik, so behind forward_auth the feature cannot work at all. When an
+# administrator switches the guest page on (GUEST_KEY, off by default), two things skip it, the page and
+# its WebSocket, and that is all the page uses: it calls no /api/ route. Why this is safe:
+#   * /guest and /guest/*: a static page. The server answers exactly five files (the page, guest.js,
+#     guest-worklet.js, guest.css, logo.png), GET and HEAD only, and 404s every other /guest/ path.
+#     They hold no data, and the page may talk to its own server only (connect-src 'self').
+#   * /ws/guest: audio, channel, push-to-talk and position of one guest, all on this one socket. The
+#     server says nothing on it until the first message names a live event's code (256 random bits),
+#     within 10 seconds. It is off until an admin makes such an event, and ends with it. The code opens
+#     that event's channels only: it is no password, no phone enrolment and no dashboard session, and
+#     the server looks at no session here. 10 wrong codes lock an address out for 15 minutes (Caddy
+#     hands on the real address), and 50 guests can be in an event.
+#   * The code is in the part of the link after #, which a browser never sends, and then inside the
+#     socket: it is in no address and no log.
+#   * GET and HEAD for the page, GET for the socket (a WebSocket starts as a GET; Caddy passes the
+#     upgrade on by itself). Exact paths: /ws, /ws/dispatch and the guest event routes an admin uses
+#     (/api/guest-events) stay behind forward_auth.
+#   * Same path rules as /enroll: Caddy's `path` matcher compares the cleaned, decoded path and is
+#     case-insensitive, the server's routes are case-sensitive and answer /GUEST with a sign-in redirect.
+GUEST_MIN_VERSION = 'v4.17.0'
+# settings.json, set on the MeshRelay page. Only `true` is on: missing or anything else reads as off. It
+# is a key of its own, not part of the `meshrelay` record, which a Deploy, an Update and a Rollback write
+# anew. Uninstall removes it, so a new install starts closed.
+GUEST_KEY = 'meshrelay_guest_page'
+CADDYFILE = '/etc/caddy/Caddyfile'
+GUEST_MATCHER = '@meshrelay_guest'
+GUEST_PATHS = ('/guest', '/guest/*')
+GUEST_SOCKET_MATCHER = '@meshrelay_guest_socket'
+GUEST_SOCKET_PATH = '/ws/guest'
+
+
+def guest_version_ok(tag):
+    """True when MeshRelay `tag` has the web guest page (/guest, v4.17.0 and later)."""
+    t, want = _tpv.version_tuple(tag), _tpv.version_tuple(GUEST_MIN_VERSION)
+    return bool(t and t >= want)
+
+
+def guest_page_on(settings):
+    """The administrator's setting. Off unless it is exactly `true`."""
+    return isinstance(settings, dict) and settings.get(GUEST_KEY) is True
+
+
+def guest_page_ok(settings, tag):
+    """True when the guest page is switched on and MeshRelay `tag` has it. Every other install gets no
+    block for it, byte for byte. The caller hands the answer to append_caddy_vhost."""
+    return guest_page_on(settings) and guest_version_ok(tag)
+
+
+def guest_page_state(settings, tag):
+    """What the MeshRelay page shows: the setting, whether it can be changed, and one line about it.
+    A setting that is on can always be switched off, also when the installed version is too old."""
+    on, has = guest_page_on(settings), guest_version_ok(tag)
+    if not has:
+        line = GUEST_OLD.format(want=GUEST_MIN_VERSION, have=tag or 'unknown')
+        return {'on': on, 'can_change': on, 'line': ('The setting is on, but the guest page stays closed. ' if on else '') + line}
+    return {'on': on, 'can_change': True, 'line': GUEST_ON if on else GUEST_OFF}
+
+
+def _guest_lines():
+    return ["        # MeshRelay web guests: a guest event's page and its socket, the event's code lets people in",
+            f"        {GUEST_MATCHER} {{",
+            "            method GET HEAD",
+            f"            path {' '.join(GUEST_PATHS)}",
+            "        }",
+            f"        handle {GUEST_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }",
+            f"        {GUEST_SOCKET_MATCHER} {{",
+            "            method GET",
+            f"            path {GUEST_SOCKET_PATH}",
+            "        }",
+            f"        handle {GUEST_SOCKET_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }"]
+
+
+# Body cam videos from a handset (MeshRelay v4.25.0 and later, the server's handset_video_web.go and
+# docs/HANDSET_VIDEO.md). An admin asks a handset for its recordings, its user says yes on the
+# handset, and the handset sends the chosen ones with PUT /handset-upload to the dashboard host. A
+# handset has no browser session, so behind forward_auth it gets a sign-in redirect and no video ever
+# arrives. PUT on this one path skips forward_auth. Why this is safe:
+#   * The server lets an upload in by its one-time token alone (Authorization: Bearer, 32 random
+#     bytes). It makes one only after an admin asked and the user of that handset agreed, and sends it
+#     over the encrypted radio session on UDP 5000. It is good for 2 minutes and one request.
+#   * With no such token the answer is a 401 and the server reads no body. It looks at no session
+#     here, and the request can only store the announced file: nothing is shown or changed by it.
+#   * PUT only, exact path, no wildcard. A GET on it and every /handset-upload/ path stay behind
+#     forward_auth, and so does everything an admin does with the videos (/api/my-agency/handsets/video).
+#   * Same path rules as /enroll: Caddy's `path` matcher compares the cleaned, decoded path
+#     (/handset-upload/../api/users is /api/users). It is case-insensitive, so /HANDSET-UPLOAD passes;
+#     the server's routes are case-sensitive and answer it with its sign-in redirect.
+# A recording is up to 2 GB and takes minutes to hours. Caddy's reverse_proxy hands the body on as it
+# arrives, has no size limit, and sets no time limit on a whole request. Its one limit here is
+# `read_body_idle`, a minute without a byte (Caddy 2.11.6 and later, server-wide only, see app.py
+# _caddy_read_body_idle_lines). The app pauses for radio traffic, never longer than 55 seconds, so
+# the default stays: a pause of 58 seconds passes, one of 62 is cut (docs/PLATFORM_REFERENCE.md).
+# The recordings wait in DATA_DIR/handset_video (the app's default, inside the unit's
+# ReadWritePaths): 8 GB at most, each until 10 minutes after its download or 24 hours, all of them
+# removed at a restart. MESHRELAY_HANDSET_UPLOAD_URL is not set: without it the handset gets the
+# name the admin's browser uses, this site's public name, also after a domain or port change.
+UPLOAD_MIN_VERSION = 'v4.25.0'
+UPLOAD_MATCHER = '@meshrelay_handset_upload'
+UPLOAD_PATH = '/handset-upload'
+
+
+def handset_upload_ok(settings, tag):
+    """True when MeshRelay `tag` takes body cam videos from handsets (v4.25.0 and later). Older
+    installs get no block for it, byte for byte. The caller hands the answer to append_caddy_vhost."""
+    t, want = _tpv.version_tuple(tag), _tpv.version_tuple(UPLOAD_MIN_VERSION)
+    return bool(t and t >= want)
+
+
+def _upload_lines():
+    return ["        # MeshRelay body cam videos: a handset sends them with a one-time token, it has no sign-in",
+            f"        {UPLOAD_MATCHER} {{",
+            "            method PUT",
+            f"            path {UPLOAD_PATH}",
+            "        }",
+            f"        handle {UPLOAD_MATCHER} {{",
+            f"            reverse_proxy 127.0.0.1:{WEB_PORT}",
+            "        }"]
+
+
+def _publish_guest_page(ctx, on, plog):
+    """Write the Caddyfile, read back that the guest block is there (or gone), and reload Caddy. The
+    read-back is needed: when Caddy refuses a file, the console puts the old one back and raises
+    nothing. True only when all of it worked. Never raises."""
+    try:
+        ctx['generate_caddyfile'](ctx['load_settings']())
+        if (f'{GUEST_MATCHER} {{' in (ctx['_read_priv'](CADDYFILE) or '')) is not on:
+            plog('⚠ The Caddyfile does not match the web guest setting')
+            return False
+        return bool(ctx['_caddy_reload'](plog))
+    except Exception as e:
+        _LOG.error('MeshRelay web guest setting: Caddy could not be updated: %s', e, exc_info=True)
+        return False
+
+
+def set_guest_page(ctx, on, plog=None):
+    """Switch the web guest page on or off, now. Returns (worked, error sentence). When switching on
+    fails, the setting goes back to off. When switching off fails, it stays off, so the next time the
+    Caddyfile is written the page closes."""
+    plog = plog or _plog
+    if on:
+        tag = installed_version(ctx)
+        if not guest_version_ok(tag):
+            return False, GUEST_OLD.format(want=GUEST_MIN_VERSION, have=tag or 'unknown')
+
+    def save(value):
+        s = ctx['load_settings']()
+        s[GUEST_KEY] = value
+        ctx['save_settings'](s)
+    save(on)
+    if _publish_guest_page(ctx, on, plog):
+        _audit(ctx, 'meshrelay_guest_page', 'on' if on else 'off')
+        plog('✓ Web guest page switched ' + ('on' if on else 'off'))
+        return True, ''
+    closed = False
+    if on:
+        save(False)
+        closed = _publish_guest_page(ctx, False, plog)
+    _audit(ctx, 'meshrelay_guest_page', 'switching %s failed' % ('on' if on else 'off'))
+    return False, GUEST_ON_FAILED if closed else GUEST_MAYBE_OPEN
+
+
+# ── Show MeshRelay inside CloudTAK (ops #3103, infra-TAK #1391) ──────────────
+# RyanR3's CloudTAK plugin (MeshRelayCloudTAK, an upload in CloudTAK Admin) shows the MeshRelay
+# dispatch console inside CloudTAK. It needs two things, and this switch sets both:
+#   1. CloudTAK may open a socket to MeshRelay: `wss://<MeshRelay host>` in the CloudTAK api's
+#      NGINX_CSP_CONNECT_SRC. CloudTAK ADDS this list to its own connect-src sources (it does not
+#      replace them). A value that is not a valid source stops the api, so the address is checked
+#      here and nothing else goes in. app.py puts the source in CloudTAK's override file.
+#   2. MeshRelay lets CloudTAK's page call it: CloudTAK's https origin in MESHRELAY_CONSOLE_ORIGINS.
+#      When that variable is set, MeshRelay uses it INSTEAD of config.json's `console_origins`, so the
+#      unit line holds the operator's own origins from config.json plus ours.
+# Off unless the administrator switches it on. Never overwrites the operator's own settings: a
+# NGINX_CSP_CONNECT_SRC from a file we do not own (TAK Portal's Marketplace file, or the operator's), and a MESHRELAY_CONSOLE_ORIGINS line that is not ours,
+# keep the switch locked and the page shows the line to add by hand.
+CLOUDTAK_MIN_MESHRELAY = 'v4.26.0'           # the console_origins setting
+CLOUDTAK_MIN_CLOUDTAK = (14, 10, 0)          # the oldest CloudTAK the plugin was tested on
+
+CLOUDTAK_ON = 'The setting is on. CloudTAK may show the MeshRelay console.'
+CLOUDTAK_OFF = 'The setting is off.'
+CLOUDTAK_OLD_MR = 'This needs MeshRelay {want} or later. The installed version is {have}.'
+CLOUDTAK_OLD_CT = 'This needs CloudTAK {want} or later. The installed version is {have}.'
+CLOUDTAK_NO_CT = 'This needs CloudTAK on this server, installed by infra-TAK.'
+CLOUDTAK_REMOTE = 'CloudTAK runs on another server. infra-TAK does not change its settings from here.'
+CLOUDTAK_BUSY = 'The console is busy: {why}. Try again when it is done.'
+CLOUDTAK_CSP_UNREADABLE = "CloudTAK's settings could not be read. Nothing was changed."
+CLOUDTAK_OWN_ORIGINS = ('The MeshRelay service already has its own {env} line, set by hand. '
+                        'infra-TAK does not change it. Add {origin} to that line, then restart {unit}.')
+CLOUDTAK_ORIGINS_UNSAFE = ('config.json could not be read, or its console_origins list cannot be merged '
+                           'safely. Each entry must be https://name or http://name. Nothing was changed.')
+CLOUDTAK_ORIGINS_FULL = 'MeshRelay reads {max} console origins at most, and the list is full. Nothing was changed.'
+CLOUDTAK_FAILED_REPLY = 'The setting could not be changed. The console log has the details.'
+
+
+def _cloudtak_plan(ctx, settings, tag, info):
+    """What the switch would do now: {'problem': why it cannot, 'source', 'origin', 'file_origins'}.
+    Everything here is a read."""
+    plan = {'problem': '', 'source': '', 'origin': '', 'file_origins': []}
+    if not _version_at_least(tag, CLOUDTAK_MIN_MESHRELAY):
+        plan['problem'] = CLOUDTAK_OLD_MR.format(want=CLOUDTAK_MIN_MESHRELAY, have=tag or 'unknown')
+        return plan
+    if not info.get('installed'):
+        plan['problem'] = CLOUDTAK_NO_CT
+        return plan
+    if info.get('remote'):
+        plan['problem'] = CLOUDTAK_REMOTE
+        return plan
+    if not _version_at_least(info.get('version'), CLOUDTAK_MIN_CLOUDTAK):
+        plan['problem'] = CLOUDTAK_OLD_CT.format(want='.'.join(map(str, CLOUDTAK_MIN_CLOUDTAK)),
+                                                 have=info.get('version') or 'unknown')
+        return plan
+    host = ctx['_get_service_domain'](settings, 'meshrelay') or ''
+    mr_hostport = ctx['_pub_hostport'](host, settings) if host else ''
+    plan['source'], plan['origin'], plan['problem'] = cloudtak_addresses(mr_hostport, info.get('hostport'))
+    if plan['problem']:
+        return plan
+    file_origins = config_console_origins(read_config(ctx))
+    if file_origins is None:
+        plan['problem'] = CLOUDTAK_ORIGINS_UNSAFE
+        return plan
+    plan['file_origins'] = file_origins
+    if len(merged_origins(plan['origin'], file_origins)) > MAX_ORIGINS:
+        plan['problem'] = CLOUDTAK_ORIGINS_FULL.format(max=MAX_ORIGINS)
+        return plan
+    try:
+        unit = ctx['_read_priv'](UNIT_PATH) or ''
+    except Exception:
+        unit = ''
+    if unit_origins_state(unit) == 'operator':
+        plan['problem'] = CLOUDTAK_OWN_ORIGINS.format(env=ORIGINS_ENV, origin=plan['origin'], unit=UNIT)
+    return plan
+
+
+def cloudtak_state(ctx, settings, tag):
+    """What the MeshRelay page shows: the setting, whether it can be changed, and one line about it.
+    A setting that is on can always be switched off. Never raises: the page renders with it."""
+    on = cloudtak_on(settings)
+    try:
+        info = ctx['cloudtak_info']()
+        plan = _cloudtak_plan(ctx, settings, tag, info)
+    except Exception as e:
+        _LOG.error('MeshRelay CloudTAK setting: state not readable: %s', e, exc_info=True)
+        plan = {'problem': 'The state could not be read. The console log has the details.'}
+    if plan['problem']:
+        return {'on': on, 'can_change': on,
+                'line': ('The setting is on. ' if on else '') + plan['problem']}
+    try:
+        have = ctx['cloudtak_csp_value'](CSP_STATE_MAX_AGE)
+    except Exception as e:
+        _LOG.error('MeshRelay CloudTAK setting: CloudTAK settings not readable for the page: %s', e, exc_info=True)
+        have = None                          # unknown: do not lock, the click checks again
+    if not on:
+        if have and not _csp_is_ours(ctx, settings, have, plan['source']):
+            return {'on': False, 'can_change': False, 'line': _csp_conflict_text(have, plan['source'])}
+        line = CLOUDTAK_OFF
+        if plan['origin'] in plan['file_origins']:
+            line += ' ' + CLOUDTAK_FILE_ORIGIN.format(origin=plan['origin'])
+        return {'on': False, 'can_change': True, 'line': line}
+    line = CLOUDTAK_ON
+    if have is not None and not _served_has(have.replace(',', ' '), plan['source']):
+        line += ' ' + CLOUDTAK_ON_NOT_LISTED
+    return {'on': True, 'can_change': True, 'line': line}
+
+
+def _cloudtak_save(ctx, on):
+    s = ctx['load_settings']()
+    s[CLOUDTAK_KEY] = on
+    ctx['save_settings'](s)
+
+
+def _restart_and_check(ctx, plog):
+    """Reload systemd, restart the service, wait for health. (ok, problem)."""
+    _priv(ctx, ['systemctl', 'daemon-reload'])
+    _priv(ctx, ['systemctl', 'restart', UNIT])
+    why = ''
+    for _ in range(15):
+        ok, why = health(ctx)
+        if ok:
+            return True, ''
+        time.sleep(2)
+    return False, why
+
+
+def unit_for_deploy(ctx, text, tag, plog):
+    """`text` is the fresh unit Deploy is about to write. When "Show MeshRelay inside CloudTAK" is on,
+    put our console-origins line back into it: Deploy builds the unit from scratch, and without this
+    the setting would stay on while MeshRelay stopped listing CloudTAK. Never raises: a problem is
+    logged and the unit goes out as it was."""
+    try:
+        settings = ctx['load_settings']()
+        if not cloudtak_on(settings):
+            return text
+        plan = _cloudtak_plan(ctx, settings, tag, ctx['cloudtak_info']())
+        if plan['problem']:
+            plog('⚠ Show MeshRelay inside CloudTAK is on, but the origin line was not added: %s' % plan['problem'])
+            return text
+        new = unit_with_console_origins(text, console_origins_env_lines(plan['origin'], plan['file_origins']))
+        return text if new is None else new
+    except Exception as e:
+        _LOG.error('MeshRelay deploy: CloudTAK origin line not added: %s', e, exc_info=True)
+        plog('⚠ The CloudTAK origin line could not be added to the unit. The console log has the details.')
+        return text
+
+
+def _write_origins_unit(ctx, old, new, plog):
+    """Write `new` as the unit and restart. On a failed health check, put `old` back. (ok, problem)."""
+    ctx['_write_priv'](UNIT_PATH, new, perm=0o644)
+    ok, why = _restart_and_check(ctx, plog)
+    if ok:
+        return True, ''
+    plog('⚠ MeshRelay did not come back: %s. The old unit goes back.' % why)
+    try:
+        ctx['_write_priv'](UNIT_PATH, old, perm=0o644)
+        _restart_and_check(ctx, plog)
+    except Exception as e:
+        plog('⚠ The old unit could not be restored: %s' % str(e)[:120])
+    return False, why
+
+
+def set_cloudtak(ctx, on, plog=None):
+    """Switch "Show MeshRelay inside CloudTAK" on or off, now. Returns (worked, error sentence, kind): kind is "refused" when nothing was changed, "failed" when a step failed.
+    On: check, save, CloudTAK's CSP (CloudTAK restarts for about a minute), then the unit (MeshRelay
+    restarts for a few seconds). Any failure puts the setting, the CSP and the unit back. Off: the
+    setting goes off first, then both are removed; if one step fails the setting stays off and the next
+    console start rewrites CloudTAK's file."""
+    plog = plog or _plog
+    settings = ctx['load_settings']()
+    tag = installed_version(ctx)
+    info = ctx['cloudtak_info'](True)
+    if info.get('busy'):
+        return False, CLOUDTAK_BUSY.format(why=_clean_line(info['busy'], 80)), 'refused'
+    plan = _cloudtak_plan(ctx, settings, tag, info)
+    if on and plan['problem']:
+        return False, plan['problem'], 'refused'
+    try:
+        old_unit = ctx['_read_priv'](UNIT_PATH) or ''
+    except Exception:
+        return False, CLOUDTAK_FAILED_REPLY, 'failed'
+    if on:
+        have = ctx['cloudtak_csp_value']()
+        if have is None:
+            return False, CLOUDTAK_CSP_UNREADABLE, 'refused'
+        if have and not _csp_is_ours(ctx, settings, have, plan['source']):
+            return False, _csp_conflict_text(have, plan['source']), 'refused'
+    _cloudtak_save(ctx, on)
+    plog('CloudTAK: %s %s' % ('allowing' if on else 'removing', plan['source'] or 'the MeshRelay address'))
+    source = plan['source']
+    if not on and (not info.get('installed') or info.get('remote')):
+        ok, served = True, ''                  # no CloudTAK of ours here to change
+    else:
+        ok, served = ctx['cloudtak_csp_apply'](plog)
+    if on:
+        csp_ok = bool(ok and (served == '' or not source or (served is not None and _served_has(served, source))))
+    else:
+        # Off only takes OUR line away. A file infra-TAK does not own may still list the address: that is
+        # not a failure here, and the page says so (Ryan, #1391).
+        csp_ok = bool(ok and (served is not None or not source))
+        if csp_ok and source and _served_has(served, source):
+            plog('CloudTAK still lists %s: a file infra-TAK does not own sets it. infra-TAK does not change it.' % source)
+    if not csp_ok and on:
+        plog('⚠ CloudTAK does not serve the new setting. Putting it back.')
+        _cloudtak_save(ctx, False)
+        ctx['cloudtak_csp_apply'](plog)
+        _audit(ctx, 'meshrelay_cloudtak', 'switching on failed at CloudTAK')
+        return False, ('CloudTAK did not take the change, so nothing was switched on. '
+                       'The console log has the details.'), 'failed'
+    try:
+        if on:
+            new = unit_with_console_origins(old_unit, console_origins_env_lines(plan['origin'], plan['file_origins']))
+        else:
+            new = unit_with_console_origins(old_unit, [])
+        if new is None:
+            raise ValueError('the unit has no [Service] section')
+        if new == old_unit:
+            unit_ok, why = True, ''
+        else:
+            unit_ok, why = _write_origins_unit(ctx, old_unit, new, plog)
+    except Exception as e:
+        unit_ok, why = False, str(e)[:120]
+    if not unit_ok:
+        if on:
+            _cloudtak_save(ctx, False)
+            ctx['cloudtak_csp_apply'](plog)
+        _audit(ctx, 'meshrelay_cloudtak', 'switching %s failed at MeshRelay' % ('on' if on else 'off'))
+        return False, ('MeshRelay did not take the change%s. The console log has the details.'
+                       % (', so nothing was switched on' if on else '')), 'failed'
+    if not csp_ok:
+        _audit(ctx, 'meshrelay_cloudtak', 'off, CloudTAK not confirmed')
+        return False, ('The setting is off and MeshRelay no longer lists CloudTAK, but CloudTAK did not '
+                       'confirm the change. It is corrected at the next console start.'), 'failed'
+    _audit(ctx, 'meshrelay_cloudtak', 'on' if on else 'off')
+    if not on and plan['origin'] and plan['origin'] in plan['file_origins']:
+        plog(CLOUDTAK_FILE_ORIGIN.format(origin=plan['origin']))
+    plog('✓ Show MeshRelay inside CloudTAK switched ' + ('on' if on else 'off'))
+    return True, '', ''
+
+
 def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue, root_url, forward_auth_lines=(),
-                       enroll=False):
+                       enroll=False, setup=False, upload=False, guest=False):
     """Append the dashboard's Caddy site block to `lines` (Security condition 3).
 
     Phones use UDP 5000 only (the app's web router has no route a phone calls), so the whole
@@ -501,7 +1011,17 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
     phone setup page, so /enroll and /enroll/* skip forward_auth (see ENROLL_PATHS), and so do
     GET /style.css and GET /logo.png, the two files that page loads (ENROLL_ASSET_PATHS), and
     GET /api/oidc/callback, where that page's sign-in comes back (OIDC_CALLBACK_MATCHER). Only with
-    Authentik; without it the host stays a 503."""
+    Authentik; without it the host stays a 503.
+
+    `setup` (setup_page_ok()): the installed MeshRelay is v4.19.0 or later, so GET and HEAD on
+    /setup and /setup/* skip forward_auth too (SETUP_PATHS). Same condition: only with Authentik.
+
+    `upload` (handset_upload_ok()): the installed MeshRelay is v4.25.0 or later, so PUT on
+    /handset-upload skips forward_auth too (UPLOAD_PATH). Same condition: only with Authentik.
+
+    `guest` (guest_page_ok()): an administrator switched the web guest page on and the installed
+    MeshRelay is v4.17.0 or later, so GET and HEAD on /guest and /guest/*, and GET on /ws/guest, skip
+    forward_auth too. Same condition: only with Authentik."""
     lines.append("# MeshRelay PTT server dashboard (ops #973)")
     lines.append(f"{host} {{")
     if authentik:
@@ -512,6 +1032,12 @@ def append_caddy_vhost(lines, host, authentik, ak_up, strip_header, emit_rescue,
         if enroll:
             lines.extend(_enroll_lines())
             lines.extend(_oidc_callback_lines())
+        if setup:
+            lines.extend(_setup_lines())
+        if upload:
+            lines.extend(_upload_lines())
+        if guest:
+            lines.extend(_guest_lines())
         lines.extend(forward_auth_lines)
         lines.append(f"        reverse_proxy 127.0.0.1:{WEB_PORT}")
         lines.append("    }")
@@ -975,6 +1501,12 @@ def get_version_info(ctx):
     return {'version': have, 'latest': want, 'update_available': upd}
 
 
+# Recorded after a Rollback to a backup whose version nobody wrote down. It is no version number, so
+# every version check reads it as "older" (access gate, Caddy exceptions, directory, sign-on), while
+# the page still offers Update.
+UNKNOWN_TAG = 'unknown'
+
+
 def installed_version(ctx):
     s = ctx['load_settings']()
     return (s.get('meshrelay') or {}).get('tag', '')
@@ -1266,6 +1798,176 @@ def remove_oidc_app(req):
         st, _ = req(f'providers/oauth2/{pk}/', 'DELETE')
         note(OIDC_PROVIDER, st)
     return removed, left
+
+
+def _in_force(binding):
+    return bool(binding.get('enabled', True)) and not binding.get('negate')
+
+
+def _is_admins_binding(binding):
+    return (binding.get('policy_obj') or {}).get('name') == ACCESS_ADMINS_POLICY and _in_force(binding)
+
+
+def _access_policy(req):
+    rows = _results(req, f'policies/expression/?name={urllib.parse.quote(ACCESS_POLICY)}&page_size=100',
+                    'the access policies')
+    return next((p for p in rows if p.get('name') == ACCESS_POLICY), None)
+
+
+def _app_bindings(req, app_pk):
+    return _results(req, f'policies/bindings/?target={app_pk}&page_size=100', 'the access bindings')
+
+
+def _bind(req, app_pk, policy_pk, order=0):
+    st, _ = req('policies/bindings/', 'POST', {'target': app_pk, 'policy': policy_pk, 'order': order,
+                                               'negate': False, 'enabled': True, 'timeout': 30})
+    if st not in (200, 201):
+        raise RuntimeError(f'could not bind the access policy: HTTP {st}')
+
+
+def _unbind(req, binding):
+    st, _ = req(f'policies/bindings/{binding["pk"]}/', 'DELETE')
+    if st not in (200, 204, 404):
+        raise RuntimeError(f'could not remove an access binding: HTTP {st}')
+
+
+def _drop_access_policy(req, policy):
+    """Delete ACCESS_POLICY unless something is still bound to it. True when it was deleted."""
+    rows = _results(req, f'policies/bindings/?policy={policy["pk"]}&page_size=100', 'the access bindings')
+    if any(str(b.get('policy')) == str(policy['pk']) for b in rows):
+        return False
+    st, _ = req(f'policies/expression/{policy["pk"]}/', 'DELETE')
+    if st not in (200, 204, 404):
+        raise RuntimeError(f'could not delete the policy {ACCESS_POLICY}: HTTP {st}')
+    return True
+
+
+def _bind_admins(req, app_pk, admins_policy_pk):
+    """Put "Allow authentik Admins" on the application unless it is there, and read it back."""
+    if any(_is_admins_binding(b) for b in _app_bindings(req, app_pk)):
+        return
+    _bind(req, app_pk, admins_policy_pk)
+    if not any(_is_admins_binding(b) for b in _app_bindings(req, app_pk)):
+        raise RuntimeError(f'the policy {ACCESS_ADMINS_POLICY} did not stay on the application')
+
+
+def access_for_everyone(tag):
+    """True when MeshRelay `tag` sorts out every signed-in person itself, so the gate may let them
+    all through. False when the version is not known: the gate then stays narrow."""
+    t = _tpv.version_tuple(tag)
+    return bool(t and t >= _tpv.version_tuple(ACCESS_EVERYONE_MIN_VERSION))
+
+
+def ensure_dashboard_access(req, app_pk, admins_policy_pk, engine_mode, tag, plog):
+    """Put ACCESS_POLICY on the forward-auth application (idempotent): beside "Allow authentik
+    Admins" under engine mode `any`, in its place under `all`. `tag` is the installed MeshRelay,
+    which decides who the policy admits. An existing policy of that name is reused with its binding,
+    and its expression is rewritten when it is not ours for that version. The application is never
+    without a binding and ACCESS_POLICY is never its only one unless it names the administrators. Other bindings (MFA, an operator's own) stay. False when our
+    binding was switched off by hand in Authentik: the caller then keeps the application admins
+    only. Raises when Authentik refuses a step."""
+    hardened = engine_mode == 'all'
+    if not hardened:
+        _bind_admins(req, app_pk, admins_policy_pk)
+    plain, longer = ((ACCESS_EXPRESSION, ACCESS_EXPRESSION_HARDENED) if access_for_everyone(tag)
+                     else (ACCESS_EXPRESSION_GROUPS, ACCESS_EXPRESSION_GROUPS_HARDENED))
+    want = longer if hardened else plain
+    # beside the admins binding both texts admit the same people, so a box that is no longer
+    # Hardened keeps the longer one
+    good = [x.split() for x in ((want,) if hardened else (plain, longer))]
+    policy = _access_policy(req)
+    if policy is None:
+        st, policy = req('policies/expression/', 'POST', {
+            'name': ACCESS_POLICY, 'expression': want, 'execution_logging': False})
+        if st not in (200, 201) or not (policy or {}).get('pk'):
+            raise RuntimeError(f'could not create the policy {ACCESS_POLICY}: HTTP {st}')
+        plog(f"  ✓ Access policy '{ACCESS_POLICY}' created")
+    elif (policy.get('expression') or '').split() not in good:
+        st, _ = req(f'policies/expression/{policy["pk"]}/', 'PATCH', {'expression': want})
+        if st != 200:
+            raise RuntimeError(f'could not update the policy {ACCESS_POLICY}: HTTP {st}')
+        plog(f"  ✓ Access policy '{ACCESS_POLICY}' updated")
+
+    def ours(rows):
+        return [b for b in rows if str(b.get('policy')) == str(policy['pk'])]
+
+    rows = _app_bindings(req, app_pk)
+    if not ours(rows):
+        _bind(req, app_pk, policy['pk'], ACCESS_BINDING_ORDER)
+        rows = _app_bindings(req, app_pk)
+        if not any(_in_force(b) for b in ours(rows)):
+            raise RuntimeError(f'the policy {ACCESS_POLICY} did not stay on the application')
+    elif not any(_in_force(b) for b in ours(rows)):
+        plog(f"  '{ACCESS_POLICY}' is switched off on the MeshRelay application in Authentik, left so")
+        return False
+    if hardened:
+        for b in rows:
+            if _is_admins_binding(b):
+                _unbind(req, b)
+    return True
+
+
+def close_dashboard_access(req, app_pk, admins_policy_pk, plog):
+    """The switch is off: "Allow authentik Admins" goes back on first, then ACCESS_POLICY comes
+    off, so the application is never without a binding."""
+    policy = _access_policy(req)
+    if policy is None:
+        return
+    ours = [b for b in _app_bindings(req, app_pk) if str(b.get('policy')) == str(policy['pk'])]
+    if ours:
+        _bind_admins(req, app_pk, admins_policy_pk)
+        for b in ours:
+            _unbind(req, b)
+        plog(f"  ✓ '{ACCESS_POLICY}' taken off the MeshRelay application ({ACCESS_AUTO_KEY} is off)")
+    _drop_access_policy(req, policy)
+
+
+def remove_dashboard_access(req):
+    """Uninstall: delete ACCESS_POLICY, but only once its application is gone (its bindings go with
+    it). Deleting a policy deletes its bindings, and an application with none is open to every
+    signed-in user. Returns a step for the log, or ''."""
+    policy = _access_policy(req)
+    if policy is None:
+        return ''
+    st, _ = req(f'core/applications/{ACCESS_APP_SLUG}/')
+    if st != 404:
+        return f"Access policy '{ACCESS_POLICY}' kept: its application is still in Authentik"
+    if _drop_access_policy(req, policy):
+        return f"Access policy '{ACCESS_POLICY}' removed from Authentik"
+    return f"Access policy '{ACCESS_POLICY}' kept: something else in Authentik uses it"
+
+
+def access_remove(ctx, settings):
+    """Uninstall, after the forward-auth application is deregistered. Steps for the log."""
+    try:
+        req = _ak_requester(ctx, settings)
+        step = remove_dashboard_access(req) if req else ''
+        return [step] if step else []
+    except Exception as e:
+        _LOG.error('MeshRelay access policy cleanup failed: %s', e)
+        return ['Access policy cleanup in Authentik skipped, see the console log']
+
+
+def _reassert_access(ctx, plog):
+    """Run the console's access converge now (app.py _ensure_app_access_policies, which calls
+    ensure_dashboard_access): a Deploy or an Update does not restart the console, and a new
+    application is open to every signed-in user until it has a binding. Never raises."""
+    try:
+        converge = (ctx or {}).get('_ensure_app_access_policies')
+        if not converge:
+            return
+        s = ctx['load_settings']()
+        # the bootstrap token first, like the console's own converge: it needs a superuser
+        token = (ctx['_get_authentik_env_value'](s, 'AUTHENTIK_BOOTSTRAP_TOKEN')
+                 or ctx['_get_authentik_env_value'](s, 'AUTHENTIK_TOKEN'))
+        if not token or not (s.get('fqdn') or '').strip():
+            return
+        base = ctx['_get_authentik_api_url'](s) if ctx.get('_get_authentik_api_url') else 'http://127.0.0.1:9090'
+        if not converge(base, {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'}, plog):
+            plog("  ⚠ Access policies not fully applied, tried again at the next console start")
+    except Exception as e:
+        _LOG.error('MeshRelay access policy step failed: %s', e)
+        plog("  ⚠ Access policies not checked, see the console log")
 
 
 def _ak_requester(ctx, settings):
@@ -1589,17 +2291,31 @@ def _stage_release(ctx, plog, arch, rel=None):
     return stage, binpath, extract_web(archive, stage)
 
 
-def _fix_perms(ctx):
+def _is_plain_file(ctx, path):
+    """True for a plain file and False for anything else, without following a link; None when
+    `stat` cannot look (no such path). Reads the raw mode: `%F` words follow the box's language."""
+    r = _priv(ctx, ['stat', '-c', '%f', path], check=False)
+    try:
+        return stat.S_ISREG(int((r.stdout or '').strip(), 16))
+    except ValueError:
+        return None
+
+
+def _fix_perms(ctx, plog=None):
     """Root changes owner and mode inside the `ptt` folder. The service must be stopped first
-    (a live `ptt` process could swap a file for a link while root works; Security, ops #980),
-    and `-h` keeps chown from following a link that is already there."""
+    (a live `ptt` process could swap a file for a link while root works; Security, ops #980).
+    `-h` keeps chown off a link's target; `chmod` has no such switch, so it gets plain files only."""
     _priv(ctx, ['chown', '-h', '-R', f'{RUN_USER}:{RUN_USER}', DATA_DIR])
     _priv(ctx, ['chmod', '700', DATA_DIR])
     # data files hold users, TAK client keys and recordings: owner only
-    _priv(ctx, ['chmod', '600', CONFIG_PATH], check=False)
-    for f in ('users.json', 'web_admins.json', 'agencies.json', 'mutual_aid.json',
-              'guest_events.json', 'tak_connections.json'):
-        _priv(ctx, ['chmod', '600', f'{DATA_DIR}/{f}'], check=False)
+    for f in (CONFIG_PATH, 'users.json', 'web_admins.json', 'agencies.json', 'mutual_aid.json',
+              'guest_events.json', 'tak_connections.json', 'adhoc_groups.json'):
+        path = os.path.join(DATA_DIR, f)
+        plain = _is_plain_file(ctx, path)
+        if plain:
+            _priv(ctx, ['chmod', '600', path], check=False)
+        elif plain is False and plog:
+            plog(f"⚠ {os.path.basename(path)} is not a plain file: its mode was not changed")
 
 
 def deploy(ctx, job, params):
@@ -1641,9 +2357,11 @@ def deploy(ctx, job, params):
         _install_tree(ctx, web_root, WEB_DIR)
         if not read_config(ctx):
             # seed ONCE, auth on, before the first start (condition 1). Later runs keep the operator's file.
+            if _is_plain_file(ctx, CONFIG_PATH) is False:
+                raise RuntimeError('config.json is not a plain file: not writing it')
             ctx['_write_priv'](CONFIG_PATH, seed_config_text(), perm=0o600)
             plog("✓ config.json seeded (login required for every phone)")
-        _fix_perms(ctx)
+        _fix_perms(ctx, plog)
         _link_web(ctx)
         prob = config_problem(read_config(ctx))
         if prob:
@@ -1651,10 +2369,10 @@ def deploy(ctx, job, params):
         plog("📡 Step 4/7 — Service")
         directory = directory_setup(ctx, plog, RELEASE['tag'])
         oidc = oidc_setup(ctx, plog, RELEASE['tag'])
-        ctx['_write_priv'](UNIT_PATH, unit_text(_selinux_enforcing(),
-                                                transcribe_env=not config_sets_transcribe_dir(read_config(ctx)),
-                                                directory=directory, oidc=oidc),
-                           perm=0o644)
+        fresh_unit = unit_text(_selinux_enforcing(),
+                               transcribe_env=not config_sets_transcribe_dir(read_config(ctx)),
+                               directory=directory, oidc=oidc)
+        ctx['_write_priv'](UNIT_PATH, unit_for_deploy(ctx, fresh_unit, RELEASE['tag'], plog), perm=0o644)
         _priv(ctx, ['systemctl', 'daemon-reload'])
         _priv(ctx, ['systemctl', 'enable', UNIT])
         plog("📡 Step 5/7 — Firewall")
@@ -1703,6 +2421,7 @@ def deploy(ctx, job, params):
             plog("⚠ Authentik token not found: the dashboard stays closed (Caddy answers 503) until it is set up")
         if fqdn and ak_token:
             _reassert_mfa(ctx, plog)
+            _reassert_access(ctx, plog)     # after it: a Hardened box's engine mode decides the bindings
         ok, msg = ctx['_f2b_arm_meshrelay_jail'](plog)
         plog(f"{'✓' if ok else '⚠'} Phone-login jail: {msg}")
         host = (ctx['_get_service_domain'](s, 'meshrelay') or '').strip()
@@ -1804,7 +2523,8 @@ def transcribe_refresh_needed(old, new):
 
 def _refresh_caddy(ctx, plog):
     """After an Update or a Rollback: write the Caddyfile again, because the site block depends on
-    the installed version (the /enroll page, enroll_page_ok). Never fails the caller."""
+    the installed version (enroll_page_ok, setup_page_ok, handset_upload_ok,
+    guest_page_ok, which also needs the administrator's setting). Never fails the caller."""
     try:
         gen, reload_ = (ctx or {}).get('generate_caddyfile'), (ctx or {}).get('_caddy_reload')
         if not (gen and reload_):
@@ -1840,13 +2560,18 @@ def update(ctx, plog=None, release=None):
             return {'success': False,
                     'error': NEWER_THAN_VETTED_REPLY.format(have=installed_version(ctx), want=rel['tag'])}
         stage, binpath, web_root = _stage_release(ctx, plog, arch, rel)
-        old = installed_version(ctx)
+        old = installed_version(ctx) or UNKNOWN_TAG
         # Stop first: root reads the web files out of the `ptt` folder for the backup, and a
         # live `ptt` process could swap one for a link meanwhile (Security, ops #980).
         _priv(ctx, ['systemctl', 'stop', UNIT])
         stopped = True
         plog("💾 Backing up the current binary and web files")
         _priv(ctx, ['rm', '-rf', BACKUP_DIR])
+        # `previous` names the version the backup holds, from here on the one that runs now. When
+        # this update fails, rollback() writes it down as the running version.
+        s = ctx['load_settings']()
+        s['meshrelay'] = dict(s.get('meshrelay') or {}, previous=old)
+        ctx['save_settings'](s)
         _priv(ctx, ['mkdir', '-p', BACKUP_DIR])
         _priv(ctx, ['cp', BIN_PATH, BACKUP_DIR + '/ptt-server'])
         _install_tree(ctx, WEB_DIR, BACKUP_DIR + '/web')
@@ -1894,6 +2619,7 @@ def update(ctx, plog=None, release=None):
             plog(TRANSCRIBE_REFRESH_NOTE)
         _rearm_jail(ctx, plog)
         _refresh_caddy(ctx, plog)
+        _reassert_access(ctx, plog)
         return {'success': True}
     except Exception as e:
         plog(f"✗ Update failed: {str(e)[:300]}")
@@ -1998,18 +2724,25 @@ def rollback(ctx, plog=None):
     if _have_web_backup():
         _priv(ctx, ['rm', '-rf', WEB_DIR])
         _install_tree(ctx, BACKUP_DIR + '/web', WEB_DIR)
+    s = ctx['load_settings']()
+    rec = s.get('meshrelay') or {}
+    # No `previous`: nothing says which version the backup holds. The tag of the version we left
+    # would be a guess that keeps the Caddy exceptions and the wide gate of a newer release open.
+    held = rec.get('previous') or UNKNOWN_TAG
+    if held != rec.get('tag'):
+        # the recorded checksum belonged to the version we left. `previous` stays: the backup still
+        # holds that version, for a second Rollback or one after a Deploy.
+        s['meshrelay'] = {'tag': held, 'arch': rec.get('arch', ''), 'previous': held}
+        ctx['save_settings'](s)
     _restore_data(ctx, plog)
     _priv(ctx, ['systemctl', 'start', UNIT])
-    s = ctx['load_settings']()
-    prev = (s.get('meshrelay') or {}).get('previous')
-    if prev:
-        # tag back to the old one; the recorded checksum and `previous` belonged to the version we left
-        s['meshrelay'] = {'tag': prev, 'arch': (s.get('meshrelay') or {}).get('arch', '')}
-        ctx['save_settings'](s)
-    _audit(ctx, 'meshrelay_rollback', 'tag=%s' % (prev or ''))
+    _audit(ctx, 'meshrelay_rollback', 'tag=%s' % held)
     plog("↩ Rolled back to the previous version")
-    if prev:
-        _refresh_caddy(ctx, plog)
+    if held == UNKNOWN_TAG:
+        plog("  ⚠ Its version is not on record: the dashboard is limited to administrators and MeshRelay's "
+             "role groups, and the phone setup pages are closed, until the next Update or Deploy")
+    _refresh_caddy(ctx, plog)
+    _reassert_access(ctx, plog)     # who the gate admits depends on the version, too
 
 
 def uninstall(ctx, job, params):
@@ -2036,13 +2769,24 @@ def uninstall(ctx, job, params):
     s.pop('meshrelay', None)
     s.pop(DIR_KEY, None)
     s.pop(OIDC_KEY, None)
+    s.pop(GUEST_KEY, None)              # a new install starts with the guest page closed
+    had_cloudtak = cloudtak_on(s)
+    s.pop(CLOUDTAK_KEY, None)           # and with CloudTAK not allowed to show the console
     drop_first_password(s)
     ctx['save_settings'](s)
+    if had_cloudtak:
+        try:
+            ctx['cloudtak_csp_apply'](_plog)     # CloudTAK stops listing the address of a server that is gone
+            steps.append('CloudTAK no longer lists the MeshRelay address')
+        except Exception as e:
+            _LOG.error('MeshRelay uninstall: CloudTAK not updated: %s', e, exc_info=True)
+            steps.append('CloudTAK still lists the MeshRelay address until the next console start')
     ctx['generate_caddyfile'](s)        # the vhost goes: the module no longer detects as installed
     ctx['_caddy_reload']()
     steps.append('Caddy subdomain removed')
     ctx['_deregister_authentik_proxy_app'](s, 'meshrelay', 'MeshRelay Proxy')
     steps.append('Authentik proxy app deregistered')
+    steps += access_remove(ctx, s)
     ctx['_f2b_disarm_meshrelay_jail']()
     steps.append('Phone-login jail removed')
     _audit(ctx, 'meshrelay_uninstall', 'keep_data=%s' % bool((params or {}).get('keep_data')))
@@ -2118,6 +2862,55 @@ def register(ctx):
         ctx['save_settings'](s)
         return jsonify({'success': True})
 
+    def guest_page_view():
+        """The web guest switch on the MeshRelay page: {"on": true} or {"on": false}, nothing else."""
+        data = request.get_json(silent=True)
+        on = data.get('on') if isinstance(data, dict) else None
+        if not isinstance(on, bool):
+            return jsonify({'success': False, 'error': 'Send on: true or false'}), 400
+        refused = _busy()
+        if refused:
+            return refused
+        try:
+            if not detect(ctx)['installed']:
+                return jsonify({'success': False, 'error': 'MeshRelay is not installed here'}), 409
+            if on and not guest_version_ok(installed_version(ctx)):
+                return jsonify({'success': False, 'on': guest_page_on(ctx['load_settings']()),
+                                'error': guest_page_state({}, installed_version(ctx))['line']}), 409
+            ok, why = set_guest_page(ctx, on)
+            now = guest_page_on(ctx['load_settings']())
+            if ok:
+                return jsonify({'success': True, 'on': now})
+            return jsonify({'success': False, 'on': now, 'error': why}), 500
+        except Exception as e:
+            _LOG.error('MeshRelay web guest setting failed: %s', e, exc_info=True)
+            return jsonify({'success': False, 'error': GUEST_FAILED_REPLY}), 500
+        finally:
+            _BUSY.release()
+
+    def cloudtak_view():
+        """The "Show MeshRelay inside CloudTAK" switch: {"on": true} or {"on": false}, nothing else."""
+        data = request.get_json(silent=True)
+        on = data.get('on') if isinstance(data, dict) else None
+        if not isinstance(on, bool):
+            return jsonify({'success': False, 'error': 'Send on: true or false'}), 400
+        refused = _busy()
+        if refused:
+            return refused
+        try:
+            if not detect(ctx)['installed']:
+                return jsonify({'success': False, 'error': 'MeshRelay is not installed here'}), 409
+            ok, why, kind = set_cloudtak(ctx, on)
+            now = cloudtak_on(ctx['load_settings']())
+            if ok:
+                return jsonify({'success': True, 'on': now})
+            return jsonify({'success': False, 'on': now, 'error': why}), (409 if kind == 'refused' else 500)
+        except Exception as e:
+            _LOG.error('MeshRelay CloudTAK setting failed: %s', e, exc_info=True)
+            return jsonify({'success': False, 'error': CLOUDTAK_FAILED_REPLY}), 500
+        finally:
+            _BUSY.release()
+
     def status_view():
         expire_first_password(ctx)
         ok, why = health(ctx) if detect(ctx)['installed'] else (False, 'not installed')
@@ -2152,6 +2945,10 @@ def register(ctx):
              'endpoint': 'meshrelay_rollback', 'view': rollback_view},
             {'url': '/api/meshrelay/forget-password', 'methods': ['POST'],
              'endpoint': 'meshrelay_forget_password', 'view': forget_password_view},
+            {'url': '/api/meshrelay/guest-page', 'methods': ['POST'],
+             'endpoint': 'meshrelay_guest_page', 'view': guest_page_view},
+            {'url': '/api/meshrelay/cloudtak', 'methods': ['POST'],
+             'endpoint': 'meshrelay_cloudtak', 'view': cloudtak_view},
             {'url': '/api/meshrelay/status', 'methods': ['GET'],
              'endpoint': 'meshrelay_status', 'view': status_view},
         ],
@@ -2159,5 +2956,6 @@ def register(ctx):
         'ports': [f'{PTT_PORT}/udp'],   # the web port listens on 127.0.0.1 only (web_bind) + firewall deny rule
         'service_units': [UNIT],
         'settings_keys': ['meshrelay', 'meshrelay_github_token', FIRST_PW_KEY, FIRST_PW_AT_KEY,
-                          DIR_KEY, DIR_ANY_VERSION_KEY, OIDC_KEY, OIDC_AUTO_KEY],
+                          DIR_KEY, DIR_ANY_VERSION_KEY, ACCESS_AUTO_KEY, GUEST_KEY, CLOUDTAK_KEY,
+                          OIDC_KEY, OIDC_AUTO_KEY],
     })

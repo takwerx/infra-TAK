@@ -1,0 +1,45 @@
+name: Release tag signature
+
+# ops #2856. Every v* tag pushed to this repo must be signed by the takwerx release key
+# (fingerprint SHA256:fgTJBk0O1knbfxfxN+YZA3oX1fw7+vjX0IPxVmwZ7fM). Update Now refuses a release
+# whose tag is not, so a red run here means boxes will not take that release: fix the tag before
+# anything else ships.
+#
+# Two separate checks, both must pass:
+#   1. tools/verify_release_tag.py: the same code a console runs (modules/release_sig.py with the
+#      key in modules/release_signing.pub).
+#   2. git verify-tag with ssh-keygen and security/allowed_signers: OpenSSH's own check.
+#
+# The ship steps (infra-TAK-notes, ship skill) run step 1 before the push; this job is the
+# record that the pushed tag is the one that was checked.
+#
+# Public repo, GitHub-hosted runner, no secrets, read-only token: no cost.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: tag is signed by the release key
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Fetch the tag object
+        env:
+          TAG: ${{ github.ref_name }}
+        run: git fetch --no-tags --depth=1 origin "+refs/tags/${TAG}:refs/tags/${TAG}"
+      - name: Check with the console's check
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python3 -I tools/verify_release_tag.py "$TAG"
+      - name: Check with git and ssh-keygen
+        env:
+          TAG: ${{ github.ref_name }}
+        run: git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=security/allowed_signers verify-tag "$TAG"

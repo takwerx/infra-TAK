@@ -658,17 +658,17 @@ def _ev(pk, ip, ago, now, user='alice', ctx_user=None, action='login_failed'):
 
 def test_console_copies_outside_failures_and_good_logins_for_those_addresses_only(tmp_path, monkeypatch):
     now = time.time()
-    fails = [_ev(f'f{i}', '45.33.32.5', 300 - i, now, ctx_user='alice') for i in range(3)]
+    fails = [_ev(f'f{i}', '9.9.9.5', 300 - i, now, ctx_user='alice') for i in range(3)]
     fails += [_ev('p1', '10.0.0.5', 200, now), _ev('p2', '172.18.0.4', 200, now)]   # LDAP outpost, containers
-    fails += [_ev('old', '45.33.32.6', 7200, now)]
-    oks = [_ev('o1', '45.33.32.5', 100, now, action='login'), _ev('o2', '45.33.32.77', 100, now, action='login')]  # 2nd: no failures
+    fails += [_ev('old', '9.9.9.6', 7200, now)]
+    oks = [_ev('o1', '9.9.9.5', 100, now, action='login'), _ev('o2', '9.9.9.77', 100, now, action='login')]  # 2nd: no failures
     ns = _ak_namespace(tmp_path, monkeypatch, {'fail': fails, 'ok': oks})
     assert ns['_ak_login_watch_once'](now) == 4
     text = (tmp_path / 'authentik-logins.log').read_text()
-    assert text.count('login_failed from 45.33.32.5') == 3
-    assert 'login ok from 45.33.32.5 user=alice' in text
-    assert '10.0.0.5' not in text and '172.18' not in text and '45.33.32.77' not in text
-    assert '45.33.32.6' not in text
+    assert text.count('login_failed from 9.9.9.5') == 3
+    assert 'login ok from 9.9.9.5 user=alice' in text
+    assert '10.0.0.5' not in text and '172.18' not in text and '9.9.9.77' not in text
+    assert '9.9.9.6' not in text
     assert ns['_ak_login_watch_once'](now) == 0, 'the same events are not copied twice'
     ns['_AK_LOGIN_SEEN'].clear()
     ns['_AK_LOGIN_SEEN_LOADED'] = False
@@ -679,7 +679,7 @@ def test_failed_authentik_guesses_alone_never_become_a_login_ok(tmp_path, monkey
     """Found on a real box: ?action=login also returns login_failed events. Without the check
     on each event's own action, a scanner that only fails would look like a login that worked."""
     now = time.time()
-    fails = [_ev(f'f{i}', '45.33.32.5', 300 - i, now) for i in range(5)]
+    fails = [_ev(f'f{i}', '9.9.9.5', 300 - i, now) for i in range(5)]
     ns = _ak_namespace(tmp_path, monkeypatch, {'fail': fails, 'ok': []})
     assert ns['_ak_login_watch_once'](now) == 5
     text = (tmp_path / 'authentik-logins.log').read_text()
@@ -691,8 +691,8 @@ def test_failed_authentik_guesses_alone_never_become_a_login_ok(tmp_path, monkey
 
 def test_copied_authentik_events_reach_the_watch_end_to_end(tmp_path, monkeypatch):
     now = time.time()
-    fails = [_ev(f'f{i}', '45.33.32.5', 300 - i, now) for i in range(3)]
-    ns = _ak_namespace(tmp_path, monkeypatch, {'fail': fails, 'ok': [_ev('o1', '45.33.32.5', 100, now, action='login')]})
+    fails = [_ev(f'f{i}', '9.9.9.5', 300 - i, now) for i in range(3)]
+    ns = _ak_namespace(tmp_path, monkeypatch, {'fail': fails, 'ok': [_ev('o1', '9.9.9.5', 100, now, action='login')]})
     ns['_ak_login_watch_once'](now)
     box = _Box(tmp_path)
     box.run()

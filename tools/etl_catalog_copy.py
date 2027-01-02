@@ -25,7 +25,10 @@ The PR is a draft because a PR opened with the built-in Actions token does not s
 checks. Marking it ready for review starts them.
 
 Exit codes: 0 done or nothing to do, 2 the live signature does not verify, 3 the live catalog or
-GitHub could not be read, 4 GitHub refused to open the PR (the compare link is printed).
+GitHub could not be read, 4 GitHub refused to open the PR. Exit 4 is RED on purpose and its line
+starts `branch ahead, no PR:` (the branch holds the copy; the compare link is printed). The
+red-checks scan sees the red job and an agent run opens the PR from the branch (ops #2257,
+lead's answer Sun Dec 27, 2026). The next daily run tries the PR again, never a second one.
 Token: GH_TOKEN in the environment. It is never printed.
 """
 import argparse
@@ -250,7 +253,8 @@ def run(gh, etl, live_raw, live_sig, live_sha, base=DEFAULT_BASE, pubkey_path=PU
     try:
         made = gh.create_pr(title, body, BRANCH, base)
     except GitHubError as e:
-        return PR_REFUSED, (f'{e}. The branch {BRANCH} holds the copy. Open the PR by hand: '
+        return PR_REFUSED, (f'branch ahead, no PR: {e}. The branch {BRANCH} holds the copy. '
+                            f'An agent run opens the PR from it: '
                             f'https://github.com/{repo}/compare/{base}...{BRANCH}?expand=1')
     return OK, f'{msg} Opened PR #{made.get("number")} {made.get("html_url", "")}'.rstrip()
 

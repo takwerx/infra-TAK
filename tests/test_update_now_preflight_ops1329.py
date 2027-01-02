@@ -52,11 +52,17 @@ _FUNCS = [
     '_update_rollback_snapshot', '_console_rollback_snapshot', '_post_update_in_progress', '_post_update_lock_path', '_detached_console_restart',
     '_tag_version_tuple', '_main_commit_shas', '_select_latest_release_tag',
     '_fetch_latest_tag_name',
+    # ops #2856: the release tag signature check (stubbed to pass unless a test signs its tags)
+    '_update_release_tag_check',
+    # the upgrade status bar's phase clock, stamped by the job as it goes
+    '_update_phase_enter', '_update_durations_add', '_update_durations_load',
 ]
 _ASSIGNS = ['_UPDATE_PIP_TIMEOUT_S', '_UPDATE_RESTART_DELAY_S', '_UPDATE_RESTART_WAIT_S', '_UPDATE_REQ_CHECK_PY',
             '_UPDATE_TREE_CHECK_PY', '_UPDATE_TREE_CHECK_TIMEOUT_S', '_GIT_FETCH_TIMEOUTS_S', '_GIT_FETCH_PAUSE_S',
             '_GIT_TRANSIENT_RE', '_ROLLBACK_SHA_RE', '_UPDATE_STATUS_PATH', '_UPDATE_BOOT_ID', '_UPDATE_JOB',
-            '_POST_UPDATE_STATE_DIR']
+            '_POST_UPDATE_STATE_DIR',
+            '_UPDATE_PHASES', '_UPDATE_PHASE_KEYS', '_UPDATE_DURATIONS_KEEP', '_UPDATE_DURATIONS_LOCK',
+            '_RELEASE_SIG_FAIL_MSG', '_RELEASE_OLDER_MSG']
 
 
 def _lift(names=None, assigns=None):
@@ -109,6 +115,8 @@ class Box:
         self.update_lock = self.root / 'update-now.lock'
         self.restart_argv = ['sleep', '1']
         self.tags_on_main = None
+        # ops #2856: these tags are not signed; the tests that sign theirs set this True
+        self.real_tag_check = False
         self._build_upstream()
         self._build_console()
 
@@ -185,6 +193,7 @@ class Box:
             'os': os, 're': re, 'json': json, 'time': time, 'subprocess': subprocess,
             'threading': threading, 'secrets': __import__('secrets'), 'shutil': shutil, 'tempfile': tempfile, '_sys': sys,
             'datetime': __import__('datetime').datetime, 'urllib': urllib,
+            '_rsig': __import__('modules.release_sig', fromlist=['release_sig']),
             'jsonify': flask.jsonify, 'VERSION': '1.0.0-alpha', 'GITHUB_REPO': 'takwerx/infra-TAK',
             'load_settings': load_settings, 'save_settings': save_settings,
             'update_cache': {}, '_FREE_SPACE_BACKUPS_HINT': '',
@@ -202,10 +211,14 @@ class Box:
         exec(compile(src, 'app.py', 'exec'), n)
         # stand-ins that must replace the real definitions (and the timings), applied after exec
         n['_fetch_latest_tag_name'] = lambda: NEW
+        if not self.real_tag_check:
+            n['_update_release_tag_check'] = lambda *a, **k: (True, '')
         n['_UPDATE_RESTART_DELAY_S'] = 0.1
         n['_UPDATE_RESTART_WAIT_S'] = 3
         n['_UPDATE_STATUS_PATH'] = str(self.root / 'update-now-status.json')
         n['_post_update_lock_path'] = lambda *a, **k: str(self.post_lock)   # ops #1878: the lock's real home
+        n['CONFIG_DIR'] = str(self.root / 'config')
+        n['_UPDATE_DURATIONS_PATH'] = str(self.root / 'config' / 'update-phase-durations.json')
         n.update(over)
         self._flask = flask_app
         return n

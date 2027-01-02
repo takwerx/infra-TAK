@@ -100,6 +100,7 @@ def _ns(settings, body):
         'cloudtak_deploy_log': [],
         'cloudtak_uninstall_status': {'running': False},
         'run_cloudtak_redeploy': lambda cfg=None: None,
+        '_cloudtak_plugin_guard_busy': lambda: '',   # ops #2797, tested on its own
         'datetime': __import__('datetime').datetime,
     }
     exec(compile(src, 'app.py', 'exec'), ns)
@@ -266,6 +267,7 @@ def _redeploy_ns(remote_env, env_read_ok=True):
         '_cloudtak_media_hls_heal': lambda **k: None,
         '_cloudtak_upload_limit_heal': lambda **k: None,   # ops #470
         '_cloudtak_etl_layer_heal': lambda **k: None,      # ops #969
+        '_cloudtak_media_allow_heal': lambda **k: None,    # ops #1523, tested on its own
         '_cloudtak_remote_custom_compose_sh': lambda: ':',   # GH #261, tested on its own
         '_remote_cloudtak_port_guard': lambda *a, **k: (True, False),   # ops #631, tested on its own
         '_cloudtak_console_video_fw': lambda *a, **k: ([], []),         # ops #737, tested on its own

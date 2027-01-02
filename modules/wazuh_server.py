@@ -50,7 +50,7 @@ from . import wazuh_mail as _mail
 
 KEY = 'wazuh_server'
 SETTINGS_KEY = 'wazuh_server'
-PIN_VERSION = '4.14.11'
+PIN_VERSION = '4.14.12'
 REVISION = 3                 # bumped when the broker's template changes; Update re-applies it
 #   1 = first 2a build; 2 = Security W2 to W6 and W5 changed the compose file (capabilities, label) and
 #   the manager config (update_check no). A box installed at 1 is offered Update and gets both.
@@ -674,15 +674,21 @@ def connect_agent(ctx, plog, repoint=False):
         raise RuntimeError('The Wazuh agent page is running an action. Wait for it to finish.')
     err = None
     try:
+        agent_set = (ctx['load_settings']() or {}).get(_agent.SETTINGS_KEY) or {}
+        agent_name = agent_set.get('agent_name') or _agent.default_agent_name()
         plog('Opening the sign-up window for this server only …')
-        r = _need_ok(op(ctx, {'action': 'enroll_open', 'addresses': [_own_address(ctx)]}, 400), 'Sign-up window')
+        # An old agent of this same server (same name) can still be in the manager after a remove
+        # without purge. Wazuh refuses a new agent with that name, so the manager drops it first.
+        r = _need_ok(op(ctx, {'action': 'enroll_open', 'addresses': [_own_address(ctx)],
+                              'replace_agent': agent_name}, 400), 'Sign-up window')
+        if r.get('old_agent') not in (None, 'none'):
+            plog('✓ The old sign-up of this server (%s) was removed from the Wazuh server' % agent_name)
         pem, why = _agent.clean_pem(r.get('certificate'))
         if why:
             raise RuntimeError('The Wazuh server gave no usable certificate: ' + why)
-        agent_set = (ctx['load_settings']() or {}).get(_agent.SETTINGS_KEY) or {}
         params = {'server': server, 'ca_pem': pem, 'ca_sha256': _agent.fingerprint(pem),
                   'password': r['password'],
-                  'agent_name': agent_set.get('agent_name') or _agent.default_agent_name(),
+                  'agent_name': agent_name,
                   'sources': agent_set.get('sources') if agent_set.get('server') else list(AGENT_DEFAULT_SOURCES)}
         installed = _agent.installed_info(ctx)[0]
         if not installed:

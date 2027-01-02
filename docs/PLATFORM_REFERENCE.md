@@ -35,6 +35,21 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-10-30 on test12 (Authentik 2026.8.5): a user created in Authentik can bind straight away, but the outpost's search returns no entry or no groups for it, with the log line `User with pk is not in local cache`. In two clean runs the user and groups showed up on their own after about 2 minutes and about 4 minutes 20 seconds. No restart was needed.
 - A restart of `authentik-ldap-1` forces the refresh but drops LDAP for 10-30 seconds, so infra-TAK does not do it for this.
 
+## Authentik: SCIM source group members
+
+- ✅ verified 2026-12-31 on test12: a SCIM `PATCH` on `/source/scim/<slug>/v2/Groups/<id>` with `op: replace`, `path: members` answers 200, but the group membership does not change. `op: add` and `op: remove` on `members` do change it. The official docs and the Authentik source were not checked.
+
+## Authentik: the name of a SCIM source user
+
+- ✅ verified 2026-12-31 on test12 (Authentik 2026.8.7): the user's name is `name.formatted`. A source property mapping that returns `name` replaces it, at once on the next `PUT` or `PATCH` of that user. A mapping that returns no `name` leaves the next send to set `name.formatted` again.
+- ✅ verified 2026-12-31 on test12 (Authentik 2026.8.7): a `PATCH` with only `name.familyName` answers 200, but saves nothing (stored SCIM data and user name do not change). A `PUT`, a `PATCH` of the whole `name` object, or `name.familyName` together with `displayName` in one `PATCH` is saved.
+
+## Authentik: the API strips text when it saves it
+
+**Source (official, the serializer library Authentik uses):** https://www.django-rest-framework.org/api-guide/fields/#charfield. `trim_whitespace` removes leading and trailing whitespace, and defaults to `True`.
+
+- ✅ verified 2026-12-31 on nuc (Authentik 2026.8.7): the `expression` field of a SCIM source property mapping has `trim_whitespace=True`. Text sent with a final new line is stored without it. Code that compares stored text with sent text must strip both, or it writes on every run, and each write is a `model_updated` audit event.
+
 ## Authentik: updates across release families (the upgrade step)
 
 **Source (official):** upstream `lifecycle/migrate.py` (`ensure_allowed_version`, `VERSION_FAMILY_PREVIOUS`): 2026.8 starts only on a database from 2026.8 or 2026.5. Release notes per patch: https://docs.goauthentik.io/releases/2026.5#fixed-in-202659 (the 2026.5.9 release is a same-minor patch). A box on 2026.2.x or older therefore stops at `AUTHENTIK_UPGRADE_STEPS` first and takes the pin on its second Update press.
@@ -73,6 +88,27 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-03 on all three boxes: the release asset digests GitHub shows equal `SHA256SUMS` and equal the SHA-256 of the downloaded files; `mrtranscribe-linux-*` are byte-identical in v4.9.1 and v4.15.0; the tag is a lightweight, unsigned tag and the updater's signing key is empty (`updater.go`), so our pin of tag plus SHA-256 is the only integrity check.
 - Not verified: old phone apps. The v4.15.0 notes list the minimum versions that still sign in (Android 3.16.4, ATAK plugin 1.2, iOS 1.0.1, Gateway app 1.5); older apps cannot sign in after the update.
 
+## MeshRelay v4.25.0: body cam uploads from a handset through Caddy
+
+**Source (official):** the project's docs/HANDSET_VIDEO.md, sections 2 and 6, at tag v4.25.0; https://caddyserver.com/docs/caddyfile/options#timeouts.
+
+- A handset sends a recording (up to 2 GB) with `PUT /handset-upload` to the dashboard host, with a one-time token and no session. The app may pause for radio traffic, 55 seconds at most; the server gives up after 90 seconds without a byte.
+- ✅ verified 2026-12-30 with the official builds on a workstation (macOS arm64; the MeshRelay site block this module writes; a test program as client and as server behind Caddy; HTTP/1.1 and HTTP/2): Caddy 2.11.9 hands the body on as it arrives. 2 GB passes. A pause of 55 and of 58 seconds passes; one of 62 and of 75 seconds is cut at 60 seconds (504 on HTTP/1.1, 502 on HTTP/2). Caddy 2.11.4 cuts none of them. With `servers { timeouts { read_body_idle 120s } }` 2.11.9 cuts none of them either.
+- ✅ verified 2026-12-30, same setup with the v4.25.0 server built from its tag behind Caddy 2.11.9 and a stand-in for Authentik: PUT without a good token is answered by MeshRelay (401, JSON) at once, also when the client announces 2 GB. GET and POST on that path, `/handset-upload/`, `/handset-uploadx`, `/handset-upload/../api/users` and the video routes under `/api/` go to the sign-in.
+- The recordings wait in `/var/lib/meshrelay/handset_video`: 8 GB at most (`handset_video_spool_max_mb`), and no upload starts that would leave less than 1 GB free. They are removed 10 minutes after the download, after 24 hours, and at a restart, so an Update or a Rollback drops the ones that are waiting (the handset keeps its own).
+- A Caddy reload ends uploads that are running after `grace_period` (10 s). The admin chooses the recording again. Read in the source and docs, not run.
+- Not verified: a real handset.
+
+## MeshRelay web guests through Caddy
+
+**Source (official):** the project's docs/WEB_GUESTS.md and `web_guest.go` at tag v4.25.0.
+
+- Off by default. An administrator opens it on the console's MeshRelay page (`meshrelay_guest_page` in `settings.json`; only `true` is on). While it is off, or MeshRelay is older than v4.17.0, the site has no guest block and the paths stay behind the sign-on.
+- The guest page (v4.17.0 and later) uses GET `/guest`, `/guest/guest.js`, `/guest/guest-worklet.js`, `/guest/guest.css`, `/guest/logo.png` and one WebSocket, `/ws/guest`. Sign-in with the event's code, audio, push-to-talk and position all go over the socket. It uses no `/api/` route.
+- ✅ verified 2026-12-30 on a workstation (macOS arm64; Caddy 2.11.9, the site block this module writes, the v4.25.0 server built from its tag, a stand-in for Authentik; a test program, not a browser): two guests join an event with its code through `/ws/guest`, and what one says arrives at the other. A wrong code is refused by MeshRelay inside the socket. A plain GET on `/ws/guest` gets MeshRelay's 400. POST on both paths, `/guestx`, `/guest/../api/users`, `/ws/dispatch` and `/api/guest-events` go to the sign-in.
+- ✅ verified 2026-12-30, same setup: Caddy 2.11.9 does not announce WebSockets over HTTP/2 (no SETTINGS_ENABLE_CONNECT_PROTOCOL), so a browser starts this socket with a GET over HTTP/1.1, which is what the matcher names.
+- Not verified: a phone's browser with microphone and location.
+
 ## Redis (Authentik's legacy `redis` service): no downgrade over a newer dump
 
 **Source (official):** https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/ (RDB snapshots; with save points set, Redis also saves on shutdown). Authentik stopped using Redis in 2025.10: https://docs.goauthentik.io/releases/2025.10/. The official image sets `REDIS_VERSION` in its environment, so `docker inspect` tells which Redis a floating tag really is.
@@ -97,6 +133,17 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-01 on the Rocky 9.9 host with firewalld running: `firewall-cmd --reload` leaves a chain that DOCKER-USER jumps to, and the jumps, in place.
 - ✅ verified 2026-12-01 on both: iptables rules are gone after a reboot, and Docker has published its ports before a unit ordered `After=docker.service` runs. The port guard unit ran 3 to 4 s after Docker became active.
 - ✅ verified 2026-12-01 on the Ubuntu 22.04 host: Docker published the Authentik LDAP ports 389 and 636 on IPv4 and on `[::]`, and 9090, 1880 and 8765 on IPv4 only.
+- ✅ verified Dec 16, 2026 on fi-20261216-065912 (Ubuntu 22.04, behind a relay): Docker publishes a port with a DNAT rule in the `nat` table, after the `mangle` PREROUTING chain. The relay CONNMARK (0x990000) is set on the packet before the DNAT. The reply to the container leaves with that mark. Policy rule `fwmark 0x990000/0xff0000 lookup 5959` sends it out `wg0`, and FORWARD drops it. Rule `ip rule add fwmark 0x990000/0xff0000 lookup main suppress_prefixlength 0 priority 5958` sends marked replies by the connected routes (the Docker bridge) and leaves only the default route to table 5959. Traccar 5027 got a Teltonika ack after the rule, and none before it.
+
+## Docker: a container that calls the host's own address goes through INPUT, not FORWARD (ops #2497, found in ops #2227)
+
+**Source (official):** https://docs.docker.com/engine/network/packet-filtering-firewalls/ (Docker puts container traffic through `FORWARD`, and `DOCKER-USER` is the chain for your own rules there), https://man7.org/linux/man-pages/man8/iptables.8.html (`INPUT` is for packets destined for local sockets, `FORWARD` for packets routed through the box).
+
+- A packet from a container to another host goes through `FORWARD` (so `DOCKER-USER`). A packet from a container to an address that belongs to the host itself (its LAN address, the bridge gateway, `127.0.0.1` through the bridge) is delivered locally and goes through `INPUT`. A rule set that only sits in `DOCKER-USER` never sees it.
+- infra-TAK's ETL egress block (`broker/takwerx_broker.py`, `_etl_egress_specs`) hooks both: `DOCKER-USER` jumps to `TAKWERX-ETL` for traffic leaving the box, and `INPUT` jumps to `TAKWERX-ETL-IN` for `-i br-cloudtak-etl`. `TAKWERX-ETL-IN` lets established and related packets through and rejects the rest, by design ("nothing from ETLs reaches the host", pinned by `tests/test_etl_egress.py`). The admin allow-list (`TAKWERX-ETL`) is checked only in the forward path, so it can open another host but never a service on the same box.
+- ✅ verified 2026-12-21 (ops #2227, run fi-20261221-090507, read from the box by that worker; Traccar on the same box, ETL pointed at the box's LAN address): the ETL log shows `EHOSTUNREACH`, the same Traccar on another LAN host works once that host is on the allow-list, and the `INPUT` jump for `br-cloudtak-etl` goes to `TAKWERX-ETL-IN`. ✅ verified 2026-12-21 (ops #2497, unit test): the generated `TAKWERX-ETL-IN` rules are the established rule plus one reject, whatever the allow-list holds.
+- Not checked: the box's own public name. On a cloud box the name may not loop back to the box (the cloud's address translation sits outside the VM), so the packet may leave the box and come back on the real NIC, where the ETL rules do not apply, or it may be dropped. Treat it as unknown until someone tests it on a cloud box.
+- Customer text for this: an ETL cannot reach a service on the same server as CloudTAK, even when the address is allow-listed. Put the service on another host.
 
 ## Docker: `log-opts` in daemon.json reach only containers made after the change (ops #1747)
 
@@ -125,6 +172,7 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-11-26 on the same box: the new images build while the old containers keep running; `docker tag` of the old image under a spare tag and a retag back put the old version in place again after a failed start (failed on purpose by holding host port 8446).
 - ✅ verified 2026-11-26: `pg_dump` of the `cot` database as `martiuser` refuses (`permission denied for table`) when a table in it belongs to `postgres`; the update treats a failed dump as a stop before any change.
 - ✅ verified 2026-11-27 on fresh-install ubuntu-22.04-arm64 (TAK Server 5.8 R104 hardened, Docker 29.10.1): the hardened database image builds TAK's schema on its FIRST start. A brand-new EMPTY `takserver_pgsql` volume answers `max(schema_version)` = 106, and TAK starts healthy on it with no data. So the schema cannot tell the box's own database from a new empty one (ops #1367). The update tells them apart by age instead: after the old failed update (it only removed containers) the volume is older than the half-built bundle folder; the 5.8 migration makes the volume after it unpacks the folder. `docker volume inspect -f '{{.CreatedAt}}'` prints `2026-11-27T16:21:09Z`.
+- ✅ verified 2026-12-19 (zip contents read, anonymous pull tried from the Mac Studio; ops #2435): the 5.7 hardened bundle `takserver-docker-hardened-5.7-RELEASE-43.zip` builds its database image `FROM registry1.dso.mil` (Iron Bank, `BASE_REGISTRY`), and Iron Bank answers an anonymous pull with 401 for every tag. The standard 5.7 zip and the 5.8 and 5.9 hardened zips (R24, R39, R75, R104, R105) use public base images and pull fine. infra-TAK refuses `takserver-docker-hardened-5.7-*` at upload, deploy and update, and says to use the standard 5.7 zip or a 5.8 or later hardened zip. Not checked: whether tak.gov still lists the 5.7 hardened zip.
 - ✅ verified 2026-11-27 on the same box: `docker inspect takserver` answers for the IMAGE of that name when no container exists, so a "no container" test uses `docker container inspect`.
 - Not verified on a box: the 5.7 layout (`<volume>/15/data`): no 5.7 Docker bundle is in our files folder. It is read from the Dockerfile only.
 
@@ -151,6 +199,18 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-07 on 14.5.2 and 14.10.0 alike (Ubuntu 22.04, Rocky 9): `PUT /api/basemap` with an ArcGIS MapServer or FeatureServer layer URL answers 200 with a TileJSON; a vector TileJSON source (OpenFreeMap) answers 500 `Internal Validation Error ... value pbf`. Same on both versions, so this is upstream and not new in 14.10.0.
 - Not verified: a phone on the Android or iOS CloudTAK app (only Chrome was used).
 
+## CloudTAK 14.22.x: the file-config path on TAK Server 5.8 build 105, and why that build stays on 14.21.12 (ops #1523)
+
+**Source (official):** `@tak-ps/node-tak` (dfpc-coe/node-tak), `Files.config()`. Upstream report: dfpc-coe/node-tak#55.
+
+- ✅ verified 2026-12-31 on a kept fresh-install box (TAK Server 5.8-RELEASE105, Ubuntu 22.04): CloudTAK 14.22.x ships node-tak 12.54.0. Its `Files.config()` calls `/Marti/api/files/config` first and falls back to the old `/files/api/config` path only when TAK Server answers 404. Build 105 answers HTTP 400 with the text "Byte array must not be null", so no fallback happens and the first-run `PATCH /api/server` fails. A hand patch that used the old path made the same box pass.
+- ✅ verified 2026-12-30 on fresh-install Ubuntu 22.04 and Rocky 9 (TAK Server 5.8 build 116): the new path works, and a fresh Deploy of CloudTAK 14.22.4 passes.
+- ✅ verified 2027-01-01 on fresh-install rocky-9 (TAK Server 5.8-RELEASE105, run fi-20270101-063333) and ubuntu-22.04 (run fi-20270101-072225): CloudTAK 14.21.12 locks node-tak 12.48.0, which uses the old path. A fresh Deploy passes on build 105 (15 of 15 stages). An Update from 14.5.2 to 14.21.12 passes too, with CloudTAK sign-in, video and a Marketplace plugin.
+- ✅ verified 2026-12-25 and 2027-01-01 (run fi-20270101-063316, TAK Server build 105): CloudTAK 14.21.13 does not build. Its own lint step fails in `stateless/routes/marti-mission-logs.ts` (line 15, column 23). So 14.21.12 is the newest 14.21.x that installs.
+- ✅ verified 2027-01-01 on fresh-install rocky-9 (run fi-20270101-063333): an Update to 14.21.12 leaves one `SigningSecret` line in CloudTAK's `.env` (14.22.0 and newer need it; infra-TAK writes it).
+- Our code: `_cloudtak_max_version()` (`app.py`) reads the local TAK Server build. It gives 14.21.12 on 5.8-RELEASE105 and 14.22.4 on every other build. An unreadable build gives 14.22.4, and Deploy is never blocked by it.
+- Not verified: other TAK Server builds between 105 and 116, and a CloudTAK on a different host than TAK Server (the function reads only the local TAK Server). The guard should lift when upstream fixes the path fallback.
+
 ## TAK Server 5.8 two-server database move: what TAK's scripts do to PostgreSQL's config (ops #1645, infra-TAK #886)
 
 **Source (official):** the 5.8 `takserver-database` package itself: `/opt/tak/db-utils/upgrade-db.sh` and `/opt/tak/db-utils/takserver-setup-db.sh` (TAK Server 5.8 Configuration Guide, database upgrade). https://www.postgresql.org/docs/current/app-pgupgrade.html
@@ -160,6 +220,13 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - `psql "sslmode=require"` against the new cluster before the TLS lines return answers `server does not support SSL, but SSL was required`, which is what TAK logs. ✅ verified 2026-12-01.
 - ✅ verified 2026-12-02 on a fresh-install two-VM pair (AWS Ubuntu 22.04, TAK 5.7-RELEASE43 core and database; Server One's SSH user a non-root user with `NOPASSWD: ALL`): the console's Update TAK Server with the 5.8-RELEASE105 core and database packages took the guided two-server migration; the new PostgreSQL 18 cluster ended with `ssl = on` and TAK Server held 4 TLS connections to it.
 - Not tested: the RHEL layout (`/var/lib/pgsql/N/data`), which uses `pg_upgrade` directly and the same file modes.
+
+## TAK Server's database link: how to recognise it, and URL options (ops #2980)
+
+**Source (official):** https://jdbc.postgresql.org/documentation/use/ (connection parameters; the default `sslmode` is `prefer`).
+
+- ✅ verified 2026-12-30 (two-server pair on Ubuntu 22.04, AWS RDS, Azure PostgreSQL): TAK Server's sessions show `application_name` = `PostgreSQL JDBC Driver` in `pg_stat_activity`, and `pg_stat_ssl.ssl` is true for them when the link uses TLS.
+- ✅ verified 2026-12-30 (AWS RDS, Azure PostgreSQL): with `?sslmode=require` added to the `connection url` in `CoreConfig.xml`, TAK Server connects with TLS. The option stays through a second deploy and a TAK Server restart.
 
 ## TAK Server 5.9: needs Java 25 (ops #1816)
 
@@ -181,6 +248,13 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - Hardened Docker bundle 5.9: `Dockerfile.hardened-takserver` pins `BASE_DEPLOY_TAG=25.0.5.1_2-jdk-ubi10-minimal` (Docker Hub lists that exact tag for amd64 and arm64, checked Dec 7, 2026); the CA and database images install `temurin-25-jdk` with dnf; a new build step removes rpcbind, nfs-utils, avahi, dnsmasq, bind, dhcp-server and kea. 5.8's bundle pinned `17-ubi10-minimal`.
 - The OOM guard's text `Out of memory in data region` is the same string in 5.9's `ignite-core` 2.18.0 (5.8-RELEASE105 has the same version).
 - Port 10800 (Ignite thin client, loopback only): `SYS.METRICS` lists no data-region (`io.dataregion.*`) rows on the lane box, so the region's size cannot be read there without turning region metrics on. Use the JVM's memory (`ps`) to watch the leak.
+
+## TAK Server SchemaManager `upgrade`: when it drops extensions (Azure `azure.extensions`) (ops #2895)
+
+**Source (official):** `SchemaManager.jar` from the tak.gov packages 5.7-RELEASE62, 5.8-RELEASE116 and 5.9-RELEASE43 (bytecode of `com.bbn.tak.schema.UpgradeCommand.execute` read with `javap -c`, and every `db/migration/*.sql` in the jar). Checked Mon Dec 28, 2026. Code-only, not a box run.
+- 5.7-RELEASE62: `UpgradeCommand` calls `SchemaManager.purge()` (DROP EXTENSION IF EXISTS fuzzystrmatch, postgis_topology, postgis) **only** in the branch "No TAK server data found. Rebuilding database from scratch.", that is, an empty database.
+- 5.8-RELEASE116 and 5.9-RELEASE43: `UpgradeCommand` never calls `purge()`. The registered commands are clone, help, upgrade, validate, SetupRds and SetupGenericDatabase (no purge command). No migration SQL (up to V106 in R116, V109 in R43) names an extension.
+- So on Azure, an `azure.extensions` list that leaves out FUZZYSTRMATCH or POSTGIS_TOPOLOGY breaks a **new** 5.7 build (measured az-test-rds Sep 19, 2026), and cannot break a TAK update of an existing schema. Provision still blocks on a short list; the pre-update check only warns.
 
 ## TAK Server 5.8: never restart `takserver-messaging` alone (ops #2223, infra-TAK #1087)
 
@@ -208,6 +282,17 @@ Each entry says where the fact comes from. `✅ verified <date> on <box>` means 
 - ✅ verified 2026-12-01: when 1.22.0 rejects the config, the editor's Upgrade rolls back by itself ("did not stay running ... Rolled back to v1.21.4, which is running again"), the config file is as it was, and the old version runs.
 - The `recordPath without '%z'` warning also appears in 1.21.4 (same lines in `internal/conf/path.go`); the editor's recordPath has no `%z`. It is a log line, not an error.
 - On a box with Guard Dog's boot sequencer, MediaMTX is stopped about 35 seconds after boot on purpose (`tak-boot-sequencer.sh`) and is back about 5 minutes later; a check right after a reboot sees it inactive.
+
+## MediaMTX 1.22.1 behind Caddy: `hlsTrustedProxies` (ops #2877)
+
+**Source (official):** `mediamtx.yml` at the v1.22.1 tag (https://github.com/bluenviron/mediamtx/blob/v1.22.1/mediamtx.yml): `hlsTrustedProxies`: "IPs or CIDRs of proxies placed before the HLS server. If the server receives a request from one of these entries, IP in logs will be taken from the X-Forwarded-For header." Default `[]`. The same file has `apiTrustedProxies`, `metricsTrustedProxies`, `pprofTrustedProxies`, `playbackTrustedProxies`, `webrtcTrustedProxies`, `rtspTrustedProxies`, `rtmpTrustedProxies` and `moqTrustedProxies`, all default `[]`.
+
+- ✅ verified 2026-12-28 on a fresh-install ubuntu-22.04 box (Caddy 2.11.9, MediaMTX v1.22.1) with a live test stream, probed through Caddy from the box's own LAN address (not 127.0.0.1): with `hlsTrustedProxies: ['127.0.0.1']` MediaMTX takes the client address from Caddy's `X-Forwarded-For`, and Caddy replaces a header the client sends. The upstream comment says only "IP in logs". The probe steps and results are in the private notes (ops #2877).
+- ✅ verified 2026-12-28: the HLS server's first answer is a 302 with a `cookieCheck=1` cookie; a probe needs `curl -L` and a cookie jar to see the real answer.
+- ✅ verified 2026-12-28: Caddy sends only `/hls-proxy/*` to MediaMTX (HLS, 127.0.0.1:8888); the web editor gets the rest. The MediaMTX API listens on 127.0.0.1:9898 and is not behind Caddy. `webrtc`, `metrics`, `pprof` and `playback` are `no` in both deploy templates, so their trusted-proxy keys are not needed there; RTSP (8554) is not behind Caddy. Publishing is not possible over HLS.
+- Template history: both deploy templates and `modules/tvr.py` write the key since 2026-02-23. A `mediamtx.yml` from before that, or written by another installer, has none, and no update step added it until ops #2877 (`_startup_converge_mediamtx_hls_trusted_proxy`, runs at console start; adds the key only when absent, never for a binary that does not hold the key name).
+- ✅ verified 2026-12-28 on the box's MediaMTX v1.22.1 binary: the key names `hlsTrustedProxies` and `apiTrustedProxies` are inside the binary (`grep -c -a`); a made-up name is not.
+- Assumed (not checked): CloudTAK's media container runs its own MediaMTX with its own file; it is not covered here.
 
 ## CloudTAK: documentation site
 
@@ -293,6 +378,15 @@ Official: none found. This comes from reading the ATAK-CIV APKs and one enrollme
 - `openssl verify -CAfile roots.pem` is a faithful check only with the system store switched off. Debian and Ubuntu openssl also read `/etc/ssl/certs` (which has G5), so a G5 chain passes there. Use `-no-CApath -no-CAstore`. OpenSSL 1.1.1 and LibreSSL lack some of these options, so fall back (usage error text) to fewer options. RHEL showed no such bug (its hashed-link directory is empty).
 - `-partial_chain` is needed for the intermediate anchor and is absent in LibreSSL. Old openssl can exit 0 on a failed verify: also require the output to end with `: OK`. `-fingerprint` together with `-ext` fails on OpenSSL 4.1. macOS has no `timeout`.
 
+## Traccar 6.16: API and OIDC behavior the module depends on (ops #115, infra-TAK #184)
+
+**Source (official):** the Traccar 6.16 Docker image (`traccar/traccar:6.16`), the configuration reference (https://www.traccar.org/configuration-file/) and the API reference (https://www.traccar.org/api-reference/).
+- ✅ verified Dec 13, 2026 on fresh-install Ubuntu 22.04 (domain) and Ubuntu 22.04 arm64 boxes: `GET /api/session` reads only the session cookie. With HTTP Basic auth it answers 404, also for a good login. To check a login, use `GET /api/devices`: 200 for a good login, 401 for a bad one.
+- ✅ verified Dec 13, 2026: with `openid.issuerUrl` set, the web UI answered 500 on our Authentik. Set `openid.authUrl`, `openid.tokenUrl` and `openid.userInfoUrl` instead. With these, the full Authentik login worked, and Traccar still started while Authentik was down.
+- ✅ verified Dec 13, 2026: Traccar refuses a device `uniqueId` that has `/`. OwnTracks HTTP sends `user/device` as the id, so OwnTracks cannot report to Traccar. The module does not offer it.
+- ✅ verified Dec 13, 2026: a position is stored about 3 seconds after the tracker packet is acknowledged. A test must poll `GET /api/positions`, not read it once.
+- ✅ verified Dec 13, 2026: a fresh 6.16 install has `registration` false (`GET /api/server`). The module also sets it off and checks it.
+
 ## Rocky 9.9 and SELinux: a root console in /root needs `admin_home_t` rules (ops #2230)
 
 Official: none found. This comes from one box (Rocky-9-EC2-Base-9.9-20261112.0, selinux-policy 38.1.86, Enforcing) and the audit log.
@@ -301,6 +395,29 @@ Official: none found. This comes from one box (Rocky-9-EC2-Base-9.9-20261112.0, 
 - ✅ verified 2026-12-14 on the same box: module 1.2 (the same read, execute and entrypoint rules on `admin_home_t`, installed by hand) starts the console under Enforcing with 0 AVCs, https 200 and `NRestarts=0`. The console runs as `unconfined_service_t`. `gunicorn` keeps the label `admin_home_t`.
 - A `chcon -t bin_t` on `gunicorn` also works, but pip or a venv rebuild makes new files with the label of `/root` again. So the fix is a policy rule, not a relabel.
 - Assumed, not tested: an older Rocky 9.x policy let this pass.
+
+## Skydio: live telemetry and live video (ops #2548)
+
+**Source (official, read Mon Dec 21, 2026):** `https://apidocs.skydio.com/reference/live-telemetry.md`, `.../rtsp-streaming.md`, `.../authentication.md`, `.../vehicles_get_v0_vehicles.md`. REST is `https://api.skydio.com/api/v0/...` with the raw token in the `Authorization` header. Live Telemetry is a websocket at `wss://stream.skydio.com/data/<serial>`. Live video is `rtsps://<token id>:<token secret>@stream.skydio.com:322/<serial>/<color|thermal>` with digest auth.
+
+- Our design: the Node-RED Skydio feed turns telemetry into CoT. For video, the CoT carries `rtsp://<viewer>:<pass>@<stream name>:8554/skydio_<serial>_<color|thermal>`. The standalone MediaMTX answers that name with one regex path that pulls the real Skydio link on demand. The console card writes and removes that marked block in `mediamtx.yml` (`/api/mediamtx/skydio-video`). The Skydio token is in that file in plain text, so the file is mode 640 (owner `mediamtx`, group `takwerx`); the card never returns the token or the viewer password.
+- ✅ verified Dec 2026 (commit 574a5070) on test12 (Ubuntu) and nuc (Rocky 9, behind a relay): the card turns the block on, off and on again with no change; rollback then update keeps it; the web editor saves and re-reads it; the token does not appear in logs, API answers or the page; with the relay, the video host in the CoT is the relay name; a fake token gets HTTP 401 from Skydio.
+- ✅ verified Wed Dec 23, 2026 (commit 574a5070) on two fresh Ubuntu 22.04 home boxes with no domain, one x86 (nuc13-c) and one ARM (minirs1), each with the console, MediaMTX and Node-RED 4.1.18-22 just installed:
+  - MediaMTX not installed: the card state says `installed: false`; turning it on or off gives HTTP 409 "MediaMTX is not installed on this box" and no `mediamtx.yml` is made.
+  - Card on gives `changed` with 5 Skydio lines; on again gives `unchanged` with the same checksum; off gives `changed` and the file has the exact checksum it had before the card; off again gives `unchanged`. The mode stays 640 and the YAML parses.
+  - Viewer over the box's LAN address: a wrong password, no login and a stream name outside `skydio_*` are refused (401 or 404); the right viewer reaches the Skydio pull and Skydio answers 401 for the fake token (the client sees 400 after the 15 s start timeout). Requests from the box itself (127.0.0.1) skip the login by design.
+  - The token secret, the viewer password and the token id are not in the console journal, the MediaMTX journal or `settings.json`.
+  - Reboot with the card on: MediaMTX, the console and Node-RED come back, `mediamtx.yml` is byte for byte the same, `nodeWs` is still in `settings.js`.
+  - Node-RED uninstall with the card on removes the Skydio block (the answer lists "MediaMTX: Skydio video is off in MediaMTX") and the file returns to its pre-card checksum; the MediaMTX uninstall afterwards removes the config, and none of the three test strings is left on disk.
+  - The `ws` module resolves in the container (ws 7.5.13, Node 22.23.5) on x86 and on arm64.
+- ✅ verified Wed Dec 23, 2026 on the x86 box: an older Node-RED image (`nodered/node-red:4.0`, Node-RED 4.0.9, Node 20.19.0, ws 7.5.10) with no `nodeWs` in `settings.js`: `nodered/deploy.sh --no-pull` adds `nodeWs`, the container stays healthy, answers HTTP 200 on 1880 and logs no error.
+- **Assumed, not seen (no Skydio drone or real token was available):** that a live stream plays through MediaMTX with the on-demand regex path; the websocket authentication header name; the shape of `media_files` and `marker_details`; the trajectory and battery formats; how ATAK draws the `<sensor>` element. Replace each line here with a `verified` line after a test with a real token.
+- Not verified: a drone on a relay-only network with the real Skydio cloud; the websocket connection cap per token.
+
+## TAK Server package: owner and mode of the cert files (ops #3048)
+
+- ✅ verified Wed Dec 30, 2026 (read from `takserver_5.8-RELEASE116_all.deb`): `certs/config.cfg`, `cert-metadata.sh` and the cert scripts are in the archive as `0674 tak:tak`. The install script then sets `certs/*.sh` to `500` and `cert-metadata.sh` to `600`. `config.cfg` stays group-writable.
+- A check on these files must accept write access for group `tak`. A check that refuses every group-writable file stops certificate creation on a new install.
 
 ## Customer states: what Update does to a box that is not "the last release, built by us"
 

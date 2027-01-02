@@ -17,10 +17,11 @@ _APP = (pathlib.Path(__file__).resolve().parent.parent / 'app.py').read_text(enc
 _TREE = ast.parse(_APP)
 
 _ASSIGNS = ('_TAK_VER_RE', '_TAK_JAVA25_FROM', '_TAK59_MIN_SCHEMA_VERSION', '_TAK_SCHEMA_JAVA_FAIL_RE',
-            '_TAK58_MIN_SCHEMA_VERSION', '_TAK_PG15_SKIP_RE')
+            '_TAK58_MIN_SCHEMA_VERSION', '_TAK_PG15_SKIP_RE', '_TAK_OLD_HARDENED_ZIP_RE')
 _FUNCS = ('_tak_artifact_version', '_os_upgrade_tak_version_tuple', '_tak_version_tuple_of',
           '_tak_required_java', '_tak_min_schema_version', '_tak_schema_output_failure',
-          '_tak_msg_for_release')
+          '_tak_msg_for_release', '_tak_old_hardened_zip', '_tak_old_hardened_msg',
+          '_tak_usable_docker_zips')     # ops #2435: the 5.7 hardened zip refusal
 
 
 def _segments():

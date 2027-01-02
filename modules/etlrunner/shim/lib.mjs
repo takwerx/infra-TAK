@@ -187,6 +187,39 @@ export function cronMatch(c, d) {
 // ---- keep-warm (PLAN D3): fleet constants + one autotuned budget, no operator knob ----
 export const KEEPWARM_MS = 300_000;
 export const MAX_CONCURRENT = 4;
+// A run whose layer Timeout is LONG_RUN_SEC or more (a streaming ETL such as etl-dji-flight-hub 1.12.0,
+// timeout 900) holds its slot for the whole run. At most LONG_MAX_CONCURRENT of them run at once, so one
+// slot always stays free for the short ETLs (ops #2370: 4 DJI layers held all 4 slots for 14 min).
+// One pool, so the container count stays at MAX_CONCURRENT.
+export const LONG_RUN_SEC = 300;
+export const LONG_MAX_CONCURRENT = MAX_CONCURRENT - 1;
+export const isLongRun = (fn) => Number(fn?.Timeout) >= LONG_RUN_SEC;
+
+// A counting gate with a cap on long runs. acquire(long) resolves when a slot is free (and, for a long run,
+// when fewer than longMax long runs are active); release(long) frees it. Oldest eligible waiter first: a
+// long run that waits on the cap never holds back a short run behind it.
+export function makeGate(max, longMax = max) {
+    let active = 0, longActive = 0; const waiters = [];
+    const fits = (long) => active < max && (!long || longActive < longMax);
+    const take = (long) => { active++; if (long) longActive++; };
+    const drain = () => {
+        for (let i = 0; i < waiters.length && active < max;) {
+            if (fits(waiters[i].long)) { const w = waiters.splice(i, 1)[0]; take(w.long); w.resolve(); } else i++;
+        }
+    };
+    return {
+        async acquire(long = false) {
+            if (fits(long) && !waiters.some((w) => fits(w.long))) { take(long); return; }
+            await new Promise((resolve) => waiters.push({ long, resolve }));
+        },
+        release(long = false) { active--; if (long) longActive--; drain(); },
+        get active() { return active; },
+        get longActive() { return longActive; },
+        get queued() { return waiters.length; },
+        get longQueued() { return waiters.filter((w) => w.long).length; },
+        max, longMax,
+    };
+}
 
 // warm_budget = min(10 % of MemTotal, 2 GiB), in MiB. meminfoText is /proc/meminfo.
 export function warmBudgetMb(meminfoText) {

@@ -1,0 +1,51 @@
+#!/bin/bash
+# TAK Server Let's Encrypt Certificate Renewal (v0.9.44)
+# Re-imports Caddy's CURRENT cert into TAK's JKS whenever the keystore cert no longer
+# matches Caddy's (Caddy auto-renews on its own schedule), then restarts TAK Server.
+# Fixed from the old logic that gated on Caddy's days-left — which meant TAK never
+# picked up Caddy's renewed cert and its keystore cert silently expired.
+set -euo pipefail
+
+TAK_DOMAIN=tak.example.com
+CERT_CRT=/var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/tak.example.com/tak.example.com.crt
+CERT_KEY=/var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/tak.example.com/tak.example.com.key
+JKS="/opt/tak/certs/files/takserver-le.jks"
+LOG_FILE="/var/log/takserver-cert-renewal.log"
+
+log() { echo "[$(date -Is)] $*" | tee -a "$LOG_FILE"; }
+
+if [ ! -f "$CERT_CRT" ] || [ ! -f "$CERT_KEY" ]; then
+  log "ERROR: Caddy cert files not found for $TAK_DOMAIN"
+  exit 1
+fi
+
+# v0.9.44: sync on cert CONTENT, not Caddy's days-left. Caddy auto-renews on its own,
+# so re-import whenever TAK's keystore cert differs from Caddy's current cert (or the
+# keystore is missing) — otherwise the keystore keeps the old cert and silently expires.
+CADDY_FP=$(openssl x509 -in "$CERT_CRT" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
+TAK_FP=""
+if [ -f "$JKS" ]; then
+  TAK_FP=$(keytool -list -rfc -keystore "$JKS" -storepass atakatak 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2)
+fi
+
+if [ -n "$TAK_FP" ] && [ "$TAK_FP" = "$CADDY_FP" ]; then
+  log "TAK keystore already matches Caddy's current cert. No action."
+  exit 0
+fi
+
+log "TAK keystore differs from Caddy's current cert (Caddy renewed) — refreshing keystore..."
+rm -f /tmp/takserver-le.p12 /tmp/takserver-le.jks
+
+openssl pkcs12 -export -in "$CERT_CRT" -inkey "$CERT_KEY" \
+  -out /tmp/takserver-le.p12 -name "$TAK_DOMAIN" -password pass:atakatak
+
+keytool -importkeystore -srcstorepass atakatak -deststorepass atakatak \
+  -destkeystore /tmp/takserver-le.jks -srckeystore /tmp/takserver-le.p12 \
+  -srcstoretype pkcs12
+
+rm -f /opt/tak/certs/files/takserver-le.jks
+mv /tmp/takserver-le.jks /opt/tak/certs/files/
+chown tak:tak /opt/tak/certs/files/takserver-le.jks
+
+systemctl restart takserver
+log "TAK keystore refreshed and TAK Server restarted."

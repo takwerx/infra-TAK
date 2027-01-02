@@ -1,4 +1,8 @@
 #!/bin/bash
+# ops #2276: maintenance mode. The operator set an end time in the console (epoch seconds in
+# /var/lib/takguard/maintenance). Change nothing until it passes. Same rules as gd_maintenance in the lib.
+_gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
+[ -n "$_gd_mt" ] && [ "${#_gd_mt}" -le 10 ] && [ "$(date +%s)" -lt "$_gd_mt" ] 2>/dev/null && [ "$_gd_mt" -le $(( $(date +%s) + 262800 )) ] && exit 0
 # v10.0.1: container-aware via _gd-tak-lib.sh. The LE JKS lives at the same
 # /opt/tak/certs/files path in both modes (bind-mounted), but a container box
 # has no host keytool — gd_keytool runs it inside the takserver container.

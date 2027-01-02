@@ -69,6 +69,9 @@ updates:
       # the console's pin (PR 846 moved only this file and went red). Same Python 3.9 reason as above.
       - dependency-name: "packaging"
         versions: [">=26.4"]
+      # shellcheck-py is pinned in the .in file AND in a hash lock Dependabot cannot edit (it needs `uv`),
+      # and the shellcheck baseline is tied to the version, so it moves by hand (ops #2211, PR 1160 went red).
+      - dependency-name: "shellcheck-py"
   - package-ecosystem: "docker"
     directory: "/simulator"
     schedule:

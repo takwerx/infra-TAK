@@ -1,7 +1,17 @@
 #!/bin/bash
+# ops #2276: maintenance mode. The operator set an end time in the console (epoch seconds in
+# /var/lib/takguard/maintenance). Change nothing until it passes. Same rules as gd_maintenance in the lib.
+_gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
+[ -n "$_gd_mt" ] && [ "${#_gd_mt}" -le 10 ] && [ "$(date +%s)" -lt "$_gd_mt" ] 2>/dev/null && [ "$_gd_mt" -le $(( $(date +%s) + 262800 )) ] && exit 0
 # Guard Dog: Federation Hub remote service monitor.
 # Checks that federation-hub systemd service is active on the remote host,
-# port 9100 is listening, and mongod is running. Alerts + auto-restart on 3 failures.
+# port 9100 is listening, and mongod is running WHEN IT IS NEEDED. Alerts + auto-restart on
+# 3 failures.
+#
+# ops #2562: MongoDB on a Federation Hub is optional (5.8 guide). Only mission federation
+# disruption tolerance (MFDT, `missionFederationDisruptionEnabled: true` in
+# federation-hub-broker.yml) uses it. This script used to require mongod always, so a healthy
+# hub with no MongoDB alerted and "restarted" a service that does not exist.
 #
 # Placeholders replaced at deploy time:
 #   FEDHUB_HOST_PLACEHOLDER     → Fed Hub remote IP/hostname
@@ -56,10 +66,30 @@ if [ "${PORT_OUT:-0}" -lt 1 ]; then
   DETAILS="${DETAILS:+$DETAILS; }Port 9100 not listening"
 fi
 
-MONGO_OUT=$($SSH_CMD 'systemctl is-active mongod 2>/dev/null' 2>/dev/null)
-if [ "$MONGO_OUT" != "active" ]; then
-  HEALTHY=false
-  DETAILS="${DETAILS:+$DETAILS; }mongod: $MONGO_OUT"
+# ops #2562: is mongod needed? Ask the hub's own config. Same test as the console's
+# _fedhub_mongo_state(): the key must start the line (a commented-out line is not it).
+# The probe prints on | off | unknown. A config the SSH user cannot read is "unknown", not "off".
+MFDT_PROBE='f=/opt/tak/federation-hub/configs/federation-hub-broker.yml; t=$(sudo -n cat "$f" 2>/dev/null || cat "$f" 2>/dev/null); if [ -z "$t" ]; then echo unknown; elif printf "%s\n" "$t" | grep -qiE "^[[:space:]]*missionFederationDisruptionEnabled:[[:space:]]*true"; then echo on; else echo off; fi'
+MFDT_STATE=$($SSH_CMD "$MFDT_PROBE" 2>/dev/null | tail -n1)
+MONGO_REQUIRED=true
+case "$MFDT_STATE" in
+  off) MONGO_REQUIRED=false ;;
+  on)  MONGO_REQUIRED=true ;;
+  *)
+    # Cannot tell (config unreadable, or no answer). Keep the old rule when MongoDB is
+    # installed on the hub, so a real MFDT hub is never left unwatched. No mongod unit on
+    # the hub means there is nothing to watch. No answer at all: keep the old rule.
+    MONGO_UNIT=$($SSH_CMD 'systemctl list-unit-files mongod.service --no-legend 2>/dev/null | grep -c "^mongod.service"' 2>/dev/null | tail -n1)
+    [ "$MONGO_UNIT" = "0" ] && MONGO_REQUIRED=false
+    ;;
+esac
+
+if $MONGO_REQUIRED; then
+  MONGO_OUT=$($SSH_CMD 'systemctl is-active mongod 2>/dev/null' 2>/dev/null)
+  if [ "$MONGO_OUT" != "active" ]; then
+    HEALTHY=false
+    DETAILS="${DETAILS:+$DETAILS; }mongod: $MONGO_OUT"
+  fi
 fi
 
 if $HEALTHY; then
@@ -89,7 +119,11 @@ mkdir -p /var/log/takguard
 
 # Try restart via SSH
 RESTARTED=false
-$SSH_CMD 'sudo systemctl restart mongod 2>/dev/null; sleep 2; sudo systemctl restart federation-hub 2>/dev/null' 2>/dev/null
+if $MONGO_REQUIRED; then
+  $SSH_CMD 'sudo systemctl restart mongod 2>/dev/null; sleep 2; sudo systemctl restart federation-hub 2>/dev/null' 2>/dev/null
+else
+  $SSH_CMD 'sudo systemctl restart federation-hub 2>/dev/null' 2>/dev/null
+fi
 sleep 8
 SVC_AFTER=$($SSH_CMD 'systemctl is-active federation-hub 2>/dev/null' 2>/dev/null)
 [ "$SVC_AFTER" = "active" ] && RESTARTED=true
@@ -111,6 +145,9 @@ if [ -f "$ALERT_SENT_FILE" ] && [ -z "$(find "$ALERT_SENT_FILE" -mmin +60 2>/dev
 fi
 touch "$ALERT_SENT_FILE"
 
+MONGO_HINT=""
+$MONGO_REQUIRED && MONGO_HINT="  ssh ${SSH_USER}@${FEDHUB_HOST} 'systemctl status mongod'
+"
 SUBJ="Guard Dog: Federation Hub alert on $SERVER_IDENTIFIER"
 BODY="Federation Hub ($FEDHUB_HOST) is not healthy.
 
@@ -124,8 +161,7 @@ $RESTART_MSG
 Check from this host:
   ssh ${SSH_USER}@${FEDHUB_HOST} 'systemctl status federation-hub'
   ssh ${SSH_USER}@${FEDHUB_HOST} 'ss -ltn sport = :9100'
-  ssh ${SSH_USER}@${FEDHUB_HOST} 'systemctl status mongod'
-"
+$MONGO_HINT"
 
 echo -e "$BODY" | /opt/tak-guarddog/send-alert-email.sh "$SUBJ" "ALERT_EMAIL_PLACEHOLDER"
 if [ -f /opt/tak-guarddog/sms_send.sh ]; then

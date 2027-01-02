@@ -56,3 +56,37 @@ def test_running_install_resumes_after_refresh():
     assert "d.plugin!=='taksim'" in body
     assert 'pollPanel()' in body
     assert re.search(r'refreshStatus\(\); fetchLogs\(\); resumePanel\(\);', src)
+
+
+# --- the other buttons (ops #2417, second part) -----------------------------------------
+# api() rejects when the browser cannot reach the console. A call with no .catch then leaves
+# the page silent: the button stays dead and no text says why.
+
+BUTTON_FUNCS = ['startDeploy', 'loadScenarios', 'loadChannels', 'setFun', 'runStart', 'runCtl',
+                'fetchLogs', 'uploadScenario', 'deleteScenario', 'control', 'startRebuild']
+
+
+def test_every_button_request_shows_an_error_when_the_console_is_unreachable():
+    src = _js()
+    for name in BUTTON_FUNCS:
+        body = _func(src, name)
+        assert '.catch(' in body, name + ' has no .catch'
+        assert 'NET_ERR' in body.split('.catch(')[-1], name + ' catch does not show NET_ERR'
+
+
+def test_net_err_message_is_plain():
+    src = _js()
+    assert re.search(r"const NET_ERR='could not reach the console[^']*reload the page", src)
+
+
+def test_no_function_calls_api_without_a_catch():
+    # a future button must not bring the silent failure back
+    src = _js()
+    script = src[src.index('function api('):]
+    names = re.findall(r'^function (\w+)\(', script, re.M)
+    for name in names:
+        if name == 'api':
+            continue
+        body = _func(src, name)
+        if 'api(' in body:
+            assert '.catch(' in body or 'try{' in body, name + ' calls api() with no .catch'

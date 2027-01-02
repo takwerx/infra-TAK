@@ -4,15 +4,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 CONTAINER="nodered"
-# v10.1.70 W4: the freshly-built flows are a BUILD ARTIFACT, staged on the host only
-# to be copied straight back into the container for the merge below. Writing them to
-# the in-tree nodered/flows.json dirtied a TRACKED file on every deploy, so a plain
-# `git checkout -B dev origin/dev` -- exactly what TEST-AND-EVALUATION-PROCEDURE.md
-# Step 2 specifies -- aborted with "Your local changes would be overwritten" on every
-# box that had ever deployed Node-RED. Customers never saw it (the console update path
-# uses `checkout --force`, app.py:7480); it cost the dev fleet a manual reset every
-# release. Same /tmp convention as NR_CTX_GLOBAL below.
-NEW_FLOWS="/tmp/nr_flows_new.json"
 
 # v10.0.5 non-root: the console runs as the unprivileged `takwerx` user, which has
 # NO docker access (docker is mediated by the root broker). When run unprivileged
@@ -55,6 +46,12 @@ if [ "$(id -u)" -ne 0 ] && [ -S /run/takwerx-broker.sock ] && [ -f "$_TKX_BROKER
   # Run a privileged HOST command (mkdir/install to /opt/tak, etc.) through the
   # broker when unprivileged. No-op wrapper as root / without the broker.
   _priv() { python3 "$_TKX_BROKER" exec -- "$@"; }
+elif [ "$(id -u)" -eq 0 ] && [ -f "$_TKX_BROKER" ]; then
+  # ops #2610: run as root there is no broker daemon in the way. The TAK Server folder
+  # belongs to the TAK Server account, so a file step on a name there goes through the
+  # broker's checked step (`tak-tree`, the one the console uses when it runs as root):
+  # a name that is a link is refused with a message that names it, and nothing is changed.
+  _priv() { python3 -I "$_TKX_BROKER" tak-tree -- "$@"; }
 else
   _priv() { "$@"; }
 fi
@@ -77,11 +74,21 @@ _cp_into() {   # $1 = host file   $2 = absolute dest path inside container
   echo "    (docker cp blocked by RO mount — writing $2 via exec pipe)"
   # rm the existing target FIRST, then create fresh. The exec runs as the node-red
   # user (uid 1000); a plain `cat >` cannot TRUNCATE a file a prior docker cp left
-  # root-owned ("can't create ...: Permission denied", aws-arm) — but node-red owns
-  # the target dirs (/tmp, /data) so it can unlink any file in them regardless of
-  # the file's owner, then write a fresh node-red-owned copy (which also keeps
-  # /data/flows.json writable by the editor's Deploy).
+  # root-owned ("can't create ...: Permission denied", aws-arm). node-red owns /data,
+  # so it can unlink such a file there. It does NOT own /tmp: /tmp is sticky and the
+  # container drops all caps, so only the file's owner can unlink it. So in /tmp,
+  # remove as root first (ops #3018). The fresh node-red-owned copy also keeps
+  # /data/flows.json writable by the editor's Deploy.
+  case "$2" in /tmp/*) docker exec --user root "$CONTAINER" rm -f "$2" 2>/dev/null || true ;; esac
   docker exec -i "$CONTAINER" sh -c "rm -f \"$2\" 2>/dev/null; cat > \"$2\"" < "$1"
+}
+# For mode-600 files only. docker cp makes the copy root-owned, so Node-RED (uid 1000) could not
+# read it: the merge kept no user flows and the passphrase seed dropped every saved password.
+_cp_private_into() {   # $1 = host file   $2 = absolute dest path inside container
+  # /tmp is sticky: only root can remove the root-owned copy an earlier run left there.
+  # Not for /data: there the mv replaces the file in one step, so it is never missing.
+  case "$2" in /tmp/*) docker exec --user root "$CONTAINER" rm -f "$2" 2>/dev/null || true ;; esac
+  docker exec -i "$CONTAINER" sh -c 'umask 077; rm -f "$1.new"; cat > "$1.new" && mv -f "$1.new" "$1"' sh "$2" < "$1"
 }
 _cp_outof() {  # $1 = absolute path inside container   $2 = host dest file
   # Copies OUT of a running container hit the same RO-mount failure as copies in.
@@ -121,6 +128,28 @@ else
   echo "==> Skipping git pull (--no-pull)"
 fi
 
+# ── HOST SCRATCH FOLDER (ops #3018) ──
+# Every scratch file this script writes on the host goes into one private folder of this
+# run. Fixed names in /tmp broke the next run: a run as root left them root-owned, and in
+# the sticky /tmp the console user can neither remove nor overwrite them.
+NR_WORK="$(mktemp -d /tmp/nr_deploy.XXXXXX)"
+_nr_cleanup() {
+  # the ops #2610 temp copy of the persistent snapshot (root run); defined below, so guard the call
+  if declare -F _ctx_persist_done >/dev/null 2>&1; then _ctx_persist_done; fi
+  rm -rf "$NR_WORK"
+}
+trap _nr_cleanup EXIT
+# A killed run skips the trap and leaves tokens behind: remove this user's old folders, and
+# the fixed names that older versions used (as root: all of them).
+find /tmp/ -maxdepth 1 -type d -name 'nr_deploy.*' -user "$(id -u)" -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+( cd /tmp/ && rm -f nr_flows_new.json template-functions.json nr_ctx_global.json nr_ctx_flow_arcgis_cfg.json \
+    _nr_ctx_clean.json _nr_ctx_normalize.log _nr_latest.json _nr_union.log flows_current.json \
+    flows_cred_backup.json flows_merged.json _nr_seed_cred.js _nr_write_latest.js ) 2>/dev/null || true
+# The freshly-built flows are a build artifact: never write them in the tree (v10.1.70 W4,
+# a tracked file made `git checkout` abort).
+NEW_FLOWS="$NR_WORK/nr_flows_new.json"
+# ── END HOST SCRATCH FOLDER ──
+
 # Rebuild flows.json using node inside the container
 echo "==> Rebuilding flows.json"
 _cp_into "$SCRIPT_DIR/build-flows.js" /tmp/build-flows.js
@@ -142,9 +171,7 @@ if [ -d "$SCRIPT_DIR/static" ]; then
   echo "    Static assets: copied nodered/static/ → /data/public/"
 fi
 docker exec "$CONTAINER" node /tmp/build-flows.js
-rm -f "$NEW_FLOWS"
 _cp_outof /tmp/flows.json "$NEW_FLOWS"
-_cp_outof /tmp/template-functions.json /tmp/template-functions.json || true
 # Copy template-injected configurator.html to the public directory Node-RED serves
 docker exec --user root "$CONTAINER" cp /tmp/configurator.html /data/public/configurator.html 2>/dev/null || \
   _cp_into "$SCRIPT_DIR/configurator.html" /data/public/configurator.html
@@ -153,9 +180,12 @@ echo "    Configurator: copied to /data/public/configurator.html"
 # Back up current flows + credentials from running container
 echo "==> Backing up current config from container"
 HAS_EXISTING=true
-_cp_outof /data/flows.json /tmp/flows_current.json || HAS_EXISTING=false
+# ops #2548 (Security): these host copies are private (umask 077 in a subshell, chmod 600 after a docker cp).
+# flows_cred.json is encrypted with the Node-RED credentialSecret, but it is still kept mode 600.
+( umask 077; _cp_outof /data/flows.json "$NR_WORK/flows_current.json" ) || HAS_EXISTING=false
 # Preserve encrypted credentials file (TLS cert data lives here, not in flows.json)
-_cp_outof /data/flows_cred.json /tmp/flows_cred_backup.json || true
+( umask 077; _cp_outof /data/flows_cred.json "$NR_WORK/flows_cred_backup.json" ) || true
+chmod 600 "$NR_WORK/flows_current.json" "$NR_WORK/flows_cred_backup.json" 2>/dev/null || true
 
 # Configurator configs + TAK settings live in Node-RED context files (global + legacy flow tab).
 # We re-apply these after replacing flows.json so a hot reload cannot persist an empty global state.
@@ -164,20 +194,86 @@ _cp_outof /data/flows_cred.json /tmp/flows_cred_backup.json || true
 # Older installs without contextStorage:localfilesystem only store context in memory — the
 # file on disk may be absent or stale. The API always returns the live in-memory state.
 echo "==> Backing up Node-RED context (Configurator / TAK settings)"
-NR_CTX_GLOBAL="/tmp/nr_ctx_global.json"
-NR_CTX_FLOW_CFG="/tmp/nr_ctx_flow_arcgis_cfg.json"
+NR_CTX_GLOBAL="$NR_WORK/nr_ctx_global.json"
+NR_CTX_FLOW_CFG="$NR_WORK/nr_ctx_flow_arcgis_cfg.json"
 PERSISTENT_CTX_BACKUP="/opt/tak/nodered-ctx-backup.json"
-rm -f "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG"
+PERSISTENT_CTX_READ="$PERSISTENT_CTX_BACKUP"
+# ops #2548 (Security): the global context holds the Skydio token id, token and viewer password.
+# Every host copy of it is mode 600 from the first byte (umask 077 for direct writes, chmod 600 after
+# a docker cp copy-out or a mv), the persistent snapshot is installed root-only 600, and all scratch
+# copies are removed with $NR_WORK when the deploy ends, also on an early exit. No global umask: the
+# bind-mounted settings.js and flows.json must stay readable by the container user (uid 1000).
+_ctx_lock() {
+  local _f
+  for _f in "$NR_CTX_GLOBAL" "$NR_CTX_FLOW_CFG" "$NR_WORK/_nr_ctx_clean.json"; do
+    [ -f "$_f" ] && chmod 600 "$_f" 2>/dev/null
+  done
+  return 0
+}
 _priv mkdir -p /opt/tak
+
+# ops #2610: the persistent snapshot sits in the TAK Server folder. Run as root, read it
+# through the broker's checked step into a private temp file and use that copy
+# ($PERSISTENT_CTX_READ). A name that is a link is not read: the deploy says so and goes on
+# as if there were no snapshot (the safety gate below then decides). As the console user the
+# file is read as before.
+_ctx_persist_fetch() {
+  PERSISTENT_CTX_READ="$PERSISTENT_CTX_BACKUP"
+  local _t _err _rc=0
+  if [ "$(id -u)" -ne 0 ]; then
+    # ops #2548 (Security): the snapshot is root-only 600 now (it holds the Skydio token). A console
+    # user that can read it (an old 644 file) reads it as before; otherwise read it through the
+    # broker (`cat`) into a private temp copy.
+    if [ -r "$PERSISTENT_CTX_BACKUP" ] || [ ! -e "$PERSISTENT_CTX_BACKUP" ]; then
+      return 0
+    fi
+    _t="$(mktemp /tmp/nr_ctx_persist.XXXXXX)"
+    if ( umask 077; _priv cat "$PERSISTENT_CTX_BACKUP" > "$_t" ) 2>/dev/null && [ -s "$_t" ]; then
+      chmod 600 "$_t"
+      PERSISTENT_CTX_READ="$_t"
+    else
+      rm -f "$_t"
+      PERSISTENT_CTX_READ=""
+    fi
+    return 0
+  fi
+  if [ ! -f "$_TKX_BROKER" ]; then
+    return 0
+  fi
+  _t="$(mktemp /tmp/nr_ctx_persist.XXXXXX)"
+  _err="$(python3 -I "$_TKX_BROKER" tak-tree -- cat "$PERSISTENT_CTX_BACKUP" 2>&1 >"$_t")" || _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    rm -f "$_t"
+    PERSISTENT_CTX_READ=""
+    if [ "$_rc" -eq 126 ]; then
+      echo "    WARNING: persistent snapshot not read: $_err"
+    fi
+    return 0
+  fi
+  # ops #2548 (Security): the snapshot holds the Skydio token. mktemp makes it 600 and root reads it
+  # (the cp below), so keep it 600; the container only ever sees the copy that is pushed in.
+  chmod 600 "$_t"
+  PERSISTENT_CTX_READ="$_t"
+  return 0
+}
+# Remove the temp copy that _ctx_persist_fetch made (root run only).
+_ctx_persist_done() {
+  if [ -n "$PERSISTENT_CTX_READ" ] && [ "$PERSISTENT_CTX_READ" != "$PERSISTENT_CTX_BACKUP" ]; then
+    rm -f "$PERSISTENT_CTX_READ"
+  fi
+  PERSISTENT_CTX_READ="$PERSISTENT_CTX_BACKUP"
+}
 
 # Try Node-RED REST API first (live in-memory context — works for both memory and filesystem storage)
 NR_API_CTX=$(docker exec "$CONTAINER" curl -sf --max-time 8 http://localhost:1880/context/global 2>/dev/null || echo "")
 if [ -n "$NR_API_CTX" ] && [ "$NR_API_CTX" != "{}" ] && [ "$NR_API_CTX" != "null" ]; then
-  echo "$NR_API_CTX" > "$NR_CTX_GLOBAL"
+  ( umask 077; echo "$NR_API_CTX" > "$NR_CTX_GLOBAL" )
+  _ctx_lock
   echo "    Context backup: REST API (live) — $(wc -c < "$NR_CTX_GLOBAL" | tr -d ' ') bytes"
 else
   # Fall back to file copy (localfilesystem storage)
-  _cp_outof /data/context/global/global.json "$NR_CTX_GLOBAL" || true
+  ( umask 077; _cp_outof /data/context/global/global.json "$NR_CTX_GLOBAL" ) || true
+  _ctx_lock
   if [ -f "$NR_CTX_GLOBAL" ]; then
     echo "    Context backup: file — $(wc -c < "$NR_CTX_GLOBAL" | tr -d ' ') bytes"
   else
@@ -200,12 +296,14 @@ fi
 #
 # stderr is intentionally NOT swallowed — if the script crashes, we want to know.
 if [ -f "$NR_CTX_GLOBAL" ]; then
-  if python3 - "$NR_CTX_GLOBAL" > /tmp/_nr_ctx_normalize.log 2>&1 << 'PYEOF'
-import json, sys
+  if python3 - "$NR_CTX_GLOBAL" "$NR_WORK/_nr_ctx_clean.json" > "$NR_WORK/_nr_ctx_normalize.log" 2>&1 << 'PYEOF'
+import json, os, sys
+os.umask(0o077)
 EXPECTED = {
     'arcgis_configs': 'array',
     'tc_configs':     'array',
     'pp_configs':     'array',
+    'skydio_configs': 'array',
     'tak_settings':   'object',
     'ipaws_config':   'object',
 }
@@ -255,20 +353,23 @@ for k, exp in EXPECTED.items():
     if k not in clean:
         clean[k] = [] if exp == 'array' else {}
         warnings.append(f'  INITIALIZED {k}: missing -> {"[]" if exp=="array" else "{}"}')
-with open('/tmp/_nr_ctx_clean.json', 'w') as f:
+out = sys.argv[2]
+with open(out, 'w') as f:
     json.dump(clean, f)
+os.chmod(out, 0o600)
 if warnings:
     print('Normalize warnings:')
     for w in warnings: print(w)
-print('Normalize OK — wrote /tmp/_nr_ctx_clean.json')
+print('Normalize OK — wrote ' + out)
 sys.exit(0)
 PYEOF
   then
     # Show normalize warnings inline so we don't silently corrupt user data again
-    grep -E '(COERCED|INITIALIZED|Normalize)' /tmp/_nr_ctx_normalize.log 2>/dev/null \
+    grep -E '(COERCED|INITIALIZED|Normalize)' "$NR_WORK/_nr_ctx_normalize.log" 2>/dev/null \
       | sed 's/^/    /' || true
-    if [ -f /tmp/_nr_ctx_clean.json ]; then
-      mv /tmp/_nr_ctx_clean.json "$NR_CTX_GLOBAL"
+    if [ -f "$NR_WORK/_nr_ctx_clean.json" ]; then
+      mv "$NR_WORK/_nr_ctx_clean.json" "$NR_CTX_GLOBAL"
+      _ctx_lock
       echo "    Context backup: normalized successfully"
     else
       echo "    WARNING: normalize python ran but produced no output file — keeping raw API response"
@@ -276,11 +377,11 @@ PYEOF
   else
     echo "    !! NORMALIZE FAILED — backup will be in raw API format (still usable, but not ideal)"
     echo "    !! python output:"
-    sed 's/^/      /' /tmp/_nr_ctx_normalize.log 2>/dev/null || true
+    sed 's/^/      /' "$NR_WORK/_nr_ctx_normalize.log" 2>/dev/null || true
   fi
-  rm -f /tmp/_nr_ctx_normalize.log
 fi
-_cp_outof /data/context/flow/flow_arcgis_cfg.json "$NR_CTX_FLOW_CFG" || true
+( umask 077; _cp_outof /data/context/flow/flow_arcgis_cfg.json "$NR_CTX_FLOW_CFG" ) || true
+_ctx_lock
 
 # ── SAFETY GATE ──────────────────────────────────────────────────────────────
 # Validate the backup has meaningful content: at least one config key as an
@@ -312,7 +413,7 @@ def unwrap(v):
             except: return inner
         return inner
     return v
-keys = ['arcgis_configs','tak_settings','tc_configs','pp_configs','ipaws_config']
+keys = ['arcgis_configs','tak_settings','tc_configs','pp_configs','skydio_configs','ipaws_config']
 for k in keys:
     v = unwrap(d.get(k))
     if v is None:
@@ -348,7 +449,7 @@ def unwrap(v):
             except: return inner
         return inner
     return v
-keys = ['arcgis_configs','tak_settings','tc_configs','pp_configs','ipaws_config']
+keys = ['arcgis_configs','tak_settings','tc_configs','pp_configs','skydio_configs','ipaws_config']
 parts = []
 for k in keys:
     v = unwrap(d.get(k))
@@ -372,9 +473,12 @@ PYEOF
 # configs" — the bug that wiped Joe's Red Flag. Persistent (/opt/tak) is NOT in the
 # union (it is the stale source); it stays a last-resort fallback in the gate below.
 # (v0.9.50 — see CLAUDE.md "Node-RED config persistence is SACRED")
-_cp_outof /data/config-backups/latest.json /tmp/_nr_latest.json || rm -f /tmp/_nr_latest.json
-if [ -f "$NR_CTX_GLOBAL" ] || [ -f /tmp/_nr_latest.json ]; then
-  if python3 - "$NR_CTX_GLOBAL" /tmp/_nr_latest.json > /tmp/_nr_union.log 2>&1 <<'PYEOF'
+# ops #2548: latest.json can hold the Skydio token and viewer password: create the copy under
+# umask 077, then force mode 600.
+( umask 077; _cp_outof /data/config-backups/latest.json "$NR_WORK/_nr_latest.json" ) || rm -f "$NR_WORK/_nr_latest.json"
+[ -f "$NR_WORK/_nr_latest.json" ] && chmod 600 "$NR_WORK/_nr_latest.json"
+if [ -f "$NR_CTX_GLOBAL" ] || [ -f "$NR_WORK/_nr_latest.json" ]; then
+  if python3 - "$NR_CTX_GLOBAL" "$NR_WORK/_nr_latest.json" > "$NR_WORK/_nr_union.log" 2>&1 <<'PYEOF'
 import json, sys, os
 live_f, latest_f = sys.argv[1], sys.argv[2]
 def load(f):
@@ -398,7 +502,7 @@ live = load(live_f); latest = load(latest_f)
 if not live and not latest: sys.exit(0)
 # Start from live so non-config keys (_subscribed, _lastPoll_*, caches) are preserved.
 merged = dict(live) if live else dict(latest)
-for k in ('arcgis_configs','tc_configs','pp_configs'):
+for k in ('arcgis_configs','tc_configs','pp_configs','skydio_configs'):
     out = []; seen = set()
     for src in (live, latest):              # live wins on name conflict; union of names
         lst = uw(src.get(k))
@@ -417,31 +521,35 @@ for k in ('tak_settings','ipaws_config'):
         if isinstance(v, dict) and v: chosen = v; break
     merged[k] = chosen if chosen is not None else (uw(merged.get(k)) if isinstance(uw(merged.get(k)), dict) else {})
 json.dump(merged, open(live_f, 'w'))
-print('UNION restored set: ' + ', '.join('%s=%d' % (k, len(merged.get(k, []))) for k in ('arcgis_configs','tc_configs','pp_configs')))
+print('UNION restored set: ' + ', '.join('%s=%d' % (k, len(merged.get(k, []))) for k in ('arcgis_configs','tc_configs','pp_configs','skydio_configs')))
 PYEOF
   then
-    grep -E 'UNION' /tmp/_nr_union.log 2>/dev/null | sed 's/^/    /' || true
+    grep -E 'UNION' "$NR_WORK/_nr_union.log" 2>/dev/null | sed 's/^/    /' || true
   else
-    echo "    (latest.json union skipped: $(head -1 /tmp/_nr_union.log 2>/dev/null))"
+    echo "    (latest.json union skipped: $(head -1 "$NR_WORK/_nr_union.log" 2>/dev/null))"
   fi
-  rm -f /tmp/_nr_union.log
 fi
-rm -f /tmp/_nr_latest.json
 
+_ctx_lock
 echo "    Context keys (live):  $(_ctx_summary "$NR_CTX_GLOBAL")"
 if _ctx_is_valid "$NR_CTX_GLOBAL"; then
-  # Good live backup — also update the persistent snapshot for next time
-  _priv install -m 644 "$NR_CTX_GLOBAL" "$PERSISTENT_CTX_BACKUP"
+  # Good live backup — also update the persistent snapshot for next time.
+  # ops #2548 (Security): root-only 600, not 644 (it holds the Skydio token and viewer password).
+  # `install -m` also corrects an older 644 snapshot on update.
+  _priv install -m 600 "$NR_CTX_GLOBAL" "$PERSISTENT_CTX_BACKUP"
   echo "    Persistent snapshot updated: $PERSISTENT_CTX_BACKUP"
-elif _ctx_is_valid "$PERSISTENT_CTX_BACKUP"; then
+elif _ctx_persist_fetch && _ctx_is_valid "$PERSISTENT_CTX_READ"; then
   echo "    WARNING: live context has no saved configs — falling back to persistent snapshot"
-  echo "    Snapshot keys: $(_ctx_summary "$PERSISTENT_CTX_BACKUP")"
+  echo "    Snapshot keys: $(_ctx_summary "$PERSISTENT_CTX_READ")"
   # v10.1.25: REAL cp, never the broker shim — on non-root boxes a bare `cp` resolves to
   # the shim, the broker denies /tmp/nr_ctx_global.json, and set -e killed the WHOLE deploy
   # (nuc, exit 126: fresh container left with no flows and no restore). This branch only
   # runs on volume-wipe redeploys, which is why root boxes never surfaced it.
-  "$_TKX_REALCP" "$PERSISTENT_CTX_BACKUP" "$NR_CTX_GLOBAL"
+  ( umask 077; "$_TKX_REALCP" "$PERSISTENT_CTX_READ" "$NR_CTX_GLOBAL" )
+  _ctx_lock
+  _ctx_persist_done
 else
+  _ctx_persist_done
   # Neither live context nor persistent snapshot has real config data.
   # Check if this is a fresh install (Node-RED has never had configs) vs
   # a corruption/loss event (Node-RED previously had configs that are now gone).
@@ -471,7 +579,7 @@ def unwrap(v):
         try: return json.loads(v)
         except: return v
     return v
-for k in ('arcgis_configs','tc_configs','pp_configs'):
+for k in ('arcgis_configs','tc_configs','pp_configs','skydio_configs'):
     v = unwrap(d.get(k))
     if isinstance(v, list) and len(v) > 0:
         print('no'); sys.exit(0)
@@ -511,7 +619,7 @@ fi
 # Run merge inside the container (node is available there)
 _cp_into "$NEW_FLOWS" /tmp/flows_new.json
 if [ "$HAS_EXISTING" = true ]; then
-  _cp_into "/tmp/flows_current.json" /tmp/flows_current.json
+  _cp_private_into "$NR_WORK/flows_current.json" /tmp/flows_current.json
 fi
 
 docker exec "$CONTAINER" node -e "
@@ -520,7 +628,8 @@ docker exec "$CONTAINER" node -e "
 
   // Read existing flows
   var cur = [];
-  try { cur = JSON.parse(fs.readFileSync('/tmp/flows_current.json', 'utf8')); } catch(e) {}
+  // A file we cannot read must stop the deploy: going on would drop every user flow.
+  try { cur = JSON.parse(fs.readFileSync('/tmp/flows_current.json', 'utf8')); } catch(e) { if (e.code && e.code !== 'ENOENT') throw e; }
 
   // Build lookup of new node IDs (infra-TAK managed nodes)
   var updIds = {};
@@ -734,18 +843,26 @@ fi
 # ops #1986: every chown/chmod here gets </dev/null. On a non-root console they are the broker shim,
 # which reads its caller's stdin to the end, and this function is called from inside a
 # `while read` loop: without it the first call eats the rest of the path list.
+# ops #2610: run as root, `chown` and `chmod` are the plain tools, and the cert folder belongs to
+# the TAK Server account. There each step goes through the broker's checked step (`tak-tree`): a
+# name that is a link is refused with a message that names it, and the deploy stops before it
+# changes Node-RED. As the console user the step is the PATH tool as before (`command` runs it).
 _nr_cert_readable() {
+  local _step=(command)
+  if [ "$(id -u)" -eq 0 ] && [ -f "${_TKX_BROKER:-}" ]; then
+    _step=(python3 -I "$_TKX_BROKER" tak-tree --)
+  fi
   case "$1" in
     *.key)
-      if chown ":1000" "$1" </dev/null 2>/dev/null; then
-        chmod 640 "$1" </dev/null
+      if "${_step[@]}" chown ":1000" "$1" </dev/null 2>/dev/null; then
+        "${_step[@]}" chmod 640 "$1" </dev/null
         echo "    Certs: group 1000, mode 640 $1"
       else
-        chmod 644 "$1" </dev/null
+        "${_step[@]}" chmod 644 "$1" </dev/null
         echo "    Certs: chmod 644 $1 (could not set group 1000)"
       fi ;;
     *)
-      chmod 644 "$1" </dev/null
+      "${_step[@]}" chmod 644 "$1" </dev/null
       echo "    Certs: chmod 644 $1" ;;
   esac
 }
@@ -796,8 +913,9 @@ done
 # topology (compose adds the host-gateway mapping). Cloud boxes work either way.
 if [ -f "$CERT_HOST_DIR/admin.pem" ] || [ -f "$CERT_HOST_DIR/nodered.pem" ]; then
   if [ ! -f "$NR_CTX_GLOBAL" ]; then
-    echo '{}' > "$NR_CTX_GLOBAL"
+    ( umask 077; echo '{}' > "$NR_CTX_GLOBAL" )
   fi
+  _ctx_lock
   python3 - "$NR_CTX_GLOBAL" "host.docker.internal" <<'PYEOF' || echo "    serverUrl seed: FAILED (non-fatal)"
 import json, sys
 f, ip = sys.argv[1], sys.argv[2]
@@ -904,6 +1022,26 @@ PYEOF
   else
     echo "    settings.js: crypto + url in functionGlobalContext already present OK"
   fi
+  # Ensure the ws (websocket) module is exposed to function nodes. The Skydio feed opens one
+  # wss:// connection per drone and a function node cannot call require() itself. Node-RED
+  # bundles ws; the guarded require keeps settings.js loading on an image that does not, and
+  # the Skydio feed then reports "ws module not available" instead of Node-RED failing to start.
+  if ! grep -q 'nodeWs' "$NR_SETTINGS_HOST" 2>/dev/null; then
+    python3 - "$NR_SETTINGS_HOST" << 'PYEOF' 2>/dev/null || true
+import sys, re
+f = sys.argv[1]
+src = open(f).read()
+ins = ('\n    nodeWs: (function(){ try { return require("ws"); } catch(e) {'
+       ' try { return require("/usr/src/node-red/node_modules/ws"); } catch(e2) { return null; } } })(),')
+src2 = re.sub(r'(functionGlobalContext\s*:\s*\{)', lambda m: m.group(1) + ins, src, count=1)
+if src2 != src:
+    open(f, 'w').write(src2)
+    print('    nodeWs added to functionGlobalContext')
+PYEOF
+    echo "    settings.js: ws in functionGlobalContext OK"
+  else
+    echo "    settings.js: ws in functionGlobalContext already present OK"
+  fi
   # Ensure fs is exposed to function nodes (patch host file directly — it's volume-mounted)
   if ! grep -q 'fs: require' "$NR_SETTINGS_HOST" 2>/dev/null && ! grep -q 'fs:require' "$NR_SETTINGS_HOST" 2>/dev/null; then
     python3 - "$NR_SETTINGS_HOST" << 'PYEOF' 2>/dev/null || true
@@ -939,7 +1077,7 @@ fi
 # Writing flows.json while NR is running can hot-reload; the migration inject may run before
 # global context is loaded from disk and empty state can be persisted — wiping Configurator saves.
 echo "==> Installing merged flows (stop → write → restore context → start)"
-_cp_outof /tmp/flows_merged.json /tmp/flows_merged.json
+_cp_outof /tmp/flows_merged.json "$NR_WORK/flows_merged.json"
 
 # Pre-create context dirs and write context files BEFORE stopping — docker exec runs as the
 # container user (node-red) so files get correct ownership. docker cp to a stopped container
@@ -977,7 +1115,7 @@ def count(v):
 old = load(sys.argv[1])
 new = load(sys.argv[2])
 shrunk = []
-for k in ('arcgis_configs','tc_configs','pp_configs','tak_settings','ipaws_config'):
+for k in ('arcgis_configs','tc_configs','pp_configs','skydio_configs','tak_settings','ipaws_config'):
     o, n = count(old.get(k)), count(new.get(k))
     if o > 0 and n == 0:
         shrunk.append(f'{k}: {o} -> 0')
@@ -992,7 +1130,8 @@ PYEOF
     rm -f "$EXISTING_CTX"
   else
     docker exec "$CONTAINER" sh -c "cat > /data/context/global/global.json" < "$NR_CTX_GLOBAL" 2>/dev/null \
-      || docker cp "$NR_CTX_GLOBAL" "$CONTAINER:/data/context/global/global.json"
+      || { docker cp "$NR_CTX_GLOBAL" "$CONTAINER:/data/context/global/global.json" \
+           && docker exec --user root "$CONTAINER" chown 1000:1000 /data/context/global/global.json; }
     echo "    Context file: written to /data/context/global/global.json"
     rm -f "$EXISTING_CTX"
   fi
@@ -1000,7 +1139,8 @@ PYEOF
 fi
 if [ -f "$NR_CTX_FLOW_CFG" ]; then
   docker exec "$CONTAINER" sh -c "cat > /data/context/flow/flow_arcgis_cfg.json" < "$NR_CTX_FLOW_CFG" 2>/dev/null \
-    || docker cp "$NR_CTX_FLOW_CFG" "$CONTAINER:/data/context/flow/flow_arcgis_cfg.json"
+    || { docker cp "$NR_CTX_FLOW_CFG" "$CONTAINER:/data/context/flow/flow_arcgis_cfg.json" \
+         && docker exec --user root "$CONTAINER" chown 1000:1000 /data/context/flow/flow_arcgis_cfg.json; }
   echo "    Context file: restored flow tab (legacy)"
 fi
 
@@ -1013,10 +1153,10 @@ fi
 # docker resolves the RO bind mounts regardless of run state. Node-RED only
 # rewrites flows.json on an explicit editor Deploy, never on shutdown, so writing
 # it live and restarting is safe.
-_cp_into "/tmp/flows_merged.json" /data/flows.json
+_cp_into "$NR_WORK/flows_merged.json" /data/flows.json
 # Restore credentials file so TLS cert data survives the deploy
-if [ -f "/tmp/flows_cred_backup.json" ]; then
-  _cp_into "/tmp/flows_cred_backup.json" /data/flows_cred.json
+if [ -f "$NR_WORK/flows_cred_backup.json" ]; then
+  _cp_private_into "$NR_WORK/flows_cred_backup.json" /data/flows_cred.json
   echo "    Credentials: restored"
 fi
 
@@ -1031,7 +1171,7 @@ fi
 # operator-set custom passphrases are never overwritten. Password travels via
 # stdin (never on a command line). Runs before the restart so Node-RED loads it.
 if [ -n "${NR_TAK_CERT_PASS:-}" ] && { [ -f "$CERT_HOST_DIR/admin.key" ] || [ -f "$CERT_HOST_DIR/nodered.key" ]; }; then
-  cat > /tmp/_nr_seed_cred.js <<'JSEOF'
+  cat > "$NR_WORK/_nr_seed_cred.js" <<'JSEOF'
 var fs = require('fs');
 var crypto = require('crypto');
 var pw = '';
@@ -1058,7 +1198,10 @@ process.stdin.on('end', function(){
   }
   var key = crypto.createHash('sha256').update(secret).digest();
   var raw = null;
-  try { raw = JSON.parse(fs.readFileSync(CRED, 'utf8')); } catch(e) { raw = null; }
+  try { raw = JSON.parse(fs.readFileSync(CRED, 'utf8')); } catch(e) {
+    if (e.code && e.code !== 'ENOENT') { console.log('tls_tak passphrase seed skipped: cannot read flows_cred.json (' + e.code + ')'); return; }
+    raw = null;
+  }
   var creds = {};
   var undecryptable = false;
   var plaintext = false;
@@ -1093,16 +1236,15 @@ process.stdin.on('end', function(){
     (undecryptable ? ' (old flows_cred.json undecryptable with current secret - re-created; its credentials were already unrecoverable)' : ''));
 });
 JSEOF
-  _cp_into /tmp/_nr_seed_cred.js /tmp/_nr_seed_cred.js
+  _cp_into "$NR_WORK/_nr_seed_cred.js" /tmp/_nr_seed_cred.js
   printf '%s' "$NR_TAK_CERT_PASS" | docker exec -i "$CONTAINER" node /tmp/_nr_seed_cred.js 2>&1 | sed 's/^/    /' \
     || echo "    tls_tak passphrase seed FAILED (non-fatal — credential can be entered in the Configurator)"
   docker exec "$CONTAINER" rm -f /tmp/_nr_seed_cred.js 2>/dev/null || true
-  rm -f /tmp/_nr_seed_cred.js
 elif [ -z "${NR_TAK_CERT_PASS:-}" ]; then
   echo "    tls_tak passphrase seed skipped: NR_TAK_CERT_PASS not in env (manual run?)"
 fi
 
-rm -f /tmp/flows_current.json /tmp/flows_cred_backup.json /tmp/flows_merged.json
+rm -f "$NR_WORK/flows_current.json" "$NR_WORK/flows_cred_backup.json" "$NR_WORK/flows_merged.json"
 
 docker restart -t 30 "$CONTAINER"
 # Belt-and-suspenders: fix any files that fell through to docker cp path (runs fast, before Node-RED opens files)
@@ -1132,7 +1274,15 @@ if [ "$NR_READY" = "true" ] && [ -f "$NR_CTX_GLOBAL" ]; then
   # Copy the host backup to a temp path the container owns (Node-RED never writes here).
   # Then use -d @path inside the container — avoids all stdin/bash redirection issues.
   # v10.1.6: exec-pipe transport (RO-cert boxes fail docker-cp-into-running-container).
-  _cp_into "$NR_CTX_GLOBAL" /tmp/ctx_deploy_restore.json
+  # ops #2548 (Security): the file holds the Skydio token and viewer password, so it is mode 600
+  # inside the container too. Pipe it in as the node-red user (never docker cp: that makes a
+  # root-owned 600 file the in-container curl, also node-red, could not read).
+  # ops #3013: 10.5.1 pushed this same name with docker cp, so an update from 10.5.1 finds a
+  # root-owned (and 644) file. Container /tmp is sticky and the container drops all caps, so
+  # node-red cannot rm or overwrite it; `set -e` then stopped this script and skipped the restore
+  # and the latest.json snapshot. Remove it as root first (root owns it, so the sticky bit allows it).
+  docker exec --user root "$CONTAINER" rm -f /tmp/ctx_deploy_restore.json 2>/dev/null || true
+  docker exec -i "$CONTAINER" sh -c 'umask 077; rm -f /tmp/ctx_deploy_restore.json; cat > /tmp/ctx_deploy_restore.json' < "$NR_CTX_GLOBAL"
   _RESTORE_RESP=$(docker exec "$CONTAINER" curl -sf --max-time 15 \
     -X POST http://localhost:1880/config/deploy-restore \
     -H 'Content-Type: application/json' \
@@ -1164,10 +1314,10 @@ fi
 # synchronously via CFG_BACKUP_SNIPPET). Every outcome is logged — silence was
 # the bug. Shape stays identical to CFG_BACKUP_SNIPPET's write.
 if [ "$NR_READY" = "true" ]; then
-  cat > /tmp/_nr_write_latest.js <<'JSEOF'
+  cat > "$NR_WORK/_nr_write_latest.js" <<'JSEOF'
 var fs = require('fs');
 var http = require('http');
-var KEYS = ['arcgis_configs', 'tc_configs', 'pp_configs'];
+var KEYS = ['arcgis_configs', 'tc_configs', 'pp_configs', 'skydio_configs'];
 function uw(v){ if (v && typeof v === 'object' && !Array.isArray(v) && ('msg' in v)) { var m = v.msg; if (typeof m === 'string') { try { return JSON.parse(m); } catch(e) { return m; } } return m; } if (typeof v === 'string') { try { return JSON.parse(v); } catch(e) { return v; } } return v; }
 http.get('http://localhost:1880/context/global', function(r){
   var b = ''; r.on('data', function(c){ b += c; });
@@ -1181,7 +1331,8 @@ http.get('http://localhost:1880/context/global', function(r){
         tc_configs:     uw(d.tc_configs)     || [],
         tak_settings:   uw(d.tak_settings)   || {},
         ipaws_config:   uw(d.ipaws_config)   || {},
-        pp_configs:     uw(d.pp_configs)     || []
+        pp_configs:     uw(d.pp_configs)     || [],
+        skydio_configs: uw(d.skydio_configs) || []
       };
       KEYS.forEach(function(k){ if (!Array.isArray(snap[k])) snap[k] = []; });
       if (typeof snap.tak_settings !== 'object' || Array.isArray(snap.tak_settings) || !snap.tak_settings) snap.tak_settings = {};
@@ -1210,20 +1361,21 @@ http.get('http://localhost:1880/context/global', function(r){
       }
       fs.mkdirSync('/data/config-backups', { recursive: true });
       try { fs.unlinkSync('/data/config-backups/latest.json'); } catch(e) {}
-      fs.writeFileSync('/data/config-backups/latest.json', JSON.stringify(snap, null, 2));
+      // Mode 600: a Skydio feed keeps its API token in this file.
+      fs.writeFileSync('/data/config-backups/latest.json', JSON.stringify(snap, null, 2), { mode: 0o600 });
+      try { fs.chmodSync('/data/config-backups/latest.json', 0o600); } catch(e) {}
       console.log('Backup: wrote /data/config-backups/latest.json [' + mode + '] arcgis=' +
-        snap.arcgis_configs.length + ' tc=' + snap.tc_configs.length + ' pp=' + snap.pp_configs.length);
+        snap.arcgis_configs.length + ' tc=' + snap.tc_configs.length + ' pp=' + snap.pp_configs.length + ' skydio=' + snap.skydio_configs.length);
     } catch(e) {
       console.log('Backup: latest.json write SKIPPED: ' + e.message);
     }
   });
 }).on('error', function(e){ console.log('Backup: latest.json write SKIPPED: context fetch failed: ' + e.message); });
 JSEOF
-  _cp_into /tmp/_nr_write_latest.js /tmp/_nr_write_latest.js
+  _cp_into "$NR_WORK/_nr_write_latest.js" /tmp/_nr_write_latest.js
   docker exec "$CONTAINER" node /tmp/_nr_write_latest.js 2>&1 | sed 's/^/    /' \
     || echo "    Backup: latest.json write FAILED (non-fatal)"
   docker exec "$CONTAINER" rm -f /tmp/_nr_write_latest.js 2>/dev/null || true
-  rm -f /tmp/_nr_write_latest.js
 else
   echo "    Backup: latest.json write skipped: Node-RED not ready"
 fi

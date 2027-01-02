@@ -80,9 +80,9 @@ def test_the_package_for_each_family_and_cpu_matches_the_broker():
     for fam in ('debian', 'rhel'):
         for arch in ('amd64', 'arm64', ''):
             assert W.pkg_name(fam, arch) == B._wazuh_pkg_name_for(fam, arch), (fam, arch)
-    assert W.pkg_url('wazuh-agent_4.14.11-1_amd64.deb').startswith(
+    assert W.pkg_url('wazuh-agent_4.14.12-1_amd64.deb').startswith(
         'https://packages.wazuh.com/4.x/apt/pool/main/w/wazuh-agent/')
-    assert W.pkg_url('wazuh-agent-4.14.11-1.x86_64.rpm') == 'https://packages.wazuh.com/4.x/yum/wazuh-agent-4.14.11-1.x86_64.rpm'
+    assert W.pkg_url('wazuh-agent-4.14.12-1.x86_64.rpm') == 'https://packages.wazuh.com/4.x/yum/wazuh-agent-4.14.12-1.x86_64.rpm'
 
 
 # ── the card's request ───────────────────────────────────────────────────────────
@@ -259,7 +259,7 @@ def _ctx(tmp_path, **extra):
 
 
 def test_download_keeps_a_file_whose_sha256_matches_and_deletes_one_that_does_not(tmp_path, monkeypatch):
-    name = 'wazuh-agent_4.14.11-1_amd64.deb'
+    name = 'wazuh-agent_4.14.12-1_amd64.deb'
     ctx, _s = _ctx(tmp_path)
     monkeypatch.setitem(W.PINS, name, hashlib.sha256(b'good bytes').hexdigest())
     logs = []
@@ -277,7 +277,7 @@ def test_download_refuses_a_name_that_is_not_pinned_and_a_huge_file(tmp_path, mo
     ctx, _s = _ctx(tmp_path)
     with pytest.raises(RuntimeError):
         W.download(ctx, 'wazuh-agent_9.9.9-1_amd64.deb', lambda m: None, opener=lambda r, timeout=0: _Resp(b''))
-    name = 'wazuh-agent_4.14.11-1_amd64.deb'
+    name = 'wazuh-agent_4.14.12-1_amd64.deb'
     monkeypatch.setattr(W, 'MAX_PKG_BYTES', 10)
     with pytest.raises(RuntimeError) as e:
         W.download(ctx, name, lambda m: None, opener=lambda r, timeout=0: _Resp(b'x' * 100))
@@ -322,7 +322,7 @@ def _own_time(monkeypatch, clock=None):
 def _wire(monkeypatch, tmp_path, broker, **kw):
     ctx, store = _ctx(tmp_path, _wazuh_agent_op=broker, **kw)
     monkeypatch.setattr(W, 'download', lambda c, n, plog, opener=None: '/cfg/wazuh/' + n)
-    monkeypatch.setattr(W, 'installed_info', lambda c: (True, '4.14.11-1'))
+    monkeypatch.setattr(W, 'installed_info', lambda c: (True, '4.14.12-1'))
     _own_time(monkeypatch)
     W.job_state(W.KEY)['log'].clear()
     return ctx, store
@@ -498,13 +498,13 @@ def test_the_password_never_reaches_the_audit_call(tmp_path, monkeypatch):
 
 def test_get_version_info_offers_the_pin_only_to_an_older_agent(tmp_path, monkeypatch):
     ctx, _s = _ctx(tmp_path)
-    for installed, ver, want in ((True, '4.14.10-1', True), (True, '4.14.11-1', False),
+    for installed, ver, want in ((True, '4.14.10-1', True), (True, '4.14.11-1', True), (True, '4.14.12-1', False),
                                  (True, '4.15.0-1', False), (False, '', False), (True, 'weird', False)):
         monkeypatch.setattr(W, 'installed_info', lambda c, i=installed, v=ver: (i, v))
         assert W.get_version_info(ctx)['update_available'] is want, ver
     monkeypatch.setattr(W, 'installed_info', lambda c: (True, '4.14.10-1'))
     info = W.get_version_info(ctx)
-    assert info['version'] == '4.14.10-1' and info['latest'] == '4.14.11-1'
+    assert info['version'] == '4.14.10-1' and info['latest'] == '4.14.12-1'
 
 
 def test_update_keeps_the_server_and_re_applies_the_lock_down_and_never_downgrades(tmp_path, monkeypatch):
@@ -517,10 +517,10 @@ def test_update_keeps_the_server_and_re_applies_the_lock_down_and_never_downgrad
     assert broker.actions() == ['install', 'configure', 'service:restart', 'verify']
     assert broker.calls[0]['upgrade'] is True and 'password' not in broker.calls[1] and 'ca_pem' not in broker.calls[1]
     assert broker.calls[1]['sources'] == ['fail2ban']
-    monkeypatch.setattr(W, 'installed_info', lambda c: (True, '4.14.11-1'))
+    monkeypatch.setattr(W, 'installed_info', lambda c: (True, '4.14.12-1'))
     again = FakeBroker()
     ctx2, _s2 = _wire(monkeypatch, tmp_path, again)
-    monkeypatch.setattr(W, 'installed_info', lambda c: (True, '4.14.11-1'))
+    monkeypatch.setattr(W, 'installed_info', lambda c: (True, '4.14.12-1'))
     r = W.update(ctx2)
     assert r['success'] is False and again.calls == []
 
@@ -569,7 +569,7 @@ def test_uninstall_goes_through_the_op_forgets_the_settings_and_the_download(tmp
     store['wazuh'] = {'server': 's.example.org'}
     d = tmp_path / 'wazuh'
     d.mkdir()
-    (d / 'wazuh-agent_4.14.11-1_amd64.deb').write_bytes(b'x')
+    (d / 'wazuh-agent_4.14.12-1_amd64.deb').write_bytes(b'x')
     r = W.uninstall(ctx, {}, {})
     assert r['success'] is True and broker.actions() == ['uninstall'] and 'wazuh' not in store
     assert not list(d.iterdir())

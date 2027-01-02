@@ -60,6 +60,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -197,8 +198,22 @@ def ensure_account(api, inst, now=time.time):
         'expiring': False,
         'description': 'ATLAS certificate renewal (rotated on every ATLAS update)',
     }, method='POST')
-    key = api.call('core/tokens/%s/view_key/' % urllib.parse.quote(identifier))['key']
+    try:
+        key = api.call('core/tokens/%s/view_key/' % urllib.parse.quote(identifier))['key']
+    except Exception:
+        _drop_token(api, identifier)
+        raise
     return key, identifier, user['pk']
+
+
+def _drop_token(api, identifier):
+    """Delete a token that never reached the disk. It is a superuser's and it
+    does not expire, so a failed run must not leave it behind. Never raises:
+    the caller is already reporting the failure that matters."""
+    try:
+        api.call('core/tokens/%s/' % urllib.parse.quote(identifier), method='DELETE')
+    except Exception:
+        pass  # the next run that works deletes it (`retire_old_tokens`)
 
 
 def _is_ours(user):
@@ -269,6 +284,119 @@ def container_uid():
     """Who the renewal container runs as: this console, unless that is root."""
     me = _uid()
     return IMAGE_UID if me in (0, None) else me
+
+
+def _foreign(path, me):
+    """True when `path` exists and another account owns it."""
+    try:
+        return os.lstat(path).st_uid != me
+    except FileNotFoundError:
+        return False
+    except PermissionError:
+        return True             # inside a folder another account closed
+
+
+def _not_ours(dirpath):
+    """The paths under `secrets/` this console must own and does not."""
+    me = _uid()
+    sdir = os.path.join(dirpath, SECRETS_DIR)
+    found = [p for p in (os.path.dirname(sdir), sdir) if _foreign(p, me)]
+    if sdir not in found:
+        try:
+            names_ = sorted(os.listdir(sdir))
+        except OSError:
+            names_ = []
+        found += [p for p in (os.path.join(sdir, n) for n in names_) if _foreign(p, me)]
+    return found
+
+
+def repair_ownership(ctx, dirpath, plog):
+    """Give `secrets/renewal` back to a non-root console. True if it changed.
+
+    ⚠️ A root console hands this folder to uid 1000, the image's user. The
+    move to a non-root console re-owns `root:root` files only, so the folder
+    stayed with uid 1000: every write failed, the revocation copy went stale,
+    and ATLAS refused every renewal from that day on. Docker makes the same
+    fault when it creates the missing bind mount as root.
+
+    Raises RuntimeError when the folder is still not ours afterwards.
+    """
+    if _uid() in (0, None):
+        return False            # a root console writes anywhere (`write_files`)
+    wrong = _not_ours(dirpath)
+    if not wrong:
+        return False
+    sdir = os.path.join(dirpath, SECRETS_DIR)
+    parent = os.path.dirname(sdir)
+    for path in (parent, sdir):
+        if os.path.islink(path):
+            raise RuntimeError('%s is a link; not changing its owner' % path)
+    import grp
+    import pwd
+    owner = '%s:%s' % (pwd.getpwuid(os.getuid()).pw_name, grp.getgrgid(os.getgid()).gr_name)
+    wrap = (ctx or {}).get('_sudo_wrap') or (lambda argv: ['sudo', '-n'] + argv)
+    # The parent alone, then the folder with its files. `-h`: a link is
+    # re-owned, never followed.
+    jobs = [['chown', '-h', owner, parent]] if parent in wrong else []
+    if sdir in wrong or os.path.lexists(sdir):
+        jobs.append(['chown', '-R', '-h', owner, sdir])
+    err = ''
+    for argv in jobs:
+        r = subprocess.run(wrap(argv), capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            err = (r.stderr or r.stdout or '').strip()[-120:]
+    if _not_ours(dirpath):
+        raise RuntimeError('%s belongs to another account and could not be handed back%s'
+                           % (sdir, ': ' + err if err else ''))
+    plog('  ✓ Certificate renewal folder handed back to the console')
+    return True
+
+
+def _env_uid(dirpath):
+    """The uid the renewal container runs as now: `.env`, else compose's default."""
+    with open(os.path.join(dirpath, '.env'), encoding='utf-8') as fh:
+        for line in fh:
+            if line.startswith(ENV_UID + '='):
+                return line.split('=', 1)[1].strip() or str(IMAGE_UID)
+    return str(IMAGE_UID)
+
+
+def converge(ctx, inst, dirpath, write_env_value, compose, plog):
+    """Repair a deployment that outlived the move to a non-root console, with no
+    Update pressed. Runs before each revocation copy. Never raises.
+
+    ⚠️ Owner and container go together: the files are 0400, so a container
+    still on uid 1000 cannot read them once this console owns them.
+    """
+    try:
+        sdir = os.path.join(dirpath, SECRETS_DIR)
+        if _uid() in (0, None) or not enabled(inst) or not compose_has_renewal(dirpath):
+            return False
+        if not os.path.isdir(sdir):
+            return False
+        changed = repair_ownership(ctx, dirpath, plog)
+        if not os.path.exists(os.path.join(sdir, TOKEN_FILE)):
+            return changed      # never set up; deploy or update does that
+        before, want = _env_uid(dirpath), str(container_uid())
+        if before == want:
+            return changed
+        env = os.path.join(dirpath, '.env')
+        write_env_value(env, ENV_UID, want)
+        try:
+            r = compose('up -d renewal')
+            err = '' if r.returncode == 0 else ((r.stderr or '')[-160:].strip() or 'no output')
+        except Exception as exc:
+            err = str(exc)[:120] or 'failed'
+        if err:
+            # Put back, so the next tick sees the difference and tries again.
+            write_env_value(env, ENV_UID, before)
+            plog('  ⚠ Certificate renewal container did not restart as uid %s: %s' % (want, err))
+            return changed
+        plog('  ✓ Certificate renewal container restarted as uid %s (was %s)' % (want, before))
+        return True
+    except Exception as exc:
+        plog('  ⚠ Certificate renewal not repaired: %s' % str(exc)[:200])
+        return False
 
 
 def client_key(dirpath):
@@ -420,7 +548,12 @@ def ensure(ctx, inst, dirpath, write_env_value, plog, opener=None, ca_path=TAK_R
         if not enabled(inst):
             # Kept off on every update, not only when the switch was flipped:
             # an account restored from an Authentik backup goes again here.
-            _delete_token_file(dirpath)
+            # ⚠️ A folder that cannot be repaired must not keep the account.
+            try:
+                repair_ownership(ctx, dirpath, plog)
+                _delete_token_file(dirpath)
+            except Exception as exc:
+                plog('  ⚠ Token file not deleted: %s' % str(exc)[:200])
             note = remove(ctx, inst, opener)
             plog('  Certificate renewal is off for this deployment%s.'
                  % ('; ' + note if note else ''))
@@ -441,13 +574,20 @@ def ensure(ctx, inst, dirpath, write_env_value, plog, opener=None, ca_path=TAK_R
             plog('  ⚠ Certificate renewal not set up: no TAK Server root CA at %s.' % ca_path)
             return nothing
 
+        # Before the account: a folder we cannot write must not cost a token.
+        repair_ownership(ctx, dirpath, plog)
         api = AuthentikAdmin(ctx['_get_authentik_api_url'](settings), admin, opener)
         token, identifier, user_pk = ensure_account(api, inst)
         uid = container_uid()
         key = client_key(dirpath)
         # ⚠️ The public name, not `_get_authentik_api_url`: that answers the
         # host's loopback, which inside a container is the container itself.
-        write_files(dirpath, token, public, ca_pem, key, uid)
+        try:
+            write_files(dirpath, token, public, ca_pem, key, uid)
+        except Exception:
+            # The token file goes last, so this token is on no disk.
+            _drop_token(api, identifier)
+            raise
         # ATLAS W461: at once, not only at the next tick, or renewal is refused
         # for the first minutes after every deploy and update.
         refresh_revocations(ctx, inst, dirpath, plog)
@@ -462,7 +602,7 @@ def ensure(ctx, inst, dirpath, write_env_value, plog, opener=None, ca_path=TAK_R
         return {'env_changed': changed, 'ready': True}
     except Exception as exc:
         # Never the token: the message comes from urllib or the filesystem.
-        plog('  ⚠ Certificate renewal not set up: %s' % str(exc)[:120])
+        plog('  ⚠ Certificate renewal not set up: %s' % str(exc)[:200])
         return nothing
 
 
@@ -522,9 +662,10 @@ def disable(ctx, inst, dirpath, compose, plog, opener=None):
     except Exception as exc:
         plog('Renewal container not stopped: %s' % str(exc)[:120])
     try:
+        repair_ownership(ctx, dirpath, plog)
         if _delete_token_file(dirpath):
             plog('Token file deleted')
-    except OSError as exc:
+    except Exception as exc:
         plog('Token file not deleted: %s' % str(exc)[:120])
     note = remove(ctx, inst, opener)
     plog(note[0].upper() + note[1:] if note else 'No renewal account to remove')

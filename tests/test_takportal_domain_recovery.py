@@ -17,7 +17,7 @@
 """A TAK Portal installed before the box had a domain can be moved onto it in one click (v10.2.8 W12).
 
 bcg-tak, 2026-10-09: Delete → "TAK: Unable to list certificates from /api/certadmin/cert;
-refusing to proceed"; the invite email's link → Brevo redirect → `http://149.20.250.162:3000/`.
+refusing to proceed"; the invite email's link → Brevo redirect → `http://203.0.113.162:3000/`.
 Portal had been seeded while the box had no fqdn (TAK_URL / TAK_PORTAL_PUBLIC_URL /
 AUTHENTIK_PUBLIC_URL from the IP); those keys are seed-only since v10.1.42, so adding the domain
 never reached them and Update config truthfully changed nothing.
@@ -44,9 +44,9 @@ TPL = (REPO / 'templates' / 'takportal.html').read_text(encoding='utf-8')
 TREE = ast.parse(APP)
 
 IP_SEEDED = {
-    'TAK_URL': 'https://149.20.250.162:8443/Marti',
-    'TAK_PORTAL_PUBLIC_URL': 'http://149.20.250.162:3000',
-    'AUTHENTIK_PUBLIC_URL': 'http://149.20.250.162:9090',
+    'TAK_URL': 'https://203.0.113.162:8443/Marti',
+    'TAK_PORTAL_PUBLIC_URL': 'http://203.0.113.162:3000',
+    'AUTHENTIK_PUBLIC_URL': 'http://203.0.113.162:9090',
     'TAK_SSH_USER': 'root',
     'BRAND_LOGO_URL': 'https://example.org/logo.png',
     'AUTHENTIK_TOKEN': 'old-token',
@@ -91,7 +91,7 @@ def _detect_ns(tak_local=True):
 
 
 @pytest.mark.parametrize('url,want', [
-    ('https://149.20.250.162:8443/Marti', True), ('http://[2001:db8::1]:3000', True),
+    ('https://203.0.113.162:8443/Marti', True), ('http://[2001:db8::1]:3000', True),
     ('https://host.docker.internal:8443/Marti', True), ('http://localhost:3000', True),
     ('https://takportal.ops1.bcg-tak.com', False), ('', False), ('not a url', False),
 ])
@@ -104,7 +104,7 @@ def test_ip_seeded_portal_on_a_box_with_a_domain_lists_all_three():
     f = ns['_takportal_stale_address_fields']({'fqdn': 'ops1.example.com'}, existing=IP_SEEDED, built=BUILT)
     assert [x['key'] for x in f] == ['TAK_URL', 'TAK_PORTAL_PUBLIC_URL', 'AUTHENTIK_PUBLIC_URL']
     pub = f[1]
-    assert pub['current'] == 'http://149.20.250.162:3000' and pub['suggested'] == 'https://takportal.ops1.example.com'
+    assert pub['current'] == 'http://203.0.113.162:3000' and pub['suggested'] == 'https://takportal.ops1.example.com'
     assert pub['label'] == 'TAK Portal Public URL' and 'email' in pub['effect']
 
 

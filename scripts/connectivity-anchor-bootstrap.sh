@@ -103,6 +103,7 @@ MDM_PORTS="${MDM_PORTS:-8449}"             # ATLAS MDM device channel (mutual TL
 # forward list here named it, so on a relayed box the call timed out and CloudTAK said
 # "Failed to generate proxy stream" (nuc, Nov 3). 9997 is TLS-only behind Caddy, same as 443.
 VIDEO_PORTS="${VIDEO_PORTS:-8555 1935 18554 11935 9997}"   # TVR RTSPS · TVR RTMP · CloudTAK RTSP · CloudTAK RTMP · CloudTAK video control (Caddy)
+TRACCAR_PORTS="${TRACCAR_PORTS:-5027 5023 5013 5004 5020 5011 5093}"   # Traccar hardware trackers: Teltonika · GT06 · H02 · Queclink GL200 · Meitrack · Suntech · Watch (only when ticked in the module)
 # v10.1.28: the console's own port, so a relayed box has the SAME direct-IP
 # backdoor every other box has (README "Recovery / backdoor"). Not forwarding it
 # gave relayed boxes a quietly different security posture from the rest of the
@@ -118,7 +119,7 @@ CONSOLE_PORT="${CONSOLE_PORT:-5001}"       # infra-TAK console (W1 closes it box
 # reach the page on 443 but its ICE connection to :8189 was refused (lab check: tcp/443 and
 # tcp/8554 passed, tcp/8189 refused). Both ports go in the TCP and the UDP lists below.
 WEBRTC_PORTS="${WEBRTC_PORTS:-8189 8190}"  # WebRTC ICE: MediaMTX over TCP + CloudTAK Go Live (8190 = alternate)
-FWD_PORTS="$WEB_PORTS $TAK_PORTS $MEDIA_PORTS $RA_PORTS $MDM_PORTS $VIDEO_PORTS $WEBRTC_PORTS $CONSOLE_PORT"   # TCP forwards
+FWD_PORTS="$WEB_PORTS $TAK_PORTS $MEDIA_PORTS $RA_PORTS $MDM_PORTS $VIDEO_PORTS $TRACCAR_PORTS $WEBRTC_PORTS $CONSOLE_PORT"   # TCP forwards
 # UDP forwards. SRT is UDP by protocol design, and until v10.1.10 this script only ever
 # wrote `-p tcp` rules — which made SRT look like something a relay fundamentally could
 # not carry. It isn't: DNAT handles UDP, the MASQUERADE and ESTABLISHED/RELATED rules
@@ -137,6 +138,8 @@ WG_DIR="${WG_DIR:-/etc/wireguard}"
 SLOTS_FILE="${SLOTS_FILE:-/etc/takwerx-relay-slots}"
 # ops #2095: boxes whose TCP keeps the client's real address (see keep_source_for).
 KEEPSRC_FILE="${KEEPSRC_FILE:-/etc/takwerx-relay-keep-source}"
+# ops #2280: one line per box 2..N that holds a box key: tunnel IP <TAB> authorized_keys file.
+BOXKEYS_FILE="${BOXKEYS_FILE:-/etc/takwerx-relay-box-keys}"
 MAX_SLOT=16
 IPS_HELPER="${IPS_HELPER:-/usr/local/sbin/takwerx-relay-ips}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
@@ -728,6 +731,7 @@ cmd_remove_box() {
             if [ "$k" = "$box_pub" ]; then
                 found=1
                 remove_rules_for_box "$t" "$i"
+                revoke_box_key "$t"
                 wg set "$WG_IF" peer "$box_pub" remove 2>/dev/null || true
                 remove_peer_from_conf "$box_pub"
                 echo "✓ Removed box slot $s (tunnel $t, relay IP $i)."
@@ -844,8 +848,11 @@ reapply_box_rules() {
     fi
     tab=$(printf '\t')
     while IFS="$tab" read -r s t i k; do
-        [ "$t" = "$ip" ] && forward_rules_for_box "$t" "$i"
+        # An `if`, not `[ ] && cmd`: with another box's place after this one, the last pass
+        # would leave status 1 and `set -e` would stop keep-source before it saves (ops #2280).
+        if [ "$t" = "$ip" ]; then forward_rules_for_box "$t" "$i"; fi
     done < "$SLOTS_FILE"
+    return 0
 }
 
 cmd_keep_source() {
@@ -869,6 +876,72 @@ cmd_mask_source() {
     iptables -t nat -D POSTROUTING -o "$WG_IF" -d "$ip" -p tcp -j RETURN 2>/dev/null || true
     persist_iptables
     echo "✓ Box ${ip}: TCP is masqueraded again (the box sees ${ANCHOR_WG_IP})."
+}
+
+# ops #2280: a box 2..N never keeps the relay login. During Join it hands over a second, small
+# ssh key. That key can only run `box-switch <its own tunnel IP>`, and box-switch only runs
+# keep-source, mask-source or status for that one address. A stolen box key cannot touch
+# another box, the forwards, the tunnel or the shell.
+revoke_box_key() {
+    local ip="$1" f ak tmp ln tab
+    [ -s "$BOXKEYS_FILE" ] || return 0
+    tab=$(printf '\t')
+    while IFS="$tab" read -r ln ak; do
+        [ "$ln" = "$ip" ] || continue
+        if [ -f "$ak" ]; then
+            tmp=$(mktemp "${ak}.XXXXXX")
+            awk -v tag="takwerx-box-key-${ip}" '$NF != tag' "$ak" > "$tmp" || true
+            chmod --reference="$ak" "$tmp" 2>/dev/null || chmod 600 "$tmp"
+            chown --reference="$ak" "$tmp" 2>/dev/null || true
+            mv "$tmp" "$ak"
+        fi
+    done < "$BOXKEYS_FILE"
+    f=$(mktemp "${BOXKEYS_FILE}.XXXXXX")
+    awk -F'\t' -v ip="$ip" '$1 != ip' "$BOXKEYS_FILE" > "$f" || true
+    chmod 600 "$f"; mv "$f" "$BOXKEYS_FILE"
+}
+
+# authorize-box-key <tunnel IP> <key type> <key base64>   (run with the full relay login)
+cmd_authorize_box_key() {
+    local ip="${1:-}" ktype="${2:-}" kb64="${3:-}" user="${SUDO_USER:-}" home ak self
+    [[ "$ip" =~ ^172\.31\.99\.([3-9]|1[0-7])$ ]] || { echo "✗ That is not the tunnel address of a box 2 to 16."; exit 1; }
+    known_tunnel_ip "$ip" || { echo "✗ No box on this relay has tunnel address ${ip}."; exit 1; }
+    [ "$ktype" = "ssh-ed25519" ] || { echo "✗ Only an ssh-ed25519 key is accepted."; exit 1; }
+    [[ "$kb64" =~ ^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$ ]] || { echo "✗ That is not an ssh-ed25519 public key."; exit 1; }
+    if ! [[ "$user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || [ "$user" = "root" ]; then
+        echo "✗ Run this through sudo from the relay's login user (not root)."; exit 1
+    fi
+    home=$(getent passwd "$user" | cut -d: -f6)
+    [ -n "$home" ] && [ -d "$home" ] || { echo "✗ No home folder for ${user}."; exit 1; }
+    self=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null) || self=""
+    [[ "$self" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "✗ The script path has characters this command does not accept."; exit 1; }
+    ak="$home/.ssh/authorized_keys"
+    mkdir -p "$home/.ssh"; chmod 700 "$home/.ssh"; chown "$user" "$home/.ssh" 2>/dev/null || true
+    [ -f "$ak" ] || { (umask 077; : > "$ak"); chown "$user" "$ak" 2>/dev/null || true; }
+    revoke_box_key "$ip"
+    # A hand-made authorized_keys can end without a newline: the new line would then join the last
+    # key and lock out both. $(...) drops a trailing newline, so any text here means there is none.
+    if [ -n "$(tail -c 1 "$ak")" ]; then echo >> "$ak"; fi
+    # The forced command passes the client's words as ONE quoted argument; box-switch only
+    # accepts three exact words, so nothing the box sends is ever run as shell.
+    printf 'restrict,command="sudo -n bash %s box-switch %s \\"$SSH_ORIGINAL_COMMAND\\"" ssh-ed25519 %s takwerx-box-key-%s\n' \
+        "$self" "$ip" "$kb64" "$ip" >> "$ak"
+    (umask 077; printf '%s\t%s\n' "$ip" "$ak" >> "$BOXKEYS_FILE")
+    echo "✓ Box ${ip} can now switch its own client address (and nothing else) with its box key."
+}
+
+# box-switch <tunnel IP> <keep-source|mask-source|status>   (the forced command of a box key)
+cmd_box_switch() {
+    local ip="${1:-}" verb="${2:-}"
+    [[ "$ip" =~ ^172\.31\.99\.([3-9]|1[0-7])$ ]] || { echo "✗ That is not the tunnel address of a box 2 to 16."; exit 1; }
+    known_tunnel_ip "$ip" || { echo "✗ No box on this relay has tunnel address ${ip}."; exit 1; }
+    case "$verb" in
+        keep-source) cmd_keep_source "$ip" ;;
+        mask-source) cmd_mask_source "$ip" ;;
+        status)
+            if keep_source_for "$ip"; then echo "keep-source: on"; else echo "keep-source: off"; fi ;;
+        *) echo "✗ A box key can only run keep-source, mask-source or status."; exit 1 ;;
+    esac
 }
 
 cmd_status() {
@@ -899,8 +972,10 @@ main() {
         list-boxes) cmd_list_boxes ;;
         keep-source) cmd_keep_source "${2:-}" ;;
         mask-source) cmd_mask_source "${2:-}" ;;
+        authorize-box-key) cmd_authorize_box_key "${2:-}" "${3:-}" "${4:-}" ;;
+        box-switch) cmd_box_switch "${2:-}" "${3:-}" ;;
         status)     cmd_status ;;
-        *)          echo "Usage: $0 {setup|add-box <pubkey> [--public-ip-private-addr IP]|remove-box <pubkey>|remove-slot <n>|list-boxes|keep-source <tunnel IP>|mask-source <tunnel IP>|status}"; exit 1 ;;
+        *)          echo "Usage: $0 {setup|add-box <pubkey> [--public-ip-private-addr IP]|remove-box <pubkey>|remove-slot <n>|list-boxes|keep-source <tunnel IP>|mask-source <tunnel IP>|authorize-box-key <tunnel IP> ssh-ed25519 <key>|box-switch <tunnel IP> <keep-source|mask-source|status>|status}"; exit 1 ;;
     esac
 }
 

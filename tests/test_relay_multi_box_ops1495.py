@@ -182,10 +182,25 @@ def relay(tmp_path):
 
 # ── box 1 is untouched ─────────────────────────────────────────────────────────
 
+#: Forwards added AFTER v10.4.8 on purpose: one DNAT and one FORWARD ACCEPT line per port. The
+#: golden rules stay byte-identical around them. ops #115: Traccar tracker ports (TRACCAR_PORTS).
+_TRACCAR_PORTS = (5093, 5011, 5020, 5004, 5013, 5023, 5027)
+ADDED_AFTER_V10_4_8 = (
+    ['-A PREROUTING -p tcp --dport %d -j DNAT --to-destination 172.31.99.2:%d' % (p, p)
+     for p in _TRACCAR_PORTS]
+    + ['-A FORWARD -d 172.31.99.2 -p tcp --dport %d -j ACCEPT' % p for p in _TRACCAR_PORTS]
+)
+
+
 def test_box1_rules_are_byte_identical_to_the_v10_4_8_script(relay):
-    """The golden file is what the OLD script wrote. A relay with one box must keep it."""
+    """The golden file is what the OLD script wrote. A relay with one box must keep it, plus only
+    the forwards listed in ADDED_AFTER_V10_4_8."""
     relay.run('apply_forward_rules')
-    assert relay.dump() == GOLDEN.read_text(), (
+    lines = relay.dump().splitlines(keepends=True)
+    added = [ln.rstrip('\n') for ln in lines if ln.rstrip('\n') in ADDED_AFTER_V10_4_8]
+    assert added == ADDED_AFTER_V10_4_8, 'the deliberate post-v10.4.8 forwards are missing or moved'
+    rest = ''.join(ln for ln in lines if ln.rstrip('\n') not in ADDED_AFTER_V10_4_8)
+    assert rest == GOLDEN.read_text(), (
         'box 1 rules changed. Existing relays would be re-asserted with different rules.')
 
 
@@ -604,13 +619,14 @@ APP = (REPO / 'app.py').read_text(encoding='utf-8')
 _CONSOLE_CONSTS = ('_CONN_WG_IF', '_CONN_BOX_WG_IP', '_CONN_ANCHOR_WG_IP', '_CONN_WG_KEY_RE', '_CONN_TUNNEL_IP_RE',
                    '_CONN_RELAY_ERR_RE', '_CONN_ANCHOR_BOOTSTRAP_COMMIT', '_CONN_ANCHOR_BOOTSTRAP_SHA256',
                    '_CONN_ANCHOR_BOOTSTRAP_RAW', '_CONN_ANCHOR_KEY_PATH', '_CONN_SSH_USER_RE',
-                   '_connectivity_provision_status', '_CONN_BOX_LINE_RE')
+                   '_connectivity_provision_status', '_CONN_BOX_LINE_RE', '_CONN_BOX_KEY_PATH', '_CONN_BOX_KEY_PUB_RE')
 _CONSOLE_FUNCS = ('_conn_forget_relay_key', '_startup_forget_relay_key_on_extra_box', '_run_connectivity_join_inner', '_conn_relay_admin',
                   'connectivity_anchor_boxes_api', 'connectivity_anchor_boxes_remove_api', '_conn_wg_conf_path', '_conn_box_wg_ip', '_conn_validate_join_inputs', '_conn_relay_error',
                   '_conn_relay_remove_box', '_run_connectivity_join', '_conn_prov_log',
                   '_ct_video_bind_addrs', 'connectivity_anchor_disconnect_api',
                   '_conn_validate_anchor_inputs', '_conn_reassert_relay',
-                  '_rollback_relay_slot_hazard', '_rollback_relay_slot_hazard_here')
+                  '_rollback_relay_slot_hazard', '_rollback_relay_slot_hazard_here',
+                  '_conn_forget_box_key', '_conn_make_box_key', '_conn_authorize_box_key')
 
 
 def _console():
@@ -636,6 +652,9 @@ def _console():
         # test_relay_caddy_bind_ops2350.py, so here it only records that it was asked.
         'threading': threading, 'caddy_bind_calls': [],
         '_conn_apply_caddy_bind': lambda *a, **k: ns['caddy_bind_calls'].append(1) or ('skipped', ''),
+        # ops #2749: disconnect takes the return-route script off (tested in test_relay_return_routes_broker_ops2749.py)
+        'rr_removed': [],
+        '_conn_remove_return_routes': lambda: ns['rr_removed'].append(1) or True,
     }
     exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
     # the uploaded relay key exists on a real box by the time any of this runs
@@ -643,6 +662,10 @@ def _console():
     keyfile.write_text('key')
     ns['_CONN_ANCHOR_KEY_PATH'] = str(keyfile)
     ns['_CONN_JOIN_MARKER_PATH'] = str(keyfile) + '.join-pending'
+    # ops #2280: the box makes its own small relay key during Join. Keep it in the temp folder
+    # and do not run ssh-keygen here (the new test file covers the real key).
+    ns['_CONN_BOX_KEY_PATH'] = str(keyfile.parent / 'infratak_relay_box')
+    ns['_conn_make_box_key'] = lambda: ('AAAAC3NzaC1lZDI1NTE5AAAAI' + 'k' * 43, '')
     return ns
 
 
@@ -880,21 +903,21 @@ def test_join_never_trusts_a_tunnel_address_outside_the_box_range(bad):
 
 
 @pytest.mark.parametrize('pub, priv, ok', [
-    ('129.146.3.150', '10.0.0.60', True),
+    ('9.9.9.9', '10.0.0.60', True),
     ('8.8.4.4', '192.168.1.5', True),
     ('8.8.4.4', '172.20.1.5', True),
     ('10.0.0.5', '10.0.0.60', False),          # public IP must be public
     ('203.0.113.50', '10.0.0.60', False),      # documentation range: not a real public address
-    ('129.146.3.150', '8.8.8.8', False),       # private IP must be private
-    ('129.146.3.150', '172.31.99.7', False),   # not the tunnel network
-    ('129.146.3.150', '127.0.0.1', False),
-    ('129.146.3.150', '169.254.169.254', False),
+    ('9.9.9.9', '8.8.8.8', False),       # private IP must be private
+    ('9.9.9.9', '172.31.99.7', False),   # not the tunnel network
+    ('9.9.9.9', '127.0.0.1', False),
+    ('9.9.9.9', '169.254.169.254', False),
     ('2001:db8::1', '10.0.0.60', False),
-    ('129.146.3.150', 'fd00::5', False),
-    ('129.146.3.150; id', '10.0.0.60', False),
-    ('129.146.3.150', '10.0.0.60 && id', False),
+    ('9.9.9.9', 'fd00::5', False),
+    ('9.9.9.9; id', '10.0.0.60', False),
+    ('9.9.9.9', '10.0.0.60 && id', False),
     ('', '10.0.0.60', False),
-    ('129.146.3.150', '', False),
+    ('9.9.9.9', '', False),
 ])
 def test_join_inputs_are_checked_before_anything_reaches_a_shell(pub, priv, ok):
     c = _console()
@@ -943,6 +966,7 @@ def test_disconnect_of_box_1_or_an_older_box_is_unchanged():
     r = c['connectivity_anchor_disconnect_api']()
     assert r == {'success': True}
     assert pathlib.Path(c['_CONN_ANCHOR_KEY_PATH']).exists()       # box 1 keeps its login, as before
+    assert c['rr_removed'] == [1]                                  # ops #2749: the script goes too
 
 
 def test_verify_probes_this_boxs_own_public_address():
@@ -968,7 +992,8 @@ def _tunnel_conf(**kw):
             parts.append(ast.get_source_segment(APP, n))
         if isinstance(n, ast.FunctionDef) and n.name in ('_conn_wg_conf_path', '_conn_gen_box_keypair',
                                                          '_conn_configure_box_tunnel', '_conn_box_tunnel_conf',
-                                                         '_conn_install_return_routes', '_conn_ensure_iptables'):
+                                                         '_conn_install_return_routes', '_conn_ensure_iptables',
+                                                         '_conn_rr_broker'):
             parts.append(ast.get_source_segment(APP, n))
     written = {}
 
@@ -977,7 +1002,8 @@ def _tunnel_conf(**kw):
             written['conf'] = pathlib.Path(chains[0][-2]).read_text()
         return types.SimpleNamespace(returncode=0, stderr='')
     ns = {'re': re, 'os': os, 'shutil': types.SimpleNamespace(which=lambda n: '/usr/bin/wg'),
-          'tempfile': tempfile, 'subprocess': subprocess, '_run_priv_chain': priv_chain, '_pkg_install': lambda x: None}
+          'tempfile': tempfile, 'subprocess': subprocess, '_run_priv_chain': priv_chain, '_pkg_install': lambda x: None,
+          '_broker_should_route': lambda: False}
     exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
     res = ns['_conn_configure_box_tunnel']('203.0.113.9', RELAY_PUB, 443, keypair=(BOX_PRIV, BOX_PUB), **kw)
     return res, written.get('conf', '')
@@ -1003,7 +1029,7 @@ def test_box_tunnel_config_falls_back_to_the_old_file_when_the_script_cannot_be_
             parts.append(ast.get_source_segment(APP, n))
         if isinstance(n, ast.FunctionDef) and n.name in ('_conn_wg_conf_path', '_conn_configure_box_tunnel',
                                                          '_conn_box_tunnel_conf', '_conn_install_return_routes',
-                                                         '_conn_ensure_iptables'):
+                                                         '_conn_ensure_iptables', '_conn_rr_broker'):
             parts.append(ast.get_source_segment(APP, n))
     written = []
 
@@ -1014,7 +1040,8 @@ def test_box_tunnel_config_falls_back_to_the_old_file_when_the_script_cannot_be_
             return types.SimpleNamespace(returncode=rc, stderr='denied')
         return types.SimpleNamespace(returncode=0, stderr='')
     ns = {'re': re, 'os': os, 'shutil': types.SimpleNamespace(which=lambda n: '/usr/bin/wg'),
-          'tempfile': tempfile, 'subprocess': subprocess, '_run_priv_chain': priv_chain, '_pkg_install': lambda x: None}
+          'tempfile': tempfile, 'subprocess': subprocess, '_run_priv_chain': priv_chain, '_pkg_install': lambda x: None,
+          '_broker_should_route': lambda: False}
     exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
     res = ns['_conn_configure_box_tunnel']('203.0.113.9', RELAY_PUB, 443, keypair=(BOX_PRIV, BOX_PUB))
     assert res[0] is True
@@ -1088,6 +1115,6 @@ def test_rollback_says_nothing_to_a_box_that_is_alone_on_its_relay_or_has_no_rel
 
 
 def test_the_rollback_screen_and_the_rollback_itself_both_carry_the_relay_warning():
-    assert '_rollback_relay_slot_hazard_here(label)) if h]' in APP                                    # the preview
+    assert '_rollback_relay_slot_hazard_here(label),' in APP                                    # the preview
     assert 'relay_hazard = _rollback_relay_slot_hazard_here(f\'Version {label}\')' in APP
-    assert '[redis_hazard, print_hazard, relay_hazard])' in APP                                       # the message after the rollback
+    assert '[redis_hazard, print_hazard, relay_hazard, module_hazard])' in APP                                       # the message after the rollback

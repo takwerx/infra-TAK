@@ -155,7 +155,10 @@ def _guarded(run_post_update, store, sha=SHA_A):
     g.update({'_stack_job_running': lambda: False, '_POST_UPDATE_ACTIVE': {'on': True},
               '_run_post_update': run_post_update, 'VERSION': '10.4.9-alpha', 'cur_sha': sha,
               'lock_path': '/nonexistent/lock', 'load_settings': lambda: copy.deepcopy(store),
-              'save_settings': _save})
+              'save_settings': _save,
+              # the upgrade status bar's phase clock (never raises; covered by its own tests)
+              '_update_progress_finishing_begin': lambda: None,
+              '_update_progress_finishing_end': lambda ok: None})
     exec(src, g)
     g['_run_post_update_guarded']()
     return g
@@ -258,6 +261,8 @@ _ROUTE_FUNCS = ['verify_password', 'hash_password', '_hash_method_error', 'store
                 # ops #1468: the Print warning (absent from the code before it, so _have() skips them)
                 '_rollback_print_hazard', '_rollback_print_hazard_here',
                 '_rollback_relay_slot_hazard', '_rollback_relay_slot_hazard_here',
+                # ops #2868: the modules whose web address stops (a failed check gives no warning)
+                '_console_release_service_keys', '_rollback_unknown_module_hazard', '_rollback_unknown_module_hazard_here',
                 '_cloudtak_print_file_needs_expansion']
 _ROUTE_ASSIGNS = ['PASSWORD_HASH_METHOD', '_HASH_METHOD_ERRORS', 'check_password_hash',
                   'generate_password_hash', '_ROLLBACK_REPO_URL', '_ROLLBACK_REF_RE',

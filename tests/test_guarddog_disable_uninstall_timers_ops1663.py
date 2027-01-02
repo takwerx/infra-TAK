@@ -234,7 +234,8 @@ def _route_ns(box, password_ok=True):
     }
     exec(_top_assign('GUARDDOG_ALWAYS_ON_TIMERS') if 'GUARDDOG_ALWAYS_ON_TIMERS' in APP else 'GUARDDOG_ALWAYS_ON_TIMERS = ()', ns)
     exec(_func_source('_guarddog_timer_list'), ns)
-    for fn in ('guarddog_disable', 'guarddog_enable', 'guarddog_uninstall'):
+    # ops #2997: the Uninstall route and the console's full uninstall share this helper
+    for fn in ('_guarddog_remove_all', 'guarddog_disable', 'guarddog_enable', 'guarddog_uninstall'):
         exec(_func_source(fn), ns)
     return ns
 

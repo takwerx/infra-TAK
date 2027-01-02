@@ -103,6 +103,8 @@ def _run(box, pkg=PKG58):
         '_tak58_run_upgrade_db': box.run_upgrade_db, '_tak58_run_setup_db': box.run_setup_db,
         '_tak58_heal_md5_scram': box.heal,
         '_tak_rollback_prepare_local_db': box.prepare_local_db,
+        # ops #2275: the martiuser login check has its own tests (test_deploy_martiuser_login_ops2275.py)
+        '_tak_deploy_check_martiuser_login': lambda say: True,
     })
     said, log = [], []
     ok = ns['_tak_deploy_ensure_local_db'](pkg, said.append, log)

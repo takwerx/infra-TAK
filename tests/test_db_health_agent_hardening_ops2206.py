@@ -69,9 +69,10 @@ def agent(monkeypatch):
     server.socket.close()
 
 
-def _get(port, path='/health', timeout=4):
+def _get(port, path='/health', timeout=4, headers=None):
+    req = urllib.request.Request('http://127.0.0.1:%d%s' % (port, path), headers=headers or {})
     try:
-        with urllib.request.urlopen('http://127.0.0.1:%d%s' % (port, path), timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, json.loads(r.read() or b'null')
     except urllib.error.HTTPError as e:
         body = e.read()
@@ -237,7 +238,11 @@ def test_health_caps_the_connections_of_one_outside_address(agent, monkeypatch):
         second.close()
         first.close()
     assert _wait_slots_empty(agent.mod)
-    assert _get(agent.port)[0] == 200
+    # This test makes the agent see an outside address, and an outside caller gets an answer
+    # only with the agent's token. The check is still "the address is served again".
+    token = 'the-token-of-the-console-' + 'a' * 18
+    monkeypatch.setattr(agent.mod, '_CONF', {'token': token, 'bind': []})
+    assert _get(agent.port, headers={'X-Guarddog-Token': token})[0] == 200
 
 
 def test_health_caps_the_connections_it_serves_at_once(agent, monkeypatch):
@@ -286,7 +291,16 @@ def test_the_slots_are_all_given_back(agent):
 
 def test_the_agent_listens_on_the_same_address_and_port_as_before():
     """An old console and the firewall rule from the deploy both assume 8080 on every
-    interface; this change must not move it."""
+    interface; this change must not move it.
+
+    The agent can now be told its addresses in its own file (written by a console that has
+    the sign-in). With no file, which is what an old console leaves, it is 8080 on every
+    interface as before. The port is the same in both cases."""
     src = AGENT.read_text(encoding='utf-8')
-    assert "DBHealthServer(('0.0.0.0', 8080), DBHealthHandler)" in src
     assert 'ThreadingHTTPServer' in src and 'daemon_threads = True' in src
+    assert 'serve(make_servers(listen_addresses()))' in src
+    ns = {'__name__': 'tak_db_health_agent_listen'}
+    exec(compile(src, str(AGENT), 'exec'), ns)
+    assert ns['PORT'] == 8080
+    assert ns['listen_addresses'](ns['load_conf']('/nonexistent/db-health-agent.conf')) == ['0.0.0.0']
+    assert ns['make_servers'].__defaults__ == (8080,)

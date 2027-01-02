@@ -68,6 +68,7 @@ from . import atlas_backup
 from . import atlas_instances
 from . import atlas_renewal
 from . import atlas_roster
+from . import atlas_remote_assist
 from . import atlas_signed_identity
 from . import atlas_tak_cas
 from .atlas_instances import MODE_DYNAMIC, MODE_FIXED
@@ -2684,6 +2685,116 @@ def rotate_proxy_auth_secret(ctx, secret, plog=None):
     return touched, errors
 
 
+def built_instances(ctx):
+    """The ATLAS deployments that really exist (containers and all), plain first.
+
+    ⚠️ **Raises when docker does not answer.** `compose_projects_present` answers an
+    empty set then, which reads as "no ATLAS here". The Remote Assist link takes its
+    keys out when ATLAS is gone, so a docker that is down at console start must not look
+    like a removed ATLAS.
+    """
+    rc, out = _run_root(
+        ['docker', 'ps', '-a', '--format', '{{.Label "com.docker.compose.project"}}'])
+    if rc != 0:
+        raise RuntimeError('docker did not answer, so the ATLAS deployments cannot be listed')
+    projects = {line.strip() for line in (out or '').splitlines() if line.strip()}
+    found = [i for i in load_instances(ctx) if instance_is_built(ctx, i, projects)]
+    found.sort(key=lambda i: (bool((i or {}).get('slug')), (i or {}).get('slug') or ''))
+    return found
+
+
+def remote_assist_link_state(ctx, inst):
+    """What one deployment says about the Remote Assist link.
+
+    `{'supported', 'url', 'secret'}`. `supported` is whether this release's
+    compose file passes both keys on to the container (ATLAS 2.34.0 and later):
+    an older release ignores them, so writing them would only look like a link.
+    A compose file that cannot be read counts as not supported.
+    """
+    paths = instance_paths(ctx, inst)
+    passed = env_keys_compose_passes(paths['dir']) or []
+    supported = (atlas_remote_assist.ATLAS_URL_KEY in passed
+                 and atlas_remote_assist.ATLAS_SECRET_KEY in passed)
+    try:
+        with open(os.path.join(paths['dir'], '.env'), 'r', encoding='utf-8') as fh:
+            body = fh.read()
+    except OSError:
+        body = ''
+    return {'supported': supported, 'dir': paths['dir'],
+            'url': atlas_remote_assist.env_get(body, atlas_remote_assist.ATLAS_URL_KEY),
+            'secret': atlas_remote_assist.env_get(body, atlas_remote_assist.ATLAS_SECRET_KEY)}
+
+
+def _set_remote_assist_env(ctx, inst, url, secret, plog=None):
+    """Put `url` and `secret` in the deployment's `.env` and recreate it.
+
+    Returns True when the file changed. An empty `url` and `secret` clears both.
+    ⚠️ The old file is put back when compose cannot start the deployment, so
+    `.env` keeps matching the container that is still running; a failed start
+    is raised for the caller to report.
+    """
+    env_path = os.path.join(instance_paths(ctx, inst)['dir'], '.env')
+    _repair_env_ownership(env_path, ctx, plog)
+    with open(env_path, 'r', encoding='utf-8') as fh:
+        before = fh.read()
+    body = atlas_remote_assist.env_set(before, atlas_remote_assist.ATLAS_URL_KEY, url)
+    body = atlas_remote_assist.env_set(body, atlas_remote_assist.ATLAS_SECRET_KEY, secret)
+    if body == before:
+        return False
+    _write_own(env_path, body, 0o600)
+    # ⚠️ `up -d api`, never a bare `up -d`: ATLAS's compose also defines its own nginx
+    # (`proxy`) that publishes ports 80 and 443. Caddy owns those, so a bare `up -d`
+    # fails to bind (measured on test12, ATLAS 2.46.1, ops #2036) and leaves a Created
+    # container behind. See `_running_services` (ops #1266).
+    r = _compose(ctx, 'up -d api', timeout=300, inst=inst)
+    if r.returncode != 0:
+        _write_own(env_path, before, 0o600)
+        try:
+            _compose(ctx, 'up -d api', timeout=300, inst=inst)
+        except Exception:
+            pass
+        raise RuntimeError(compose_error(r, 'docker compose up'))
+    return True
+
+
+def set_remote_assist_link(ctx, inst, url, secret, plog=None):
+    """Link one deployment to Remote Assist. Returns `'linked'`, `'unchanged'`
+    or `'unsupported'` (this ATLAS release does not read the keys)."""
+    if not remote_assist_link_state(ctx, inst)['supported']:
+        return 'unsupported'
+    return 'linked' if _set_remote_assist_env(ctx, inst, url, secret, plog) else 'unchanged'
+
+
+def clear_remote_assist_link(ctx, inst, only_secret=None, plog=None):
+    """Take the link off one deployment. Returns True when something changed.
+
+    ⚠️ **Only what we wrote.** With `only_secret` set, the keys are cleared only
+    while the secret in the file is that one. A secret the operator put there
+    for some other Remote Assist is theirs and stays.
+    ⚠️ Only a deployment that already has a value is touched: a blank line is
+    never added to a file that had none.
+    """
+    state = remote_assist_link_state(ctx, inst)
+    if not state['url'] and not state['secret']:
+        return False
+    if only_secret is not None and state['secret'] != only_secret:
+        return False
+    return _set_remote_assist_env(ctx, inst, '', '', plog)
+
+
+def _notify_remote_assist(ctx, plog=None):
+    """Tell the console an ATLAS deployment changed, so the Remote Assist link is
+    made or removed. Never raises: a link problem must not fail a deploy, an
+    update or a removal that has already finished."""
+    try:
+        hook = ctx.get('remote_assist_converge')
+        if hook:
+            hook(plog)
+    except Exception as exc:
+        if plog:
+            plog('  \u26a0 Remote Assist link: ' + str(exc)[:160])
+
+
 def _proxy_auth_secret_path(ctx=None):
     """Where the console keeps the shared secret.
 
@@ -2994,6 +3105,27 @@ _PROBE_WAIT = 90
 
 def _probe_pause(seconds):
     time.sleep(seconds)
+
+
+def _app_answers(port, wait=None):
+    """True once ATLAS answers HTTP on its loopback port, False after `wait` seconds. The log said
+    "deployed" about 15 seconds before that, so an operator who opened the page at once got a
+    502 (ops 1279). A login page or a 404 is an answer; only no answer, or a 5xx, is not."""
+    import urllib.request as _urlreq
+    import urllib.error as _urlerr
+    deadline = time.monotonic() + (_PROBE_WAIT if wait is None else wait)
+    while True:
+        try:
+            with _urlreq.urlopen('http://127.0.0.1:%d/' % int(port), timeout=5):
+                return True
+        except _urlerr.HTTPError as err:
+            if err.code < 500:
+                return True
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        _probe_pause(2)
 
 
 def _probe_until_answered(ctx, inst, secret, wait=None):
@@ -3982,6 +4114,9 @@ def _volume_device(volume):
     return '' if dev in ('', '<no value>') else dev
 
 
+_rehome_running = False
+
+
 def rehome_root_era(ctx, log=None, wait_healthy=90, sleep=time.sleep):
     """Move every deployment left under /root into the console's home.
 
@@ -4018,7 +4153,9 @@ def rehome_root_era(ctx, log=None, wait_healthy=90, sleep=time.sleep):
         else:
             print('[rehome:atlas] %s' % msg, flush=True)
 
+    global _rehome_running
     try:
+        _rehome_running = True
         if os.getuid() == 0:
             return []
         units = root_era_units()
@@ -4046,6 +4183,8 @@ def rehome_root_era(ctx, log=None, wait_healthy=90, sleep=time.sleep):
         print('[rehome:atlas] skipped (non-fatal): %s' % str(exc)[:160],
               flush=True)
         return []
+    finally:
+        _rehome_running = False
 
 
 def _rehome_unit(ctx, project, src, dst, log, wait_healthy, sleep):
@@ -4578,7 +4717,10 @@ def _resolve_install_target(ctx, plog):
         plog(f'  ⚠ Could not list the mirror ({str(e)[:120]}) — installing '
              f'the pinned {ATLAS_TAG}')
         return ATLAS_TAG, ATLAS_SHA
-    commit = _channel_commit(refs, channel, tag)
+    try:
+        commit = _channel_commit(refs, channel, tag)
+    except RuntimeError as refused:
+        tag, commit = _tip_release_instead(channel, tag, refused, plog)
     plog(f'  {channel} channel offers {tag} = {commit[:12]} (tag and branch agree)')
     return tag, commit
 
@@ -4752,6 +4894,52 @@ def _channel_commit(refs, channel, tag):
             f'{(tip or "nothing")[:12]} — refusing to install a tag that is '
             f'not the {channel} release')
     return commit
+
+
+def _tip_release(channel):
+    """``(tag, commit)`` of the release the `channel` branch tip is, from git alone.
+
+    None when no version tag sits on the tip. Raises when the mirror cannot be
+    listed. The highest version wins when two tags point at the tip.
+    """
+    branch_ref = 'refs/heads/' + channel
+    refs = _ls_remote([branch_ref, 'refs/tags/v*', 'refs/tags/v*^{}'])
+    tip = refs.get(branch_ref)
+    best = None
+    for ref, sha in refs.items():
+        if not tip or not ref.startswith('refs/tags/v') or ref.endswith('^{}'):
+            continue
+        number = _parse_version(ref[len('refs/tags/'):])
+        if number and (refs.get(ref + '^{}') or sha) == tip \
+                and (best is None or number > best[0]):
+            best = (number, ref[len('refs/tags/'):])
+    return (best[1], tip) if best else None
+
+
+def _tip_release_instead(channel, asked, refused, plog):
+    """``(tag, commit)`` to use when the tag `asked` for is not the channel's tip.
+
+    ⚠️ **The version number comes from a lookup that can be old (ops #2407).**
+    `VERSION` is read through the GitHub API, and a saved or cached answer can
+    name the release before the one now on the branch: fresh installs refused
+    with "v2.44.0 is not the main release" while `main` was at v2.45.1. The
+    branch tip is read with git, which has no saved copy, so when the two
+    disagree the tag that sits on the tip is the answer.
+
+    This only picks a tag. It must still be signed by a trusted key
+    (`_verify_release`) and the clone must be its commit (`_verify_checkout`),
+    so a moved tag is no easier to install than before: when the tip carries no
+    version tag, or only `asked` itself, the original refusal is raised.
+    """
+    try:
+        found = _tip_release(channel)
+    except Exception:
+        found = None
+    if not found or found[0] == asked:
+        raise refused
+    plog(f'  ⚠ The version lookup said {asked}, but the {channel} branch is at '
+         f'{found[0]} ({found[1][:12]}): the lookup was out of date. Using {found[0]}.')
+    return found
 
 
 def deploy(ctx, job, params):
@@ -5270,7 +5458,12 @@ def deploy(ctx, job, params):
             plog(f'      ssh -L {_app_port}:127.0.0.1:{_app_port} <this host>')
 
         plog('')
-        plog('✓ ATLAS deployed.')
+        plog('  Waiting for ATLAS to answer...')
+        if _app_answers(_app_port):
+            plog('✓ ATLAS deployed.')
+        else:
+            plog('✓ ATLAS deployed, but it is still starting. The page shows an error until it is up;')
+            plog('  if that lasts more than a few minutes, look at Logs on this page.')
         if fqdn:
             plog(f'  Console:  https://{_pub_host(ctx, fqdn, None)}/')
             plog(f'  Devices:  https://{fqdn}:{DEVICE_PORT}/  (mutual TLS)')
@@ -5281,6 +5474,9 @@ def deploy(ctx, job, params):
         # library is not empty.
         plog('  Bundled and ready: ATLAS Agent (device policy controller)')
         plog('  and ATLAS Launcher. Enrollment tokens can be minted now.')
+        # GH #1025: with Remote Assist installed, link the two (after the deploy
+        # has finished, so a link problem never fails it).
+        _notify_remote_assist(ctx, plog)
         job.update({'running': False, 'complete': True, 'error': False})
     except Exception as exc:
         plog(f'ERROR: {exc}')
@@ -5998,6 +6194,15 @@ def _latest_version(use_cache=True, channel=None):
     so `main` would have meant nothing at all. Tag *reachability* is not an
     alternative here: the mirror publishes one orphan commit per release, so no
     tag is reachable from any branch but its own.
+
+    ⚠️ **`use_cache=False` never answers from the cache, not even when GitHub
+    fails (ops #2407).** An install or an update asks for the number it will
+    fetch. On a failed lookup this used to hand back the last number it had
+    seen, up to a whole cache life old. A release made in between then made the
+    install refuse ("v2.44.0 is not the main release") while `main` was at
+    v2.45.1. A forced lookup that fails is *unknown* (None), which the callers
+    already handle; only the page's badge (`use_cache=True`) may show the last
+    number it saw.
     """
     import urllib.request
 
@@ -6017,7 +6222,7 @@ def _latest_version(use_cache=True, channel=None):
     except Exception:
         # Including a 404, which is what a mirror with no `dev` branch yet
         # answers. Unknown, and the page says so — never "up to date".
-        return slot['value']
+        return slot['value'] if use_cache else None
 
     text = body.strip()
     if text.startswith('{'):
@@ -6031,10 +6236,10 @@ def _latest_version(use_cache=True, channel=None):
             text = base64.b64decode(payload.get('content') or '').decode(
                 'utf-8', 'replace').strip()
         except Exception:
-            return slot['value']
+            return slot['value'] if use_cache else None
 
     if not _parse_version(text):
-        return slot['value']
+        return slot['value'] if use_cache else None
     slot.update({'value': text, 'at': now})
     return text
 
@@ -6792,7 +6997,16 @@ def _run_update(ctx, inst=None):
         # signed by a trusted key, and the checkout must be its commit. All of
         # it before the working tree is touched, so a refusal leaves the
         # running deployment exactly as it was.
-        commit = _channel_commit(_ls_remote(_channel_refs(channel, tag)), channel, tag)
+        try:
+            commit = _channel_commit(_ls_remote(_channel_refs(channel, tag)), channel, tag)
+        except RuntimeError as refused:
+            # ops #2407: the number came from a lookup that was out of date. Take the
+            # release on the branch tip, unless it is not newer than what is installed.
+            tag, commit = _tip_release_instead(channel, tag, refused, plog)
+            if here and _parse_version(tag) <= here:
+                raise refused
+            target = tag.lstrip('v')
+            plog('━━━ Step 1/3: Fetching ' + tag + ' ━━━')
         r = subprocess.run(
             _fetch_tag_argv(dirpath, tag),
             capture_output=True, text=True, timeout=600,
@@ -6896,6 +7110,8 @@ def _run_update(ctx, inst=None):
             s[f'{_prefix}commit_sha'] = head
         ctx['save_settings'](s)
         plog('✓ ' + _me['name'] + ' updated to v' + target)
+        # GH #1025: an update to a release that reads the link keys makes the link.
+        _notify_remote_assist(ctx, plog)
         slot.update({'running': False, 'complete': True, 'error': False})
     except Exception as exc:
         plog('ERROR: ' + str(exc))
@@ -7261,7 +7477,16 @@ def revocation_tick(ctx, log):
     projects = compose_projects_present(ctx)
     for inst in wanted:
         if instance_is_built(ctx, inst, projects):
-            atlas_renewal.refresh_revocations(ctx, inst, instance_paths(ctx, inst)['dir'], log)
+            dirpath = instance_paths(ctx, inst)['dir']
+            # First, so a box that moved off root heals at console start (the
+            # first tick is 30 seconds in). Not while an update, deploy,
+            # removal or root-era move owns the containers.
+            if not (_rehome_running
+                    or removal_refusal(inst, job_state(KEY).get('running'))):
+                atlas_renewal.converge(
+                    ctx, inst, dirpath, write_env_value,
+                    lambda action, inst=inst: _compose(ctx, action, timeout=300, inst=inst), log)
+            atlas_renewal.refresh_revocations(ctx, inst, dirpath, log)
 
 
 _revocation_loop_started = False
@@ -7585,6 +7810,9 @@ def remove_instance(ctx, inst, plog=None):
     except Exception as exc:
         errs.append(f'{label}: Caddy could not be reloaded: {exc}')
 
+    # GH #1025: this deployment's Remote Assist tenant goes with it.
+    _notify_remote_assist(ctx, note)
+
     return steps, errs
 
 
@@ -7611,6 +7839,13 @@ def uninstall(ctx, job, params):
     are busy must not leave four others installed, and an uninstall that
     half-worked is not a thing to report as done.
     """
+    # ⚠️ This removes every deployment. A caller that names one meant only that
+    # one, and answering by destroying the others is not recoverable (ops #1033
+    # item 8): a device CA that is gone means a factory reset in person.
+    if (params or {}).get('slug'):
+        return {'success': False,
+                'error': 'Nothing was removed. This removes every ATLAS on this box, and the request named one '
+                         'deployment. Use Remove on that deployment (/api/atlas/instances/<name>/remove).'}
     steps, errs = [], []
 
     found = load_instances(ctx)
@@ -7673,7 +7908,12 @@ def uninstall(ctx, job, params):
     # *here* — the point is to leave nothing — where in `remove_instance` it
     # would have taken a running agency's database password.
     s_now = ctx['load_settings']()
-    for key in [k for k in list(s_now) if k.startswith(f'{KEY}_')]:
+    # ⚠️ Except the Remote Assist link record (GH #1025 / ops #2036): its name starts with
+    # `atlas_` too. The console's link run, below, reads it to learn which Remote Assist
+    # tenants are ours to take out, then drops it. Cleared here first, the tenant and its
+    # shared secret stayed in Remote Assist for good (found on a Rocky 9 box).
+    for key in [k for k in list(s_now) if k.startswith(f'{KEY}_')
+                and k != atlas_remote_assist.SECRETS_KEY]:
         s_now.pop(key, None)
     s_now[f'{KEY}_enabled'] = False
     ctx['save_settings'](s_now)
@@ -7687,6 +7927,9 @@ def uninstall(ctx, job, params):
     except Exception as exc:
         steps.append('Generated settings cleared; Caddy could not be '
                      f'regenerated ({exc}) — on the Caddy page, click Save & Reload Caddy')
+
+    # GH #1025: with no ATLAS left, its Remote Assist tenants go too.
+    _notify_remote_assist(ctx, steps.append)
 
     return {'success': True, 'steps': steps}
 
@@ -8625,6 +8868,12 @@ def register(ctx):
         # ops #1151: called by the console after it saves the Authentik proxy
         # providers (that save takes the signing key off), and at boot.
         'converge_signed_identity': converge_signed_identity,
+        # GH #1025: called by the console's Remote Assist link (app.py,
+        # _atlas_remote_assist_converge) to read and write the deployments' link keys.
+        'built_instances': built_instances,
+        'remote_assist_link_state': remote_assist_link_state,
+        'set_remote_assist_link': set_remote_assist_link,
+        'clear_remote_assist_link': clear_remote_assist_link,
         # ops #1151: called by the console's Rollback before the checkout.
         'before_console_rollback': before_console_rollback,
         # ops #2007: console start arms or disarms the device-listener secret; Rollback

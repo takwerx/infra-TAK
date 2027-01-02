@@ -105,7 +105,7 @@
 <div class="section-title" style="margin-top:20px">Controls</div>
 <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:16px 20px;margin-bottom:24px">
 <div class="controls" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-{% if ak.running %}<button class="control-btn" onclick="akControl('restart')">↻ Restart</button><button class="control-btn" onclick="reconfigureAk()">🔄 Update config</button><button class="control-btn btn-update" id="ak-update-btn" onclick="akUpdate()"{% if ak_version_info and ak_version_info.update_available %} style="border-color:var(--cyan);box-shadow:0 0 0 1px var(--cyan)"{% endif %}>⬆ Update{% if ak_version_info and ak_version_info.update_available %} <span style="color:var(--cyan)" title="Update to v{{ ak_version_info.latest }}{% if ak_version_info.channel == 'dev' %} (dev channel){% else %} (fleet-vetted){% endif %}{% if ak_version_info.upgrade_step %} — step 1 of 2: Authentik cannot skip a release family, so Update again afterwards for v{{ ak_version_info.final_target }}{% endif %}">●</span>{% endif %}</button><button class="control-btn" onclick="fixAkLdapToken(this)" title="Re-read the LDAP outpost token from Authentik and recreate the LDAP container. Use when the outpost logs 403 Token invalid/expired.">🔑 Fix LDAP token</button><button class="control-btn btn-stop" onclick="akControl('stop')">■ Stop</button><button class="control-btn btn-remove" onclick="document.getElementById('ak-uninstall-modal').classList.add('open')">🗑 Remove</button>{% else %}<button class="control-btn btn-start" onclick="akControl('start')">▶ Start</button><button class="control-btn" onclick="reconfigureAk()">🔄 Update config</button><button class="control-btn btn-update" id="ak-update-btn" onclick="akUpdate()"{% if ak_version_info and ak_version_info.update_available %} style="border-color:var(--cyan);box-shadow:0 0 0 1px var(--cyan)"{% endif %}>⬆ Update{% if ak_version_info and ak_version_info.update_available %} <span style="color:var(--cyan)" title="Update to v{{ ak_version_info.latest }}{% if ak_version_info.channel == 'dev' %} (dev channel){% else %} (fleet-vetted){% endif %}{% if ak_version_info.upgrade_step %} — step 1 of 2: Authentik cannot skip a release family, so Update again afterwards for v{{ ak_version_info.final_target }}{% endif %}">●</span>{% endif %}</button><button class="control-btn" onclick="fixAkLdapToken(this)" title="Re-read the LDAP outpost token from Authentik and recreate the LDAP container. Use when the outpost logs 403 Token invalid/expired.">🔑 Fix LDAP token</button><button class="control-btn btn-remove" onclick="document.getElementById('ak-uninstall-modal').classList.add('open')">🗑 Remove</button>{% endif %}
+{% if ak.running %}<button class="control-btn" onclick="akControl('restart')">↻ Restart</button><button class="control-btn" onclick="reconfigureAk()">🔄 Update config</button><button class="control-btn btn-update" id="ak-update-btn" onclick="akUpdate()"{% if ak_version_info and ak_version_info.update_available %} style="border-color:var(--cyan);box-shadow:0 0 0 1px var(--cyan)"{% endif %}>⬆ Update{% if ak_version_info and ak_version_info.update_available %} <span style="color:var(--cyan)" title="Update to v{{ ak_version_info.latest }}{% if ak_version_info.channel == 'dev' %} (dev channel){% else %} (fleet-vetted){% endif %}{% if ak_version_info.upgrade_step %} — intermediate step: Authentik cannot skip a release family, so keep pressing Update until the server reaches v{{ ak_version_info.final_target }}{% endif %}">●</span>{% endif %}</button><button class="control-btn" onclick="fixAkLdapToken(this)" title="Re-read the LDAP outpost token from Authentik and recreate the LDAP container. Use when the outpost logs 403 Token invalid/expired.">🔑 Fix LDAP token</button><button class="control-btn btn-stop" onclick="akControl('stop')">■ Stop</button><button class="control-btn btn-remove" onclick="document.getElementById('ak-uninstall-modal').classList.add('open')">🗑 Remove</button>{% else %}<button class="control-btn btn-start" onclick="akControl('start')">▶ Start</button><button class="control-btn" onclick="reconfigureAk()">🔄 Update config</button><button class="control-btn btn-update" id="ak-update-btn" onclick="akUpdate()"{% if ak_version_info and ak_version_info.update_available %} style="border-color:var(--cyan);box-shadow:0 0 0 1px var(--cyan)"{% endif %}>⬆ Update{% if ak_version_info and ak_version_info.update_available %} <span style="color:var(--cyan)" title="Update to v{{ ak_version_info.latest }}{% if ak_version_info.channel == 'dev' %} (dev channel){% else %} (fleet-vetted){% endif %}{% if ak_version_info.upgrade_step %} — intermediate step: Authentik cannot skip a release family, so keep pressing Update until the server reaches v{{ ak_version_info.final_target }}{% endif %}">●</span>{% endif %}</button><button class="control-btn" onclick="fixAkLdapToken(this)" title="Re-read the LDAP outpost token from Authentik and recreate the LDAP container. Use when the outpost logs 403 Token invalid/expired.">🔑 Fix LDAP token</button><button class="control-btn btn-remove" onclick="document.getElementById('ak-uninstall-modal').classList.add('open')">🗑 Remove</button>{% endif %}
 </div>
 <div id="ak-update-status" style="display:none;margin-top:10px;font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-secondary)"></div>
 {% from '_module_result.html' import last_update_result %}{{ last_update_result('authentik') }}
@@ -113,10 +113,7 @@
 {% include '_hands_off_card.html' %}
 {% endif %}
 
-{% if deploying %}
-<div class="section-title">Deployment Log</div>
-<div class="deploy-log" id="deploy-log">Waiting for deployment to start...</div>
-{% elif deploy_error %}
+{% macro deploy_failed() %}
 <div class="section-title">Deployment Failed</div>
 <div style="background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.3);border-radius:12px;padding:24px;margin-bottom:24px;text-align:center">
 <div style="font-family:'JetBrains Mono',monospace;font-size:14px;color:var(--red);margin-bottom:16px">✗ Authentik deployment failed</div>
@@ -124,6 +121,12 @@
 <a href="/api/authentik/error-log" class="cert-btn cert-btn-secondary" style="text-decoration:none;display:inline-block">⬇ Download Error Log</a>
 {% endif %}
 </div>
+{% endmacro %}
+{% if deploying %}
+<div class="section-title">Deployment Log</div>
+<div class="deploy-log" id="deploy-log">Waiting for deployment to start...</div>
+{% elif deploy_error and ak.installed %}
+{{ deploy_failed() }}
 {% elif ak.installed and ak.running %}
 <div class="section-title">Access</div>
 <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:24px">
@@ -244,6 +247,8 @@
   <div class="deploy-log" id="deploy-log" data-authentik-url="{{ authentik_base_url }}">Waiting...</div>
 </div>
 {% else %}
+{# Nothing installed: the failure, and the form to deploy again (its target settings with it). #}
+{% if deploy_error %}{{ deploy_failed() }}{% endif %}
 <div class="section-title" data-collapse="about-authentik" data-collapsed="1">About Authentik</div>
 <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:24px">
 <div style="font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--text-secondary);line-height:1.8">
@@ -776,7 +781,7 @@ document.addEventListener('DOMContentLoaded', function(){
 async function akUpdate(){
     var btn=document.getElementById('ak-update-btn');
     var status=document.getElementById('ak-update-status');
-    if(!confirm('Pull the latest Authentik image and restart containers?{% if ak_version_info and ak_version_info.upgrade_step %}\n\nStep 1 of 2: this goes to v{{ ak_version_info.latest }} first. Authentik cannot skip a release family, so press Update again afterwards for v{{ ak_version_info.final_target }}.{% endif %}\n\nThis may take 2-5 minutes. The page will reload when done.'))return;
+    if(!confirm('Pull the latest Authentik image and restart containers?{% if ak_version_info and ak_version_info.upgrade_step %}\n\nIntermediate step: this goes to v{{ ak_version_info.latest }} first. Authentik cannot skip a release family, so press Update again afterwards until the server reaches v{{ ak_version_info.final_target }}.{% endif %}\n\nThis may take 2-5 minutes. The page will reload when done.'))return;
     btn.disabled=true;btn.innerHTML='<span style="display:inline-block;animation:uninstall-spin 1s linear infinite;font-size:14px">↻</span> Updating...';
     document.querySelectorAll('.control-btn').forEach(function(b){if(b!==btn){b.disabled=true;b.style.opacity='0.5'}});
     status.style.display='block';status.style.color='var(--text-secondary)';status.textContent='Pulling latest Authentik image and restarting… (may take 2–5 min)';
@@ -1320,8 +1325,11 @@ document.addEventListener('DOMContentLoaded', function() {
     if(!st||!st.ts){return '<span style="font-size:12px;color:var(--text-dim)">Never synced &mdash; waiting for the agency to push users (or hit Sync Now).</span>';}
     var bits=[(st.users_seen||0)+' users',(st.converged||0)+' converged'];
     if(st.unmapped){bits.push(st.unmapped+' unmapped&rarr;default');}
+    if(st.no_group){bits.push(st.no_group+' arrived without a group');}
+    if(st.left_group){bits.push(st.left_group+' no longer in a group');}
     if(st.pinned){bits.push(st.pinned+' pinned');}
     if(st.renamed){bits.push(st.renamed+' renamed');}
+    if(st.names_set){bits.push(st.names_set+' name(s) set');}
     if(st.removed){bits.push(st.removed+' channel(s) removed');}
     if(st.rename_skipped&&st.rename_skipped.length){bits.push(st.rename_skipped.length+' rename skipped');}
     bits.push((st.changed||0)+' changed last run');
@@ -1413,6 +1421,9 @@ document.addEventListener('DOMContentLoaded', function() {
         +'<select class="form-input" id="idpb-field-'+escAttr(slug)+'" style="width:auto;min-width:200px">'+fieldOptions(b.username_field)+'</select>'
         +'<label style="font-size:12px;color:var(--text-dim);margin:0">Default template (unmapped groups):</label>'
         +'<select class="form-input" id="idpb-default-'+escAttr(slug)+'" style="width:auto;min-width:150px">'+tplOptions(b.agency_suffix,b.default_template,'- none -')+'</select>'
+        +'<label style="font-size:12px;color:var(--text-dim);margin:0">Template for users with no group:</label>'
+        +'<select class="form-input" id="idpb-nogroup-'+escAttr(slug)+'" style="width:auto;min-width:150px" title="Adds the channels of this template one time to each synced user who has no group and no template.">'+tplOptions(b.agency_suffix,b.no_group_template,'- off -')+'</select>'
+        +'<label style="font-size:12px;color:var(--text-dim);margin:0;display:flex;align-items:center;gap:4px" title="Sets the name of each synced user to Last, First. TAK Portal callsigns made from the name can change. If you added your own name mapping in Authentik, remove it. If you turn this off, changed names stay until the agency sends those users again."><input type="checkbox" id="idpb-lastfirst-'+escAttr(slug)+'"'+(b.name_last_first?' checked':'')+'> Show names as Last, First</label>'
         +'<button class="btn-primary" data-idpb-act="save" data-idpb-slug="'+escAttr(slug)+'">Save Mapping</button>'
         +'</div></div>';
     });
@@ -1569,7 +1580,9 @@ document.addEventListener('DOMContentLoaded', function() {
     });
     var defEl=document.getElementById('idpb-default-'+slug);
     var fldEl=document.getElementById('idpb-field-'+slug);
-    fetch('/api/authentik/idp-bridge/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:slug,map:map,default_template:defEl?defEl.value:'',username_field:fldEl?fldEl.value:''})})
+    var ngEl=document.getElementById('idpb-nogroup-'+slug);
+    var lfEl=document.getElementById('idpb-lastfirst-'+slug);
+    fetch('/api/authentik/idp-bridge/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slug:slug,map:map,default_template:defEl?defEl.value:'',no_group_template:ngEl?ngEl.value:'',username_field:fldEl?fldEl.value:'',name_last_first:!!(lfEl&&lfEl.checked)})})
       .then(function(r){return r.json();}).then(function(d){
         if(d.ok){_idpbToast('Mapping saved - syncing now.','success');dirty=false;setTimeout(function(){load(true);},2500);}
         else{_idpbToast(d.error||'Failed','error');}

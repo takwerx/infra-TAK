@@ -31,12 +31,15 @@ import ast
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 APP = (REPO / 'app.py').read_text(encoding='utf-8')
 _FUNCS = {'_cloudtak_build_failure_hint', '_cloudtak_plugin_owning_route',
-          '_cloudtak_lint_files_from_plugins', '_cloudtak_web_dir', '_cloudtak_plugins_dir'}
+          '_cloudtak_lint_files_from_plugins', '_cloudtak_web_dir', '_cloudtak_plugins_dir',
+          # ops #2415: the Replay v1 steps (absent on dev; the hint then falls back to the old text)
+          '_cloudtak_replay_v1_steps', '_cloudtak_replay_marketplace_dir'}
 
 STEP_API = ('target api: failed to solve: process "/bin/sh -c npm run lint     && npm run build" '
             'did not complete successfully: exit code: 1')
@@ -67,7 +70,12 @@ def _hint(plugins=()):
     if '_cloudtak_lint_files_from_plugins' not in found:
         parts.append('def _cloudtak_lint_files_from_plugins(lint_files, cloudtak_dir):\n'
                      '    raise AssertionError("_cloudtak_lint_files_from_plugins is missing")\n')
-    ns ={'re': re, 'os': os, 'subprocess': subprocess, 'CLOUDTAK_PLUGINS': list(plugins),
+    v1re = next((ast.get_source_segment(APP, n) for n in tree.body
+                 if isinstance(n, ast.Assign) and any(getattr(t, 'id', None) == '_CT_REPLAY_V1_FILE_RE'
+                                                      for t in n.targets)), None)
+    if v1re:
+        parts.insert(0, v1re)
+    ns ={'re': re, 'os': os, 'shlex': shlex, 'subprocess': subprocess, 'CLOUDTAK_PLUGINS': list(plugins),
          # ops #1532: the prefix of the step line; the footer reads it too
          '_CT_PLUGIN_STEP_PREFIX': 'To update:'}
     exec(compile('\n\n'.join(parts), 'app.py', 'exec'), ns)
@@ -107,9 +115,11 @@ def test_replay_lint_failure_names_the_plugin_and_the_way_out(tmp_path):
     out = _text(_tree(tmp_path))
     assert 'Likely cause: the CloudTAK lint check (OXLint) failed.' in out
     assert 'These 4 files are not part of CloudTAK: a plugin added them (plugin: replay).' in out, out
-    # ops #1532: the step names the plugin; "update that plugin" is no way out for Replay
-    assert 'To update: open TAK Portal \u2192 CloudTAK Marketplace, uninstall replay, then press Update again.' in out, out
-    assert 'Install it again when its author supports this CloudTAK version.' in out
+    # ops #2415: for Replay v1 the Marketplace uninstall fails (lint) and deletes the copy; the
+    # way out is Replay's own install.sh --remove --no-build, CloudTAK Update, then Marketplace Update
+    assert 'To update: do these 3 steps in order.' in out, out
+    assert '--remove --no-build' in out, out
+    assert 'uninstall replay, then press Update again' not in out
     assert 'update that plugin, or uninstall it' not in out
     assert 'search-containment' not in out
 
@@ -126,8 +136,9 @@ def test_a_plugin_file_with_no_matching_folder_is_still_called_a_plugin_file(tmp
     out = _text(_tree(tmp_path, plugin_dirs=()))
     assert 'These 4 files are not part of CloudTAK: a plugin added them.' in out, out
     assert '(plugin:' not in out
-    assert 'uninstall the plugin that added these files, then press Update again.' in out, out
-    assert 'CloudTAK Marketplace' in out
+    # the four files are Replay v1's, so the file names alone give the Replay steps (ops #2415)
+    assert 'To update: do these 3 steps in order.' in out and '--remove --no-build' in out, out
+    assert 'uninstall the plugin that added these files' not in out
 
 
 def test_two_plugins_are_both_named(tmp_path):
@@ -139,7 +150,9 @@ def test_two_plugins_are_both_named(tmp_path):
              '#58 Found 0 warnings and 2 errors.', STEP_API]
     out = '\n'.join(_hint()['_cloudtak_build_failure_hint'](lines, str(ct)))
     assert 'These 2 files are not part of CloudTAK: a plugin added them (plugins: replay, livewx-radar).' in out, out
-    assert 'uninstall replay, livewx-radar, then press Update again.' in out, out
+    # replay gets the v1 steps (ops #2415); the other plugin keeps the Marketplace uninstall
+    assert 'To update: do these 3 steps in order.' in out and '--remove --no-build' in out, out
+    assert 'Also uninstall livewx-radar in the Marketplace before step 2.' in out, out
 
 
 def test_an_infra_tak_plugin_points_to_the_cloudtak_page(tmp_path):

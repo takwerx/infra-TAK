@@ -20,7 +20,10 @@ The 4.0 tag carried jsonata 2.0.5 (CVE-2026-77413/14/15), multer 1.4.5-lts.1 and
 ws 7.5.10 (CVE-2026-48779). 4.1.16-22 is Node-RED 4.1.16 on Node 22.23.3;
 4.1.17-22 (2026-10-21) moved to Node 22.23.4, Node's October 2026 security release;
 4.1.18-22 (2026-11-17) moved to Node 22.23.5, Node's November 2026 security release, and is a
-Node-RED hardening release (ops #935).
+Node-RED hardening release (ops #935). 4.1.19-22 (2026-12-16) moved to Node 22.24.0, Node's
+December 2026 security release, and is a second hardening release; 4.1.20-22 (2026-12-18) is on
+the same Node 22.24.0 and finishes that hardening (editor admin origin check, credential node
+type check, comms auth crash fix; ops #2351).
 """
 
 import pathlib
@@ -50,11 +53,32 @@ def test_pin_is_exact_and_past_the_advisories():
     # exact Node-RED version + Node major, never a moving tag like 4.1 or latest
     m = re.fullmatch(r'(\d+\.\d+\.\d+)-(\d+)', tag)
     assert m, tag
-    # 4.1.18-22 is the first 4.1.x-22 build on Node 22.23.5 (and the first with the editor
-    # comms session check, Projects path checks and package/SSH key name validation).
-    # ops #935: red on 4.1.17-22, which runs Node 22.23.4.
-    assert _v(m.group(1)) >= (4, 1, 18)
+    # 4.1.19-22 is the first 4.1.x-22 build on Node 22.24.0 (and the first with the comms origin
+    # check, no admin CORS, login rate limits and owner-only runtime files). 4.1.20-22 adds the
+    # editor admin origin check, the credential node-type check and the comms auth crash fix,
+    # which 4.1.19 alone leaves open. 4.1.18-22 was the first on Node 22.23.5 (ops #935).
+    # ops #2351: red on 4.1.18-22 (Node 22.23.5, below the December fix, so a box on it is
+    # flagged "Security update pending" and nothing in Update could clear it) and on 4.1.19-22.
+    assert _v(m.group(1)) >= (4, 1, 20)
     assert int(m.group(2)) >= 22
+
+
+def test_pin_cannot_go_back_to_a_node_below_the_newest_node_security_fix():
+    # ops #2351 guard. The `-22` tag carries a Node 22.x we cannot read from the tag, so tie
+    # the pin to the security table: while NODERED_IMAGE is below 4.1.19-22 the Dec 9 entry may
+    # list Node-RED as upstream_pending (no rebuilt tag yet), and once the pin is at or above it
+    # the key must be gone. A pin moved back to 4.1.18-22 with the key removed (or the key kept
+    # with the pin at 4.1.19) makes one of the two halves fail.
+    m = re.fullmatch(r'(\d+\.\d+\.\d+)-(\d+)', _pin().split(':')[1])
+    ver = _v(m.group(1))
+    block = APP[APP.index('NODE_SECURITY_RELEASES = ('):]
+    block = block[:block.index('\n)\n')]
+    dec = block[block.index("'CVE-2026-143941'"):]
+    pending = re.search(r"'upstream_pending': \(([^)]*)\)", dec).group(1)
+    if ver >= (4, 1, 19):
+        assert "'nodered'" not in pending, pending
+    else:
+        assert "'nodered'" in pending, pending
 
 
 def test_no_compose_template_hardcodes_a_node_red_tag():

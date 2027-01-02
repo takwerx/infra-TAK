@@ -320,6 +320,8 @@ def _fedhub_ns(tmp_path):
     _load(ns, ['_is_ca_private_material', '_ca_key_stem', '_ca_file_stem', '_ca_names_from_listing',
                '_ca_private_names_only', '_fedhub_ca_lockdown'],
           globs=['_CA_CERT_EXTS', '_CA_KEYSTORE_EXTS', '_CA_NAME_LEFTOVER_RE'])
+    from _fedhub_ns import load_fedhub_tree_helpers   # ops #2610: the step helpers of the hub functions
+    load_fedhub_tree_helpers(ns)
     return ns, ran
 
 

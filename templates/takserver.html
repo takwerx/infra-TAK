@@ -117,7 +117,7 @@ body{display:flex;flex-direction:row;min-height:100vh}
 <div id="tak-tested-row" data-state="{{ tak_tested.state }}" style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:12px 20px;margin:-12px 0 24px;font-family:'JetBrains Mono',monospace;font-size:12px;line-height:1.6;color:var(--text-secondary)">
 <div><strong style="color:var(--text-primary)">Latest we tested:</strong> {{ tak_tested.tested }}{% if tak_tested.tested_date %} <span style="color:var(--text-dim)">(tested {{ tak_tested.tested_date }}: fresh install and update both passed)</span>{% endif %}</div>
 {% if tak_tested.state == 'behind' %}
-<div style="color:var(--yellow,#eab308)">This server runs {{ tak_version }}, which is older. Download {{ tak_tested.tested }} from tak.gov, upload it in the update section below, then click Update TAK Server.</div>
+<div style="color:var(--yellow,#eab308)">This server runs {{ tak_version }}, which is older. {% if tak_tested.security %}The newer build fixes security problems. {% endif %}Download {{ tak_tested.tested }} from tak.gov, upload it in the update section below, then click Update TAK Server.</div>
 {% elif tak_tested.state == 'current' %}
 <div style="color:var(--green)">This server runs the version we tested.</div>
 {% elif tak_tested.state == 'newer' %}
@@ -276,6 +276,7 @@ function reRowsHtml(users){
 </div>
 {% endif %}
 
+{% include '_links_panel.html' %}
 {% if deploying or deploy_done or deploy_error %}
 <div class="section-title">Deployment Log</div>
 <div id="deploy-log" style="background:#0c0f1a;border:1px solid var(--border);border-radius:12px;padding:20px;font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-secondary);max-height:500px;overflow-y:auto;line-height:1.7;white-space:pre-wrap">Reconnecting to deployment log...</div>
@@ -405,6 +406,7 @@ function takPurgeFailed(){
 <a href="{{ authentik_base_url }}" target="_blank" class="cert-btn cert-btn-secondary" style="text-decoration:none;white-space:nowrap;font-size:12px;padding:8px 14px">🔐 Authentik{% if not settings.get('fqdn') %} :9090{% endif %}</a>
 </div>
 <div style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);margin-top:12px">8446 login: <span style="color:var(--cyan)">webadmin</span> · <button type="button" onclick="showWebadminPassword()" id="webadmin-pw-btn" style="background:none;border:1px solid var(--border);color:var(--cyan);padding:2px 10px;border-radius:4px;font-family:'JetBrains Mono',monospace;font-size:11px;cursor:pointer">🔑 Show Password</button> <span id="webadmin-pw-display" style="color:var(--green);user-select:all;display:none"></span></div>
+<div id="webtak-expired-hint" style="font-size:12px;color:var(--text-dim);margin-top:8px;line-height:1.5"><strong>WebTAK turned red and stays red?</strong> TAK Server's web login ends after about 2 hours. Reload the WebTAK page and sign in again.</div>
 </div>
 <div class="section-title">Services</div>
 <div id="services-panel" style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:24px">
@@ -471,7 +473,7 @@ function takPurgeFailed(){
 <span id="tak-update-toggle-icon" style="font-size:18px;color:var(--text-dim);transition:transform 0.2s ease{% if upgrading or upgrade_done or upgrade_error %};transform:rotate(180deg){% endif %}">&#9662;</span>
 </div>
 <div id="tak-update-body" style="display:{{ 'block' if upgrading or upgrade_done or upgrade_error else 'none' }};padding:0 24px 24px 24px;border-top:1px solid var(--border)">
-{% if two_server_mode %}<p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:16px;padding-top:16px"><span style="color:var(--cyan);font-weight:600">Two-server mode detected.</span> Upload <strong>both</strong> the <span style="font-family:'JetBrains Mono',monospace;color:var(--cyan)">takserver-core</span> and <span style="font-family:'JetBrains Mono',monospace;color:var(--cyan)">takserver-database</span> {{ '.deb' if 'ubuntu' in settings.get('os_type','') else '.noarch.rpm' }} packages from tak.gov. The update will upgrade the core on this host first, then the database on Server One ({{ s1_host }}) via SSH.</p>
+{% if two_server_mode %}<p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:16px;padding-top:16px"><span style="color:var(--cyan);font-weight:600">Two-server mode detected.</span> Upload <strong>both</strong> the <span style="font-family:'JetBrains Mono',monospace;color:var(--cyan)">takserver-core</span> and <span style="font-family:'JetBrains Mono',monospace;color:var(--cyan)">takserver-database</span> packages from tak.gov. The core package is a {{ '.deb' if 'ubuntu' in settings.get('os_type','') else '.noarch.rpm' }}. The database package must match the operating system of Server One: .deb for Ubuntu, .rpm for Rocky. The update will upgrade the core on this host first, then the database on Server One ({{ s1_host }}) via SSH.</p>
 {% elif tak_is_container %}<p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:16px;padding-top:16px">To upgrade to a newer release, download the new <span style="font-family:'JetBrains Mono',monospace;color:var(--cyan)">takserver-docker-X.X-RELEASE-XX.zip</span> from tak.gov, upload it below, then click Update. This rebuilds the TAK Server container image from the new bundle and restarts it &mdash; your <strong>database and certificates are preserved</strong>.</p>
 {% elif 'ubuntu' in settings.get('os_type', '') %}<p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:16px;padding-top:16px">To upgrade to a newer release, download the new <span style="font-family:'JetBrains Mono',monospace;color:var(--cyan)">takserver_X.X_all.deb</span> from tak.gov, upload it below, then click Update. This runs <span style="font-family:'JetBrains Mono',monospace;font-size:12px">apt install ./package.deb</span> and restarts TAK Server.</p>
 {% else %}<p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:16px;padding-top:16px">To upgrade to a newer release, download the new <span style="font-family:'JetBrains Mono',monospace;color:var(--cyan)">takserver-X.X-RELEASE-XX.noarch.rpm</span> from tak.gov, upload it below, then click Update. This runs <span style="font-family:'JetBrains Mono',monospace;font-size:12px">dnf install ./package.rpm</span> and restarts TAK Server &mdash; your <strong>database is preserved</strong>.</p>
@@ -592,7 +594,7 @@ window.takDbRefreshStart=function(){
 {% endif %}{% endif %}
 <div class="upload-area" id="upgrade-upload-area" style="padding:24px;margin-bottom:16px" {% if not two_server_mode %}onclick="document.getElementById('upgrade-file-input').click()"{% endif %} ondrop="handleUpgradeDrop(event)" ondragover="event.preventDefault();this.classList.add('dragover')" ondragleave="event.preventDefault();this.classList.remove('dragover')">
 <input type="file" id="upgrade-file-input" style="display:none" accept="{{ '.zip' if tak_is_container else ('.deb' if 'ubuntu' in settings.get('os_type','') else '.rpm') }}" {% if two_server_mode %}multiple{% endif %} onchange="handleUpgradeFile(event)">
-<div id="upgrade-upload-text" style="color:var(--text-dim);font-size:13px">{% if two_server_mode %}<span style="color:var(--yellow)">Drag and drop</span> both <span style="font-family:'JetBrains Mono',monospace;color:var(--cyan)">takserver-core</span> and <span style="font-family:'JetBrains Mono',monospace;color:var(--cyan)">takserver-database</span> {{ '.deb' if 'ubuntu' in settings.get('os_type','') else '.noarch.rpm' }} here. Browse is disabled in split mode so only these two packages can be used.{% else %}Click or drop to select upgrade package ({{ '.zip' if tak_is_container else ('.deb' if 'ubuntu' in settings.get('os_type','') else '.rpm') }}){% endif %}</div>
+<div id="upgrade-upload-text" style="color:var(--text-dim);font-size:13px">{% if two_server_mode %}<span style="color:var(--yellow)">Drag and drop</span> both <span style="font-family:'JetBrains Mono',monospace;color:var(--cyan)">takserver-core</span> and <span style="font-family:'JetBrains Mono',monospace;color:var(--cyan)">takserver-database</span> (.deb or .rpm, to match Server One) here. Browse is disabled in split mode so only these two packages can be used.{% else %}Click or drop to select upgrade package ({{ '.zip' if tak_is_container else ('.deb' if 'ubuntu' in settings.get('os_type','') else '.rpm') }}){% endif %}</div>
 <div id="upgrade-filename" style="display:none;font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--cyan);margin-top:8px"></div>
 </div>
 <div id="upgrade-progress-area" style="margin-bottom:16px"></div>
@@ -866,18 +868,25 @@ window.takDbRefreshStart=function(){
 <div class="section-title">Deploy TAK Server</div>
 <div id="deploy-mode-first" style="margin-bottom:20px;padding:16px;background:rgba(6,182,212,0.06);border:1px solid var(--border);border-radius:10px">
 <div style="font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--text-dim);margin-bottom:12px;text-transform:uppercase;letter-spacing:1px;font-weight:600">1. Deployment mode</div>
+{% if settings.get('arch') == 'arm64' and tak_is_container %}
+{# ops #2947 (AJ, Dec 31): ARM64 has one choice, so show no choice. The hidden radio keeps value single_server for takserver.js and the deploy call. #}
+<div id="deploy-mode-arm-note" style="font-size:13px;color:var(--text-secondary);line-height:1.5"><input type="radio" name="deployment_mode" id="dep_mode_single" value="single_server" checked hidden> <strong>Single server.</strong> Upload the takserver-docker .zip from tak.gov.</div>
+{% else %}
 <div style="display:flex;gap:18px;flex-wrap:wrap;margin-bottom:8px">
 <label style="display:flex;align-items:center;gap:8px;color:var(--text-secondary);cursor:pointer"><input type="radio" name="deployment_mode" id="dep_mode_single" value="single_server" checked style="accent-color:var(--accent)"> One Server <span style="color:var(--text-dim);font-size:12px">{% if settings.get('arch') == 'arm64' %}(takserver-docker .zip — container){% else %}(single takserver .deb/.rpm){% endif %}</span></label>
+{% if not tak_is_container %}
 <label style="display:flex;align-items:center;gap:8px;color:var(--text-secondary);cursor:pointer"><input type="radio" name="deployment_mode" id="dep_mode_split" value="two_server" style="accent-color:var(--accent)"> Split Server <span style="color:var(--text-dim);font-size:12px">(takserver-database + takserver-core)</span></label>
 <label style="display:flex;align-items:center;gap:8px;color:var(--text-secondary);cursor:pointer"><input type="radio" name="deployment_mode" id="dep_mode_external_db" value="external_db" style="accent-color:var(--accent)"> External / Managed DB <span style="color:var(--text-dim);font-size:12px">(AWS RDS, Azure, Cloud SQL)</span></label>
+{% endif %}
 </div>
-<div id="deploy-mode-first-hint" style="font-size:12px;color:var(--text-dim)">Choose One Server for a standard install. Split Server uses separate DB and core packages. External / Managed DB points TAK Server at your cloud-hosted PostgreSQL.</div>
+<div id="deploy-mode-first-hint" style="font-size:12px;color:var(--text-dim)">Choose One Server for a standard install.{% if not tak_is_container %} Split Server uses separate DB and core packages. External / Managed DB points TAK Server at your cloud-hosted PostgreSQL.{% else %} This container install always uses its own local database, so Split Server and External / Managed DB are not offered.{% endif %}</div>
+{% endif %}
 </div>
 <div class="upload-area" id="upload-area" data-os-type="{{ settings.get('os_type', '') }}" data-arch="{{ settings.get('arch', '') }}" ondrop="handleDrop(event)" ondragover="handleDragOver(event)" ondragleave="handleDragLeave(event)" onclick="var i=document.getElementById('file-input');i.value='';i.click()">
 <div class="upload-icon">📦</div><div class="upload-text">Drop your TAK Server files here</div>
 <div class="upload-hint" style="margin-bottom:6px"><span style="color:var(--text-dim);font-size:12px">Slow upload? Use the backdoor — open <strong>https://{{ settings.get('server_ip', 'SERVER_IP') }}:5001</strong> and upload from the TAK Server page there (skips proxy, no timeout).</span></div>
 <div class="upload-hint" id="upload-requirements-hint">
-<span style="color:var(--text-dim);font-size:12px">{% if settings.get('arch') == 'arm64' %}One server: takserver-docker .zip (container build — no native arm package) + optional .key.{% else %}One server: takserver .deb/.rpm + optional .pol and .key — Split server: takserver-core and takserver-database.{% endif %}</span>
+<span style="color:var(--text-dim);font-size:12px">{% if settings.get('arch') == 'arm64' %}Single server. Upload the takserver-docker .zip from tak.gov. Optional: .key.{% else %}One server: takserver .deb/.rpm + optional .pol and .key — Split server: takserver-core and takserver-database.{% endif %}</span>
 </div>
 <input type="file" id="file-input" style="display:none" multiple {% if settings.get('arch') == 'arm64' %}accept=".zip,.key"{% elif 'ubuntu' in settings.get('os_type', '') %}accept=".deb,.key,.pol"{% elif 'rocky' in settings.get('os_type', '') or 'rhel' in settings.get('os_type', '') %}accept=".rpm,.key"{% else %}accept=".deb,.rpm,.key,.pol"{% endif %} onchange="handleFileSelect(event)">
 </div>
@@ -1021,7 +1030,7 @@ function loadSnapshots(fromBtn){
         +'<td style="padding:6px 8px;font-size:11px;color:var(--text-dim)">'+escapeHtml(( s.taken_at||'' ).replace('T',' ').replace('Z',''))+'</td>'
         +'<td style="padding:6px 8px;font-size:11px;color:'+srcColor+'">'+escapeHtml(src)+'</td>'
         +'<td style="padding:6px 8px;font-size:11px;color:var(--text-dim)">'+escapeHtml(s.tak_version||'?')+'</td>'
-        +'<td style="padding:6px 8px;font-size:11px;color:var(--text-dim)">'+escapeHtml(s.size_mb||0)+' MB</td>'
+        +'<td style="padding:6px 8px;font-size:11px;color:var(--text-dim)">'+escapeHtml(s.size_mb||0)+' MB'+(s.db_dump===false?'<div style="color:var(--yellow);margin-top:2px" title="'+escapeHtml(s.db_dump_error||'The database dump was not captured.')+'">no database in this snapshot</div>':'')+'</td>'
         +'<td style="padding:6px 8px;white-space:nowrap">'
 +'<button onclick="restoreSnapshot('+jsArg(s.label)+')" style="padding:4px 10px;background:rgba(16,185,129,0.1);color:var(--green);border:1px solid rgba(16,185,129,0.4);border-radius:5px;font-size:11px;cursor:pointer;margin-right:4px">↩ Restore</button>'
 +'<button onclick="downloadSnapshot('+jsArg(s.label)+')" style="padding:4px 10px;background:rgba(6,182,212,0.08);color:var(--cyan);border:1px solid rgba(6,182,212,0.3);border-radius:5px;font-size:11px;cursor:pointer;margin-right:4px">⬇ Download</button>'

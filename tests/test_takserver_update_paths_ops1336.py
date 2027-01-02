@@ -113,7 +113,7 @@ def _load(names, extra=None, consts=()):
 # ── 1. one refusal for every branch ─────────────────────────────────────────────────────────
 
 def _route(tmp_path, files, installed, family='debian', container=False, deployment=None,
-           s1_major=None, preflight=None, resume=None):
+           s1_major=None, preflight=None, resume=None, s1_os=None, on_probe=None):
     for f in files:
         (tmp_path / f).write_bytes(b'x')
     started = []
@@ -130,7 +130,7 @@ def _route(tmp_path, files, installed, family='debian', container=False, deploym
          '_tak_release_key', '_tak_package_downgrade', '_tak_fmt_release',
          '_tak_cross_minor_downgrade_message', '_tak_core_db_mismatch_message',
          '_tak_split_db_already_on_target', '_tak_installed_core_release',
-         'takserver_update'],
+         '_tak_s1_db_package', 'takserver_update'],
         consts=('_TAK_VER_RE', '_TAK_RELEASE_RE', 'TAK_GATE_BLOCK_FROM'),
         extra={
             'threading': types.SimpleNamespace(Thread=FakeThread),
@@ -151,6 +151,10 @@ def _route(tmp_path, files, installed, family='debian', container=False, deploym
             '_tak58_container_resume_find': lambda: resume,
             '_tak_update_job': lambda label, fn, log, status: fn,
             'TAK_DOCKER_ROOT': str(tmp_path),
+            # ops #2940: the route asks Server One for its OS; same family as this host unless said
+            '_ssh_probe': lambda s1, cmd, timeout=15: (
+                (on_probe and on_probe(n['upgrade_status']),
+                 (True, s1_os or ('rocky rhel centos fedora' if family == 'rhel' else 'ubuntu debian')))[1]),
         })
     for w in ('run_takserver_upgrade', 'run_takserver_upgrade_rhel', 'run_takserver_upgrade_container',
               'run_takserver_upgrade_two_server', 'run_takserver_upgrade_two_server_rhel',
@@ -186,9 +190,25 @@ def test_rhel_two_server_refuses_a_cross_minor_package(tmp_path):
 
 
 def test_container_refuses_a_cross_minor_bundle(tmp_path):
-    resp, started = _route(tmp_path, ['takserver-docker-hardened-5.7-RELEASE-43.zip'],
+    resp, started = _route(tmp_path, ['takserver-docker-5.7-RELEASE-43.zip'],      # ops #2435: the standard 5.7 zip; the 5.7 hardened one has its own refusal
                            '5.8-RELEASE105', container=True)
     assert _refused(resp) and started == []
+
+
+def test_container_refuses_the_5_7_hardened_bundle_in_plain_words(tmp_path):
+    # ops #2435: its database image comes from Iron Bank, which refuses anonymous pulls.
+    resp, started = _route(tmp_path, ['takserver-docker-hardened-5.7-RELEASE-43.zip'],
+                           '5.7-RELEASE43', container=True)
+    assert started == []
+    body, code = resp
+    assert code == 400 and 'standard 5.7 zip' in body['error'] and '5.8 or later' in body['error']
+
+
+def test_container_still_updates_from_the_standard_5_7_bundle_next_to_a_5_7_hardened_one(tmp_path):
+    resp, started = _route(tmp_path, ['takserver-docker-hardened-5.7-RELEASE-43.zip',
+                                      'takserver-docker-5.7-RELEASE-43.zip'],
+                           '5.7-RELEASE43', container=True)
+    assert resp == {'success': True} and started == ['run_takserver_upgrade_container']
 
 
 def test_rhel_two_server_core_with_no_single_package_still_has_a_version_to_compare(tmp_path):
@@ -280,6 +300,7 @@ def _rhel_run(installed_after, dnf_rc=0, package='5.7-RELEASE43'):
             'subprocess': types.SimpleNamespace(run=_Run(handler)),
             'upgrade_log': log, 'upgrade_status': status,
             '_tak_snapshot': lambda label, ulog: (True, {'db_dump': True}),
+            '_tak_precheck_coreconfig': lambda *a, **k: True,     # ops #2776: the CoreConfig check has its own tests
             '_tak_downgrade_needs_dump': lambda name, snap: '',   # ops #1337 gate, not under test here
             'load_settings': lambda: {}, 'save_settings': lambda s: None,
             '_sanitize_coreconfig_name_entries': lambda: (False, ''),
@@ -320,7 +341,8 @@ def test_rhel_update_tolerates_a_non_zero_dnf_exit_when_rpm_confirms_the_package
 
 # ── 3. two-server update: backup first, database version checked ──────────────────────────────
 
-def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None):
+def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None, s1_ext=None,
+               sent=None, schema_out=''):
     events, log = [], []
     status = {'running': True, 'complete': False, 'error': False}
     real = os.path.exists
@@ -337,7 +359,11 @@ def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None):
             return '5.8-RELEASE105'
         return ''
 
-    def ssh(cfg, cmd, timeout=15):
+    def ssh(cfg, cmd, timeout=15, stdin_data=None):
+        if sent is not None:
+            sent.append(cmd)
+        if 'SchemaManager.jar' in cmd:
+            return True, schema_out
         if 'takserver-database' in cmd and ('dpkg-query' in cmd or 'rpm -q' in cmd):
             events.append('db-version-read')
             return True, db_installed
@@ -351,7 +377,8 @@ def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None):
 
     n = _load(
         ['_tak_release_key', '_tak_fmt_release', '_tak_remote_db_pkg_matches', '_tak_rpm_installed_matches',
-         '_s1_db_apt_install_cmd', '_tak_stop_and_wait', '_tak_start_for_update', fn],
+         '_s1_db_apt_install_cmd', '_tak_stop_and_wait', '_tak_start_for_update',
+         '_tak_s1_db_install', '_tak_s1_schema_step', '_schema_manager_upgrade_sh', fn],
         consts=('_TAK_RELEASE_RE',),
         extra={
             'subprocess': types.SimpleNamespace(run=_Run(handler), TimeoutExpired=TimeoutError),
@@ -364,6 +391,7 @@ def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None):
             '_tak_upgrade_apt_install': lambda *a, **k: 0,
             '_tak_systemctl': lambda a: 'systemctl %s takserver' % a,
             '_tak_snapshot': lambda label, ulog: (True, {'db_dump': True}),
+            '_tak_precheck_coreconfig': lambda *a, **k: True,     # ops #2776: the CoreConfig check has its own tests
             '_tak_downgrade_needs_dump': lambda name, snap: '',   # ops #1337 gate, not under test here
             'load_settings': lambda: {}, 'save_settings': lambda s: None,
             '_read_priv': lambda p: '', '_read_coreconfig': lambda: '', '_write_priv': lambda *a, **k: None,
@@ -388,12 +416,13 @@ def _split_run(fn, backup_ok=True, db_installed='5.8-RELEASE105', tak_cfg=None):
     n['time'].sleep = lambda s: None
     cfg = tak_cfg or {'database': {'port': 5432, 'password': ''}}
     getattr_fn = n[fn]
-    if fn.endswith('_rhel'):
-        getattr_fn('/tmp/takserver-core-5.8-RELEASE105.noarch.rpm',
-                   '/tmp/takserver-database-5.8-RELEASE105.noarch.rpm', {'host': 'db1'}, cfg)
-    else:
-        getattr_fn('/tmp/takserver-core_5.8-RELEASE105_all.deb',
-                   '/tmp/takserver-database_5.8-RELEASE105_all.deb', {'host': 'db1'}, cfg)
+    rhel = fn.endswith('_rhel')
+    core = ('/tmp/takserver-core-5.8-RELEASE105.noarch.rpm' if rhel
+            else '/tmp/takserver-core_5.8-RELEASE105_all.deb')
+    # ops #2940: Server One's package type can differ from this host's
+    db = ('/tmp/takserver-database-5.8-RELEASE105.noarch.rpm' if (s1_ext or ('.rpm' if rhel else '.deb')) == '.rpm'
+          else '/tmp/takserver-database_5.8-RELEASE105_all.deb')
+    getattr_fn(core, db, {'host': 'db1'}, cfg)
     return events, status, '\n'.join(log)
 
 

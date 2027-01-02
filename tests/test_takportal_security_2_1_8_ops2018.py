@@ -146,11 +146,18 @@ def test_a_portal_still_on_node_26_13_1_gets_the_red_card_flag_and_26_15_0_clear
     on_271 = {'takportal': {'tak-portal': 'v26.13.1', 'tak-portal-worker': 'v26.13.1'}}
     gaps = n['_node_security_gaps'](on_271)
     assert sorted(gaps) == ['takportal']
+    # ops #2377: 26.13.1 is below 26.15.1 too (CVE-2026-143945)
     assert n['_node_card_flag'](gaps['takportal']) == (
-        'Security update: Node.js on this module is out of date (v26.13.1, CVE-2026-143941). '
-        'Press Update.')
+        'Security update: Node.js on this module is out of date (v26.13.1, CVE-2026-143941, '
+        'CVE-2026-143945). Press Update.')
+    # ops #2377: 2.1.8 (Node 26.15.0) is flagged for the JSON.parse flaw; 2.1.11 (Node 26.15.1) clears it
     on_218 = {'takportal': {'tak-portal': 'v26.15.0', 'tak-portal-worker': 'v26.15.0'}}
-    assert n['_node_security_gaps'](on_218) == {}
+    gaps = n['_node_security_gaps'](on_218)
+    assert n['_node_card_flag'](gaps['takportal']) == (
+        'Security update: Node.js on this module is out of date (v26.15.0, CVE-2026-143945). '
+        'Press Update.')
+    on_2111 = {'takportal': {'tak-portal': 'v26.15.1', 'tak-portal-worker': 'v26.15.1'}}
+    assert n['_node_security_gaps'](on_2111) == {}
 
 
 def test_the_mail_for_a_portal_on_node_26_13_1_names_the_node_release_once():
@@ -161,9 +168,13 @@ def test_the_mail_for_a_portal_on_node_26_13_1_names_the_node_release_once():
     assert subj == SUBJECT
     assert body.count('  • Node.js inside TAK Portal is out of date') == 1
     assert 'TAK Portal is running Node.js v26.13.1. Newer Node.js fixes CVE-2026-143941' in body
-    assert saved[-1] == {'node:takportal': 'node-CVE-2026-143941'}
+    # ops #2377: the identity names the JSON.parse release too, so the box is mailed once for both
+    assert saved[-1] == {'node:takportal': 'node-CVE-2026-143941+CVE-2026-143945'}
 
 
-def test_node_red_and_print_stay_pending_so_their_updates_never_promise_a_fix_they_cannot_give():
-    dec = node_t._ns({})['NODE_SECURITY_RELEASES'][-1]
-    assert dec['upstream_pending'] == ('nodered', 'cloudtak-print')
+def test_only_print_stays_pending_so_its_update_never_promises_a_fix_it_cannot_give():
+    # ops #2351: Node-RED 4.1.20-22 ships Node 22.24.0, so `nodered` left upstream_pending.
+    # CloudTAK print still has no rebuilt image.
+    # ops #2377: pick the 2026-12-09 entry by id; a later entry (CVE-2026-143945) follows it
+    dec = [r for r in node_t._ns({})['NODE_SECURITY_RELEASES'] if r['id'] == 'CVE-2026-143941'][0]
+    assert dec['upstream_pending'] == ('cloudtak-print',)

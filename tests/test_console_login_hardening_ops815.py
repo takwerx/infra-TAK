@@ -124,6 +124,7 @@ def console(tmp_path):
     app.secret_key = 'test'
     ns = {
         '__name__': 'ops815',
+        '_portal_landing_redirect': lambda: None,   # ops #2556: the user portal is off here
         'os': os, 'json': json, 're': re, 'urllib': urllib, 'ipaddress': ipaddress,
         'hmac': hmac, 'hashlib': hashlib, 'secrets': secrets,
         'threading': threading, 'defaultdict': defaultdict, 'deque': deque,

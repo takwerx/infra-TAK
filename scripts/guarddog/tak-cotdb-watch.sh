@@ -1,4 +1,8 @@
 #!/bin/bash
+# ops #2276: maintenance mode. The operator set an end time in the console (epoch seconds in
+# /var/lib/takguard/maintenance). Change nothing until it passes. Same rules as gd_maintenance in the lib.
+_gd_mt="$(head -c 12 /var/lib/takguard/maintenance 2>/dev/null | tr -cd '0-9')"
+[ -n "$_gd_mt" ] && [ "${#_gd_mt}" -le 10 ] && [ "$(date +%s)" -lt "$_gd_mt" ] 2>/dev/null && [ "$_gd_mt" -le $(( $(date +%s) + 262800 )) ] && exit 0
 # Guard Dog: CoT / TAK Server database size monitor.
 # Alerts when the CoT database grows too large. Retention deletes rows but PostgreSQL
 # does not free disk until VACUUM runs; large row counts (e.g. 44M rows) can mean
@@ -36,6 +40,7 @@ RETENTION_STALE_FACTOR=2   # oldest row older than N x the configured TTL
 FS_ALERT_FILE="/var/lib/takguard/cotdb_alert_sent.freespace"
 RET_ALERT_FILE="/var/lib/takguard/cotdb_alert_sent.retention"
 NOTTL_ALERT_FILE="/var/lib/takguard/cotdb_alert_sent.nottl"
+CRIT_ALERT_FILE="/var/lib/takguard/cotdb_alert_sent.critical"
 RET_PENDING_FILE="/var/lib/takguard/cotdb_retention_pending"   # ops #846: first look, not yet an alert
 
 # Check if two-server mode (remote DB)
@@ -367,21 +372,30 @@ ${RET_CAUSES}
 ${RET_FIX}"
     echo "$(date): CoT retention-stalled alert sent (oldest row ${OLDEST_DAYS}d, retention ${RETENTION_HOURS}h)" >> /var/log/takguard/restarts.log
   fi
-else
+elif [ -n "$OLDEST_SECS" ]; then
   rm -f "$RET_ALERT_FILE" "$RET_PENDING_FILE" "$NOTTL_ALERT_FILE"
+else
+  # ops #2944: a read that failed (timeout on a large database, SSH drop) says nothing about
+  # retention. Clearing here forgot the first look, so a stall was never confirmed.
+  rm -f "$NOTTL_ALERT_FILE"
 fi
 
 # ── Condition C: absolute database size (original behaviour, own latch) ────
 if [ "$COT_SIZE" -lt "$SIZE_THRESHOLD" ]; then
-  rm -f "$ALERT_SENT_FILE"
+  # 0 is a failed read: keep the latches, or one SSH drop sends the email again.
+  [ "$COT_SIZE" -gt 0 ] && rm -f "$ALERT_SENT_FILE" "$CRIT_ALERT_FILE"
   exit 0
 fi
 
-# Rate limit alerts (e.g. once per day unless critical)
-if [ "$COT_SIZE" -lt "$CRITICAL_THRESHOLD" ]; then
-  if [ -f "$ALERT_SENT_FILE" ] && [ -z "$(find "$ALERT_SENT_FILE" -mtime +1 2>/dev/null)" ]; then
+# Rate limit. Critical has its own latch, so the step from warning to critical emails at once,
+# then once a day (23h, so the 6-hour timer's fourth run sends).
+if [ "$COT_SIZE" -ge "$CRITICAL_THRESHOLD" ]; then
+  if [ -f "$CRIT_ALERT_FILE" ] && [ -z "$(find "$CRIT_ALERT_FILE" -mmin +1380 2>/dev/null)" ]; then
     exit 0
   fi
+  touch "$CRIT_ALERT_FILE"
+elif [ -f "$ALERT_SENT_FILE" ] && [ -z "$(find "$ALERT_SENT_FILE" -mtime +1 2>/dev/null)" ]; then
+  exit 0
 fi
 
 touch "$ALERT_SENT_FILE"

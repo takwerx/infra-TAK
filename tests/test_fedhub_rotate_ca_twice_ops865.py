@@ -100,7 +100,8 @@ fi
 CERT_METADATA = 'DIR=files\nCAPASS=atakatak\nPASS=atakatak\nCOUNTRY=US\nSTATE=ST\nCITY=CT\nORGANIZATION=O\nORGANIZATIONAL_UNIT=OU\n'
 
 FAKE_SUDO = '''#!/bin/bash
-# stands in for sudo: drops "-u USER", skips chown (no tak account here), runs the rest as is
+# stands in for sudo: drops "-n" and "-u USER", skips chown (no tak account here), runs the rest as is
+[ "$1" == "-n" ] && shift
 if [ "$1" == "-u" ]; then shift; shift; fi
 if [ "$1" == "chown" ]; then exit 0; fi
 exec "$@"
@@ -160,6 +161,14 @@ class Hub:
         r = subprocess.run(['bash', '-c', cmd], env=env, capture_output=True, text=True, timeout=60)
         return r.returncode == 0, (r.stdout or '') + (r.stderr or '')
 
+    # ops #2610: a remote hub runs its root steps through the broker's checked step and its
+    # backup archive as root. Stand-ins: the same commands through the stand-in sudo.
+    def _root_run(self, cfg, argv, timeout=120):
+        return self._module_run(cfg, 'sudo -n ' + ' '.join(shlex.quote(a) for a in argv))
+
+    def _module_run_root(self, cfg, cmd, timeout=120, log_fn=None):
+        return self._module_run(cfg, 'sudo -n sh -c ' + shlex.quote(cmd))
+
     def rotate(self, remote=False):
         src = _func('run_fedhub_remote_rotate_ca').replace(
             "fh_dir = '/opt/tak/federation-hub'", f'fh_dir = {str(self.fh)!r}')
@@ -175,6 +184,8 @@ class Hub:
             '_get_fedhub_cert_password': lambda s: 'atakatak',
             '_fedhub_cert_dn': lambda s: {'country': 'US', 'state': 'ST', 'city': 'CT', 'org': 'O', 'ou': 'OU'},
             '_fedhub_ca_lockdown': lambda *a, **k: None,
+            'os': os, '_fedhub_root_run': self._root_run, '_module_run_root': self._module_run_root,
+            '_FEDHUB_BACKUP_DIR': str(self.root / 'fedhub-backups'),
         }
         for node in TREE.body:  # gh #666: the sudo-refusal pattern the function uses
             if isinstance(node, ast.Assign) and any(
@@ -186,6 +197,8 @@ class Hub:
                 exec(_func(name), ns)
             except AssertionError:
                 pass  # the base code has no such helpers
+        from _fedhub_ns import load_fedhub_tree_helpers   # ops #2610: the step helpers of the hub functions
+        load_fedhub_tree_helpers(ns)
         exec(src, ns)
         self.status.update({'running': True, 'complete': False, 'error': False})
         ns['run_fedhub_remote_rotate_ca']()
