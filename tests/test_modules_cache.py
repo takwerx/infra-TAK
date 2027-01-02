@@ -284,7 +284,7 @@ def test_cleanup_runs_at_startup_and_after_uninstall_all():
 
 
 @pytest.mark.parametrize('fn', [
-    'generate_caddyfile', 'caddy_update_domain', '_heal_authentik_proxy_chain_all_services',
+    'generate_caddyfile', '_caddy_apply_domain', '_heal_authentik_proxy_chain_all_services',
     'mediamtx_deploy_api', 'run_mediamtx_deploy', '_sync_webadmin_after_authentik_reconfigure',
     'takserver_update_config', '_deploy_takserver_container', 'run_takserver_deploy',
     '_fedhub_run_remote_package_install', '_startup_migrations'])
