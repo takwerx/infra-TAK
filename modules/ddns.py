@@ -23,9 +23,10 @@ arrives as an argument.
 v1 has ONE provider, DuckDNS. `PROVIDERS` and the dispatch in `push()` are the seam for a second
 one later; no other provider is written here on purpose.
 
-HIDDEN UNTIL DONE (AJ, Dec 10): `UI_ENABLED` stays False until every phase of the plan is done.
+HIDDEN UNTIL DONE (AJ, Dec 10): `UI_ENABLED` stayed False until every phase of the plan was done.
 While it is False the routes answer 404, the updater thread does nothing, and the page shows no
-card. The last phase flips this one constant.
+card. The last phase flipped this one constant to True (10.5.3, AJ, Dec 30). Set it back to False
+to hide the whole module again.
 
 The token is a secret. It is stored only in `<config dir>/ddns.json` (mode 0600), and is never
 returned by an API, never written to a log or to the ring buffer, and is deleted by `delete()`.
@@ -44,7 +45,7 @@ from collections import deque
 
 # Flipped to True by the last phase of ops #2555. Not read from settings or the environment: a
 # hidden module must not be switchable by a request or by a stray variable.
-UI_ENABLED = False
+UI_ENABLED = True
 
 CONFIG_NAME = 'ddns.json'
 FORCE_INTERVAL = 24 * 3600      # push again after this long even when the IP did not change
@@ -459,6 +460,80 @@ def router_steps(local, fingerprint, ports):
         gateway = ''
     box = lan_ip(local)
     return {'gateway': gateway, 'lan_ip': box, 'router': match_router(fingerprint), 'rows': forward_rows(ports, box)}
+
+
+# ── W5: use the name as this server's name (ops #2555) ──────────────────────────
+# The decision lives here as a pure function; app.py gathers the facts and does the Caddy change by
+# calling the existing domain-change code. Nothing in this file touches settings, Caddy or a cert.
+ADOPT_KEY = 'ddns_adopt_previous'   # settings.json: {'fqdn', 'ssl_mode', 'hostname'} the box had before adoption
+
+
+def normalize_ssl_mode(ssl_mode, fqdn):
+    """The value app.py's own heal gives: an unset mode is 'fqdn' when a name exists, else 'self-signed'.
+    Any other text is returned lower-case and trimmed, so an odd value is never taken for a known one."""
+    mode = str(ssl_mode or '').strip().lower()
+    if mode:
+        return mode
+    return 'fqdn' if str(fqdn or '').strip() else 'self-signed'
+
+
+def adoption_state(hostname, resolves_to, public_ip, relay_ip, fqdn, ssl_mode, caddy_installed, port80=None):
+    """Whether the saved DDNS name may become this server's name, and why not.
+
+    port80 is what the reachability probe said: 'green', 'red', 'unverified' (a box that cannot reach its own
+    public address, no NAT hairpin), or None (not probed). Returns a dict with
+      allowed          True only when the operator may press the step
+      reason           one sentence for the operator when allowed is False
+      needs_accept     True when allowed, but only after the operator accepts a port 80 that nobody proved
+      already          the name is already this server's name
+      ssl_mode, fqdn   what the box has now (the values the rollback restores)
+    The step is never offered for a custom certificate: the uploaded cert names another domain."""
+    host = str(hostname or '').strip().lower()
+    cur = str(fqdn or '').strip().lower()
+    mode = normalize_ssl_mode(ssl_mode, cur)
+    out = {'allowed': False, 'reason': '', 'needs_accept': False, 'already': False,
+           'ssl_mode': mode, 'fqdn': cur, 'hostname': host}
+    if not host:
+        out['reason'] = 'Save a name first.'
+        return out
+    if mode == 'custom':
+        out['reason'] = ('This server uses your own certificate. It names your own domain, so a DuckDNS name '
+                         'cannot replace it. Nothing was changed.')
+        return out
+    if mode not in ('fqdn', 'self-signed'):
+        out['reason'] = 'The certificate mode of this box (%s) is not one this step knows. Nothing was changed.' % mode[:40]
+        return out
+    if host == cur:
+        out.update(already=True, reason='This name is already the name of this server.')
+        return out
+    if not caddy_installed:
+        out['reason'] = ('This box has no Caddy yet, so it has no name for its web pages. Set up Caddy on the Caddy '
+                         'page and enter this name as the domain there. Nothing was changed.')
+        return out
+    ips = [resolves_to] if isinstance(resolves_to, str) else list(resolves_to or [])
+    ips = [i for i in ips if i]
+    if not ips:
+        out['reason'] = 'The name does not answer yet. Wait a minute, press Save again, then try this step.'
+        return out
+    # Behind a relay the internet (and Let's Encrypt) reaches this box through the relay's address, never through
+    # the home address, so only the relay address is a good answer there. The plan keeps DDNS for boxes without a relay.
+    want = [relay_ip] if relay_ip else ([public_ip] if public_ip else [])
+    if not want:
+        out['reason'] = 'This box cannot tell its own public address, so it cannot check the name points here.'
+        return out
+    if not set(ips) & set(want):
+        where = 'reaches the internet through its relay at' if relay_ip else 'is at'
+        out['reason'] = 'The name points to %s, but this box %s %s. Nothing was changed.' % (', '.join(ips), where, want[0])
+        return out
+    if port80 == 'red':
+        out['reason'] = ('Port 80 does not answer from the address clients use. Let\'s Encrypt needs port 80 to give '
+                         'a certificate, so this step would leave every web name of this box without one. '
+                         'Open or forward port 80, then try again. Nothing was changed.')
+        return out
+    if port80 != 'green':
+        out['needs_accept'] = True
+    out['allowed'] = True
+    return out
 
 
 def run_loop(config_dir, ip_fn, sleep=time.sleep, keep_going=lambda: True, alert_fn=None, hold_fn=None):

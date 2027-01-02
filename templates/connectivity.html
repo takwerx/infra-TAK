@@ -245,6 +245,8 @@ textarea.form-input{resize:vertical}
       <span id="ddns-msg" style="font-size:12px;color:var(--text-dim)"></span>
     </div>
     <div id="ddns-state" style="font-size:12px;color:var(--text-secondary)"></div>
+    <!-- W5: use the name as this server's name. Off by default: Save never does this, only the button below. -->
+    <div id="ddns-adopt" style="display:none;margin-top:16px;font-size:13px;line-height:1.6;color:var(--text-secondary)"></div>
     <div id="ddns-router" style="display:none;margin-top:16px;font-size:13px;line-height:1.6;color:var(--text-secondary)"></div>
   </div>
 
@@ -1122,7 +1124,71 @@ async function refreshDdns(){
     if(d.last_ip){ bits.push('last sent ' + d.last_ip); }
     if(d.last_error){ bits.push('last error: ' + d.last_error); }
     st.textContent = bits.join(' \u00b7 ');
+    refreshDdnsAdopt();
   }catch(e){ card.style.display = 'none'; }
+}
+// W5: the step that makes the saved name this server's name. Declined by default. Text only (textContent).
+async function refreshDdnsAdopt(){
+  var box = document.getElementById('ddns-adopt');
+  try{
+    var r = await fetch('/api/connectivity/ddns/adopt-preview');
+    if(!r.ok){ box.style.display = 'none'; return; }
+    ddnsRenderAdopt(box, await r.json());
+  }catch(e){ box.style.display = 'none'; }
+}
+function ddnsRenderAdopt(box, d){
+  function add(parent, tag, text, css){
+    var n = document.createElement(tag);
+    if(text) n.textContent = text;
+    if(css) n.style.cssText = css;
+    parent.appendChild(n); return n;
+  }
+  box.textContent = '';
+  box.style.display = '';
+  add(box, 'div', 'Use this name for this server', 'font-weight:600;color:var(--text-primary);margin-bottom:6px');
+  var res = add(box, 'div', '', 'font-size:12px;color:var(--text-dim);margin-bottom:6px');
+  if(d.adopted_from){
+    add(box, 'div', 'This name is now the name of this server. Before, it was '
+      + (d.adopted_from.fqdn ? d.adopted_from.fqdn : 'no name (IP only)') + '.');
+    var back = add(box, 'button', 'Go back to ' + (d.adopted_from.fqdn || 'no name'), '');
+    back.className = 'btn';
+    back.onclick = function(){ ddnsAdoptCall('adopt-rollback', {confirm: true}, res,
+      'Go back to ' + (d.adopted_from.fqdn || 'no name (IP only)') + '? Caddy restarts and every web name of this server changes.'); };
+    return;
+  }
+  if(d.already){ add(box, 'div', d.reason); return; }
+  add(box, 'div', 'This changes the name of every web page on this server (TAK Server, Authentik, TAK Portal, '
+    + 'and the others) and asks Let\u2019s Encrypt for new certificates. Nothing changes until you press the button.');
+  if(!d.allowed){ add(box, 'div', d.reason, 'color:var(--yellow);margin-top:6px'); return; }
+  var accept = null;
+  if(d.needs_accept){
+    add(box, 'div', 'This box could not check port 80 from outside. Let\u2019s Encrypt needs port ' + (d.port || 80)
+      + ' to reach this box. If it does not, every web name of this server will have no valid certificate until you go back.',
+      'color:var(--yellow);margin-top:6px');
+    var lab = add(box, 'label', '', 'display:block;margin:6px 0;cursor:pointer');
+    accept = add(lab, 'input', '', ''); accept.type = 'checkbox';
+    add(lab, 'span', ' I opened or forwarded port ' + (d.port || 80) + ' to this box.');
+  }
+  var go = add(box, 'button', 'Use this name for this server', 'margin-top:6px');
+  go.className = 'btn btn-primary';
+  go.onclick = function(){
+    if(accept && !accept.checked){ res.textContent = 'Tick the box first, or open the port and try again.'; return; }
+    ddnsAdoptCall('adopt', {confirm: true, accept_unverified: !!(accept && accept.checked)}, res,
+      'Make ' + d.hostname + ' the name of this server? Caddy restarts and every web name changes.');
+  };
+}
+async function ddnsAdoptCall(what, body, out, question){
+  if(!window.confirm(question)) return;
+  out.textContent = 'Working\u2026';
+  try{
+    var r = await fetch('/api/connectivity/ddns/' + what, {method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    var d = await r.json();
+    out.textContent = d.error || d.output || (d.success ? 'Done.' : 'Failed.');
+  }catch(e){ out.textContent = 'Failed: ' + e; }
+  // The card draws again below and clears `out`, so the answer also goes to the line next to the buttons.
+  document.getElementById('ddns-msg').textContent = out.textContent;
+  refreshDdns();
 }
 async function ddnsAct(what){
   var msg = document.getElementById('ddns-msg');
