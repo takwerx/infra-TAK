@@ -14,7 +14,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""MediaMTX web editor pin v2.1.24 -> v2.1.26, and the editor's Python packages (ops #2199).
+"""MediaMTX web editor pin v2.1.24 -> v2.1.26 (moved on to v2.1.28 in ops #2586, see the end of this note), and the editor's Python packages (ops #2199).
 
 Editor v2.1.25 (mediamtx-installer ops #1861) makes six routes that change settings admin-only: they
 answer a viewer account with a JSON 403 (the page already hides those controls). Editor v2.1.26 fixes the SRT passphrase in the
@@ -24,7 +24,8 @@ The same PR moves requests 2.32.5 -> 2.33.0 and urllib3 2.6.3 -> 2.8.0 in the ha
 1. The pin is the v2.1.26 tag's COMMIT (never the annotated tag object).
 2. PROOF OF THE FIX: each of the six routes of the pinned editor sits behind admin_api_required. The same
    check finds all six unguarded in the v2.1.24 editor (red on the old pin, green on the new one).
-3. The real admin_api_required: a viewer gets a JSON 403, an admin passes, a signed-out request goes to login.
+3. The real admin_api_required: a viewer gets a JSON 403, an admin passes, a signed-out request goes to login
+   (v2.1.28: a signed-out fetch of an /api/ route gets JSON 401, a browser opening the URL still gets login).
 4. The whole pinned editor (when ruamel.yaml and requests are installed): a viewer is refused on the six
    routes and changes nothing; an admin's save and delete still work; the viewer page still loads.
 5. The Write Queue Size check of the pinned editor accepts the seven sizes MediaMTX accepts and refuses the rest.
@@ -159,10 +160,19 @@ def test_the_check_finds_the_unguarded_routes_in_the_old_editor_ops2199():
 def _decorator_app(src):
     flask = pytest.importorskip('flask')
     from functools import wraps
-    node = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == 'admin_api_required')
+    # v2.1.28 (ops #2586) answers a signed-out fetch of an /api/ route with JSON 401 through two small helpers
+    # and a message constant; take them from the same file so the real decorator runs as written.
+    wanted = {'admin_api_required', '_wants_a_page', '_api_signed_out', 'SIGNED_OUT_MESSAGE'}
+    body = []
+    for n in ast.parse(src).body:
+        if isinstance(n, ast.FunctionDef) and n.name in wanted:
+            body.append(n)
+        elif isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in wanted for t in n.targets):
+            body.append(n)
+    assert {getattr(n, 'name', None) or n.targets[0].id for n in body} == wanted
     ns = {'wraps': wraps, 'session': flask.session, 'redirect': flask.redirect, 'url_for': flask.url_for,
-          'jsonify': flask.jsonify}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), 'mediamtx_config_editor.py', 'exec'), ns)
+          'jsonify': flask.jsonify, 'request': flask.request}
+    exec(compile(ast.Module(body=body, type_ignores=[]), 'mediamtx_config_editor.py', 'exec'), ns)
     app = flask.Flask('t')
     app.secret_key = 'test'
 
@@ -171,6 +181,7 @@ def _decorator_app(src):
         return 'login'
 
     @app.route('/save', methods=['POST'])
+    @app.route('/api/save', methods=['POST', 'GET'])
     @ns['admin_api_required']
     def save():
         return flask.jsonify({'success': True})
@@ -201,7 +212,13 @@ def test_admin_api_required_lets_an_admin_through_and_sends_signed_out_to_login_
     app = _decorator_app(_editor_at_pin())
     r = _client(app, 'admin').post('/save')
     assert r.status_code == 200 and r.get_json() == {'success': True}
-    r = _client(app, None).post('/save')
+    r = _client(app, None).post('/save')                    # not an /api/ path: still the login page
+    assert r.status_code == 302 and '/login' in r.headers['Location']
+    # v2.1.28 (ops #2586): the page's fetch of an /api/ route gets JSON it can show, a browser opening the URL
+    # still gets the login page.
+    r = _client(app, None).post('/api/save')
+    assert r.status_code == 401 and r.get_json()['success'] is False and 'sign-in' in r.get_json()['error']
+    r = _client(app, None).get('/api/save', headers={'Accept': 'text/html'})
     assert r.status_code == 302 and '/login' in r.headers['Location']
 
 
@@ -293,7 +310,9 @@ def test_signed_out_goes_to_login_and_the_viewer_page_still_loads_ops2199(editor
     mod, rec, ran = editor
     for url, body in ROUTE_CALLS:
         r = _call(mod, None, url, body)
-        assert r.status_code == 302 and '/login' in r.headers['Location'], url
+        # v2.1.28 (ops #2586): the page's fetch gets JSON 401 with a sentence it can show, never the login page
+        assert r.status_code == 401, url
+        assert r.get_json()['success'] is False and 'sign-in' in r.get_json()['error'], url
     c = mod.app.test_client()
     with c.session_transaction() as s:
         s['logged_in'] = True
@@ -315,6 +334,8 @@ def _wq_namespace():
         if isinstance(node, ast.FunctionDef) and node.name == 'config_write_queue_size':
             keep.append(node)
         elif isinstance(node, ast.Assign) and any(getattr(t, 'id', None) == 'WRITE_QUEUE_SIZES' for t in node.targets):
+            keep.append(node)
+        elif isinstance(node, ast.ClassDef) and node.name == 'SettingRefused':   # v2.1.28 raises this (a ValueError)
             keep.append(node)
     ns = {}
     exec(compile(ast.Module(body=keep, type_ignores=[]), 'mediamtx_config_editor.py', 'exec'), ns)
