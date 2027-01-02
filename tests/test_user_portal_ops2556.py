@@ -133,7 +133,8 @@ class Console:
                      '_sso_dir_cache', '_sso_dir_inflight', '_sso_dir_last_admin', '_sso_dir_ctx',
                      'PORTAL_HOLD_SECONDS', '_portal_lock', '_portal_verdict_cache',
                      '_portal_store_cache', '_portal_write_lock', '_PORTAL_SESSION_KEYS',
-                     '_portal_directory_cache', '_PORTAL_AGENCIES_SQL'):
+                     '_portal_directory_cache', '_PORTAL_AGENCIES_SQL',
+                     '_IDP_PORTAL_AGENCIES_SQL', '_IDP_PORTAL_TEMPLATES_SQL'):
             src = _assign(name)
             if src:
                 exec(src, ns)
@@ -154,7 +155,7 @@ class Console:
                      '_portal_stored_agencies', '_portal_ctx_for', '_portal_context',
                      '_portal_context_uncached', '_portal_landing_redirect', 'portal_login_required',
                      '_portal_links', 'render_portal_sidebar', '_portal_scope_or_403',
-                     '_portal_agency_directory', '_portal_user_ctx'):
+                     '_idp_bridge_portal_lists', '_portal_agency_directory', '_portal_user_ctx'):
             src = _func(name)
             assert src, name
             exec(src, ns)
@@ -209,6 +210,8 @@ class Console:
         self.app.add_url_rule('/api/forward-auth', 'forward_auth', forward_auth)
 
     def _agency_db(self, sql):
+        if 'FROM agency_templates' in sql:
+            return [] if self.agencies is not None else None
         self.agency_reads += 1
         return self.agencies
 

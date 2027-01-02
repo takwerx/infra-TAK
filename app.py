@@ -7494,10 +7494,7 @@ def _portal_agency_directory():
     if 0 <= now - at < ttl:
         return rows
     try:
-        raw = _idp_bridge_portal_db(_PORTAL_AGENCIES_SQL)
-        if raw is None:   # a TAK Portal from before its database
-            raw = _idp_bridge_portal_file('/usr/src/app/data/agencies.json')
-        rows = _portal.clean_directory(raw)
+        rows = _portal.clean_directory(_idp_bridge_portal_lists(_PORTAL_AGENCIES_SQL)[0])
     except Exception:
         rows = None
     with _portal_lock:
@@ -94650,12 +94647,12 @@ def _idp_bridge_portal_db(sql):
         return None
 
 
-def _idp_bridge_portal_lists():
+def _idp_bridge_portal_lists(agencies_sql=None):
     """(agencies, templates) from TAK Portal. Each is a list, or None when the portal
     cannot be read (the ONLY case callers may call 'not reachable'). Postgres first
     (current portal); the JSON files only as a fallback for an older portal that has
-    not migrated yet."""
-    agencies = _idp_bridge_portal_db(_IDP_PORTAL_AGENCIES_SQL)
+    not migrated yet. agencies_sql: another SELECT for the agency list."""
+    agencies = _idp_bridge_portal_db(agencies_sql or _IDP_PORTAL_AGENCIES_SQL)
     templates = _idp_bridge_portal_db(_IDP_PORTAL_TEMPLATES_SQL)
     if not isinstance(agencies, list) or not isinstance(templates, list):
         agencies = _idp_bridge_portal_file('/usr/src/app/data/agencies.json')
