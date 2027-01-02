@@ -401,6 +401,11 @@ REVIEWED = {
     'templates/authentik.html': {
         'pk': 'set from mfaPk(), a number (checked below)',
     },
+    'templates/hardening.html': {
+        # optRow() builds the handler from a function name the page code gives it:
+        # only setKeysOnly and setPamPolicy, never data.
+        'fn': 'a fixed function name from the page code (setKeysOnly or setPamPolicy)',
+    },
     'mediamtx_ldap_overlay.py': {
         # The sign-out link: a fixed handler. The "+" is inside its own script.
         'h': 'fixed handler text, no value from data',

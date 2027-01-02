@@ -173,12 +173,15 @@ def _migrate(api_ports_up):
 
     fake_os = types.SimpleNamespace(
         path=types.SimpleNamespace(exists=lambda p: True, basename=os.path.basename,
-                                   dirname=os.path.dirname))
+                                   dirname=os.path.dirname),
+        getuid=lambda: 1000)     # ops #2612 P1: a non-root console (_tak_jar_argv)
     n = {
         'os': fake_os, 'shlex': shlex, 'time': time, 're': re,
-        'subprocess': types.SimpleNamespace(run=fake_run),
+        'subprocess': types.SimpleNamespace(run=fake_run, PIPE=_real_subprocess.PIPE,
+                                            STDOUT=_real_subprocess.STDOUT),
         'tak58_log': [], 'tak58_status': {},
         '_sudo_wrap': lambda argv: argv,
+        '_broker_env_for': lambda timeout: {},
         '_distro_family': lambda: 'debian',
         '_tak_58_preflight': pf,
         '_cotdb_fmt_bytes': str,
@@ -196,8 +199,10 @@ def _migrate(api_ports_up):
         '_TAK58_UPGRADE_DB_SH': '/nonexistent/upgrade-db.sh',
         '_TAK58_MANAGED_STORAGE': 'provider-managed',
         '_tak_reap_aux_jvms': lambda *a, **k: {'killed': [], 'left': []},   # ops #1981: no JVMs here
+        '_tak_is_container': lambda: False, 'TAK_CONTAINER': 'takserver',
     }
-    for helper in ('_tak_stop_and_reap', '_tak58_fmt_measured', '_tak58_preflight_summary_line') + HELPERS:
+    for helper in ('_tak_stop_and_reap', '_tak58_fmt_measured', '_tak58_preflight_summary_line',
+                   '_tak_jar_argv', '_tak_schema_upgrade_run') + HELPERS:
         m = re.search(rf'^def {helper}\(.*?(?=^\S)', APP, re.S | re.M)
         if m:
             exec(compile(m.group(0), 'app.py:' + helper, 'exec'), n)

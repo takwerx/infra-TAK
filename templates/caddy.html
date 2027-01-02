@@ -153,7 +153,7 @@ Rotating backs up the current value and Caddyfile, writes the new Caddyfile, che
 <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;padding:10px 0;border-top:1px solid var(--border)">
 <input type="radio" name="ssl-mode" value="custom" {% if _sslmode == 'custom' %}checked{% endif %} onchange="toggleSslMode()" style="margin-top:3px">
 <div><div style="font-weight:600;color:var(--text-primary)">Custom Certificate <span style="font-size:11px;color:var(--text-dim);font-weight:400">— bring your own (commercial / enterprise PKI)</span></div>
-<div style="font-size:12px;color:var(--text-dim);margin-top:2px">Upload your own full-chain certificate + private key (PEM). Applied to all subdomains — use a wildcard (e.g. <code style="background:rgba(255,255,255,.05);padding:1px 5px;border-radius:3px">*.{{ settings.get('fqdn','') }}</code>). For domains behind a corporate WAF/gateway where ACME can't reach.</div></div>
+<div style="font-size:12px;color:var(--text-dim);margin-top:2px">Upload your own full-chain certificate + private key (PEM). Applied to all subdomains — use a wildcard (e.g. <code style="background:rgba(255,255,255,.05);padding:1px 5px;border-radius:3px">*.{{ settings.get('fqdn','') }}</code>). A wildcard covers one label only: for CloudTAK, the certificate must also name <code style="background:rgba(255,255,255,.05);padding:1px 5px;border-radius:3px">tiles.map.{{ settings.get('fqdn','') }}</code>. For domains behind a corporate WAF/gateway where ACME can't reach.</div></div>
 </label>
 <div id="custom-cert-panel" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border);{% if _sslmode != 'custom' %}display:none{% endif %}">
 <div id="custom-cert-status" style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);margin-bottom:16px">Checking current certificate…</div>
@@ -258,7 +258,7 @@ Rotating backs up the current value and Caddyfile, writes the new Caddyfile, che
 <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;padding:8px 0;border-top:1px solid var(--border)">
 <input type="radio" name="setup-ssl-mode" value="custom" onchange="toggleSetupSslMode()" style="margin-top:3px">
 <div><div style="font-weight:600;color:var(--text-primary);font-size:14px">Custom Certificate <span style="font-size:11px;color:var(--text-dim);font-weight:400">— bring your own (no ACME)</span></div>
-<div style="font-size:12px;color:var(--text-dim)">Upload a full-chain PEM + key, applied to all subdomains. Use a wildcard (e.g. *.yourdomain.com). Caddy never attempts Let's Encrypt.</div></div>
+<div style="font-size:12px;color:var(--text-dim)">Upload a full-chain PEM + key, applied to all subdomains. Use a wildcard (e.g. *.yourdomain.com). For CloudTAK, also add tiles.map.yourdomain.com: a wildcard covers one label only. Caddy does not use Let's Encrypt for names your certificate covers.</div></div>
 </label>
 <div id="setup-custom-cert" style="display:none;margin:12px 0 4px;padding:16px;background:rgba(59,130,246,0.05);border:1px solid rgba(59,130,246,0.15);border-radius:8px">
 <div style="display:grid;grid-template-columns:1fr;gap:14px">
@@ -374,7 +374,7 @@ function renderDnsCheck(box,res,button){
     var top=document.createElement('div');
     top.style.cssText='font-size:13px;line-height:1.6;margin-bottom:12px;white-space:pre-wrap';
     if(res.message){top.style.color='var(--red)';top.textContent=button?res.message.replace(/press Retry\.$/,'press '+button+'.'):res.message}
-    else if(res.custom_cert){top.style.color='var(--text-dim)';top.textContent='Custom certificate: Caddy does not ask Let\u2019s Encrypt, so your names do not have to point at this server. Names that point to another address (a gateway, WAF or proxy) are fine.'}
+    else if(res.custom_cert){top.style.color='var(--text-dim)';top.textContent='Custom certificate: Caddy does not ask Let\u2019s Encrypt for names your certificate covers, so those names do not have to point at this server. Names that point to another address (a gateway, WAF or proxy) are fine.'}
     else{top.style.color='var(--green)';top.textContent=res.relay_ip?'✓ Every name Caddy serves points to this server or its relay ('+res.relay_ip+').':'✓ Every name Caddy serves points to this server ('+(res.server_ip||'IP unknown')+').'}
     box.appendChild(top);
     var grid=document.createElement('div');
@@ -626,6 +626,7 @@ async function loadCustomCertInfo(){
         if(d.present){
             el.style.color='var(--green)';
             el.innerHTML='✓ Custom Certificate in use'+(d.not_after?' · expires '+d.not_after:'')+(d.names&&d.names.length?'<br><span style="color:var(--text-dim)">Names: '+d.names.join(', ')+'</span>':'');
+            (d.uncovered||[]).forEach(function(m){var w=document.createElement('div');w.style.color='var(--yellow)';w.textContent='⚠ '+m;el.appendChild(w);});
             showAtakBanner(d.atak_trust&&d.atak_trust.ok===false?d.atak_trust.reason:'');
         }else{
             showAtakBanner('');

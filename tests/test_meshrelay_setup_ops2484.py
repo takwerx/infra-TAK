@@ -14,7 +14,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""MeshRelay v4.20.0 pin and the /setup Caddy exception (ops #2484).
+"""The MeshRelay pin and the /setup Caddy exception (ops #2484).
 
 MeshRelay v4.19.0 added setup invites: an admin makes a one-use phone setup link, and the phone
 user opens /setup on the dashboard host with no session. This file tests the text the module
@@ -91,8 +91,8 @@ def _defs(text):
 
 # ── the pin ─────────────────────────────────────────────────────────────────────────────────────
 
-def test_the_pin_is_v4_20_0_with_all_three_hashes_filled():
-    assert M.RELEASE['tag'] == 'v4.20.0'
+def test_the_pin_is_v4_26_0_with_all_three_hashes_filled():
+    assert M.RELEASE['tag'] == 'v4.26.0'
     assert M.pin_problem(arch='amd64') == '' and M.pin_problem(arch='arm64') == ''
 
 
@@ -173,8 +173,9 @@ def test_nothing_else_in_the_site_skips_forward_auth():
     assert after == [WEB]
 
 
-def test_the_guest_paths_stay_closed():
-    """/guest, /guest/* and /ws/guest (web guests, v4.17.0) are a separate decision (ops #2484)."""
+def test_setup_does_not_open_the_guest_paths():
+    """/guest, /guest/* and /ws/guest (web guests, v4.17.0) have an exception of their own, see
+    tests/test_meshrelay_guest.py."""
     for kw in ({'setup': True}, {'enroll': True, 'setup': True}):
         text = '\n'.join(_site(**kw))
         assert 'guest' not in text
@@ -191,6 +192,36 @@ def test_no_wildcard_catches_more_than_setup():
     assert paths == ['/setup /setup/*']
 
 
+# ── what v4.21.0 to v4.23.1 added: nothing of it skips the sign-on, nothing is lost on the way ─────
+
+@pytest.mark.parametrize('path', [
+    '/bodycam', '/bodycam.js', '/bodycam-player.js',                     # the pop-out viewer (v4.21.0)
+    '/api/dispatch/bodycam', '/api/dispatch/bodycam/stream',             # its data and its WebSocket
+    '/api/my-agency/handsets', '/api/my-agency/handset-profile', '/api/my-agency/handset-profile/clear',
+    '/api/session/agency', '/api/users/someone/sso-dispatch', '/login.html',
+])
+def test_the_newer_pages_stay_behind_the_sign_on(path):
+    """Every path pattern written before forward_auth is read the way Caddy reads it: exact, or a
+    prefix when it ends in *. None may match, so the request goes through forward_auth and then the
+    one upstream line, which carries WebSockets as it does for /ws/dispatch."""
+    text = '\n'.join(_site(enroll=True, setup=True))
+    before, after = text.split(f'forward_auth {AK} {{')
+    patterns = [p for ln in re.findall(r'^\s+path (.*)$', before, re.M) for p in ln.split()]
+    assert '/setup/*' in patterns and '/enroll' in patterns
+    for p in patterns:
+        assert not (path.startswith(p[:-1]) if p.endswith('*') else path == p), p
+    assert after.count(WEB) == 1
+
+
+def test_the_agency_a_browser_tab_works_in_reaches_the_server():
+    """The dashboard names it in the X-MeshRelay-Agency header, and in ?session_agency= on a
+    WebSocket (v4.22.0). The site removes X-Authentik-* headers only, and rewrites no address."""
+    text = '\n'.join(_site(enroll=True, setup=True))
+    removed = re.findall(r'^\s+(?:request_header|header_up) -(\S+)', text, re.M)
+    assert removed and all(h.startswith('X-Authentik-') for h in removed)
+    assert not re.search(r'^\s+(?:rewrite|uri strip|uri replace|uri query|redir)\b', text, re.M)
+
+
 # ── the caller ──────────────────────────────────────────────────────────────────────────────────
 
 def test_the_caller_hands_in_the_installed_version_and_the_builder_reads_no_state():
@@ -198,7 +229,7 @@ def test_the_caller_hands_in_the_installed_version_and_the_builder_reads_no_stat
     call = APP[i:APP.index('\n\n', i)]
     assert "setup=mod_registry.meshrelay.setup_page_ok(" in call
     assert "enroll=mod_registry.meshrelay.enroll_page_ok(" in call
-    assert call.count("(settings.get('meshrelay') or {}).get('tag', '')") == 2
+    assert call.count("(settings.get('meshrelay') or {}).get('tag', '')") == 4
     src = open(M.__file__, encoding='utf-8').read()
     body = src[src.index('def append_caddy_vhost('):src.index('\n\n\n', src.index('def append_caddy_vhost('))]
     assert 'load_settings' not in body and 'ctx' not in body
@@ -213,7 +244,7 @@ def test_the_reason_it_is_safe_and_the_path_rules_are_written_down_next_to_the_m
     src = open(M.__file__, encoding='utf-8').read()
     note = src[src.index('# Setup invites (MeshRelay v4.19.0'):src.index("SETUP_MIN_VERSION = ")]
     for word in ('GET and HEAD', 'five files', 'connect-src', 'after #', 'UDP 5000', '/setup/../api/users',
-                 '/setupx', '/SETUP', '/guest', '/ws/guest', 'NOT opened'):
+                 '/setupx', '/SETUP', 'GUEST_PATHS'):
         assert word in note, word
 
 

@@ -199,3 +199,78 @@ def test_workflow_is_read_only_and_runs_the_tool():
     assert 'secrets.' not in wf
     assert 'tools/etl_catalog_freshness.py' in wf
     assert 'persist-credentials: false' in wf
+
+
+# ── ops #2257, miss number 4: judge the branch the next release is built from ─────────────────
+
+@needs_openssl
+def _wire(monkeypatch, keys, live_serial, bundled_here, bundled_on_branch):
+    d, key, pub = keys
+    live = _cat(live_serial)
+    sig = _sign(live, key, d)
+    seen = []
+
+    def get(url, limit, **kw):
+        seen.append(url)
+        if '/infra-TAK/' in url:
+            return _cat(bundled_on_branch)
+        return live if url.endswith('catalog.json') else sig.encode()
+    monkeypatch.setattr(fresh, '_live_commit', lambda: 'c' * 40)
+    monkeypatch.setattr(fresh, '_get', get)
+    here = d / 'bundled.json'
+    here.write_bytes(_cat(bundled_here))
+    monkeypatch.setattr(fresh, 'PUBKEY', str(pub))
+    monkeypatch.setattr(fresh, 'BUNDLED', str(here))
+    return seen
+
+
+@needs_openssl
+def test_bundled_ref_judges_the_branch_not_the_checkout(monkeypatch, keys, capsys):
+    """Red on base: main's checkout was behind (202612121034) while the release branch is current,
+    so the old check stayed red for weeks even though a merge could not have fixed it. With the ref it
+    reads the branch: current branch passes, behind branch fails."""
+    seen = _wire(monkeypatch, keys, 202612291828, bundled_here=202612121034, bundled_on_branch=202612291828)
+    assert fresh.main(['--bundled-ref', 'dev']) == fresh.OK
+    assert any(u.endswith('/infra-TAK/dev/modules/etlrunner/catalog.json') for u in seen)
+    assert '[bundled catalog on branch dev]' in capsys.readouterr().out
+    _wire(monkeypatch, keys, 202612291828, bundled_here=202612291828, bundled_on_branch=202612261907)
+    assert fresh.main(['--bundled-ref', 'dev']) == fresh.BEHIND
+    assert 'behind' in capsys.readouterr().out
+
+
+@needs_openssl
+def test_without_a_ref_it_still_reads_the_checkout(monkeypatch, keys):
+    _wire(monkeypatch, keys, 202612291828, bundled_here=202612121034, bundled_on_branch=202612291828)
+    assert fresh.main([]) == fresh.BEHIND
+
+
+@needs_openssl
+def test_bundled_ref_read_failure_exits_3_not_0(monkeypatch, keys, capsys):
+    _wire(monkeypatch, keys, 202612291828, 202612291828, 202612291828)
+    real = fresh._get
+
+    def get(url, limit, **kw):
+        if '/infra-TAK/' in url:
+            raise RuntimeError('404')
+        return real(url, limit, **kw)
+    monkeypatch.setattr(fresh, '_get', get)
+    assert fresh.main(['--bundled-ref', 'no-such-branch']) == fresh.NO_FETCH
+    assert 'no-such-branch' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('bad', ['', '../x', 'a b', '-x', 'a;b', 'x' * 101, 'a/../b'])
+def test_bundled_ref_refuses_odd_branch_names(bad):
+    with pytest.raises(ValueError):
+        fresh._bundled_on(bad)
+
+
+def test_unknown_arguments_fail_not_pass(capsys):
+    assert fresh.main(['--nope']) == fresh.NO_FETCH
+
+
+def test_workflow_judges_the_release_branch_through_an_env_var():
+    """Never put the dispatch input in the shell line: it goes through env, quoted."""
+    wf = _wf()
+    assert '--bundled-ref "$BRANCH"' in wf
+    assert re.search(r"BRANCH: \$\{\{ github\.event\.inputs\.branch \|\| 'dev' \}\}", wf)
+    assert 'github.event.inputs.branch }}' not in wf.split('run:')[-1]

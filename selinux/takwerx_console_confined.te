@@ -1,4 +1,4 @@
-module takwerx_console_confined 2.5;
+module takwerx_console_confined 2.6;
 
 ########################################
 # infra-TAK console — CONFINED SELinux domain (v1.1: permissive, enforce-ready)
@@ -194,6 +194,22 @@ module takwerx_console_confined 2.5;
 #            enforcing console needs for it.
 #        Nothing is created, written or deleted, and no keytab is opened (search of the
 #        folder only). The domain is still PERMISSIVE: this release changes the log, not behavior.
+#   2.6  ops #2115 (T&E 10.5.2, Rocky 9, ops #2727: about 92 denials in the soak, one every
+#        10 s): `name_connect` to tcp 9898, the MediaMTX API on loopback. The callers are the
+#        Go Live mirror loop (`_golive_mirror_api`, app.py, every 10 s) and the MediaMTX
+#        version check. The stock policy labels tcp 9898 `postgresql_port_t` (with 5432). A
+#        rule for that type would also let the console reach PostgreSQL on 5432, so there is NO
+#        new allow rule here. Instead the port gets the label `http_port_t`, which the console
+#        already may connect to (`allow takwerx_console_t http_port_t:tcp_socket name_connect`).
+#        The label is set by
+#        root, not by this file (a loadable module cannot carry `portcon`):
+#          semanage port -a|-m -t http_port_t -p tcp 9898
+#        The broker does it on each start when this module is installed
+#        (`_selinux_label_mediamtx_api_port`, broker), and start.sh does it on a fresh install.
+#        It is idempotent. A rollback to 2.5 or older keeps the label and loses nothing: 2.5
+#        has the same http_port_t rule. This version number is bumped so existing boxes reload
+#        the module and the stamp shows which boxes have had this change.
+#        The domain is still PERMISSIVE: this release changes the log, not behavior.
 #
 # Delivery: start.sh installs on provision; on EXISTING boxes the root broker
 # refreshes this module at daemon startup when the shipped version differs from

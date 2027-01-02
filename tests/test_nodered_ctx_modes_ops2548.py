@@ -45,7 +45,9 @@ CTX = {
     'tak_settings': {'serverUrl': 'tak.example.invalid'},
 }
 
-CTX_BLOCK_START = 'NR_CTX_GLOBAL="/tmp/nr_ctx_global.json"'
+CTX_BLOCK_START = 'NR_CTX_GLOBAL="'
+WORK_START = '# ── HOST SCRATCH FOLDER'
+WORK_END = '# ── END HOST SCRATCH FOLDER'
 CTX_BLOCK_END = '# ── END SAFETY GATE'
 RESTORE_START = 'echo "==> Pushing context via REST API (/config/deploy-restore)..."'
 RESTORE_END = 'docker exec "$CONTAINER" rm -f /tmp/ctx_deploy_restore.json 2>/dev/null || true'
@@ -63,6 +65,13 @@ def _slice(src, start, end, include_end=False):
     i = src.index(start)
     j = src.index(end, i)
     return src[i:j + (len(end) if include_end else 0)]
+
+
+def _work_block(src, tmp):
+    """The private scratch folder of the run (ops #3018), made under the test folder."""
+    if WORK_START not in src:   # a deploy.sh from before ops #3018
+        return ''
+    return _slice(src, WORK_START, WORK_END).replace('/tmp/', str(tmp) + '/')
 
 
 def _redirect(text, tmp, opt):
@@ -177,7 +186,7 @@ def _run(tmp_path, api=True, ct_files=None, backup_before=None, script_tail='', 
               if [ "$1" = cat ]; then chmod 600 "$2"; command cat "$2"; else "$@"; fi; }
             ''')
     script += cp_into + cp_outof + '\n'
-    script += _redirect(ctx_block, tmp, opt) + '\n'
+    script += _work_block(src, tmp) + _redirect(ctx_block, tmp, opt) + '\n'
     script += 'NR_READY=true\n'
     script += _redirect(restore, tmp, opt) + '\n'
     script += textwrap.dedent('''\
@@ -278,14 +287,14 @@ def test_restore_still_works_when_there_is_no_old_file(tmp_path):
 def test_tmp_copies_are_removed_when_the_deploy_ends(tmp_path):
     r, modes, log, tmp, opt = _run(tmp_path, api=True)
     assert r.returncode == 0, r.stdout + r.stderr
-    left = sorted(p.name for p in tmp.iterdir() if p.name.startswith(('nr_ctx', '_nr_ctx', '_nr_latest')))
+    left = sorted(p.name for p in tmp.rglob('*') if p.name.startswith(('nr_', '_nr_')))
     assert left == [], left
 
 
 def test_tmp_copies_are_removed_on_an_early_exit(tmp_path):
     r, modes, log, tmp, opt = _run(tmp_path, api=True, script_tail='exit 3\n')
     assert r.returncode == 3, r.stdout + r.stderr
-    left = sorted(p.name for p in tmp.iterdir() if p.name.startswith(('nr_ctx', '_nr_ctx', '_nr_latest')))
+    left = sorted(p.name for p in tmp.rglob('*') if p.name.startswith(('nr_', '_nr_')))
     assert left == [], left
 
 
@@ -305,7 +314,8 @@ def test_flows_backup_copies_in_tmp_are_600(tmp_path):
                   src, re.M)
     assert m, 'flows backup block must use umask 077 and chmod 600'
     block = m.group(0).replace('/tmp/', str(tmp_path) + '/')
-    script = 'umask 022\nHAS_EXISTING=true\n_cp_outof() { echo data > "$2"; }\n' + block + \
+    script = 'umask 022\nHAS_EXISTING=true\nNR_WORK="%s"\n' % tmp_path + \
+             '_cp_outof() { echo data > "$2"; }\n' + block + \
              'echo "HAS=$HAS_EXISTING"\n'
     out = subprocess.run(['bash', '-c', script], capture_output=True, text=True, check=True).stdout
     assert 'HAS=true' in out

@@ -126,7 +126,7 @@ OPERATOR = {
     'PORTAL_AUTH_ENABLED': 'false',
     'PORTAL_AUTH_REQUIRED_GROUP': 'agency-admins',
     'TAK_SSH_USER': 'root',
-    'TAK_PORTAL_PUBLIC_URL': 'http://149.20.250.162:3000',
+    'TAK_PORTAL_PUBLIC_URL': 'http://203.0.113.162:3000',
     'AUTHENTIK_TOKEN': 'old-token',
 }
 BUILT = {

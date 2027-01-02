@@ -193,6 +193,7 @@ def test_the_move_reaches_the_real_removal_script_on_the_new_server_one(tmp_path
             '_tak58_s1_sql': lambda s1, q, db=None: ('2/2' if "|| '/'" in q else '2'),
             '_valid_core_ip': lambda ip: bool(re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', ip or '')),
             '_redact_db_secret': lambda o, p: o,
+            '_split_db_link_encrypted': lambda *a: None,
         })
     ok = n['_split_db_close_plaintext_after_move'](dict(NEW), CORE_IP, PEM, log.append)
     text = '\n'.join(log)
